@@ -33,6 +33,29 @@ export function documentTransferIsComplete(expectedBytes: number, transferredByt
 }
 
 export class BoundedDocumentIo {
+  /** The consumer reads a view of one reused buffer before the next read. */
+  static readChunks(fd: number, size: number, maxBytes: number, chunkBytes: number,
+    consume: (chunk: Uint8Array, offset: number) => void): BoundedDocumentIoCode {
+    const sizeCode: BoundedDocumentIoCode = validateBoundedDocumentSize(size, maxBytes);
+    if (sizeCode !== 'ok') { return sizeCode; }
+    if (!Number.isSafeInteger(chunkBytes) || chunkBytes <= 0) { return 'io_error'; }
+    try {
+      const buffer: ArrayBuffer = new ArrayBuffer(Math.min(chunkBytes, size));
+      const block: Uint8Array = new Uint8Array(buffer);
+      let offset: number = 0;
+      while (offset < size) {
+        const request: number = Math.min(block.length, size - offset);
+        const count: number = fileIo.readSync(fd, buffer, { length: request });
+        if (count <= 0 || count > request) { return 'short_read'; }
+        consume(block.subarray(0, count), offset);
+        offset += count;
+      }
+      return 'ok';
+    } catch (_error) {
+      return 'io_error';
+    }
+  }
+
   static readFully(fd: number, size: number, maxBytes: number): BoundedDocumentReadResult {
     const result = new BoundedDocumentReadResult();
     const sizeCode: BoundedDocumentIoCode = validateBoundedDocumentSize(size, maxBytes);
@@ -42,30 +65,16 @@ export class BoundedDocumentIo {
     }
     try {
       const all: Uint8Array = new Uint8Array(size);
-      let offset: number = 0;
-      while (offset < size) {
-        const request: number = Math.min(DOCUMENT_IO_CHUNK_BYTES, size - offset);
-        const block: ArrayBuffer = new ArrayBuffer(request);
-        const read: number = fileIo.readSync(fd, block);
-        if (read <= 0 || read > request) {
-          result.code = 'short_read';
-          return result;
-        }
-        all.set(new Uint8Array(block).subarray(0, read), offset);
-        offset += read;
+      result.code = BoundedDocumentIo.readChunks(fd, size, maxBytes, DOCUMENT_IO_CHUNK_BYTES,
+        (block: Uint8Array, offset: number): void => { all.set(block, offset); });
+      if (result.code === 'ok') {
+        result.ok = true;
+        result.bytes = all;
       }
-      if (!documentTransferIsComplete(size, offset)) {
-        result.code = 'short_read';
-        return result;
-      }
-      result.ok = true;
-      result.code = 'ok';
-      result.bytes = all;
-      return result;
-    } catch (_err) {
+    } catch (_error) {
       result.code = 'io_error';
-      return result;
     }
+    return result;
   }
 
   static writeFully(fd: number, bytes: Uint8Array): BoundedDocumentWriteResult {

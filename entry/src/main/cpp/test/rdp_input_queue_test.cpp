@@ -10,6 +10,13 @@
 #include <string>
 #include <vector>
 
+RDP_TEST_CASE(rdp_horizontal_wheel_falls_back_to_shift_wheel_the_same_way) {
+    // HWHEEL right (+120) is Shift + wheel down (-120), and the reverse.
+    RDP_ASSERT_EQ(rdpShiftWheelRotationForHorizontal(0x0400 | rdpWheelRotationBits(120)), rdpWheelRotationBits(-120));
+    RDP_ASSERT_EQ(rdpShiftWheelRotationForHorizontal(0x0400 | rdpWheelRotationBits(-120)), rdpWheelRotationBits(120));
+    RDP_ASSERT_EQ(rdpShiftWheelRotationForHorizontal(0x0400 | rdpWheelRotationBits(30)), rdpWheelRotationBits(-30));
+}
+
 RDP_TEST_CASE(rdp_input_queue_keeps_large_text_batch_atomic) {
     RdpInputQueue queue;
     std::u16string text(8000, u'\u4e2d');
@@ -133,6 +140,24 @@ RDP_TEST_CASE(rdp_text_dispatch_keeps_down_release_pairs) {
     RDP_ASSERT_EQ(calls[1].code, 0xD83DU);
     RDP_ASSERT_EQ(calls[2].code, 0xDE00U);
     RDP_ASSERT_EQ(calls[3].flags, 0x8000U);
+}
+
+RDP_TEST_CASE(rdp_wire_modifiers_follow_the_scan_codes_sent) {
+    RdpWireModifierState state;
+    state.key(0, 0x2A);
+    state.key(0, 0x36);
+    state.key(RdpWireModifierState::kRelease, 0x2A);
+    RDP_ASSERT(state.shift()); // the right Shift is still down
+    state.key(RdpWireModifierState::kRelease, 0x36);
+    RDP_ASSERT(!state.shift());
+    state.key(RdpWireModifierState::kExtended, 0x2A); // E0 2A is not a Shift key
+    RDP_ASSERT(!state.shift());
+    state.key(RdpWireModifierState::kExtended, 0x1D);
+    RDP_ASSERT(state.ctrl());
+    state.key(0, 0x1E);
+    RDP_ASSERT(state.ctrl());
+    state.synchronized();
+    RDP_ASSERT(!state.ctrl());
 }
 
 RDP_TEST_CASE(rdp_keymap_covers_f13_through_f24_and_extended_keys) {
@@ -324,4 +349,80 @@ RDP_TEST_CASE(rdp_wheel_rotation_is_nine_bit_twos_complement) {
         const int decoded = (bits & 0x100) ? -static_cast<int>(0x100 - (bits & 0xFF)) : static_cast<int>(bits & 0xFF);
         RDP_ASSERT_EQ(decoded, units);
     }
+}
+
+RDP_TEST_CASE(rdp_extended_mouse_preserves_order_and_remaps_release_across_resize) {
+    RdpInputQueue queue;
+    // Coalesced moves before an extended mouse X1 (Back) press must materialize first.
+    RDP_ASSERT(queue.enqueue(RdpQueuedInputEvent::Mouse(0x0800, 0, 10, 20, true, 0, 1600, 1000)) ==
+               RdpInputEnqueueResult::Enqueued);
+    RDP_ASSERT(queue.enqueue(RdpQueuedInputEvent::Mouse(0x0800, 0, 100, 200, true, 0, 1600, 1000)) ==
+               RdpInputEnqueueResult::ReplacedMouseMove);
+    RDP_ASSERT(queue.enqueue(RdpQueuedInputEvent::ExtendedMouse(0x8001, 0, 100, 200, 0, 1600, 1000)) ==
+               RdpInputEnqueueResult::Enqueued);
+    RDP_ASSERT(queue.enqueue(RdpQueuedInputEvent::ExtendedMouse(0x0001, 0, 1599, 999, 0, 1600, 1000)) ==
+               RdpInputEnqueueResult::Enqueued);
+
+    RdpQueuedInputEvent move;
+    RDP_ASSERT(queue.pop(move));
+    RDP_ASSERT(move.isMouseMove);
+    RDP_ASSERT_EQ(move.x, 100);
+    RDP_ASSERT_EQ(move.y, 200);
+
+    RdpQueuedInputEvent down;
+    RDP_ASSERT(queue.pop(down));
+    RDP_ASSERT_EQ(down.type, RdpInputEventType::ExtendedMouse);
+    RDP_ASSERT(!down.isMouseMove);
+    RDP_ASSERT_EQ(down.flags, 0x8001U);
+
+    RdpQueuedInputEvent up;
+    RDP_ASSERT(queue.pop(up));
+    RDP_ASSERT_EQ(up.type, RdpInputEventType::ExtendedMouse);
+    RDP_ASSERT_EQ(up.flags, 0x0001U);
+
+    RdpInputGeometryFence fence;
+    fence.reset(0, 1600, 1000);
+    fence.beginResize(1, 3200, 2000);
+    int downX = down.x;
+    int downY = down.y;
+    // Stale press is dropped across unsolicited resize, while release is remapped so Back never sticks.
+    RDP_ASSERT(!fence.preparePointer(down.geometryEpoch, down.geometryWidth, down.geometryHeight, false, downX, downY));
+    int upX = up.x;
+    int upY = up.y;
+    RDP_ASSERT(fence.preparePointer(up.geometryEpoch, up.geometryWidth, up.geometryHeight, true, upX, upY));
+    RDP_ASSERT_EQ(upX, 3199);
+    RDP_ASSERT_EQ(upY, 1999);
+}
+
+RDP_TEST_CASE(rdp_touch_events_preserve_order_and_remap_release_across_resize) {
+    RdpInputQueue queue;
+    RDP_ASSERT(queue.enqueue(RdpQueuedInputEvent::Touch(7U, 0U, 200, 300, 32768U, 0, 1600, 1000)) ==
+               RdpInputEnqueueResult::Enqueued);
+    RDP_ASSERT(queue.enqueue(RdpQueuedInputEvent::Touch(7U, 1U, 240, 360, 32768U, 0, 1600, 1000)) ==
+               RdpInputEnqueueResult::Enqueued);
+    RDP_ASSERT(queue.enqueue(RdpQueuedInputEvent::Touch(7U, 2U, 1599, 999, 0U, 0, 1600, 1000)) ==
+               RdpInputEnqueueResult::Enqueued);
+
+    RdpQueuedInputEvent down;
+    RdpQueuedInputEvent move;
+    RdpQueuedInputEvent up;
+    RDP_ASSERT(queue.pop(down) && down.type == RdpInputEventType::Touch);
+    RDP_ASSERT_EQ(down.touchId, 7U);
+    RDP_ASSERT_EQ(down.touchAction, 0U);
+    RDP_ASSERT(queue.pop(move) && move.type == RdpInputEventType::Touch);
+    RDP_ASSERT_EQ(move.touchAction, 1U);
+    RDP_ASSERT(queue.pop(up) && up.type == RdpInputEventType::Touch);
+    RDP_ASSERT_EQ(up.touchAction, 2U);
+
+    RdpInputGeometryFence fence;
+    fence.reset(0, 1600, 1000);
+    fence.beginResize(1, 3200, 2000);
+    int moveX = move.x;
+    int moveY = move.y;
+    RDP_ASSERT(!fence.preparePointer(move.geometryEpoch, move.geometryWidth, move.geometryHeight, false, moveX, moveY));
+    int upX = up.x;
+    int upY = up.y;
+    RDP_ASSERT(fence.preparePointer(up.geometryEpoch, up.geometryWidth, up.geometryHeight, true, upX, upY));
+    RDP_ASSERT_EQ(upX, 3199);
+    RDP_ASSERT_EQ(upY, 1999);
 }

@@ -31,20 +31,22 @@ class AppFault {
  */
 export class AppFaultHistoryService {
   private static started: boolean = false;
+  private static loaded: boolean = false;
   private static faults: AppFault[] = [];
   private static exceptions: number = 0;
   private static context: common.Context | null = null;
 
-  static init(context: common.Context): void {
+  static init(context: common.Context, deferStorageLoad: boolean = false): void {
     if (AppFaultHistoryService.started) { return; }
     AppFaultHistoryService.started = true;
     AppFaultHistoryService.context = context;
-    AppFaultHistoryService.load();
+    if (!deferStorageLoad) { AppFaultHistoryService.prewarm(); }
     try {
       hiAppEvent.addWatcher({
         name: 'rd_fault_watcher',
         appEventFilters: [{ domain: hiAppEvent.domain.OS, names: [hiAppEvent.event.APP_CRASH, hiAppEvent.event.APP_FREEZE] }],
         onReceive: (_domain: string, groups: Array<hiAppEvent.AppEventGroup>): void => {
+          AppFaultHistoryService.prewarm();
           groups.forEach((group: hiAppEvent.AppEventGroup): void => {
             group.appEventInfos.forEach((info: hiAppEvent.AppEventInfo): void => {
               AppFaultHistoryService.add(AppFaultHistoryService.kindOf(group.name, info), AppFaultHistoryService.timeOf(info));
@@ -68,6 +70,12 @@ export class AppFaultHistoryService {
     });
   }
 
+  static prewarm(): void {
+    if (AppFaultHistoryService.loaded || AppFaultHistoryService.context === null) { return; }
+    AppFaultHistoryService.loaded = true;
+    AppFaultHistoryService.load();
+  }
+
   private static kindOf(name: string, info: hiAppEvent.AppEventInfo): number {
     if (name === hiAppEvent.event.APP_FREEZE) { return APP_FAULT_FREEZE; }
     const params = info.params as Record<string, Object>;
@@ -89,6 +97,7 @@ export class AppFaultHistoryService {
 
   /** The last seven days as one event: count crashes, generation freezes, code the latest kind, durationMs its age. */
   private static recordSummary(): void {
+    AppFaultHistoryService.prewarm();
     const now: number = Date.now();
     const recent: AppFault[] = AppFaultHistoryService.faults.filter((fault: AppFault): boolean => now - fault.at <= WEEK_MS);
     const crashes: number = recent.filter((fault: AppFault): boolean => fault.kind !== APP_FAULT_FREEZE).length;
@@ -121,7 +130,7 @@ export class AppFaultHistoryService {
     try {
       const prefs = preferences.getPreferencesSync(context, { name: STORE_NAME });
       prefs.putSync(STORE_KEY, JSON.stringify(AppFaultHistoryService.faults));
-      prefs.flush();
+      prefs.flushSync();
       hilog.info(0x0000, 'AiTriage', 'fault history %{public}s entries', AppFaultHistoryService.faults.length.toString());
     } catch (_error) { /* kept in memory for this run */ }
   }

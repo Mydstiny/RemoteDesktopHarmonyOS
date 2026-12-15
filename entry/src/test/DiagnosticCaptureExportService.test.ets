@@ -93,9 +93,9 @@ export default function diagnosticCaptureExportServiceTest(): void {
       const summary: Record<string, Object> =
         JSON.parse(lines[lines.length - 1]) as Record<string, Object>;
       expect(manifest['kind'] as string).assertEqual('manifest');
-      expect(manifest['schemaVersion'] as number).assertEqual(10);
-      expect(manifest['appVersionCode'] as number).assertEqual(1001008);
-      expect((manifest['buildId'] as string).startsWith('1.2.0+')).assertTrue();
+      expect(manifest['schemaVersion'] as number).assertEqual(16);
+      expect(manifest['appVersionCode'] as number).assertEqual(1001019); // 1.3.4 (AppScope versionCode)
+      expect((manifest['buildId'] as string).startsWith('1.3.4+')).assertTrue();
       expect(summary['kind'] as string).assertEqual('summary');
       expect(summary['eventCount'] as number).assertEqual(capture.events.length);
       expect(summary['serializedBytes'] as number).assertEqual(result.bytes.length);
@@ -120,9 +120,9 @@ export default function diagnosticCaptureExportServiceTest(): void {
         JSON.parse(lines[lines.length - 1]) as Record<string, Object>;
       expect(manifest['profile'] as string).assertEqual('full');
       expect(manifest['fullLog'] as boolean).assertTrue();
-      expect((manifest['selectedModules'] as Object[]).length).assertEqual(12);
+      expect((manifest['selectedModules'] as Object[]).length).assertEqual(14);
       expect(summary['fullLog'] as boolean).assertTrue();
-      expect(summary['expectedModuleCount'] as number).assertEqual(12);
+      expect(summary['expectedModuleCount'] as number).assertEqual(14);
       expect((summary['expectedEventCount'] as number) > 60).assertTrue();
       expect(result.text.indexOf('"code":-2') >= 0).assertTrue();
     });

@@ -1,0 +1,108 @@
+{
+  "string": [
+    {
+      "name": "EntryAbility_desc",
+      "value": "RemoteDesktop 主入口"
+    },
+    {
+      "name": "EntryAbility_label",
+      "value": "RemoteDesktop"
+    },
+    {
+      "name": "biometric_permission_reason",
+      "value": "用于主机安全锁和 TOTP 隐私保护的身份验证，仅在你主动开启或解锁相关功能时使用，本应用不会获取指纹或面部特征数据"
+    },
+    {
+      "name": "btn_back",
+      "value": "返回"
+    },
+    {
+      "name": "btn_confirm_skip",
+      "value": "确认跳过"
+    },
+    {
+      "name": "btn_disconnect",
+      "value": "断开"
+    },
+    {
+      "name": "btn_i_know",
+      "value": "我知道了"
+    },
+    {
+      "name": "btn_login_huawei",
+      "value": "华为账号登录"
+    },
+    {
+      "name": "btn_offline_mode",
+      "value": "离线模式进入"
+    },
+    {
+      "name": "btn_return_login",
+      "value": "返回登录"
+    },
+    {
+      "name": "camera_permission_reason",
+      "value": "用于扫描二维码添加 2FA 验证器，不会拍摄照片或视频，仅在你主动点击扫描按钮时启用"
+    },
+    {
+      "name": "connecting",
+      "value": "正在连接…"
+    },
+    {
+      "name": "connection_error",
+      "value": "连接失败"
+    },
+    {
+      "name": "datasync_reason",
+      "value": "仅在你主动开启跨设备接续或连接分享时使用，用于在同一华为账号的设备之间传递当前远程会话"
+    },
+    {
+      "name": "enterprise_info_desc1",
+      "value": "HMS Account Kit 需要企业开发者认证才能调用。"
+    },
+    {
+      "name": "enterprise_info_desc2",
+      "value": "个人开发者可使用离线模式，所有数据仅存储在本地。"
+    },
+    {
+      "name": "enterprise_info_title",
+      "value": "华为账号登录说明"
+    },
+    {
+      "name": "grip_reason",
+      "value": "用于检测握持手势并优化单手操作布局，不会收集通讯录、位置或其他个人数据"
+    },
+    {
+      "name": "intercept_input_event_reason",
+      "value": "仅在远程桌面会话位于前台时使用，用于把 Alt+Tab、Win 键等系统快捷键发送到远程电脑，而不是由本机处理"
+    },
+    {
+      "name": "microphone_reason",
+      "value": "语音输入及远程桌面麦克风转发时采集声音，仅在你主动开启时使用"
+    },
+    {
+      "name": "module_desc",
+      "value": "HarmonyOS NEXT 多协议远程桌面工作台"
+    },
+    {
+      "name": "offline_warning_desc",
+      "value": "你可以进入主页面后再选择登录"
+    },
+    {
+      "name": "offline_warning_title",
+      "value": "如果不登录，将无法上传主机信息到云端"
+    },
+    {
+      "name": "pasteboard_permission_reason",
+      "value": "在远程桌面中粘贴文件时读取文件地址"
+    },
+    {
+      "name": "tagline",
+      "value": "HarmonyOS NEXT · 五协议远程工作台"
+    },
+    {
+      "name": "version_info",
+      "value": "v1.3.1 · RDP + RustDesk + SSH + VNC + Moonlight"
+    }
+  ]
+}

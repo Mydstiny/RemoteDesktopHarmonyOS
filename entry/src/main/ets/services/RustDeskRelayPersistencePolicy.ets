@@ -6,6 +6,7 @@ import {
 import {
   rustDeskRelayReadbackMatches
 } from './RustDeskRelaySavePolicy';
+import { t } from './i18n/I18nService';
 
 export interface RustDeskRelayPersistencePort {
   beginTransaction: () => void
@@ -31,18 +32,18 @@ export function rustDeskRelayPersistenceGateResult(
 ): DataMutationResult | null {
   if (!gate.storeReady) {
     return DataMutationResult.failure(
-      relayId, 'not_ready', '本地数据库未就绪',
+      relayId, 'not_ready', t('rustdesk.rustdeskrelaypersistencepoli.057691', undefined, '本地数据库未就绪'),
       'waiting_gate');
   }
   if (!gate.localMutationAllowed) {
     return DataMutationResult.failure(
       relayId, 'restore_in_progress',
-      '恢复进行中，暂不能保存', 'waiting_gate');
+      t('rustdesk.rustdeskrelaypersistencepoli.69b515', undefined, '恢复进行中，暂不能保存'), 'waiting_gate');
   }
   if (!gate.ownerAllowed) {
     return DataMutationResult.failure(
       relayId, 'invalid_data',
-      'RustDesk 中继属于其他账号，已拒绝保存',
+      t('rustdesk.rustdeskrelaypersistencepoli.b20296', undefined, 'RustDesk 中继属于其他账号，已拒绝保存'),
       'waiting_gate');
   }
   if (!gate.sensitiveWriteAllowed) {
@@ -53,7 +54,7 @@ export function rustDeskRelayPersistenceGateResult(
     }
     return DataMutationResult.failure(
       relayId, 'crypto_lifecycle_blocked',
-      '加密数据生命周期尚未就绪',
+      t('rustdesk.rustdeskrelaypersistencepoli.68bcde', undefined, '加密数据还没准备好'),
       'waiting_gate');
   }
   return null;
@@ -92,7 +93,7 @@ export function commitRustDeskRelayPersistence(
       try { port.rollback(); } catch (_rollbackError) {}
     }
     return DataMutationResult.failure(
-      relay.id, code, 'RustDesk 中继保存未完成',
+      relay.id, code, t('rustdesk.rustdeskrelaypersistencepoli.466825', undefined, 'RustDesk 中继保存未完成'),
       'committing');
   }
 }
@@ -110,13 +111,13 @@ export function verifyRustDeskRelayPersistence(
   if (readback === null) {
     return DataMutationResult.failure(
       relay.id, 'readback_not_found',
-      'RustDesk 中继提交后无法回读',
+      t('rustdesk.rustdeskrelaypersistencepoli.fd87e2', undefined, 'RustDesk 中继保存后读不到记录'),
       'verifying', true);
   }
   if (!rustDeskRelayReadbackMatches(relay, readback)) {
     return DataMutationResult.failure(
       relay.id, 'readback_mismatch',
-      'RustDesk 中继提交后校验不一致',
+      t('rustdesk.rustdeskrelaypersistencepoli.a8ff5a', undefined, 'RustDesk 中继保存后核对不一致'),
       'verifying', true);
   }
   return DataMutationResult.success(relay.id);

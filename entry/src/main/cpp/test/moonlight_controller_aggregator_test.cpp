@@ -23,7 +23,7 @@ MoonlightInputIdentity aggregateIdentity(std::uint64_t owner = 127U,
 
 MoonlightControllerProfile physicalProfile() {
     return {MoonlightControllerType::Xbox,
-            kMoonlightControllerApi23ButtonMask, true};
+            kMoonlightControllerStandardButtonMask, true};
 }
 
 MoonlightControllerSourceContext physicalContext(

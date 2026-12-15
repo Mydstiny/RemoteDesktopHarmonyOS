@@ -2,10 +2,11 @@
  * ssh_key_tool.cpp — SSH 标准密钥工具实现 (基于 OpenSSL 3.4.1 EVP_PKEY)
  *
  * 全部使用项目已静态链接的 OpenSSL, 零新增依赖.
- * Ed25519 密钥生成, RSA 4096 密钥生成, PEM 序列化, authorized_keys 公钥行,
+ * Ed25519 密钥生成, RSA 4096 密钥生成, OpenSSH 原生私钥序列化, authorized_keys 公钥行,
  * SHA256 fingerprint, passphrase 管理, 安全校验.
  */
 #include "ssh_key_tool.h"
+#include "openssh_private_key.h"
 #include "ssh_algorithm_prefs.h"
 #include "ssh_auth_policy.h"
 #include "ssh_libssh2_session.h"
@@ -18,6 +19,7 @@
 #include <openssl/bio.h>
 #include <openssl/rsa.h>
 #include <openssl/bn.h>
+#include <openssl/rand.h>
 #include <openssl/ec.h>
 #include <libssh2.h>
 #include <cstring>
@@ -30,10 +32,13 @@
 #include <cstdlib>
 #include <array>
 #include <memory>
+#include <deque>
+#include <mutex>
 #include <sys/select.h>
 
 #ifdef __OHOS__
 #include "common/happy_eyeballs_connector.h"
+#include "common/socks5_client.h"
 #include "common/network_generation_fence.h"
 #include "ssh_network_generation_policy.h"
 #include <sys/socket.h>
@@ -143,7 +148,10 @@ static void sshProxyKeyboardInteractiveCallback(
             static_cast<size_t>(index) < context->explicitResponses->size()) {
             response = (*context->explicitResponses)[static_cast<size_t>(index)];
         } else if (prompts != nullptr && context->password != nullptr &&
-                   sshKeyboardInteractivePromptCanUsePassword(prompts[index].echo)) {
+                   sshKeyboardInteractivePromptCanUsePassword(prompts[index].echo) &&
+                   prompts[index].text != nullptr &&
+                   sshKeyboardInteractivePromptAsksForPassword(std::string(
+                       reinterpret_cast<const char*>(prompts[index].text), prompts[index].length))) {
             response = *context->password;
         }
         if (response.empty()) {
@@ -199,64 +207,6 @@ static bool base64Decode(const std::string& text, std::vector<unsigned char>& ou
     return true;
 }
 
-static bool extractPemBody(const std::string& pem,
-                           const std::string& beginMarker,
-                           const std::string& endMarker,
-                           std::string& body) {
-    const size_t begin = pem.find(beginMarker);
-    if (begin == std::string::npos) {
-        return false;
-    }
-    size_t bodyStart = pem.find('\n', begin);
-    if (bodyStart == std::string::npos) {
-        return false;
-    }
-    bodyStart++;
-    const size_t end = pem.find(endMarker, bodyStart);
-    if (end == std::string::npos || end <= bodyStart) {
-        return false;
-    }
-    body = pem.substr(bodyStart, end - bodyStart);
-    return true;
-}
-
-static bool readU32Be(const std::vector<unsigned char>& data, size_t& pos, uint32_t& value) {
-    if (pos + 4 > data.size()) {
-        return false;
-    }
-    value = (static_cast<uint32_t>(data[pos]) << 24) |
-            (static_cast<uint32_t>(data[pos + 1]) << 16) |
-            (static_cast<uint32_t>(data[pos + 2]) << 8) |
-            static_cast<uint32_t>(data[pos + 3]);
-    pos += 4;
-    return true;
-}
-
-static bool readSshString(const std::vector<unsigned char>& data, size_t& pos,
-                          std::vector<unsigned char>& value) {
-    uint32_t len = 0;
-    if (!readU32Be(data, pos, len)) {
-        return false;
-    }
-    if (len > data.size() - pos) {
-        return false;
-    }
-    value.assign(data.begin() + static_cast<long long>(pos),
-                 data.begin() + static_cast<long long>(pos + len));
-    pos += len;
-    return true;
-}
-
-static bool readSshStringText(const std::vector<unsigned char>& data, size_t& pos,
-                              std::string& value) {
-    std::vector<unsigned char> bytes;
-    if (!readSshString(data, pos, bytes)) {
-        return false;
-    }
-    value.assign(reinterpret_cast<const char*>(bytes.data()), bytes.size());
-    return true;
-}
-
 static std::string computeSshBlobFingerprint(const std::vector<unsigned char>& blob) {
     unsigned char hash[EVP_MAX_MD_SIZE];
     unsigned int hashLen = 0;
@@ -279,66 +229,69 @@ static std::string computeSshBlobFingerprint(const std::vector<unsigned char>& b
     return "SHA256:" + b64;
 }
 
-static bool inspectOpenSshV1PrivateKey(const std::string& privateKeyPem,
-                                       SshPrivateKeyInfo& result) {
-    const std::string beginMarker = "-----BEGIN OPENSSH PRIVATE KEY-----";
-    const std::string endMarker = "-----END OPENSSH PRIVATE KEY-----";
-    std::string body;
-    if (!extractPemBody(privateKeyPem, beginMarker, endMarker, body)) {
-        return false;
-    }
+/**
+ * 已验证的 (加密 OpenSSH 私钥, 密码) 组合缓存。
+ *
+ * 连接前预检会在界面线程多次调用 inspectSshPrivateKey；加密 OpenSSH 私钥每次都要跑
+ * bcrypt (16 轮约 0.1 s，-a 100 约 0.5 s，手机更慢)。只记录成功验证过的组合的
+ * 摘要，不保存私钥或密码；进程内最多 32 条。摘要混入每进程随机密钥，
+ * 内存转储里的摘要无法用来离线快速猜测密码。
+ */
+using OpenSshVerifiedDigest = std::array<unsigned char, 32>;
 
-    std::vector<unsigned char> decoded;
-    if (!base64Decode(body, decoded)) {
-        result.error = "OpenSSH private key base64 decode failed";
-        return true;
-    }
+static std::mutex gOpenSshVerifiedMutex;
+static std::deque<OpenSshVerifiedDigest> gOpenSshVerified;
+static constexpr size_t kOpenSshVerifiedMax = 32;
 
-    const char authMagic[] = "openssh-key-v1";
-    const size_t authMagicLen = sizeof(authMagic);
-    if (decoded.size() < authMagicLen ||
-        memcmp(decoded.data(), authMagic, authMagicLen) != 0) {
-        result.error = "invalid OpenSSH private key header";
-        return true;
-    }
+static bool openSshVerifiedSecret(const unsigned char*& secret) {
+    static unsigned char processSecret[32];
+    static bool ready = false;
+    static std::once_flag once;
+    std::call_once(once, []() { ready = RAND_bytes(processSecret, sizeof(processSecret)) == 1; });
+    secret = processSecret;
+    return ready;
+}
 
-    size_t pos = authMagicLen;
-    std::string cipherName;
-    std::string kdfName;
-    std::vector<unsigned char> kdfOptions;
-    uint32_t keyCount = 0;
-    if (!readSshStringText(decoded, pos, cipherName) ||
-        !readSshStringText(decoded, pos, kdfName) ||
-        !readSshString(decoded, pos, kdfOptions) ||
-        !readU32Be(decoded, pos, keyCount)) {
-        result.error = "invalid OpenSSH private key metadata";
-        return true;
+static bool openSshVerifiedDigest(const std::string& keyText, const std::string& passphrase,
+                                  OpenSshVerifiedDigest& digest) {
+    static const char kDomain[] = "remotedesk/openssh-verified/v1";
+    const unsigned char* secret = nullptr;
+    if (!openSshVerifiedSecret(secret)) {
+        return false;  // 没有随机密钥时不缓存，每次都完整验证。
     }
-    if (keyCount < 1 || keyCount > 8) {
-        result.error = "invalid OpenSSH private key count";
-        return true;
+    unsigned char lengthPrefix[8];
+    const uint64_t keyLen = static_cast<uint64_t>(keyText.size());
+    for (int i = 0; i < 8; ++i) {
+        lengthPrefix[i] = static_cast<unsigned char>((keyLen >> (56 - 8 * i)) & 0xff);
     }
+    EVP_MD_CTX* ctx = EVP_MD_CTX_new();
+    unsigned int len = 0;
+    const bool ok = ctx != nullptr &&
+        EVP_DigestInit_ex(ctx, EVP_sha256(), nullptr) == 1 &&
+        EVP_DigestUpdate(ctx, secret, 32) == 1 &&
+        EVP_DigestUpdate(ctx, kDomain, sizeof(kDomain)) == 1 &&
+        EVP_DigestUpdate(ctx, lengthPrefix, sizeof(lengthPrefix)) == 1 &&
+        EVP_DigestUpdate(ctx, keyText.data(), keyText.size()) == 1 &&
+        EVP_DigestUpdate(ctx, passphrase.data(), passphrase.size()) == 1 &&
+        EVP_DigestFinal_ex(ctx, digest.data(), &len) == 1 && len == digest.size();
+    EVP_MD_CTX_free(ctx);
+    return ok;
+}
 
-    std::vector<unsigned char> publicBlob;
-    if (!readSshString(decoded, pos, publicBlob)) {
-        result.error = "invalid OpenSSH public key blob";
-        return true;
-    }
+static bool openSshVerifiedContains(const OpenSshVerifiedDigest& digest) {
+    std::lock_guard<std::mutex> lock(gOpenSshVerifiedMutex);
+    return std::find(gOpenSshVerified.begin(), gOpenSshVerified.end(), digest) != gOpenSshVerified.end();
+}
 
-    size_t blobPos = 0;
-    std::string keyType;
-    if (!readSshStringText(publicBlob, blobPos, keyType) || keyType.empty()) {
-        result.error = "invalid OpenSSH public key type";
-        return true;
+static void openSshVerifiedRemember(const OpenSshVerifiedDigest& digest) {
+    std::lock_guard<std::mutex> lock(gOpenSshVerifiedMutex);
+    if (std::find(gOpenSshVerified.begin(), gOpenSshVerified.end(), digest) != gOpenSshVerified.end()) {
+        return;
     }
-
-    result.keyType = keyType;
-    result.publicKeyOpenSsh = keyType + " " + base64Encode(publicBlob.data(), publicBlob.size());
-    result.fingerprintSha256 = computeSshBlobFingerprint(publicBlob);
-    result.encrypted = cipherName != "none" || kdfName != "none";
-    result.ok = true;
-    result.error.clear();
-    return true;
+    gOpenSshVerified.push_back(digest);
+    while (gOpenSshVerified.size() > kOpenSshVerifiedMax) {
+        gOpenSshVerified.pop_front();
+    }
 }
 
 struct PemPassphraseContext {
@@ -698,36 +651,23 @@ GeneratedSshKeyPair generateSshKeyPair(
     result.fingerprintSha256 = computeFingerprint(pubDer, pubDerLen);
     OPENSSL_free(pubDer);
 
-    // 9. 导出私钥 PEM
-    BIO* bio = BIO_new(BIO_s_mem());
-    if (!bio) {
-        result.error = "BIO_new failed";
+    // 9. 导出私钥：OpenSSH 原生格式 (与 ssh-keygen 一致；有密码时 aes256-ctr + bcrypt)
+    // 先确认 OpenSSH 编码器得出的公钥与上面的 authorized_keys 行一致。
+    std::vector<unsigned char> encodedBlob;
+    std::string encodedType;
+    std::string encodeError;
+    if (!opensshPublicBlobForPkey(pkey, encodedBlob, encodedType) || encodedType != sshType ||
+        result.publicKeyOpenSsh.rfind(
+            encodedType + " " + base64Encode(encodedBlob.data(), encodedBlob.size()), 0) != 0) {
+        result.error = "OpenSSH public key encoding mismatch";
         EVP_PKEY_free(pkey);
         return result;
     }
-
-    int pemRet = 0;
-    if (passphrase.empty()) {
-        // 无密码: 使用 PKCS8 PEM (兼容性最好)
-        pemRet = PEM_write_bio_PrivateKey(bio, pkey, nullptr, nullptr, 0, nullptr, nullptr);
-    } else {
-        // 有密码: 使用 AES-256-CBC 加密
-        pemRet = PEM_write_bio_PrivateKey(bio, pkey, EVP_aes_256_cbc(),
-                                           nullptr, 0, nullptr,
-                                           const_cast<char*>(passphrase.c_str()));
-    }
-
-    if (pemRet <= 0) {
-        result.error = "PEM_write_bio_PrivateKey failed: " + collectOpenSslErrors();
-        BIO_free(bio);
+    if (!encodeOpenSshPrivateKey(pkey, comment, passphrase, result.privateKeyPem, encodeError)) {
+        result.error = "OpenSSH private key encoding failed: " + encodeError;
         EVP_PKEY_free(pkey);
         return result;
     }
-
-    char* pemBuf = nullptr;
-    long pemLen = BIO_get_mem_data(bio, &pemBuf);
-    result.privateKeyPem = std::string(pemBuf, pemLen);
-    BIO_free(bio);
 
     result.keyType = sshType;
     result.ok = true;
@@ -750,10 +690,53 @@ SshPrivateKeyInfo inspectSshPrivateKey(
 
     ERR_clear_error();
 
-    if (privateKeyPem.find("-----BEGIN OPENSSH PRIVATE KEY-----") != std::string::npos) {
-        if (inspectOpenSshV1PrivateKey(privateKeyPem, result)) {
+    if (isOpenSshPrivateKeyText(privateKeyPem)) {
+        OpenSshVerifiedDigest digest {};
+        const bool cacheable = !passphrase.empty() &&
+            openSshVerifiedDigest(privateKeyPem, passphrase, digest);
+        OpenSshDecodedKey decoded;
+        if (cacheable && openSshVerifiedContains(digest)) {
+            // 已验证过：只读头部 (不跑 bcrypt)，结果视同完整解码成功。
+            decoded = decodeOpenSshPrivateKey(privateKeyPem, "");
+            if (decoded.status == OpenSshKeyStatus::PassphraseRequired) {
+                decoded.status = OpenSshKeyStatus::Ok;
+                decoded.error.clear();
+            }
+        } else {
+            decoded = decodeOpenSshPrivateKey(privateKeyPem, passphrase);
+            if (cacheable && decoded.status == OpenSshKeyStatus::Ok && decoded.encrypted) {
+                openSshVerifiedRemember(digest);
+            }
+        }
+        if (decoded.status == OpenSshKeyStatus::NotOpenSsh) {
+            result.error = decoded.error;
             return result;
         }
+        if (decoded.headerParsed) {
+            result.keyType = decoded.keyType;
+            result.publicKeyOpenSsh =
+                decoded.keyType + " " + base64Encode(decoded.publicBlob.data(), decoded.publicBlob.size());
+            result.fingerprintSha256 = computeSshBlobFingerprint(decoded.publicBlob);
+            result.encrypted = decoded.encrypted;
+        }
+        switch (decoded.status) {
+            case OpenSshKeyStatus::Ok:
+                result.ok = true;
+                break;
+            case OpenSshKeyStatus::PassphraseRequired:
+            case OpenSshKeyStatus::Unsupported:
+                // 头部公钥可信可用：未输入密码时允许先保存；无法完整解码的格式
+                // (例如 chacha20-poly1305、安全密钥) 交给 libssh2 在连接时处理。
+                result.ok = true;
+                break;
+            case OpenSshKeyStatus::WrongPassphrase:
+            case OpenSshKeyStatus::Malformed:
+            case OpenSshKeyStatus::NotOpenSsh:
+                result.ok = false;
+                result.error = decoded.error;
+                break;
+        }
+        return result;
     }
 
     // 1. 尝试以 PEM 格式读取私钥
@@ -838,22 +821,46 @@ std::string changeSshPrivateKeyPassphrase(
 {
     ERR_clear_error();
 
+    // OpenSSH 原生私钥：解密后按原注释重新写成 OpenSSH 格式。
+    if (isOpenSshPrivateKeyText(privateKeyPem)) {
+        OpenSshDecodedKey decoded = decodeOpenSshPrivateKey(privateKeyPem, oldPassphrase);
+        if (decoded.status != OpenSshKeyStatus::Ok) {
+            return "";
+        }
+        std::string encoded;
+        std::string error;
+        if (!encodeOpenSshPrivateKey(decoded.pkey.get(), decoded.comment, newPassphrase, encoded, error)) {
+            return "";
+        }
+        return encoded;
+    }
+
     // 1. 读取私钥
     BIO* bio = BIO_new_mem_buf(privateKeyPem.data(), static_cast<int>(privateKeyPem.size()));
     if (!bio) {
         return "";
     }
 
-    EVP_PKEY* pkey = PEM_read_bio_PrivateKey(
-        bio, nullptr, nullptr,
-        oldPassphrase.empty() ? nullptr : const_cast<char*>(oldPassphrase.c_str()));
+    // 用显式回调提供密码，避免 OpenSSL 在没有密码时回退到终端提示。
+    PemPassphraseContext passCtx { &oldPassphrase, false };
+    EVP_PKEY* pkey = PEM_read_bio_PrivateKey(bio, nullptr, pemPassphraseCallback, &passCtx);
     BIO_free(bio);
 
     if (!pkey) {
         return ""; // 密码错误或密钥损坏
     }
 
-    // 2. 重新写入 (新密码或无密码)
+    // 2. 重新写入：PKCS#8 / 传统 PEM 私钥在修改密码时一并转换为 OpenSSH 原生格式。
+    {
+        std::string encoded;
+        std::string error;
+        if (encodeOpenSshPrivateKey(pkey, "", newPassphrase, encoded, error)) {
+            EVP_PKEY_free(pkey);
+            return encoded;
+        }
+    }
+
+    // OpenSSH 格式不支持的密钥类型：仍按 PEM 写回。
     BIO* outBio = BIO_new(BIO_s_mem());
     if (!outBio) {
         EVP_PKEY_free(pkey);
@@ -1497,79 +1504,53 @@ static bool connectThroughProxy(
     if (proxy.username.size() > 255 || proxy.password.size() > 255) {
         return false;
     }
-    std::vector<uint8_t> greeting {
-        0x05, static_cast<uint8_t>(hasCredentials ? 0x02 : 0x01), 0x00};
-    if (hasCredentials) {
-        greeting.push_back(0x02);
-    }
+    const std::vector<uint8_t> greeting = remotedesk::socks5::BuildGreeting(hasCredentials);
     if (!sendSocketAll(sock, greeting.data(), greeting.size())) {
         return false;
     }
     uint8_t methodReply[2] = {0, 0};
-    if (!receiveSocketExact(sock, methodReply, sizeof(methodReply)) || methodReply[0] != 0x05) {
+    if (!receiveSocketExact(sock, methodReply, sizeof(methodReply))) {
         return false;
     }
-    if (methodReply[1] == 0x02) {
-        if (!hasCredentials) {
-            return false;
-        }
-        std::vector<uint8_t> auth {0x01, static_cast<uint8_t>(proxy.username.size())};
-        auth.insert(auth.end(), proxy.username.begin(), proxy.username.end());
-        auth.push_back(static_cast<uint8_t>(proxy.password.size()));
-        auth.insert(auth.end(), proxy.password.begin(), proxy.password.end());
-        if (!sendSocketAll(sock, auth.data(), auth.size())) {
+    const remotedesk::socks5::Method method =
+        remotedesk::socks5::ParseMethodReply(methodReply, hasCredentials);
+    if (method == remotedesk::socks5::Method::NotSocks5 ||
+        method == remotedesk::socks5::Method::Rejected) {
+        return false;
+    }
+    if (method == remotedesk::socks5::Method::UserPass) {
+        std::vector<uint8_t> auth;
+        if (!remotedesk::socks5::BuildUserPassAuth(proxy.username, proxy.password, auth) ||
+            !sendSocketAll(sock, auth.data(), auth.size())) {
             return false;
         }
         uint8_t authReply[2] = {0, 0};
         if (!receiveSocketExact(sock, authReply, sizeof(authReply)) ||
-            authReply[0] != 0x01 || authReply[1] != 0x00) {
+            !remotedesk::socks5::UserPassAccepted(authReply)) {
             return false;
         }
-    } else if (methodReply[1] != 0x00) {
-        return false;
     }
 
-    std::vector<uint8_t> request {0x05, 0x01, 0x00};
-    in_addr ipv4 {};
-    in6_addr ipv6 {};
-    if (inet_pton(AF_INET, normalizedTarget.c_str(), &ipv4) == 1) {
-        request.push_back(0x01);
-        const uint8_t* bytes = reinterpret_cast<const uint8_t*>(&ipv4);
-        request.insert(request.end(), bytes, bytes + sizeof(ipv4));
-    } else if (inet_pton(AF_INET6, normalizedTarget.c_str(), &ipv6) == 1) {
-        request.push_back(0x04);
-        const uint8_t* bytes = reinterpret_cast<const uint8_t*>(&ipv6);
-        request.insert(request.end(), bytes, bytes + sizeof(ipv6));
-    } else {
-        request.push_back(0x03);
-        request.push_back(static_cast<uint8_t>(normalizedTarget.size()));
-        request.insert(request.end(), normalizedTarget.begin(), normalizedTarget.end());
-    }
-    request.push_back(static_cast<uint8_t>((targetPort >> 8) & 0xFF));
-    request.push_back(static_cast<uint8_t>(targetPort & 0xFF));
-    if (!sendSocketAll(sock, request.data(), request.size())) {
+    std::vector<uint8_t> request;
+    if (!remotedesk::socks5::BuildConnect(
+            normalizedTarget, static_cast<uint16_t>(targetPort), request) ||
+        !sendSocketAll(sock, request.data(), request.size())) {
         return false;
     }
     uint8_t replyHead[4] = {0, 0, 0, 0};
     if (!receiveSocketExact(sock, replyHead, sizeof(replyHead)) ||
-        replyHead[0] != 0x05 || replyHead[1] != 0x00) {
+        remotedesk::socks5::ParseReplyHead(replyHead) != remotedesk::socks5::ReplyHead::Succeeded) {
         return false;
     }
-    size_t addressLength = 0;
-    if (replyHead[3] == 0x01) {
-        addressLength = 4;
-    } else if (replyHead[3] == 0x04) {
-        addressLength = 16;
-    } else if (replyHead[3] == 0x03) {
+    size_t tailSize = remotedesk::socks5::BoundAddressTailSize(replyHead[3]);
+    if (replyHead[3] == 0x03) {
         uint8_t domainLength = 0;
         if (!receiveSocketExact(sock, &domainLength, 1)) {
             return false;
         }
-        addressLength = domainLength;
-    } else {
-        return false;
+        tailSize = remotedesk::socks5::DomainTailSize(domainLength);
     }
-    std::vector<uint8_t> discard(addressLength + 2);
+    std::vector<uint8_t> discard(tailSize);
     return receiveSocketExact(sock, discard.data(), discard.size());
 }
 

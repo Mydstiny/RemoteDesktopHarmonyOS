@@ -57,7 +57,7 @@ def update_notice(lock: dict) -> None:
     anchor += len(NOTICE_ANCHOR)
     rows = [NOTICE_BEGIN]
     roles = {
-        "moonlight-common-c": "Moonlight streaming protocol core; vendored source only in N1-01",
+        "moonlight-common-c": "Moonlight streaming protocol core compiled into the primary app library and the private ARM64 secondary engine",
         "moonlight-enet": "common-c pinned reliable UDP transport fork",
         "moonlight-nanors": "common-c pinned Reed-Solomon/FEC implementation",
     }
@@ -106,6 +106,8 @@ def update_sbom(lock: dict, records: list[tuple[str, str, dict]]) -> None:
                 f"Exact unmodified source snapshot; repository={component['repository']}; "
                 f"revision={component['revision']}; tree={component['tree']}; "
                 f"contentManifestSha256={component['contentManifestSha256']}"
+                + ("; packaged in librdpnapi.so and libremotedesk_moonlight_secondary.so on ARM64"
+                   if component["id"] == "moonlight-common-c" else "")
             ),
         })
 

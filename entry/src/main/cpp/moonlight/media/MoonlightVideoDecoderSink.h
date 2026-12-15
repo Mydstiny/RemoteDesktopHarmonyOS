@@ -61,6 +61,10 @@ enum class MoonlightDecoderPortStartStatus : std::uint8_t {
     Failed,
 };
 
+/** Retain the owner, profile and display while a suspended decoder is rebound. */
+bool moonlightValidSurfaceDecoderRebind(const MoonlightVideoDecoderBinding& current,
+                                       const MoonlightVideoDecoderBinding& next) noexcept;
+
 enum class MoonlightDecoderPortSubmitStatus : std::uint8_t {
     Accepted,
     AcceptedNeedsIdr,
@@ -125,6 +129,33 @@ classifyMoonlightDecoderGenerationHandoff(
     return observedGeneration > requestedGeneration
         ? MoonlightDecoderGenerationHandoff::Advanced
         : MoonlightDecoderGenerationHandoff::Unchanged;
+}
+
+struct MoonlightDecoderDimensions final {
+    bool accepted = false;
+    std::int32_t width = 0;
+    std::int32_t height = 0;
+};
+
+/**
+ * The picture size to hold the binding to after an accepted IDR. Unchanged
+ * dimensions always hold. A different size is adopted only when that IDR
+ * carried a new codec configuration (new SPS/sequence header: the host
+ * changed resolution in-stream) and the decoder reports a size inside the
+ * product bounds; any other difference is a foreign pipeline (Stale).
+ */
+constexpr MoonlightDecoderDimensions moonlightInStreamDecoderDimensions(
+    bool codecConfigurationChanged, std::int32_t boundWidth,
+    std::int32_t boundHeight, std::int32_t observedWidth,
+    std::int32_t observedHeight) noexcept {
+    if (observedWidth == boundWidth && observedHeight == boundHeight) {
+        return {true, boundWidth, boundHeight};
+    }
+    if (!codecConfigurationChanged || observedWidth < 320 || observedWidth > 7680 ||
+        observedHeight < 240 || observedHeight > 4320) {
+        return {false, boundWidth, boundHeight};
+    }
+    return {true, observedWidth, observedHeight};
 }
 
 enum class MoonlightDecoderPortStopStatus : std::uint8_t {

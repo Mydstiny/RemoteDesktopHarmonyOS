@@ -63,6 +63,30 @@ inline bool sshPasswordAuthShouldAttempt(const std::string& methods) {
     return methods.empty() || sshAuthMethodAdvertised(methods, "password");
 }
 
+/** The server accepted the key (publickey left its list) and still wants another method. */
+inline bool sshPublicKeyPartiallyAccepted(const std::string& initialMethods, const std::string& remainingMethods) {
+    return sshAuthMethodAdvertised(initialMethods, "publickey") && !remainingMethods.empty() &&
+        !sshAuthMethodAdvertised(remainingMethods, "publickey");
+}
+
+enum class SshJumpSecondFactor { None, Password, KeyboardInteractive };
+
+inline SshJumpSecondFactor sshJumpSecondFactor(
+    const std::string& initialMethods, const std::string& remainingMethods,
+    bool hasPassword, bool hasInteractiveResponses, bool allowInteractivePrompt) {
+    if (!sshAuthMethodAdvertised(initialMethods, "publickey") ||
+        sshAuthMethodAdvertised(remainingMethods, "publickey")) {
+        return SshJumpSecondFactor::None;
+    }
+    const bool interactive = sshAuthMethodAdvertised(remainingMethods, "keyboard-interactive");
+    if (hasInteractiveResponses && interactive) return SshJumpSecondFactor::KeyboardInteractive;
+    if (hasPassword && sshAuthMethodAdvertised(remainingMethods, "password")) {
+        return SshJumpSecondFactor::Password;
+    }
+    return allowInteractivePrompt && interactive
+        ? SshJumpSecondFactor::KeyboardInteractive : SshJumpSecondFactor::None;
+}
+
 inline bool sshKeyboardInteractivePromptCanUsePassword(bool echo) {
     // Password/PAM prompts are non-echoing.  Never put the account password
     // into a visible username/OTP challenge unless the caller supplied an
@@ -70,13 +94,50 @@ inline bool sshKeyboardInteractivePromptCanUsePassword(bool echo) {
     return !echo;
 }
 
+/**
+ * Whether the question asks for the account password. Unknown wording counts as "no": the person is asked instead,
+ * because a password sent as a verification code fails the login without ever showing the question.
+ */
+inline bool sshKeyboardInteractivePromptAsksForPassword(const std::string& text, const std::string& context = "") {
+    const auto lowered = [](const std::string& value) {
+        std::string lower;
+        lower.reserve(value.size());
+        for (const char ch : value) {
+            lower.push_back(ch >= 'A' && ch <= 'Z' ? static_cast<char>(ch - 'A' + 'a') : ch);
+        }
+        return lower;
+    };
+    // `context` is the challenge's name and instruction: it can only rule a question out.
+    const std::string question = lowered(text);
+    const std::string everything = question + '\n' + lowered(context);
+    for (const char* word : {"one-time", "one time", "otp", "verification", "token", "code", "2fa", "mfa",
+                             "authenticator", "dynamic", "new password", "动态", "動態", "一次性", "验证码", "驗證碼",
+                             "令牌", "新密码", "新密碼", "短信", "ワンタイム",
+                             "einmal", "usage unique", "un solo uso", "одноразов", "일회용"}) {
+        if (everything.find(word) != std::string::npos) { return false; }
+    }
+    for (const char* word : {"password", "passwort", "mot de passe", "contraseña", "ароль", "密码", "密碼", "口令",
+                             "パスワード", "비밀번호"}) {
+        if (question.find(word) != std::string::npos) { return true; }
+    }
+    return false;
+}
+
 inline bool sshKeyboardInteractivePasswordFallbackCanAutofill(
-    size_t promptCount, bool echo, bool passwordFallbackUsed) {
+    size_t promptCount, bool echo, bool passwordFallbackUsed, const std::string& promptText,
+    const std::string& challengeText = "") {
     // A saved account password may satisfy the first PAM-style password
-    // question, but it must never be replayed into a later MFA/OTP round or
-    // duplicated across a multi-prompt challenge.
+    // question, but it must never be sent to an MFA/OTP question, replayed
+    // into a later round or duplicated across a multi-prompt challenge.
     return !passwordFallbackUsed && promptCount == 1 &&
-        sshKeyboardInteractivePromptCanUsePassword(echo);
+        sshKeyboardInteractivePromptCanUsePassword(echo) &&
+        sshKeyboardInteractivePromptAsksForPassword(promptText, challengeText);
+}
+
+// 虚拟组网: over a linked device's line a confirmed target key that changed stops the connection, through a jump host
+// too; each jump hop keeps its own prompt (hopIndex >= 0 is a hop, < 0 the target).
+inline bool sshHostKeyMayPrompt(bool promptEnabled, bool targetStrict, int hopIndex) {
+    return promptEnabled && !(targetStrict && hopIndex < 0);
 }
 
 #endif

@@ -1,3 +1,4 @@
+import { t } from './i18n/I18nService';
 export type HarmonyShortcutDeviceClass = 'phone' | 'pad' | 'pc';
 export type HarmonyShortcutProtocol = 'rdp' | 'rustdesk' | 'ssh' | 'vnc' | 'moonlight';
 
@@ -43,16 +44,55 @@ export const HARMONY_SHORTCUT_BLOCKING_VERSION: number = 1;
 export const HARMONY_SHORTCUT_BLOCKING_STORAGE_KEY: string =
   'remoteHarmonyShortcutBlockingV1';
 /**
- * Full physical-key capture (native interceptor, restricted ACL) is a separate
- * opt-in. The per-protocol blocking matrix above only ever covered media and
- * volume keys; an upgrade must not silently widen it to every key.
+ * The device × protocol matrix blocks HarmonyOS keyboard shortcuts: with it on, the native interceptor (restricted
+ * ACL) sends every physical keyboard key, system combinations included, to the remote (user decision 2026-10-18).
  */
-export const HARMONY_SYSTEM_KEY_CAPTURE_STORAGE_KEY: string = 'remoteSystemKeyCaptureEnabledV1';
+export function harmonyNativeKeyCaptureConfigured(protocolBlockingEnabled: boolean): boolean {
+  return protocolBlockingEnabled;
+}
 
-/** Native capture needs the explicit opt-in and the protocol enabled for this device. */
-export function harmonyNativeKeyCaptureConfigured(
-  fullCaptureOptIn: boolean, protocolBlockingEnabled: boolean): boolean {
-  return fullCaptureOptIn && protocolBlockingEnabled;
+/**
+ * Volume and media keys are a setting of their own, off by default: they keep controlling this device unless the
+ * user sends them to the remote (user decision 2026-10-18: 音量加减单独设置，默认不屏蔽).
+ */
+export const HARMONY_VOLUME_KEY_FORWARD_STORAGE_KEY: string = 'remoteVolumeMediaKeyForwardV1';
+export const HARMONY_VOLUME_KEY_FORWARD_DEFAULT: boolean = false;
+
+export const HARMONY_VOLUME_MUTE_KEY_CODE: number = 22;
+
+/** Volume, mute and media keys (both media code sets): what the volume setting governs. */
+export function harmonyVolumeOrMediaKeyCode(keyCode: number): boolean {
+  return keyCode === 10 || keyCode === 11 || keyCode === 12 || keyCode === 13 || keyCode === 16 ||
+    keyCode === 17 || keyCode === HARMONY_VOLUME_MUTE_KEY_CODE || (keyCode >= 2629 && keyCode <= 2632);
+}
+
+export interface HarmonyLocalVolumeStep {
+  /** The volume to set, or -1 to leave it. */
+  level: number;
+  /** The volume to come back to when mute is pressed again (-1 none). */
+  mutedFrom: number;
+}
+
+/**
+ * A volume key the full-key interceptor took while volume keys stay on this device: what the local volume becomes.
+ * Up and down move one step within [min, max]; mute goes to min and back to the volume it left.
+ */
+export function harmonyLocalVolumeStep(keyCode: number, current: number, min: number, max: number,
+  mutedFrom: number): HarmonyLocalVolumeStep {
+  if (!Number.isFinite(current) || !Number.isFinite(min) || !Number.isFinite(max) || max < min) {
+    return { level: -1, mutedFrom: mutedFrom };
+  }
+  if (keyCode === HARMONY_VOLUME_UP_KEY_CODE) {
+    return { level: Math.min(max, Math.max(min, current + 1)), mutedFrom: -1 };
+  }
+  if (keyCode === HARMONY_VOLUME_DOWN_KEY_CODE) {
+    return { level: Math.max(min, Math.min(max, current - 1)), mutedFrom: -1 };
+  }
+  if (keyCode === HARMONY_VOLUME_MUTE_KEY_CODE) {
+    if (current > min) { return { level: min, mutedFrom: current }; }
+    return { level: mutedFrom > min ? Math.min(max, mutedFrom) : Math.min(max, min + 1), mutedFrom: -1 };
+  }
+  return { level: -1, mutedFrom: mutedFrom };
 }
 
 export const HARMONY_MEDIA_PLAY_PAUSE_KEY_CODE: number = 10;
@@ -65,8 +105,8 @@ function emptyProtocolSelection(): HarmonyShortcutProtocolSelection {
   return { rdp: false, rustdesk: false, ssh: false, vnc: false, moonlight: false };
 }
 
-function desktopDefaultProtocolSelection(): HarmonyShortcutProtocolSelection {
-  return { rdp: true, rustdesk: true, ssh: false, vnc: true, moonlight: true };
+function allProtocolSelection(): HarmonyShortcutProtocolSelection {
+  return { rdp: true, rustdesk: true, ssh: true, vnc: true, moonlight: true };
 }
 
 export function disabledHarmonyShortcutBlockingPreferences():
@@ -85,22 +125,22 @@ function normalizeProtocolSelection(
   if (value === undefined || value === null || Array.isArray(value) ||
     typeof value !== 'object') { return emptyProtocolSelection(); }
   const record: Record<string, Object> = value as Record<string, Object>;
-  return {
-    rdp: record['rdp'] === true,
-    rustdesk: record['rustdesk'] === true,
-    ssh: record['ssh'] === true,
-    vnc: record['vnc'] === true,
-    moonlight: record['moonlight'] === true
-  };
+  const rdp: boolean = record['rdp'] === true;
+  const rustdesk: boolean = record['rustdesk'] === true;
+  const ssh: boolean = record['ssh'] === true;
+  const vnc: boolean = record['vnc'] === true;
+  const moonlight: boolean = record['moonlight'] === true;
+  return { rdp, rustdesk, ssh, vnc, moonlight };
 }
 
 export function defaultHarmonyShortcutBlockingPreferences():
   HarmonyShortcutBlockingPreferences {
   return {
     version: HARMONY_SHORTCUT_BLOCKING_VERSION,
-    phone: emptyProtocolSelection(),
-    pad: emptyProtocolSelection(),
-    pc: desktopDefaultProtocolSelection()
+    // User decision 2026-10-18 (默认全部屏蔽): every device and protocol blocks by default; a saved choice stays.
+    phone: allProtocolSelection(),
+    pad: allProtocolSelection(),
+    pc: allProtocolSelection()
   };
 }
 
@@ -272,11 +312,11 @@ export function harmonyShortcutBlockingSelectionSummary(
   value: HarmonyShortcutBlockingPreferences
 ): string {
   const count: number = harmonyShortcutBlockingSelectionCount(value);
-  if (count === 0) { return '尚未启用'; }
+  if (count === 0) { return t('common.harmonyshortcutblockingpolic.adf032', undefined, '尚未启用'); }
   if (count === harmonyShortcutDeviceClasses().length * harmonyShortcutProtocols().length) {
-    return '全部设备与可用协议';
+    return t('common.harmonyshortcutblockingpolic.bcbe4b', undefined, '全部设备与可用协议');
   }
-  return '已启用 ' + count.toString() + ' 项';
+  return t('common.harmonyshortcutblockingpolic.d2b998', undefined, '已启用 ') + count.toString() + t('common.harmonyshortcutblockingpolic.12de8e', undefined, ' 项');
 }
 
 /** API 23 inputConsumer keys that have a defined mapping for the protocol. */

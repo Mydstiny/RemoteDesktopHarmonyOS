@@ -1,15 +1,18 @@
 import { common } from '@kit.AbilityKit';
-import { promptAction } from '@kit.ArkUI';
 import {
   RemoteSessionWindowCoordinator,
   RemoteSessionWindowRecord
 } from '../services/RemoteSessionWindowCoordinator';
+import { AppToastKind, appToast } from '../components/ui/AppFeedback';
+import { I18N_STORAGE_DIRECTION_KEY, I18N_STORAGE_REVISION_KEY } from '../services/i18n/I18nManifest.generated';
+import { t } from '../services/i18n/I18nService';
 
 @Entry
 @Component
 struct RemoteSessionWindowBootstrap {
+  @StorageProp(I18N_STORAGE_REVISION_KEY) i18nRevision: number = 0;
+  @StorageProp(I18N_STORAGE_DIRECTION_KEY) appLayoutDirection: string = 'ltr';
   @State errorMessage: string = '';
-  @State openingContinuation: boolean = false;
   private sessionWindowId: string = '';
   private routing: boolean = false;
   private live: boolean = false;
@@ -20,14 +23,22 @@ struct RemoteSessionWindowBootstrap {
     this.live = true;
     const storage: LocalStorage | undefined = this.getUIContext().getSharedLocalStorage();
     this.sessionWindowId = storage?.get<string>('sessionWindowId') ?? '';
+    const startupError: string = storage?.get<string>('sessionWindowStartupError') ?? '';
+    if (startupError === 'prepare' || startupError === 'load') {
+      storage?.set<string>('sessionWindowStartupError', '');
+      this.errorMessage = startupError === 'prepare'
+        ? t('common.remotesessionwindowbootstrap.4a89b5', undefined, '会话画面还没有移交完成，请关闭此窗口或稍后重试。', this.i18nRevision)
+        : t('common.remotesessionwindowbootstrap.cd8e4e', undefined, '无法装载远程会话页面。', this.i18nRevision);
+      return;
+    }
     const record: RemoteSessionWindowRecord | null =
       RemoteSessionWindowCoordinator.getInstance().resolve(this.sessionWindowId);
     if (record === null || record.page.length === 0) {
-      this.errorMessage = '会话窗口启动信息已失效，请从主机列表重新连接。';
+      this.errorMessage = t('common.remotesessionwindowbootstrap.b278f2', undefined, '会话窗口启动信息已失效，请从主机列表重新连接。', this.i18nRevision);
       return;
     }
     if (!await RemoteSessionWindowCoordinator.getInstance().preparePageRestore(record.id) || !this.live) {
-      this.errorMessage = '会话呈现交接尚未完成，请关闭此窗口或稍后重试。';
+      this.errorMessage = t('common.remotesessionwindowbootstrap.4a89b5', undefined, '会话画面还没有移交完成，请关闭此窗口或稍后重试。', this.i18nRevision);
       return;
     }
     const params: Record<string, Object> = {};
@@ -43,8 +54,8 @@ struct RemoteSessionWindowBootstrap {
       // sessions commit later from their real renderer/input ready callback.
       RemoteSessionWindowCoordinator.getInstance().markPageReady(record.id);
     }).catch((err: Error): void => {
-      this.errorMessage = '无法装载远程会话页面。';
-      promptAction.showToast({ message: this.errorMessage, duration: 2200 });
+      this.errorMessage = t('common.remotesessionwindowbootstrap.cd8e4e', undefined, '无法装载远程会话页面。', this.i18nRevision);
+      appToast(this.errorMessage, AppToastKind.ERROR);
       this.routing = false;
       RemoteSessionWindowCoordinator.getInstance().failBeforeReady(
         record.id, 'target-route-load-failed');
@@ -52,7 +63,6 @@ struct RemoteSessionWindowBootstrap {
   }
 
   aboutToDisappear(): void { this.live = false; }
-
 
   private closeWindow(): void {
     const context: common.UIAbilityContext =
@@ -65,21 +75,20 @@ struct RemoteSessionWindowBootstrap {
     Column({ space: 18 }) {
       if (this.errorMessage.length === 0) {
         LoadingProgress().width(40).height(40)
-        Text(this.openingContinuation ? '正在打开主机列表以确认接续…' : '正在打开独立会话窗口…')
+        Text(t('common.remotesessionwindowbootstrap.e425fe', undefined, '正在打开独立会话窗口…', this.i18nRevision))
           .fontSize(16).fontColor('#667085')
       } else {
-        Text('无法打开会话').fontSize(22).fontWeight(FontWeight.Medium)
+        Text(t('common.remotesessionwindowbootstrap.ab0e25', undefined, '无法打开会话', this.i18nRevision)).fontSize(22).fontWeight(FontWeight.Medium)
         Text(this.errorMessage).fontSize(15).fontColor('#667085').textAlign(TextAlign.Center)
-        if (!this.openingContinuation) {
-          Button('重试恢复').onClick((): void => {
-            this.errorMessage = ''; this.routing = false; void this.aboutToAppear();
-          })
-        }
-        Button('关闭窗口').onClick((): void => { this.closeWindow(); })
+        Button(t('common.remotesessionwindowbootstrap.0146e7', undefined, '重试恢复', this.i18nRevision)).onClick((): void => {
+          this.errorMessage = ''; this.routing = false; void this.aboutToAppear();
+        })
+        Button(t('common.remotesessionwindowbootstrap.51daef', undefined, '关闭窗口', this.i18nRevision)).onClick((): void => { this.closeWindow(); })
       }
     }
     .width('100%')
     .height('100%')
+    .direction(this.appLayoutDirection === 'rtl' ? Direction.Rtl : Direction.Ltr)
     .padding(32)
     .justifyContent(FlexAlign.Center)
     .alignItems(HorizontalAlign.Center)

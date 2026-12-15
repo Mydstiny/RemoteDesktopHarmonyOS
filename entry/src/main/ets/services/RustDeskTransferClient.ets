@@ -21,8 +21,8 @@ export class RustDeskTransferClient {
     this.log = log;
   }
 
-  private async pause(): Promise<void> {
-    await new Promise<void>((resolve: () => void): void => { setTimeout(resolve, 200); });
+  private async pause(delayMs: number = 200): Promise<void> {
+    await new Promise<void>((resolve: () => void): void => { setTimeout(resolve, delayMs); });
   }
   private status(id: number): SessionTransferStatus {
     return this.loader.getSessionFileTransfer(this.lease.sessionId, this.lease.nativeGeneration, id);
@@ -43,6 +43,7 @@ export class RustDeskTransferClient {
     let deadline: number = Date.now() + 120000;
     let progressed: number = -1;
     let seen: string = '';
+    let poll: number = 0;
     while (this.isCurrent() && Date.now() < deadline) {
       const status: SessionTransferStatus = this.status(id);
       if (status.transferredBytes !== progressed) { progressed = status.transferredBytes; deadline = Date.now() + 120000; }
@@ -64,7 +65,9 @@ export class RustDeskTransferClient {
           ' authAttempts=' + (auth.attemptsRemaining ?? 0).toString());
       }
       if ([3, 4, 5, 6].indexOf(status.rustdeskTransferState) >= 0) { return status; }
-      await this.pause();
+      const delayMs: number = poll === 0 ? 15 : (poll === 1 ? 40 : (poll === 2 ? 100 : 200));
+      await this.pause(delayMs);
+      if (poll < 3) { poll++; }
     }
     this.log('transfer id=' + id.toString() + ' wait ended current=' + (this.isCurrent() ? '1' : '0') +
       ' last=' + seen);

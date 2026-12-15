@@ -130,7 +130,9 @@ export function resolveOverlayDragPreference(viewport: OverlayViewport,
   const maxY: number = Math.max(top, bottom - placement.railRect.height);
   const draggedY: number = placement.railRect.y + dy;
   const y: number = Math.max(top, Math.min(maxY, draggedY));
-  return { side, yRatio: normalizeOverlayYRatio(viewport.height > 0 ? y / viewport.height : 0.5) };
+  // The same scale findRail reads: 0 is the top of the free range and 1 its bottom. A share of the whole viewport
+  // would move the rail up on every drag, even one that did not move, and a taller rail would inherit the error.
+  return { side, yRatio: normalizeOverlayYRatio(maxY > top ? (y - top) / (maxY - top) : 0.5) };
 }
 
 function safeNumber(value: number): number {

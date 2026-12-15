@@ -16,9 +16,9 @@ try {
   if ($LASTEXITCODE -ne 0) { throw 'Compliance gate failed in clean clone.' }
   $env:DEVECO_SDK_HOME = 'C:\Program Files\Huawei\DevEco Studio\sdk'
   $env:OHOS_SDK_HOME = $env:DEVECO_SDK_HOME
-  & 'C:\Program Files\Git\bin\bash.exe' (Join-Path $temp 'scripts/build_rustdesk_ffi_ohos.sh') all
+  & 'C:\Program Files\Git\bin\bash.exe' (Join-Path $temp 'scripts/build_rustdesk_ffi_ohos.sh') arm64-v8a
   if ($LASTEXITCODE -ne 0) { throw 'Clean-clone RustDesk FFI build failed.' }
-  & 'C:\Program Files\Huawei\DevEco Studio\tools\node\node.exe' 'C:\Program Files\Huawei\DevEco Studio\tools\hvigor\bin\hvigorw.js' --mode module -p module=entry -p product=default assembleHap --analyze=normal --parallel
+  & 'C:\Program Files\Huawei\DevEco Studio\tools\node\node.exe' 'C:\Program Files\Huawei\DevEco Studio\tools\hvigor\bin\hvigorw.js' --mode module -p module=entry -p product=default assembleHap --analyze=normal --parallel --incremental --no-daemon
   if ($LASTEXITCODE -ne 0) { throw 'Clean-clone HAP build failed.' }
 } finally {
   if (Test-Path $temp) { Remove-Item -LiteralPath $temp -Recurse -Force }

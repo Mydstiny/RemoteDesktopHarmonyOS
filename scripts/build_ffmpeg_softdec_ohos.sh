@@ -1,5 +1,6 @@
 # =============================================================================
-# build_ffmpeg_softdec_ohos.sh — FFmpeg VP8/VP9/AV1 软件解码库 OHOS 交叉编译
+# build_ffmpeg_softdec_ohos.sh — FFmpeg 软件解码库 OHOS 交叉编译
+# ARM64 adds native LGPL H.264/HEVC decoders; the existing x86_64 scope is unchanged.
 #
 # 用法 (Git Bash/macOS):
 #   export DEVECO_SDK_HOME="/Applications/DevEco-Studio.app/Contents/sdk"
@@ -16,6 +17,8 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 PROJECT_DIR="$(dirname "$SCRIPT_DIR")"
 FFMPEG_VER="8.1.2"
 FFMPEG_SHA256="464beb5e7bf0c311e68b45ae2f04e9cc2af88851abb4082231742a74d97b524c"
+FFMPEG_GIT_COMMIT="38b88335f99e76ed89ff3c93f877fdefce736c13"
+FFMPEG_GIT_SHA256="2ae7e42343cfffb811d15cfe98b6d005f082595fcdf034d30a4ff90cfed9f9c6"
 SRC_ROOT="$PROJECT_DIR/build/ffmpeg-src"
 FFMPEG_SRC="$SRC_ROOT/ffmpeg-${FFMPEG_VER}"
 OUT_ROOT="$PROJECT_DIR/libs/ffmpeg-ohos"
@@ -63,24 +66,25 @@ if [ ! -d "$OHOS_SYSROOT" ]; then
 fi
 
 prepare_source() {
-    if [ -d "$FFMPEG_SRC" ]; then
-        return
-    fi
     mkdir -p "$SRC_ROOT"
     local tarball="$SRC_ROOT/ffmpeg-${FFMPEG_VER}.tar.xz"
-    if [ ! -f "$tarball" ]; then
+    local git_tarball="$SRC_ROOT/ffmpeg-git-${FFMPEG_GIT_COMMIT}.tar.gz"
+    if [ ! -f "$tarball" ] && [ ! -f "$git_tarball" ]; then
         echo "=== Downloading FFmpeg ${FFMPEG_VER} ==="
-        curl -L -o "$tarball" "https://ffmpeg.org/releases/ffmpeg-${FFMPEG_VER}.tar.xz"
+        if ! curl --fail --location --connect-timeout 10 --max-time 60 -o "${tarball}.download" \
+            "https://ffmpeg.org/releases/ffmpeg-${FFMPEG_VER}.tar.xz"; then
+            curl --fail --location --connect-timeout 10 --max-time 60 -o "${git_tarball}.download" \
+                "https://codeload.github.com/FFmpeg/FFmpeg/tar.gz/${FFMPEG_GIT_COMMIT}"
+            [ "$(sha256_file "${git_tarball}.download")" = "$FFMPEG_GIT_SHA256" ] || return 1
+            mv "${git_tarball}.download" "$git_tarball"
+        else
+            [ "$(sha256_file "${tarball}.download")" = "$FFMPEG_SHA256" ] || return 1
+            mv "${tarball}.download" "$tarball"
+        fi
     fi
-    local actual_sha256
-    actual_sha256="$(sha256_file "$tarball")"
-    if [ "$actual_sha256" != "$FFMPEG_SHA256" ]; then
-        echo "ERROR: unexpected FFmpeg archive checksum: $actual_sha256"
-        echo "Expected: $FFMPEG_SHA256"
-        exit 1
-    fi
-    echo "=== Extracting FFmpeg ${FFMPEG_VER} ==="
-    tar xf "$tarball" -C "$SRC_ROOT"
+    # Revalidate both the archive and every extracted file, including reuse.
+    FFMPEG_SRC="$(python3 "$SCRIPT_DIR/prepare_ffmpeg_source.py" --release-archive "$tarball" \
+        --git-archive "$git_tarball" --output-root "$SRC_ROOT")"
 }
 
 build_ffmpeg() {
@@ -100,13 +104,15 @@ build_ffmpeg() {
 
     pushd "$workdir" >/dev/null
 
-    local cflags="--target=${target} --sysroot=${OHOS_SYSROOT} -fPIC -O3 -D__MUSL__"
+    local cflags="--target=${target} --sysroot=${OHOS_SYSROOT} -fPIC -O3 -D__MUSL__ -ffile-prefix-map=${PROJECT_DIR}=PROJECT_ROOT -ffile-prefix-map=${OHOS_NATIVE}=OHOS_NATIVE -ffile-prefix-map=${FFMPEG_SRC}=FFMPEG_SOURCE"
     local ldflags="--target=${target} --sysroot=${OHOS_SYSROOT}"
     local asm_flags=(--enable-asm --enable-inline-asm)
+    local media_flags=()
     if [ "$arch" = "aarch64" ]; then
         # AArch64 guarantees Advanced SIMD. FFmpeg's VP9 NEON assembly is the
         # primary throughput path on HarmonyOS phones and tablets.
         asm_flags+=(--enable-neon)
+        media_flags+=(--enable-decoder=h264 --enable-decoder=hevc --enable-parser=h264 --enable-parser=hevc)
     else
         # Keep the emulator ABI linkable. FFmpeg 8.1.2 x86 NASM objects use
         # absolute references to shared constants when linked into OHOS's
@@ -129,6 +135,8 @@ build_ffmpeg() {
         --enable-static \
         --disable-shared \
         --enable-pic \
+        --disable-gpl \
+        --disable-nonfree \
         "${asm_flags[@]}" \
         --disable-autodetect \
         --disable-programs \
@@ -149,10 +157,24 @@ build_ffmpeg() {
         --enable-parser=vp8 \
         --enable-parser=vp9 \
         --enable-parser=av1 \
+        ${media_flags[@]+"${media_flags[@]}"} \
         --disable-iconv \
         --disable-zlib \
         --disable-bzlib \
         --disable-lzma
+
+    # Configuration strings otherwise embed machine-specific project/SDK paths.
+    # This changes only the generated diagnostic literal, never configure results.
+    python3 - "$workdir/config.h" "$PROJECT_DIR" "$OHOS_NATIVE" "$FFMPEG_SRC" <<'PY'
+from pathlib import Path
+import sys
+path = Path(sys.argv[1])
+lines = path.read_text().splitlines(keepends=True)
+for i, line in enumerate(lines):
+    if line.startswith('#define FFMPEG_CONFIGURATION '):
+        lines[i] = line.replace(sys.argv[4], 'FFMPEG_SOURCE').replace(sys.argv[2], 'PROJECT_ROOT').replace(sys.argv[3], 'OHOS_NATIVE')
+path.write_text(''.join(lines))
+PY
 
     local make_cmd="${MAKE:-make}"
     if ! command -v "$make_cmd" >/dev/null 2>&1; then
@@ -188,8 +210,19 @@ build_ffmpeg() {
         make_shell_args+=("SHELL=C:/PROGRA~1/Git/usr/bin/sh.exe")
     fi
 
-    "$make_cmd" -j"$(jobs_count)" "${make_shell_args[@]}"
-    "$make_cmd" install "${make_shell_args[@]}"
+    "$make_cmd" -j"$(jobs_count)" ${make_shell_args[@]+"${make_shell_args[@]}"}
+    "$make_cmd" install ${make_shell_args[@]+"${make_shell_args[@]}"}
+
+    python3 - "$outdir/lib/pkgconfig" <<'PY'
+from pathlib import Path
+import sys
+for path in Path(sys.argv[1]).glob('*.pc'):
+    lines = path.read_text().splitlines()
+    values = {'prefix': '${pcfiledir}/../..', 'exec_prefix': '${prefix}',
+              'libdir': '${prefix}/lib', 'includedir': '${prefix}/include'}
+    path.write_bytes(('\n'.join(line.split('=', 1)[0] + '=' + values[line.split('=', 1)[0]]
+                              if line.split('=', 1)[0] in values else line for line in lines) + '\n').encode())
+PY
 
     # mingw32-make + Windows paths can miss header installation even when libs install correctly.
     # Copy public headers explicitly from source and generated build dirs.
@@ -200,6 +233,28 @@ build_ffmpeg() {
             cp -f "$workdir/$lib"/*.h "$outdir/include/$lib/" 2>/dev/null || true
         fi
     done
+
+    python3 - "$outdir" "$workdir" "$FFMPEG_SRC" "$CLANG" "$abi" "$target" "$OHOS_NATIVE" <<'PY'
+from pathlib import Path
+import hashlib, json, re, subprocess, sys
+outdir, workdir, source = map(Path, sys.argv[1:4])
+config = (workdir / 'config.h').read_text()
+components = (workdir / 'config_components.h').read_text()
+assert re.search(r'^#define CONFIG_GPL 0$', config, re.M)
+assert re.search(r'^#define CONFIG_NONFREE 0$', config, re.M)
+configuration = next(line for line in config.splitlines() if line.startswith('#define FFMPEG_CONFIGURATION '))
+package = json.loads((Path(sys.argv[7]) / 'oh-uni-package.json').read_text())
+metadata = {'schema': 1, 'abi': sys.argv[5], 'target': sys.argv[6],
+            'compiler': subprocess.check_output([sys.argv[4], '--version'], text=True).splitlines()[0],
+            'nativeSdkDeclaredApi': package['apiVersion'], 'nativeSdkVersion': package['version'],
+            'source': json.loads(source.with_suffix('.json').read_text()),
+            'gplEnabled': False, 'nonfreeEnabled': False, 'diagnosticConfiguration': configuration,
+            'decoders': {name: bool(re.search(r'^#define CONFIG_' + name.upper() + r'_DECODER 1$', components, re.M))
+                         for name in ['h264', 'hevc', 'vp8', 'vp9', 'av1']},
+            'libraries': {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in sorted((outdir / 'lib').glob('*.a'))},
+            'runtimeCodecAcceptance': False}
+(outdir / 'BUILD_METADATA.json').write_bytes((json.dumps(metadata, indent=2) + '\n').encode())
+PY
 
     popd >/dev/null
 

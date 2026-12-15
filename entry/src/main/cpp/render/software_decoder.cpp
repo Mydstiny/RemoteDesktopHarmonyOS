@@ -3,6 +3,7 @@
  */
 
 #include "software_decoder.h"
+#include "software_decode_latency_policy.h"
 #include <hilog/log.h>
 #include <algorithm>
 #include <cstring>
@@ -37,7 +38,6 @@ constexpr int kErrSendPacketFailed = -106;
 constexpr int kErrReceiveFrameFailed = -107;
 constexpr int kErrConvertFailed = -108;
 constexpr int kErrRenderFailed = -109;
-constexpr int kSoftwareDecodeMaxOutputEdge = 1600;
 constexpr int kSoftwareDecodeMinThreads = 4;
 constexpr int kSoftwareDecodeMaxThreads = 8;
 constexpr int64_t kSoftwareDecodeSlowFrameLogUs = 40000;
@@ -48,28 +48,11 @@ int softwareDecodeThreadCount() {
     return std::clamp(available, kSoftwareDecodeMinThreads, kSoftwareDecodeMaxThreads);
 }
 
-void computeOutputSize(int srcWidth, int srcHeight, int& outWidth, int& outHeight) {
-    outWidth = srcWidth;
-    outHeight = srcHeight;
-    if (srcWidth <= 0 || srcHeight <= 0) {
-        return;
-    }
-    const int maxEdge = srcWidth > srcHeight ? srcWidth : srcHeight;
-    if (maxEdge <= kSoftwareDecodeMaxOutputEdge) {
-        return;
-    }
-    outWidth = static_cast<int>((static_cast<int64_t>(srcWidth) * kSoftwareDecodeMaxOutputEdge) / maxEdge);
-    outHeight = static_cast<int>((static_cast<int64_t>(srcHeight) * kSoftwareDecodeMaxOutputEdge) / maxEdge);
-    outWidth = outWidth < 2 ? 2 : (outWidth & ~1);
-    outHeight = outHeight < 2 ? 2 : (outHeight & ~1);
-}
-
 #ifdef USE_FFMPEG_SOFTWARE_DECODER
 AVCodecID toAvCodecId(CodecType codec) {
     switch (codec) {
         case CodecType::VP8: return AV_CODEC_ID_VP8;
         case CodecType::VP9: return AV_CODEC_ID_VP9;
-        case CodecType::AV1: return AV_CODEC_ID_AV1;
         default: return AV_CODEC_ID_NONE;
     }
 }
@@ -96,7 +79,8 @@ SoftwareDecoder::~SoftwareDecoder() {
 }
 
 bool SoftwareDecoder::Supports(CodecType codec) {
-    return codec == CodecType::VP8 || codec == CodecType::VP9 || codec == CodecType::AV1;
+    // The bundled FFmpeg AV1 decoder requires a hardware accelerator.
+    return codec == CodecType::VP8 || codec == CodecType::VP9;
 }
 
 bool SoftwareDecoder::BackendAvailable() {
@@ -175,14 +159,14 @@ int SoftwareDecoder::Init(int width, int height, CodecType codec) {
     OH_LOG_INFO(LOG_APP,
                 "[SoftDecoder] FFmpeg %{public}s ready initSize=%{public}dx%{public}d decoder=%{public}s threads=%{public}d lowDelay=1 maxOut=%{public}d",
                 CodecName(codec), width, height, decoder->name ? decoder->name : "unknown",
-                impl_->codecCtx->thread_count, kSoftwareDecodeMaxOutputEdge);
+                impl_->codecCtx->thread_count, Render::kSoftwareDecodeMaxOutputEdge);
     return 0;
 #endif
 }
 
 int SoftwareDecoder::Decode(const uint8_t* data, size_t size, uint64_t timestamp,
                             bool isKeyFrame, bool presentOutput,
-                            const Render::PhoneFrameReceiptPtr& phoneReceipt) {
+                            const Render::PhoneFrameReceiptPtr& phoneReceipt, bool allowNative1080p) {
     (void)isKeyFrame;
     if (!initialized_ || !data || size == 0) {
         return -1;
@@ -194,6 +178,7 @@ int SoftwareDecoder::Decode(const uint8_t* data, size_t size, uint64_t timestamp
     (void)timestamp;
     (void)presentOutput;
     (void)phoneReceipt;
+    (void)allowNative1080p;
     return kErrBackendMissing;
 #else
     if (!impl_ || !impl_->codecCtx || !impl_->frame || !impl_->packet) {
@@ -246,7 +231,7 @@ int SoftwareDecoder::Decode(const uint8_t* data, size_t size, uint64_t timestamp
         // never the timestamp of the Decode call that happened to drain it.
         const auto outputTracker = std::atomic_load(&phoneFrameTracker_);
         if (outputTracker) outputTracker->decoded(impl_->frame->pts);
-        const int renderRet = presentOutput ? renderFrame() : 0;
+        const int renderRet = presentOutput ? renderFrame(allowNative1080p) : 0;
         if (!presentOutput && outputTracker) outputTracker->discard(impl_->frame->pts);
         av_frame_unref(impl_->frame);
         if (renderRet != 0) {
@@ -259,8 +244,9 @@ int SoftwareDecoder::Decode(const uint8_t* data, size_t size, uint64_t timestamp
 #endif
 }
 
-int SoftwareDecoder::renderFrame() {
+int SoftwareDecoder::renderFrame(bool allowNative1080p) {
 #ifndef USE_FFMPEG_SOFTWARE_DECODER
+    (void)allowNative1080p;
     return kErrBackendMissing;
 #else
     if (!impl_ || !impl_->frame) {
@@ -276,7 +262,7 @@ int SoftwareDecoder::renderFrame() {
 
     int outWidth = 0;
     int outHeight = 0;
-    computeOutputSize(frame->width, frame->height, outWidth, outHeight);
+    Render::computeSoftwareDecodeOutputSize(frame->width, frame->height, allowNative1080p, outWidth, outHeight);
 
     const auto srcFormat = static_cast<AVPixelFormat>(frame->format);
     impl_->sws = sws_getCachedContext(impl_->sws,
@@ -292,7 +278,7 @@ int SoftwareDecoder::renderFrame() {
     if (outWidth != outputWidth_ || outHeight != outputHeight_) {
         outputWidth_ = outWidth;
         outputHeight_ = outHeight;
-        OH_LOG_INFO(LOG_APP, "[SoftDecoder] output scaled codec=%{public}s src=%{public}dx%{public}d out=%{public}dx%{public}d",
+        OH_LOG_INFO(LOG_APP, "[SoftDecoder] output size codec=%{public}s src=%{public}dx%{public}d out=%{public}dx%{public}d",
                     CodecName(codecType_), frame->width, frame->height, outputWidth_, outputHeight_);
     }
 
@@ -315,7 +301,8 @@ int SoftwareDecoder::renderFrame() {
     const Render::PhoneDecodedFramePtr phoneFrame = phoneTracker ?
         phoneTracker->takeDecoded(frame->pts) : Render::PhoneDecodedFramePtr();
     const int renderRet = frameCallbackGate_.Invoke(
-        bgraBuffer_.data(), bgraBuffer_.size(), outWidth, outHeight, stride, phoneFrame);
+        bgraBuffer_.data(), bgraBuffer_.size(), outWidth, outHeight, stride, phoneFrame,
+        {frame->width, frame->height});
     const auto renderEndAt = clock::now();
     if (renderRet != 0) {
         OH_LOG_WARN(LOG_APP, "[SoftDecoder] render callback failed codec=%{public}s ret=%{public}d", CodecName(codecType_), renderRet);

@@ -1,6 +1,8 @@
+#include "extensions/session_id_counter.h"
 #include "moonlight/runtime/MoonlightProductStreamingRuntime.h"
 
 #include "moonlight/media/MoonlightProductSessionMediaPort.h"
+#include "moonlight/media/MoonlightCommonCoreApi.h"
 #include "moonlight/media/MoonlightStreamConfig.h"
 #include "moonlight/media/MoonlightVideoCodecSupport.h"
 #include "moonlight/input/MoonlightProductInputRuntime.h"
@@ -30,6 +32,13 @@ std::uint64_t monotonicMs() noexcept {
 bool sameLaunchKey(const MoonlightBridgeRequestKey& left,
                    const MoonlightBridgeRequestKey& right) noexcept {
     return left == right;
+}
+
+constexpr MoonlightCoreSlot kCoreSlots[] = {MoonlightCoreSlot::Primary, MoonlightCoreSlot::Secondary};
+
+std::mutex& launchAdmissionLane() noexcept {
+    static std::mutex lane;
+    return lane;
 }
 
 constexpr std::uint32_t kMinimumWidth = 320U;
@@ -119,11 +128,10 @@ std::optional<MoonlightStreamConfigResult> conservativeOffer(
         offer.playAudioOnHost = request.playAudioOnHost;
         offer.highQualityAudioCandidate = false;
         offer.encryptionPolicy = request.encryptionPolicy;
-        offer.requiredEncryptionStreams = MoonlightStreamEncryptNone;
-        offer.candidateEncryptionStreams = request.encryptionPolicy ==
-                MoonlightStreamEncryptionPolicy::Compatible ?
-            MoonlightStreamEncryptNone :
-            MoonlightStreamEncryptAudio | MoonlightStreamEncryptVideo;
+        const auto encryption = moonlightProductEncryptionOffer(
+            request.encryptionPolicy, request.audioEnabled);
+        offer.requiredEncryptionStreams = encryption.required;
+        offer.candidateEncryptionStreams = encryption.candidate;
         offer.remoteInputEncryptionRequired = true;
         result.offer = offer;
 
@@ -180,6 +188,9 @@ const char* snapshotCode(const MoonlightCommonCSnapshot& source,
         case MoonlightCommonCCode::InvalidRequest: return "invalid_request";
         case MoonlightCommonCCode::Busy: return "busy";
         case MoonlightCommonCCode::DriverException: return "internal_failure";
+        case MoonlightCommonCCode::EncryptionRequiredUnavailable:
+            return "encryption_required_unavailable";
+        case MoonlightCommonCCode::TransportRouteUnavailable: return "mesh_unavailable";
         case MoonlightCommonCCode::None: return "terminal";
     }
     return "terminal";
@@ -190,6 +201,9 @@ const char* snapshotCode(const MoonlightCommonCSnapshot& source,
 struct MoonlightProductStreamingRuntime::State final {
     std::mutex mutex;
     MoonlightBridgeRequestKey reservedLaunchKey {};
+    bool reservationCancelled = false;
+    std::string admittedServerUuid;
+    bool workspace = false;
     std::optional<MoonlightProductLaunchStage> staged;
     MoonlightBridgeRequestKey activeLaunchKey {};
     MoonlightSessionKey activeSessionKey {};
@@ -207,6 +221,8 @@ struct MoonlightProductStreamingRuntime::State final {
     MoonlightStreamCodec activeCodec = MoonlightStreamCodec::H264;
     bool resetRemoteInputBeforeAdmission = false;
     bool inputActivationAttempted = false;
+    bool workspaceInputOpen = false;
+    bool inputEverOpened = false;
     bool inputActivationFailed = false;
     std::uint64_t nextFirstFrameDiagnosticAtMs = 0U;
     bool firstFrameReadyLogged = false;
@@ -216,35 +232,175 @@ struct MoonlightProductStreamingRuntime::State final {
     bool terminalInputLocalCleanupComplete = false;
     bool terminalInputRemoteNeutral = false;
     MoonlightBridgeRequestKey stopDrainLaunchKey {};
+
+    bool occupied() const noexcept {
+        return reservedLaunchKey.valid() || staged.has_value() ||
+            startingLaunchKey.valid() || activeSessionKey.valid() || stopDrainLaunchKey.valid();
+    }
+
+    bool matches(const MoonlightBridgeRequestKey& key) const noexcept {
+        return reservedLaunchKey == key || (staged.has_value() && staged->key == key) ||
+            startingLaunchKey == key || activeLaunchKey == key || terminalLaunchKey == key;
+    }
+
+    void discardExpiredStage() noexcept {
+        if (staged.has_value() && staged->expiresAtMonotonicMs <= monotonicMs()) {
+            std::fill(staged->remoteInputKey.begin(), staged->remoteInputKey.end(), 0U);
+            staged.reset();
+        }
+    }
 };
 
-MoonlightProductStreamingRuntime& MoonlightProductStreamingRuntime::process() noexcept {
-    static MoonlightProductStreamingRuntime runtime;
-    return runtime;
+MoonlightProductStreamingRuntime& MoonlightProductStreamingRuntime::process(
+    MoonlightCoreSlot slot) noexcept {
+    static MoonlightProductStreamingRuntime primary(MoonlightCoreSlot::Primary);
+    static MoonlightProductStreamingRuntime secondary(MoonlightCoreSlot::Secondary);
+    return slot == MoonlightCoreSlot::Secondary ? secondary : primary;
 }
 
 MoonlightProductStreamingRuntime::State&
 MoonlightProductStreamingRuntime::state() noexcept {
-    static State value;
-    return value;
+    static State primary;
+    static State secondary;
+    return slot_ == MoonlightCoreSlot::Secondary ? secondary : primary;
 }
 
-bool MoonlightProductStreamingRuntime::reserveLaunch(
-    const MoonlightBridgeRequestKey& launchKey) noexcept {
-    if (!launchKey.valid()) {
-        return false;
+MoonlightProductStreamingRuntime& MoonlightProductStreamingRuntime::forLaunch(
+    const MoonlightBridgeRequestKey& key) noexcept {
+    if (key.valid()) {
+        auto& secondary = process(MoonlightCoreSlot::Secondary);
+        auto& value = secondary.state();
+        std::lock_guard<std::mutex> lock(value.mutex);
+        if (value.matches(key)) {
+            return secondary;
+        }
+    }
+    return process();
+}
+
+MoonlightProductStreamingRuntime* MoonlightProductStreamingRuntime::reserveLaunch(
+    const MoonlightBridgeRequestKey& key, const std::string& serverUuid,
+    bool workspaceWithoutSurface, bool& sameServerActive) noexcept {
+    sameServerActive = false;
+    if (!key.valid() || serverUuid.empty()) {
+        return nullptr;
     }
     try {
+        // Both checks and the reservation are one admission transaction.
+        // The private engine cannot authorize a duplicate Sunshine UUID.
+        std::lock_guard<std::mutex> admission(launchAdmissionLane());
+        MoonlightProductStreamingRuntime* selected = nullptr;
+        for (const auto slot : kCoreSlots) {
+            if (moonlightCommonCoreApi(slot) == nullptr) {
+                continue;
+            }
+            auto& runtime = process(slot);
+            auto& value = runtime.state();
+            std::lock_guard<std::mutex> lock(value.mutex);
+            value.discardExpiredStage();
+            if (value.occupied()) {
+                if (value.admittedServerUuid == serverUuid) {
+                    sameServerActive = true;
+                    return nullptr;
+                }
+                if (!workspaceWithoutSurface || !value.workspace || value.matches(key)) {
+                    return nullptr;
+                }
+            } else if (selected == nullptr) {
+                selected = &runtime;
+            }
+        }
+        if (selected == nullptr) {
+            return nullptr;
+        }
+        auto& value = selected->state();
+        std::lock_guard<std::mutex> lock(value.mutex);
+        value.admittedServerUuid = serverUuid;
+        value.workspace = workspaceWithoutSurface;
+        value.reservedLaunchKey = key;
+        value.reservationCancelled = false;
+        return selected;
+    } catch (...) {
+        return nullptr;
+    }
+}
+
+std::size_t MoonlightProductStreamingRuntime::availableWorkspaceSlots() noexcept {
+    std::lock_guard<std::mutex> admission(launchAdmissionLane());
+    std::size_t count = 0U;
+    for (const auto slot : kCoreSlots) {
+        if (moonlightCommonCoreApi(slot) == nullptr) {
+            continue;
+        }
+        auto& value = process(slot).state();
+        std::lock_guard<std::mutex> lock(value.mutex);
+        value.discardExpiredStage();
+        if (!value.occupied()) {
+            ++count;
+        } else if (!value.workspace) {
+            return 0U;
+        }
+    }
+    return count;
+}
+
+MoonlightWorkspaceMediaReclaimTargets
+MoonlightProductStreamingRuntime::workspaceMediaReclaimTargets() noexcept {
+    MoonlightWorkspaceMediaReclaimTargets targets {};
+    std::size_t index = 0;
+    for (const auto slot : kCoreSlots) {
+        auto& target = targets[index++];
+        auto& value = process(slot).state();
+        std::lock_guard<std::mutex> lock(value.mutex);
+        if (value.workspace && value.activeMedia != nullptr && !value.stopDrainLaunchKey.valid()) {
+            target = {slot, value.activeLaunchKey, value.activeSessionKey};
+        }
+    }
+    return targets;
+}
+
+void MoonlightProductStreamingRuntime::reclaimWorkspaceMedia(
+    const MoonlightWorkspaceMediaReclaimTargets& targets) noexcept {
+    for (const auto& target : targets) {
+        if (!target.launchKey.valid() || !target.sessionKey.valid()) { continue; }
+        std::shared_ptr<MoonlightProductSessionMediaPort> media;
+        {
+            auto& value = process(target.slot).state();
+            std::lock_guard<std::mutex> lock(value.mutex);
+            if (!value.workspace || value.activeLaunchKey != target.launchKey ||
+                value.activeSessionKey != target.sessionKey || value.stopDrainLaunchKey.valid()) {
+                continue;
+            }
+            media = value.activeMedia;
+        }
+        if (media != nullptr) { (void)media->reclaimDetachedPresentation(target.sessionKey); }
+    }
+}
+
+void MoonlightProductStreamingRuntime::shareWorkspaceOwner(
+    const MoonlightBridgeRequestKey& launchKey) noexcept {
+    {
+        std::lock_guard<std::mutex> admission(launchAdmissionLane());
         auto& value = state();
         std::lock_guard<std::mutex> lock(value.mutex);
-        if (value.reservedLaunchKey.valid() || value.staged.has_value() ||
-            value.startingLaunchKey.valid() || value.activeSessionKey.valid()) {
-            return false;
-        }
-        value.reservedLaunchKey = launchKey;
-        return true;
-    } catch (...) {
-        return false;
+        if (value.activeLaunchKey != launchKey || !value.activeSessionKey.valid()) { return; }
+        value.workspace = true;
+        value.inputEverOpened = value.inputActivationAttempted;
+        value.workspaceInputOpen = false;
+    }
+    // The ordinary suspend path leaves its physical monitor registered.
+    // Reconcile it once the already-live owner now belongs to the workspace.
+    (void)setInputSuspended(launchKey, MoonlightInputFlushTrigger::SurfaceDetached, true);
+}
+
+std::size_t MoonlightProductStreamingRuntime::cancelLaunchOwner(std::uint64_t ownerToken) noexcept {
+    return process().cancelOwner(ownerToken) +
+        process(MoonlightCoreSlot::Secondary).cancelOwner(ownerToken);
+}
+
+void MoonlightProductStreamingRuntime::shutdownAll() noexcept {
+    for (const auto slot : kCoreSlots) {
+        process(slot).shutdown();
     }
 }
 
@@ -260,6 +416,7 @@ bool MoonlightProductStreamingRuntime::releaseLaunchReservation(
             return false;
         }
         value.reservedLaunchKey = {};
+        value.reservationCancelled = false;
         return true;
     } catch (...) {
         return false;
@@ -280,14 +437,14 @@ bool MoonlightProductStreamingRuntime::stageLaunch(
     try {
         auto& value = state();
         std::lock_guard<std::mutex> lock(value.mutex);
-        if (value.reservedLaunchKey != stage.key || value.staged.has_value() ||
+        if (value.reservedLaunchKey != stage.key || value.reservationCancelled ||
+            value.admittedServerUuid != stage.serverUuid ||
+            value.workspace != stage.configuration.workspaceWithoutSurface || value.staged.has_value() ||
             value.startingLaunchKey.valid() || value.activeSessionKey.valid()) {
             std::fill(stage.remoteInputKey.begin(), stage.remoteInputKey.end(), 0U);
             return false;
         }
         value.reservedLaunchKey = {};
-        value.terminalLaunchKey = {};
-        value.terminalReceipt = {};
         value.terminalInputTeardownKey = {};
         value.terminalInputTeardownObserved = false;
         value.terminalInputLocalCleanupComplete = false;
@@ -313,6 +470,7 @@ MoonlightProductStreamStartResult MoonlightProductStreamingRuntime::start(
             !sameLaunchKey(value.staged->key, request.launchKey) ||
             value.staged->hostId != request.hostId ||
             value.staged->serverUuid != request.serverUuid ||
+            value.staged->configuration.workspaceWithoutSurface != request.workspaceWithoutSurface ||
             value.staged->appId != request.appId ||
             value.staged->expiresAtMonotonicMs <= monotonicMs()) {
             return {false, "launch_lease_missing", {}};
@@ -354,8 +512,8 @@ MoonlightProductStreamStartResult MoonlightProductStreamingRuntime::start(
         std::fill(stage.remoteInputKey.begin(), stage.remoteInputKey.end(), 0U);
         return finishBeforeCommonC("network_changed");
     }
-    if (request.rendererHandle <= 0 || request.surfaceWidth <= 0 ||
-        request.surfaceHeight <= 0) {
+    if ((request.workspaceWithoutSurface ? request.rendererHandle != 0 : request.rendererHandle <= 0) ||
+        request.surfaceWidth <= 0 || request.surfaceHeight <= 0) {
         std::fill(stage.remoteInputKey.begin(), stage.remoteInputKey.end(), 0U);
         return finishBeforeCommonC("invalid_surface");
     }
@@ -381,13 +539,16 @@ MoonlightProductStreamStartResult MoonlightProductStreamingRuntime::start(
         static_cast<std::int32_t>(stage.configuration.height),
         request.codec,
         request.audioEnabled,
-        request.desktopSurfaceCompatibility);
+        request.desktopSurfaceCompatibility,
+        request.workspaceWithoutSurface);
     if (media == nullptr) {
         std::fill(stage.remoteInputKey.begin(), stage.remoteInputKey.end(), 0U);
         return finishBeforeCommonC("media_unavailable");
     }
     MoonlightCommonCRequest common;
-    common.sessionId = stage.key.requestId;
+    // The launch request has a separate identity. The media slot must be
+    // disjoint from RDP, SSH, VNC and RustDesk owners in the same process.
+    common.sessionId = static_cast<std::uint64_t>(AllocateNativeSessionId());
     common.generation = stage.key.generation;
     common.accountOwnerToken = stage.key.ownerToken;
     common.networkGeneration = stage.networkGeneration;
@@ -408,15 +569,16 @@ MoonlightProductStreamStartResult MoonlightProductStreamingRuntime::start(
     common.deadlines.overallMonotonicMs = now + 30000U;
     common.deadlines.stageMonotonicMs.fill(now + 15000U);
     const auto launchKey = request.launchKey;
-    common.terminalInputTeardown = [launchKey](
+    common.terminalInputTeardown = [this, launchKey](
         const MoonlightSessionKey& key) noexcept {
-        const auto stopped = MoonlightProductInputRuntime::process().stop(key);
-        MoonlightProductStreamingRuntime::process().recordTerminalInputTeardown(
+        const auto stopped = MoonlightProductInputRuntime::process(slot_).stop(key);
+        recordTerminalInputTeardown(
             launchKey, key, stopped.localCleanupComplete,
             stopped.remoteNeutral);
     };
-    common.terminalComplete = [launchKey](const MoonlightSessionKey& key) noexcept {
-        MoonlightProductStreamingRuntime::process().completeTerminal(launchKey, key);
+    common.terminalComplete = [this, launchKey](
+            const MoonlightSessionKey& key) noexcept {
+        completeTerminal(launchKey, key);
     };
     {
         auto& value = state();
@@ -434,7 +596,7 @@ MoonlightProductStreamStartResult MoonlightProductStreamingRuntime::start(
     // common-c owns. Surface/audio lifecycle calls therefore cannot create or
     // select another decoder, player, queue, or connection.
     const auto mediaControl = media;
-    const auto started = MoonlightCommonCAdapter::process().startWithMedia(
+    const auto started = MoonlightCommonCAdapter::process(slot_).startWithMedia(
         std::move(common), std::move(media));
     if (started.status != MoonlightCommonCStartStatus::Accepted) {
         auto& value = state();
@@ -479,6 +641,8 @@ MoonlightProductStreamStartResult MoonlightProductStreamingRuntime::start(
         value.resetRemoteInputBeforeAdmission =
             request.resetRemoteInputBeforeAdmission;
         value.inputActivationAttempted = false;
+        value.workspaceInputOpen = false;
+        value.inputEverOpened = false;
         value.inputActivationFailed = false;
         value.nextFirstFrameDiagnosticAtMs = 0U;
         value.firstFrameReadyLogged = false;
@@ -508,6 +672,7 @@ MoonlightProductStreamSnapshot MoonlightProductStreamingRuntime::snapshot(
     std::int32_t configuredBitrateKbps = 0;
     MoonlightStreamCodec codec = MoonlightStreamCodec::H264;
     bool resetRemoteInputBeforeAdmission = false;
+    bool workspace = false;
     {
         auto& value = state();
         std::lock_guard<std::mutex> lock(value.mutex);
@@ -525,12 +690,14 @@ MoonlightProductStreamSnapshot MoonlightProductStreamingRuntime::snapshot(
         targetFps = value.activeTargetFps;
         configuredBitrateKbps = value.activeConfiguredBitrateKbps;
         codec = value.activeCodec;
+        workspace = value.workspace;
         resetRemoteInputBeforeAdmission =
             value.resetRemoteInputBeforeAdmission;
     }
-    const auto source = MoonlightCommonCAdapter::process().snapshot(key);
+    const auto source = MoonlightCommonCAdapter::process(slot_).snapshot(key);
     bool activateInput = false;
-    if (source.transportReady && !source.terminal) {
+    if (source.transportReady && !source.terminal &&
+        (!workspace || (media != nullptr && media->presentationAttached() && source.firstFrameReady))) {
         auto& value = state();
         std::lock_guard<std::mutex> lock(value.mutex);
         if (value.activeLaunchKey == launchKey && value.activeSessionKey == key &&
@@ -539,8 +706,8 @@ MoonlightProductStreamSnapshot MoonlightProductStreamingRuntime::snapshot(
             activateInput = true;
         }
     }
-    if (activateInput && !MoonlightProductInputRuntime::process().activate(
-            key, resetRemoteInputBeforeAdmission)) {
+    if (activateInput && !MoonlightProductInputRuntime::process(slot_).activate(
+            key, resetRemoteInputBeforeAdmission, workspace)) {
         bool shouldStop = false;
         {
             auto& value = state();
@@ -554,7 +721,7 @@ MoonlightProductStreamSnapshot MoonlightProductStreamingRuntime::snapshot(
             (void)requestStop(launchKey);
         }
     }
-    const auto input = MoonlightProductInputRuntime::process().snapshot(key);
+    const auto input = MoonlightProductInputRuntime::process(slot_).snapshot(key);
     if (input.recoveryResetFailed) {
         bool shouldStop = false;
         {
@@ -600,6 +767,7 @@ MoonlightProductStreamSnapshot MoonlightProductStreamingRuntime::snapshot(
     result.inputReady = input.inputReady;
     result.controllerReady = input.controllerReady;
     result.physicalControllerReady = input.physicalControllerReady;
+    result.controllerMenuHeldMs = input.controllerMenuHeldMs;
     result.inputMayBeStuck = input.inputMayBeStuck ||
         terminalInputMayBeStuck;
     result.presentationFrameReady = source.firstFrameReady;
@@ -665,7 +833,7 @@ MoonlightProductStreamSnapshot MoonlightProductStreamingRuntime::snapshot(
         }
         result.videoReady = moonlightProductVideoReady(
             source.videoReady, result.firstFrameReady);
-        if (!result.firstFrameReady) {
+        if (!result.presentationFrameReady && media->presentationAttached()) {
             bool shouldLog = false;
             {
                 auto& value = state();
@@ -695,7 +863,7 @@ MoonlightProductStreamSnapshot MoonlightProductStreamingRuntime::snapshot(
                     static_cast<unsigned long long>(
                         diagnostics.rendererPresentedFrames));
             }
-        } else {
+        } else if (result.presentationFrameReady) {
             bool shouldLog = false;
             {
                 auto& value = state();
@@ -761,6 +929,8 @@ MoonlightProductStreamSnapshot MoonlightProductStreamingRuntime::snapshot(
             value.activeCodec = MoonlightStreamCodec::H264;
             value.resetRemoteInputBeforeAdmission = false;
             value.inputActivationAttempted = false;
+            value.workspaceInputOpen = false;
+            value.inputEverOpened = false;
             value.inputActivationFailed = false;
             value.terminalInputTeardownKey = {};
             value.terminalInputTeardownObserved = false;
@@ -782,9 +952,11 @@ std::size_t MoonlightProductStreamingRuntime::cancelOwner(
         {
             auto& value = state();
             std::lock_guard<std::mutex> lock(value.mutex);
-            if (value.reservedLaunchKey.valid() &&
+            if (value.reservedLaunchKey.valid() && !value.reservationCancelled &&
                 value.reservedLaunchKey.ownerToken == ownerToken) {
-                value.reservedLaunchKey = {};
+                // Hold the slot until the exact Host Control operation returns.
+                // A cancellation can race a remote mutation already sent.
+                value.reservationCancelled = true;
                 ++cancelled;
             }
             if (value.staged.has_value() &&
@@ -832,7 +1004,7 @@ bool MoonlightProductStreamingRuntime::requestStop(
             startDrain = true;
         }
     }
-    const auto result = MoonlightCommonCAdapter::process().requestStop(key);
+    const auto result = MoonlightCommonCAdapter::process(slot_).requestStop(key);
     const bool accepted = result == MoonlightStopStatus::StopRequested ||
         result == MoonlightStopStatus::AlreadyTerminal;
     if (!accepted) {
@@ -847,20 +1019,18 @@ bool MoonlightProductStreamingRuntime::requestStop(
     }
     if (startDrain) {
         try {
-            std::thread([launchKey]() noexcept {
+            std::thread([this, launchKey]() noexcept {
                 // requestStop() is deliberately non-blocking for ArkTS. Keep
                 // an exact process-owned drain alive across bounded 5-second
                 // waits until common-c really terminates or its terminal
                 // callback has already cleared this launch key.
                 for (;;) {
-                    if (MoonlightProductStreamingRuntime::process().stop(
-                            launchKey)) {
+                    if (stop(launchKey)) {
                         break;
                     }
                     bool stillActive = false;
                     {
-                        auto& value =
-                            MoonlightProductStreamingRuntime::process().state();
+                        auto& value = state();
                         std::lock_guard<std::mutex> lock(value.mutex);
                         stillActive = value.activeLaunchKey == launchKey;
                     }
@@ -868,8 +1038,7 @@ bool MoonlightProductStreamingRuntime::requestStop(
                     std::this_thread::sleep_for(
                         std::chrono::milliseconds(25));
                 }
-                auto& value =
-                    MoonlightProductStreamingRuntime::process().state();
+                auto& value = state();
                 std::lock_guard<std::mutex> lock(value.mutex);
                 if (value.stopDrainLaunchKey == launchKey) {
                     value.stopDrainLaunchKey = {};
@@ -895,7 +1064,7 @@ bool MoonlightProductStreamingRuntime::stop(
         if (value.activeLaunchKey != launchKey) { return false; }
         key = value.activeSessionKey;
     }
-    const auto result = MoonlightCommonCAdapter::process().stop(
+    const auto result = MoonlightCommonCAdapter::process(slot_).stop(
         key, std::chrono::seconds(5));
     const bool stopped = moonlightProductStopReachedTerminal(result);
     if (stopped) {
@@ -937,6 +1106,8 @@ bool MoonlightProductStreamingRuntime::stop(
             value.activeCodec = MoonlightStreamCodec::H264;
             value.resetRemoteInputBeforeAdmission = false;
             value.inputActivationAttempted = false;
+            value.workspaceInputOpen = false;
+            value.inputEverOpened = false;
             value.inputActivationFailed = false;
             value.terminalInputTeardownKey = {};
             value.terminalInputTeardownObserved = false;
@@ -945,6 +1116,23 @@ bool MoonlightProductStreamingRuntime::stop(
         }
     }
     return stopped;
+}
+
+bool MoonlightProductStreamingRuntime::updatePresentationClaim(
+    const MoonlightBridgeRequestKey& launchKey, std::uint64_t generation, bool claimed) noexcept {
+    std::shared_ptr<MoonlightProductSessionMediaPort> media;
+    MoonlightSessionKey key;
+    {
+        auto& value = state();
+        std::lock_guard<std::mutex> lock(value.mutex);
+        if (!value.workspace || value.activeLaunchKey != launchKey ||
+            !value.activeSessionKey.valid() || (claimed && value.stopDrainLaunchKey.valid())) {
+            return false;
+        }
+        media = value.activeMedia;
+        key = value.activeSessionKey;
+    }
+    return media != nullptr && media->updatePresentationClaim(key, generation, claimed);
 }
 
 bool MoonlightProductStreamingRuntime::suspendSurface(
@@ -959,6 +1147,9 @@ bool MoonlightProductStreamingRuntime::suspendSurface(
         }
         media = value.activeMedia;
     }
+    // Revoke native input before releasing the display decoder. A delayed
+    // presentation callback cannot submit to a now-headless core.
+    (void)setInputSuspended(launchKey, MoonlightInputFlushTrigger::SurfaceDetached, true);
     return media->suspendSurface();
 }
 
@@ -966,6 +1157,7 @@ bool MoonlightProductStreamingRuntime::rebindSurface(
     const MoonlightBridgeRequestKey& launchKey,
     std::int64_t rendererHandle) noexcept {
     std::shared_ptr<MoonlightProductSessionMediaPort> media;
+    MoonlightSessionKey key;
     {
         auto& value = state();
         std::lock_guard<std::mutex> lock(value.mutex);
@@ -974,8 +1166,11 @@ bool MoonlightProductStreamingRuntime::rebindSurface(
             return false;
         }
         media = value.activeMedia;
+        key = value.activeSessionKey;
     }
-    return media->rebindSurface(rendererHandle);
+    if (!media->rebindSurface(rendererHandle)) { return false; }
+    (void)MoonlightCommonCAdapter::process(slot_).requestPresentationIdr(key);
+    return true;
 }
 
 bool MoonlightProductStreamingRuntime::setAudioPaused(
@@ -996,7 +1191,7 @@ bool MoonlightProductStreamingRuntime::setAudioPaused(
 void MoonlightProductStreamingRuntime::completeTerminal(
     const MoonlightBridgeRequestKey& launchKey,
     const MoonlightSessionKey& sessionKey) noexcept {
-    const auto source = MoonlightCommonCAdapter::process().snapshot(sessionKey);
+    const auto source = MoonlightCommonCAdapter::process(slot_).snapshot(sessionKey);
     MoonlightProductStreamSnapshot receipt;
     receipt.matched = source.matched;
     receipt.key = source.key;
@@ -1053,6 +1248,8 @@ void MoonlightProductStreamingRuntime::completeTerminal(
         value.activeCodec = MoonlightStreamCodec::H264;
         value.resetRemoteInputBeforeAdmission = false;
         value.inputActivationAttempted = false;
+        value.workspaceInputOpen = false;
+        value.inputEverOpened = false;
         value.inputActivationFailed = false;
         value.terminalInputTeardownKey = {};
         value.terminalInputTeardownObserved = false;
@@ -1095,10 +1292,11 @@ bool MoonlightProductStreamingRuntime::sendKey(
     {
         auto& value = state();
         std::lock_guard<std::mutex> lock(value.mutex);
-        if (value.activeLaunchKey != launchKey) { return false; }
+        if (value.activeLaunchKey != launchKey ||
+            (value.workspace && !value.workspaceInputOpen)) { return false; }
         key = value.activeSessionKey;
     }
-    return MoonlightProductInputRuntime::process().sendKey(
+    return MoonlightProductInputRuntime::process(slot_).sendKey(
         key, harmonyKeyCode, pressed, normalizedToUsLayout);
 }
 
@@ -1109,10 +1307,11 @@ bool MoonlightProductStreamingRuntime::sendText(
     {
         auto& value = state();
         std::lock_guard<std::mutex> lock(value.mutex);
-        if (value.activeLaunchKey != launchKey) { return false; }
+        if (value.activeLaunchKey != launchKey ||
+            (value.workspace && !value.workspaceInputOpen)) { return false; }
         key = value.activeSessionKey;
     }
-    return MoonlightProductInputRuntime::process().sendText(key, text, size);
+    return MoonlightProductInputRuntime::process(slot_).sendText(key, text, size);
 }
 
 bool MoonlightProductStreamingRuntime::sendPointer(
@@ -1122,10 +1321,11 @@ bool MoonlightProductStreamingRuntime::sendPointer(
     {
         auto& value = state();
         std::lock_guard<std::mutex> lock(value.mutex);
-        if (value.activeLaunchKey != launchKey) { return false; }
+        if (value.activeLaunchKey != launchKey ||
+            (value.workspace && !value.workspaceInputOpen)) { return false; }
         key = value.activeSessionKey;
     }
-    return MoonlightProductInputRuntime::process().sendPointer(key, request);
+    return MoonlightProductInputRuntime::process(slot_).sendPointer(key, request);
 }
 
 bool MoonlightProductStreamingRuntime::sendTouch(
@@ -1135,24 +1335,59 @@ bool MoonlightProductStreamingRuntime::sendTouch(
     {
         auto& value = state();
         std::lock_guard<std::mutex> lock(value.mutex);
-        if (value.activeLaunchKey != launchKey) { return false; }
+        if (value.activeLaunchKey != launchKey ||
+            (value.workspace && !value.workspaceInputOpen)) { return false; }
         key = value.activeSessionKey;
     }
-    return MoonlightProductInputRuntime::process().sendTouch(key, request);
+    return MoonlightProductInputRuntime::process(slot_).sendTouch(key, request);
 }
 
 bool MoonlightProductStreamingRuntime::setInputSuspended(
     const MoonlightBridgeRequestKey& launchKey,
     MoonlightInputFlushTrigger trigger, bool suspended) noexcept {
     MoonlightSessionKey key;
+    std::shared_ptr<MoonlightProductSessionMediaPort> media;
+    bool workspace = false;
+    bool openedBefore = false;
     {
         auto& value = state();
         std::lock_guard<std::mutex> lock(value.mutex);
-        if (value.activeLaunchKey != launchKey) { return false; }
+        if (value.activeLaunchKey != launchKey || !value.activeSessionKey.valid()) { return false; }
         key = value.activeSessionKey;
+        media = value.activeMedia;
+        workspace = value.workspace;
+        if (workspace && suspended) {
+            value.workspaceInputOpen = false;
+        }
+        openedBefore = value.inputEverOpened;
+        if (workspace && suspended && !openedBefore) {
+            return true;
+        }
     }
-    return MoonlightProductInputRuntime::process().setSuspended(
-        key, trigger, suspended);
+    auto& input = MoonlightProductInputRuntime::process(slot_);
+    if (!workspace) {
+        return input.setSuspended(key, trigger, suspended);
+    }
+    if (!suspended && (media == nullptr || !media->presentationAttached() ||
+        !input.snapshot(key).inputReady)) {
+        return false;
+    }
+    const bool accepted = !suspended && !openedBefore ? true :
+        input.setSuspended(key, trigger, suspended);
+    if (!suspended && accepted) {
+        auto& value = state();
+        std::lock_guard<std::mutex> lock(value.mutex);
+        if (value.activeLaunchKey != launchKey || value.activeSessionKey != key ||
+            media == nullptr || !media->presentationAttached()) {
+            return false;
+        }
+        value.workspaceInputOpen = true;
+        value.inputEverOpened = true;
+    }
+    if (accepted || suspended) {
+        input.setPresentationController(key, !suspended);
+    }
+    return accepted;
 }
 
 bool MoonlightProductStreamingRuntime::setTouchMode(
@@ -1161,10 +1396,11 @@ bool MoonlightProductStreamingRuntime::setTouchMode(
     {
         auto& value = state();
         std::lock_guard<std::mutex> lock(value.mutex);
-        if (value.activeLaunchKey != launchKey) { return false; }
+        if (value.activeLaunchKey != launchKey ||
+            (value.workspace && !value.workspaceInputOpen)) { return false; }
         key = value.activeSessionKey;
     }
-    return MoonlightProductInputRuntime::process().setTouchMode(key, direct);
+    return MoonlightProductInputRuntime::process(slot_).setTouchMode(key, direct);
 }
 
 bool MoonlightProductStreamingRuntime::setVirtualControllerMode(
@@ -1174,10 +1410,11 @@ bool MoonlightProductStreamingRuntime::setVirtualControllerMode(
     {
         auto& value = state();
         std::lock_guard<std::mutex> lock(value.mutex);
-        if (value.activeLaunchKey != launchKey) { return false; }
+        if (value.activeLaunchKey != launchKey ||
+            (value.workspace && !value.workspaceInputOpen)) { return false; }
         key = value.activeSessionKey;
     }
-    return MoonlightProductInputRuntime::process().setVirtualControllerMode(
+    return MoonlightProductInputRuntime::process(slot_).setVirtualControllerMode(
         key, enabled, editing);
 }
 
@@ -1188,10 +1425,11 @@ bool MoonlightProductStreamingRuntime::sendVirtualController(
     {
         auto& value = state();
         std::lock_guard<std::mutex> lock(value.mutex);
-        if (value.activeLaunchKey != launchKey) { return false; }
+        if (value.activeLaunchKey != launchKey ||
+            (value.workspace && !value.workspaceInputOpen)) { return false; }
         key = value.activeSessionKey;
     }
-    return MoonlightProductInputRuntime::process().sendVirtualController(
+    return MoonlightProductInputRuntime::process(slot_).sendVirtualController(
         key, request);
 }
 

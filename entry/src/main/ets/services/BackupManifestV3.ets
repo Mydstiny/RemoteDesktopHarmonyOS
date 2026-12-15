@@ -120,6 +120,11 @@ export interface BackupRestorePreview {
   moonlightTrustCandidatesIncluded: boolean;
   moonlightClientIdentityIncluded: boolean;
   moonlightRepairPairingRequired: boolean;
+  /** WP-7 (D4): Optional SSH auxiliary counts. */
+  sshAuxIncluded?: boolean;
+  sshProxyProfilesCount?: number;
+  sshForwardingHostsCount?: number;
+  sshSnippetsCount?: number;
 }
 
 const SECRET_COLUMNS: Record<string, string[]> = {
@@ -160,7 +165,8 @@ const REMOTE_HOST_EXTENSION_SAFE: string[] = [
   'localpersonalizationversion', 'localdisplayconfig',
   'locallastconnected', 'locallasthealth', 'locallastlatency',
   'localrustdeskadaptiveorientation', 'localrustdeskdesktopflipmode',
-  'localrustdeskprolastseenat',
+  'localsshfilechannel', 'localsshlegacyalgorithms', 'localsshcompression',
+  'localsshagentforwarding', 'localrustdeskprolastseenat',
   'localrustdeskprosyncerror'
 ];
 
@@ -176,7 +182,33 @@ const REMOTE_HOST_EXTENSION_DEFAULT_ELIDED: Record<string, string[]> = {
   'lanaddressmode': ['', 'manual'],
   'landiscoveryidentity': [''],
   'lanlastresolvedat': ['', '0'],
-  'rdprestrictedadminsecretsource': ['', 'ntlm_hash']
+  'rdprestrictedadminsecretsource': ['', 'ntlm_hash'],
+  'meshlinkkind': ['', 'direct'],
+  'meshpeerid': [''],
+  'meshaddress': [''],
+  'meshpeername': [''],
+  'meshroutepreference': ['', 'auto'],
+  // A host behind a subnet router: without these a restored host would target the router itself.
+  'meshtargetmode': ['', 'peer'],
+  'meshsubnetcidr': [''],
+  'proxyprofileid': [''],
+  'rustdeskproaccountid': [''],
+  'rustdeskpropeerid': [''],
+  'rustdeskproplatform': [''],
+  'rustdeskpromanaged': ['', '0'],
+  // P0-13: Preserve all 7 non-secret Hmlink cloud-extension fields in redacted
+  // backups while eliding defaults for non-Hmlink hosts (1.3.1 byte-compat).
+  'hmlinkpeerid': [''],
+  'hmlinkopenlevel': ['', 'control'],
+  'hmlinkpicturemode': ['', 'auto'],
+  'hmlinkaddresses': [''],
+  'hmlinkroutemode': ['', 'auto'],
+  'hmlinkpinnedaddress': [''],
+  'hmlinkwanlimitkbps': ['', '-1'],
+  // Wake-on-LAN (MAC, broadcast); '' when never configured keeps older backups byte-identical.
+  'wakeonlan': [''],
+  // RD Gateway credential reference (RDP-20); '' = 与主机相同 keeps older backups byte-identical.
+  'rdpgatewaycredentialid': ['']
 };
 // Own keys only: an extension key such as `constructor` must not resolve to
 // an inherited Object member.
@@ -602,9 +634,42 @@ export function fullPortableBackupData(
   }
   const fullExtensions: Array<Record<string, string>> = [];
   for (let i: number = 0; i < extensions.length; i++) {
-    fullExtensions.push(
+    const extTable: string = extensions[i]['tablename'] || '';
+    // P2-8: Do not export never-restored device-bound NTLM hashes in new 1.3.2 full backups.
+    // (Legacy 1.3.1 backups that carry rdprestrictedadminsecrets remain accepted on validation.)
+    if (extTable === 'rdprestrictedadminsecrets') {
+      excludedRows++;
+      continue;
+    }
+    const sanitizedRow: Record<string, string> =
       sanitizeRemoteHostExtensionForRdpCredentialPolicy(
-        extensions[i], connectTimeHostIds).row);
+        extensions[i], connectTimeHostIds).row;
+    if (extTable === 'remotehosts') {
+      // P2-8: Strip device-local meshprofilehint from portable remotehosts extensions.
+      try {
+        const parsed: Object = JSON.parse(sanitizedRow['payload'] || '{}') as Object;
+        if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          const obj: Record<string, string> = parsed as Record<string, string>;
+          if (obj['meshprofilehint'] !== undefined) {
+            const cleaned: Record<string, string> = {};
+            const objKeys: string[] = Object.keys(obj);
+            for (let k: number = 0; k < objKeys.length; k++) {
+              if (objKeys[k] !== 'meshprofilehint') {
+                cleaned[objKeys[k]] = obj[objKeys[k]];
+              }
+            }
+            if (Object.keys(cleaned).length === 0) {
+              continue;
+            }
+            const nextExt: Record<string, string> = copyRowWithout(sanitizedRow, []);
+            nextExt['payload'] = JSON.stringify(cleaned);
+            fullExtensions.push(nextExt);
+            continue;
+          }
+        }
+      } catch (_e) { /* keep sanitizedRow as-is */ }
+    }
+    fullExtensions.push(sanitizedRow);
   }
   const fullLocal: Record<string, Array<Record<string, string>>> = {};
   const localNames: string[] = Object.keys(localTables);
@@ -726,6 +791,147 @@ export function withoutPortableSecretFields(
  * plaintext password such as "2024:Spring" also has a version-like prefix,
  * and must not make a genuinely unencrypted backup look encrypted.
  */
+/** Plaintext of a value under the source key; throws when it cannot be opened. */
+export type PortableSecretOpener =
+  (value: string, table: string, recordId: string, fieldName: string) => string;
+
+export interface PortableSecretTranscodeTally {
+  opened: number;
+  /** Authentication failed. The field stays out of the row, so a restore leaves the target's value. */
+  unreadable: number;
+  /** Bound to more than the key (VNC, restricted admin): never converted, so re-entered. */
+  withheld: number;
+}
+
+function openPortableSecret(value: string, table: string, recordId: string, fieldName: string,
+  open: PortableSecretOpener, tally: PortableSecretTranscodeTally): string | null {
+  if (!secretValueIsCiphertext(value)) { return value; }
+  try {
+    const plain: string = open(value, table, recordId, fieldName);
+    tally.opened++;
+    return plain;
+  } catch (_e) {
+    tally.unreadable++;
+    return null;
+  }
+}
+
+/** One JSON payload's secret keys. Their envelope identity is not the row's, so it is not checked. */
+export function openPortablePayloadSecrets(row: Record<string, string>, keys: string[],
+  open: PortableSecretOpener, tally: PortableSecretTranscodeTally): Record<string, string> {
+  const next: Record<string, string> = copyRowWithout(row, []);
+  try {
+    const payload: Record<string, string> =
+      JSON.parse(row['payload'] || '{}') as Record<string, string>;
+    const dropped: string[] = [];
+    for (let k = 0; k < keys.length; k++) {
+      const value: string | undefined = payload[keys[k]];
+      if (typeof value === 'string') {
+        const opened: string | null = openPortableSecret(value, '', '', '', open, tally);
+        if (opened === null) {
+          dropped.push(keys[k]);
+        } else {
+          payload[keys[k]] = opened;
+        }
+      }
+    }
+    next['payload'] = JSON.stringify(copyRowWithout(payload, dropped));
+  } catch (_e) {
+    return next;
+  }
+  return next;
+}
+
+/** The list merges as one value, so one unreadable password keeps the target's whole list. */
+function openRelayAccounts(raw: string, recordId: string, open: PortableSecretOpener,
+  tally: PortableSecretTranscodeTally): string | null {
+  if (!relayAccountsCarryCiphertext(raw)) { return raw; }
+  const accounts: Array<Record<string, string>> = JSON.parse(raw) as Array<Record<string, string>>;
+  for (let i = 0; i < accounts.length; i++) {
+    const password: string = accounts[i]['password'] || '';
+    if (password !== '') {
+      const opened: string | null = openPortableSecret(password, 'rustdeskrelays', recordId,
+        'accounts/' + accounts[i]['id'] + '/password', open, tally);
+      if (opened === null) { return null; }
+      accounts[i]['password'] = opened;
+    }
+  }
+  return JSON.stringify(accounts);
+}
+
+function withoutVncCiphertextRows(rows: Array<Record<string, string>>,
+  tally: PortableSecretTranscodeTally): Array<Record<string, string>> {
+  const kept: Array<Record<string, string>> = [];
+  for (let r = 0; r < rows.length; r++) {
+    if (vncRowsCarryCiphertext([rows[r]])) {
+      tally.withheld++;
+    } else {
+      kept.push(rows[r]);
+    }
+  }
+  return kept;
+}
+
+/**
+ * The same data with its ciphertext opened, and without the source's cryptoparams. It
+ * then restores like a backup taken without encryption: the target's next migration
+ * encrypts these values under its own key.
+ */
+export function openPortableSecrets(data: PortableBackupData, open: PortableSecretOpener,
+  tally: PortableSecretTranscodeTally): PortableBackupData {
+  const tables: Record<string, Array<Record<string, string>>> = {};
+  const names: string[] = Object.keys(data.tables);
+  for (let i = 0; i < names.length; i++) {
+    const table: string = names[i];
+    const sourceRows: Array<Record<string, string>> = data.tables[table] || [];
+    if (table === 'cryptoparams') { continue; }
+    if (table === 'vncrecordv2') {
+      tables[table] = withoutVncCiphertextRows(sourceRows, tally);
+      continue;
+    }
+    const columns: string[] = SECRET_COLUMNS[table] || [];
+    const rows: Array<Record<string, string>> = [];
+    for (let r = 0; r < sourceRows.length; r++) {
+      const row: Record<string, string> = copyRowWithout(sourceRows[r], []);
+      const id: string = row['id'] || '';
+      const dropped: string[] = [];
+      for (let c = 0; c < columns.length; c++) {
+        const value: string | undefined = row[columns[c]];
+        if (typeof value !== 'string' || value === '') { continue; }
+        const opened: string | null = columns[c] === 'accountsjson' ?
+          openRelayAccounts(value, id, open, tally) :
+          openPortableSecret(value, table, id, columns[c], open, tally);
+        if (opened === null) {
+          dropped.push(columns[c]);
+        } else {
+          row[columns[c]] = opened;
+        }
+      }
+      rows.push(copyRowWithout(row, dropped));
+    }
+    tables[table] = rows;
+  }
+  const extensions: Array<Record<string, string>> = [];
+  for (let i = 0; i < data.extensions.length; i++) {
+    const row: Record<string, string> = data.extensions[i];
+    const table: string = row['tablename'] || '';
+    if (table === 'rdprestrictedadminsecrets') {
+      tally.withheld++;
+    } else {
+      extensions.push(table === 'remotehosts' ?
+        openPortablePayloadSecrets(row, REMOTE_HOST_EXTENSION_SECRET_KEYS, open, tally) : row);
+    }
+  }
+  const localTables: Record<string, Array<Record<string, string>>> = {};
+  const localNames: string[] = Object.keys(data.localTables);
+  for (let i = 0; i < localNames.length; i++) {
+    localTables[localNames[i]] = localNames[i] === 'vnclocalrecords' ?
+      withoutVncCiphertextRows(data.localTables[localNames[i]] || [], tally) :
+      data.localTables[localNames[i]];
+  }
+  return { tables, extensions, localTables };
+}
+
 function secretValueIsCiphertext(value: string): boolean {
   const kind: CryptoEnvelopeKind = classifyCryptoEnvelope(value);
   return kind === 'legacy_v1' || kind === 'vnc_v2' || kind === 'scoped_v3';
@@ -789,10 +995,20 @@ export function portableDataCarriesCiphertext(data: PortableBackupData): boolean
     }
   }
   for (let i = 0; i < data.extensions.length; i++) {
-    if ((data.extensions[i]['tablename'] || '') !== 'remotehosts') { continue; }
+    const extTable: string = data.extensions[i]['tablename'] || '';
+    if (extTable !== 'remotehosts' && extTable !== 'rdprestrictedadminsecrets') { continue; }
     try {
       const payload: Record<string, string> =
         JSON.parse(data.extensions[i]['payload'] || '{}') as Record<string, string>;
+      if (extTable === 'rdprestrictedadminsecrets') {
+        const hashVal: string | undefined = payload['hash'];
+        const bindVal: string | undefined = payload['binding'];
+        if ((typeof hashVal === 'string' && secretValueIsCiphertext(hashVal)) ||
+          (typeof bindVal === 'string' && secretValueIsCiphertext(bindVal))) {
+          return true;
+        }
+        continue;
+      }
       for (let k = 0; k < REMOTE_HOST_EXTENSION_SECRET_KEYS.length; k++) {
         const value: string | undefined = payload[REMOTE_HOST_EXTENSION_SECRET_KEYS[k]];
         if (typeof value === 'string' && secretValueIsCiphertext(value)) { return true; }

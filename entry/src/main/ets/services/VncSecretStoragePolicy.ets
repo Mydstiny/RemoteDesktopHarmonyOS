@@ -1,4 +1,5 @@
 import { util } from '@kit.ArkTS';
+import { t } from './i18n/I18nService';
 
 /** The application-wide crypto state as it applies to the VNC owner only. */
 export type VncCryptoState = 'disabled' | 'locked' | 'unlocked';
@@ -33,13 +34,13 @@ export function decideVncSecretStorage(remember: boolean, configured: boolean, r
   if (state === 'locked') {
     return {
       allowed: false, mode: '', code: 'unlock_required',
-      message: '应用加密已锁定；请先解锁，或关闭“记住密码”进行本次连接'
+      message: t('vnc.vncsecretstoragepolicy.76be6f', undefined, '应用加密已锁定；请先解锁，或关闭「记住密码」进行本次连接')
     };
   }
   if (!plainConfirmed) {
     return {
       allowed: false, mode: '', code: 'plain_confirmation_required',
-      message: '应用加密未启用，记住的 VNC 密码将以未加密形式保存；需要明确确认风险'
+      message: t('vnc.vncsecretstoragepolicy.ad69c3', undefined, '应用加密未启用，记住的 VNC 密码将以未加密形式保存；需要明确确认风险')
     };
   }
   return { allowed: true, mode: 'plain_explicit_v1', code: 'none', message: '' };

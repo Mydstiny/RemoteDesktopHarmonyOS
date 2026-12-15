@@ -20,17 +20,3 @@ void VideoActivityState::reset() {
     receivedFrame_.store(false);
     frameCount_.store(0);
 }
-
-static VideoActivityState g_remoteVideoActivityState;
-
-void recordRemoteVideoFrame(size_t bytes, int width, int height) {
-    g_remoteVideoActivityState.recordFrame(bytes, width, height);
-}
-
-bool isRemoteVideoPlaybackActive() {
-    return g_remoteVideoActivityState.hasReceivedFrame();
-}
-
-void resetRemoteVideoActivity() {
-    g_remoteVideoActivityState.reset();
-}

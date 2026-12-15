@@ -34,6 +34,24 @@ export default function remoteHostFieldRegistryTest(): void {
       expect(remoteHostKnownFieldKeys().length > cloud.length).assertTrue();
     });
 
+    it('knows_the_mesh_link_fields_and_never_forwards_them', 0, (): void => {
+      const keys: string[] = ['meshlinkkind', 'meshpeerid', 'meshaddress', 'meshpeername', 'meshroutepreference'];
+      for (let i = 0; i < keys.length; i++) {
+        expect(remoteHostCloudExtensionColumns().indexOf(keys[i]) >= 0).assertTrue();
+        expect(remoteHostFieldIsKnown(keys[i])).assertTrue();
+      }
+      expect(remoteHostCloudExtensionColumns().indexOf('meshprofilehint')).assertEqual(-1);
+      expect(remoteHostFieldIsKnown('meshProfileHint')).assertTrue();
+      const stored: string = '{"_remoteDeskExtensionV1":{"meshpeerid":"old-peer","meshprofilehint":"p1"}}';
+      const next: string = '{"_remoteDeskExtensionV1":{"meshlinkkind":"direct"}}';
+      const merged: Record<string, Object> =
+        JSON.parse(remoteHostDisplayConfigWithForwardFields(stored, next)) as Record<string, Object>;
+      const extension: Record<string, Object> = merged['_remoteDeskExtensionV1'] as Record<string, Object>;
+      expect(extension['meshlinkkind'] as string).assertEqual('direct');
+      expect(extension['meshpeerid'] === undefined).assertTrue();
+      expect(extension['meshprofilehint'] === undefined).assertTrue();
+    });
+
     it('keeps_fields_written_by_a_newer_version_when_saving', 0, (): void => {
       // Raw JSON keeps the test free of untyped object literals.
       const stored: string = '{"width":1280,"futureTopLevel":"kept",' +

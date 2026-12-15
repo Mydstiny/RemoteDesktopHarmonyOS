@@ -103,10 +103,22 @@ export default function remoteOverlayViewportPolicyTest(
       const placement: OverlayPlacement = resolveOverlayPlacement(v, request());
       const moved = resolveOverlayDragPreference(v, placement, -1200, 1200);
       expect(moved.side).assertEqual('left');
-      expect(moved.yRatio <= 560 / 800).assertTrue();
+      expect(moved.yRatio).assertEqual(1);
       const movedUp = resolveOverlayDragPreference(v, placement, 1200, -1200);
       expect(movedUp.side).assertEqual('right');
-      expect(movedUp.yRatio >= 24 / 800).assertTrue();
+      expect(movedUp.yRatio).assertEqual(0);
+    });
+
+    it('a_drag_that_does_not_move_keeps_the_rail_where_it_is', 0, (): void => {
+      const v = viewport('pad');
+      const req: OverlayPlacementRequest = request();
+      let placement: OverlayPlacement = resolveOverlayPlacement(v, req);
+      const startY: number = placement.railRect.y;
+      for (let round: number = 0; round < 8; round++) {
+        req.yRatio = resolveOverlayDragPreference(v, placement, 0, 0).yRatio;
+        placement = resolveOverlayPlacement(v, req);
+      }
+      expect(Math.abs(placement.railRect.y - startY) <= 1).assertTrue();
     });
 
     it('tries_the_other_side_when_occupied_rect_blocks_preferred_side', 0, (): void => {

@@ -1,7 +1,8 @@
-import { promptAction } from '@kit.ArkUI';
+import { liteProtocolFollows, liteProtocolShown } from '../services/lite/LiteProtocols';
 import { AppSheetHeader } from './AppSheetHeader';
-import { settingsVisualIsModern } from '../services/SettingsVisualStylePolicy';
-import { AppTheme, Palette, buildDark, buildLight } from '../common/Theme';
+import { AppSettingsSwitchRow } from './AppSettingsSwitchRow';
+import { Palette, themePalette } from '../common/Theme';
+import { AppRadius, AppSpace } from '../common/AppTokens';
 import { protocolIcon } from '../services/ProtocolIconPolicy';
 import {
   RemotePinchZoomPreferencePresence,
@@ -9,16 +10,18 @@ import {
   RemotePinchZoomPreferences,
   RemotePinchZoomProtocol
 } from '../services/RemotePinchZoomPreferencePolicy';
-import { SettingsSavedBadge } from './SettingsSavedBadge';
+import { AppButton, AppButtonKind } from './ui/AppButton';
+import { appToast, AppToastKind } from './ui/AppFeedback';
+import { AppGroup, AppGroupDivider, AppNote } from './ui/AppGroup';
+import { t, I18N_STORAGE_REVISION_KEY } from '../services/i18n/I18nService';
 
 const ALL_PROTOCOLS: RemotePinchZoomProtocol[] = ['rdp', 'rustdesk', 'ssh', 'vnc', 'moonlight'];
 
 @Component
 export struct RemotePinchZoomSettingsSheet {
+  @StorageProp(I18N_STORAGE_REVISION_KEY) i18nRevision: number = 0;
   @StorageProp('currentTheme') theme: string = 'light';
   @StorageProp('accentColor') accentColor: string = '#007DFF';
-  /** 设置 → 个性化 → 全新视觉: the shared sheet header, larger rows and full-size switches. */
-  @StorageProp('settingsVisualStyle') visualStyle: string = 'modern';
   @Prop initialRdp: boolean = false;
   @Prop initialRustDesk: boolean = false;
   @Prop initialSsh: boolean = true;
@@ -34,6 +37,8 @@ export struct RemotePinchZoomSettingsSheet {
   @State draftVnc: boolean = false;
   @State draftMoonlight: boolean = false;
   @State savedTick: number = 0;
+  /** Bumped when a save fails, so every switch goes back to the draft even where the draft did not change. */
+  @State saveRevision: number = 0;
 
   aboutToAppear(): void {
     this.draftRdp = this.initialRdp;
@@ -43,10 +48,8 @@ export struct RemotePinchZoomSettingsSheet {
     this.draftMoonlight = this.initialMoonlight;
   }
 
-  private modern(): boolean { return settingsVisualIsModern(this.visualStyle); }
-
   private pal(): Palette {
-    return this.theme === 'light' ? buildLight(this.accentColor) : buildDark(this.accentColor);
+    return themePalette(this.theme, this.accentColor);
   }
 
   private draft(): RemotePinchZoomPreferences {
@@ -96,89 +99,58 @@ export struct RemotePinchZoomSettingsSheet {
     };
     if (!this.onSave({ values: this.draft(), touched: touched })) {
       this.restore(previous);
-      promptAction.showToast({ message: '双指缩放没有保存，请重试', duration: 2200 });
+      this.saveRevision++;
+      appToast(t('settings.remotepinchzoomsettingssheet.0ce9e1', undefined, '双指缩放没有保存，请重试', this.i18nRevision), AppToastKind.ERROR);
       return;
     }
     this.savedTick++;
   }
 
-  @Builder private header() {
-    Row() {
-      Column() {
-        Text('双指缩放').fontSize(20).fontWeight(FontWeight.Bold)
-          .fontColor(this.pal().text).fontFamily(AppTheme.fontFamily)
-        Text('选择允许触屏双指缩放的远程协议')
-          .fontSize(11).fontColor(this.pal().text3).fontFamily(AppTheme.fontFamily)
-          .margin({ top: 3 })
-      }.alignItems(HorizontalAlign.Start).layoutWeight(1)
-      SettingsSavedBadge({ savedTick: this.savedTick }).margin({ right: 6 })
-      SymbolGlyph($r('sys.symbol.xmark')).fontSize(18).fontColor([this.pal().text2])
-        .width(36).height(36).accessibilityText('关闭')
-        .onClick((): void => { this.onClose(); })
-    }.width('100%').padding({ left: 22, right: 16, top: 18, bottom: 12 })
-  }
-
   @Builder private protocolRow(protocol: RemotePinchZoomProtocol, title: string, detail: string) {
-    Row() {
-      SymbolGlyph(protocolIcon(protocol)).fontSize(this.modern() ? 22 : 21)
-        .fontColor([this.modern() ? this.pal().text2 : this.pal().text3]).margin({ right: 12 })
-      Column() {
-        Text(title).fontSize(this.modern() ? 15 : 14).fontWeight(FontWeight.Medium)
-          .fontColor(this.pal().text).fontFamily(AppTheme.fontFamily)
-        Text(detail).fontSize(this.modern() ? 12 : 11).fontColor(this.modern() ? this.pal().text2 : this.pal().text3)
-          .fontFamily(AppTheme.fontFamily).lineHeight(16).margin({ top: 3 })
-      }.alignItems(HorizontalAlign.Start).layoutWeight(1)
-      Toggle({ type: ToggleType.Switch, isOn: this.value(protocol) })
-        .selectedColor(this.accentColor).scale({ x: this.modern() ? 1 : 0.88, y: this.modern() ? 1 : 0.88 })
-        .accessibilityText(title + ' 双指缩放')
-        .onChange((enabled: boolean): void => { this.commit([protocol], enabled); })
-    }.width('100%').constraintSize({ minHeight: this.modern() ? 56 : 0 })
-      .padding({ left: 15, right: 12, top: 11, bottom: 11 })
-  }
-
-  @Builder private divider() {
-    Divider().strokeWidth(0.5).color(this.pal().divider).margin({ left: 15, right: 15 })
+    AppSettingsSwitchRow({ icon: protocolIcon(protocol), title: title, detail: detail, isOn: this.value(protocol),
+      revision: this.saveRevision, accessibilityLabel: title + t('settings.remotepinchzoomsettingssheet.fb075f', undefined, ' 双指缩放', this.i18nRevision),
+      onChange: (enabled: boolean): void => { this.commit([protocol], enabled); } })
   }
 
   build() {
     Column() {
-      if (this.modern()) {
-        AppSheetHeader({ title: '双指缩放', subtitle: '选择允许触屏双指缩放的远程协议，改动会立即保存', savedTick: this.savedTick, whiteOnAccent: true,
-          onClose: (): void => { this.onClose(); } })
-      } else {
-        this.header()
-      }
+      AppSheetHeader({ title: t('settings.search.r19.title', undefined, '双指缩放', this.i18nRevision), subtitle: t('settings.remotepinchzoomsettingssheet.ffc472', undefined, '选择允许触屏双指缩放的远程协议，改动会立即保存', this.i18nRevision), savedTick: this.savedTick,
+        horizontalPadding: AppSpace.sheetPadding, onClose: (): void => { this.onClose(); } })
       Scroll() {
-        Column() {
-          Text('开关只响应触屏手指。实体触控板、滚轮和协议原生输入保持原路径；' +
-            'RustDesk 本地缩放与远端 App 原生触控缩放互斥。改动会立即保存。')
-            .fontSize(12).fontColor(this.pal().text2).fontFamily(AppTheme.fontFamily)
-            .lineHeight(18).width('100%').padding(13)
-            .borderRadius(12).backgroundColor(this.pal().surface).margin({ bottom: 14 })
+        Column({ space: AppSpace.sectionGap }) {
+          AppNote({ pal: this.pal(), text: t('settings.remotepinchzoomsettingssheet.87e401', undefined, '开关只影响触屏手指手势。实体触控板、滚轮和协议自带的输入不受影响；', this.i18nRevision) +
+            t('settings.remotepinchzoomsettingssheet.bec396', undefined, 'RustDesk 本地缩放与「远端应用双指缩放」不能同时开启。改动会立即保存。', this.i18nRevision) })
 
-          Row() {
-            Button('全部关闭').layoutWeight(1).height(this.modern() ? 44 : 38).borderRadius(10)
-              .backgroundColor(this.pal().surface).fontColor(this.pal().text2).fontSize(this.modern() ? 13 : 12)
-              .onClick((): void => { this.commit(ALL_PROTOCOLS, false); })
-            Button('全部开启').layoutWeight(1).height(this.modern() ? 44 : 38).borderRadius(10)
-              .backgroundColor(this.pal().surface).fontColor(this.pal().text2).fontSize(this.modern() ? 13 : 12)
-              .margin({ left: 8 }).onClick((): void => { this.commit(ALL_PROTOCOLS, true); })
-          }.width('100%').margin({ bottom: 16 })
+          Row({ space: AppSpace.md }) {
+            AppButton({ label: t('settings.remotepinchzoomsettingssheet.6fe9dc', undefined, '全部关闭', this.i18nRevision), kind: AppButtonKind.SECONDARY, stretch: true,
+              onTap: (): void => { this.commit(ALL_PROTOCOLS.filter((type: string): boolean => liteProtocolShown(type)), false); } }).layoutWeight(1)
+            AppButton({ label: t('settings.remotepinchzoomsettingssheet.3f0acb', undefined, '全部开启', this.i18nRevision), kind: AppButtonKind.SECONDARY, stretch: true,
+              onTap: (): void => { this.commit(ALL_PROTOCOLS.filter((type: string): boolean => liteProtocolShown(type)), true); } }).layoutWeight(1)
+          }.width('100%')
 
-          Column() {
-            this.protocolRow('rdp', 'RDP', '画布捏合、双指移动与放大后光标跟随')
-            this.divider()
-            this.protocolRow('rustdesk', 'RustDesk', '本地画布缩放；开启时关闭远端 App TouchScale')
-            this.divider()
-            this.protocolRow('ssh', 'SSH 终端', '捏合调整终端字号；不影响 SFTP 文件列表')
-            this.divider()
-            this.protocolRow('vnc', 'VNC', '画布捏合、双指移动与放大后光标跟随')
-            this.divider()
-            this.protocolRow('moonlight', 'Moonlight', '串流画布缩放与光标跟随；Fit 状态保留滚轮')
-          }.width('100%').borderRadius(14).backgroundColor(this.pal().card)
-            .border({ width: 0.5, color: this.pal().cardBorder }).margin({ bottom: 24 })
-        }.width('100%').padding({ left: 22, right: 22 })
-      }.layoutWeight(1).scrollBar(BarState.Auto).edgeEffect(EdgeEffect.Spring)
-    }.width('100%').height('100%').backgroundColor(this.pal().sheetBg).borderRadius(20)
+          AppGroup() {
+            if (liteProtocolShown('rdp')) {
+              this.protocolRow('rdp', 'RDP', t('settings.remotepinchzoomsettingssheet.088388', undefined, '画布捏合、双指移动与放大后光标跟随', this.i18nRevision))
+            }
+            if (liteProtocolShown('rustdesk')) {
+              if (liteProtocolFollows(ALL_PROTOCOLS, 'rustdesk')) { AppGroupDivider({ pal: this.pal() }) }
+              this.protocolRow('rustdesk', 'RustDesk', t('settings.remotepinchzoomsettingssheet.6cb7d2', undefined, '本地画布缩放；开启时会关闭「远端应用双指缩放」', this.i18nRevision))
+            }
+            if (liteProtocolShown('ssh')) {
+              if (liteProtocolFollows(ALL_PROTOCOLS, 'ssh')) { AppGroupDivider({ pal: this.pal() }) }
+              this.protocolRow('ssh', t('settings.section.ssh', undefined, 'SSH 终端', this.i18nRevision), t('settings.remotepinchzoomsettingssheet.97586f', undefined, '捏合调整终端字号；不影响 SFTP 文件列表', this.i18nRevision))
+            }
+            if (liteProtocolShown('vnc')) {
+              if (liteProtocolFollows(ALL_PROTOCOLS, 'vnc')) { AppGroupDivider({ pal: this.pal() }) }
+              this.protocolRow('vnc', 'VNC', t('settings.remotepinchzoomsettingssheet.088388', undefined, '画布捏合、双指移动与放大后光标跟随', this.i18nRevision))
+            }
+            if (liteProtocolShown('moonlight')) {
+              if (liteProtocolFollows(ALL_PROTOCOLS, 'moonlight')) { AppGroupDivider({ pal: this.pal() }) }
+              this.protocolRow('moonlight', 'Moonlight', t('settings.remotepinchzoomsettingssheet.1ff3ac', undefined, '串流画布缩放与光标跟随；适应屏幕时保留滚轮', this.i18nRevision))
+            }
+          }
+        }.width('100%').padding({ left: AppSpace.sheetPadding, right: AppSpace.sheetPadding, bottom: AppSpace.xxxl })
+      }.layoutWeight(1).scrollBar(BarState.Auto).edgeEffect(EdgeEffect.Spring).align(Alignment.Top)
+    }.width('100%').height('100%').backgroundColor(this.pal().sheetBg).borderRadius(AppRadius.xxl)
   }
 }

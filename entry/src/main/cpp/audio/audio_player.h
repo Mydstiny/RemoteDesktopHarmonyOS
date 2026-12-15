@@ -13,6 +13,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <cstddef>
 #include <functional>
 #include <mutex>
 #include <memory>
@@ -21,6 +22,7 @@
 #include <ohaudio/native_audiostream_base.h>
 
 #include "audio_queue_policy.h"
+#include "audio_pcm_ring.h"
 #include "audio_activity_state.h"
 #include "render/callback_admission_context.h"
 #include "render/decoder_callback_gate.h"
@@ -65,7 +67,8 @@ public:
      * @param channels    声道数 (默认 2)
      * @return 0=成功, 负数=错误码
      */
-    int Init(int sampleRate = 48000, int channels = 2);
+    int Init(int sampleRate = 48000, int channels = 2,
+             AudioLatencyProfile profile = AudioLatencyProfile::Buffered);
 
     /**
      * 写入 PCM 音频数据
@@ -89,6 +92,9 @@ public:
     /** 停止播放 */
     void Stop();
 
+    /** 设置本会话音频渲染音量 (0.0..1.0) */
+    bool SetVolume(float volume);
+
     /** Suspend after monotonic audio inactivity; clear queue and prebuffer. */
     void SuspendForInactivity();
 
@@ -100,6 +106,7 @@ public:
 
     /** 是否正在运行 */
     bool IsRunning() const;
+    bool IsReusableForPcm() const;
 
 #if defined(RDP_NATIVE_CALLBACK_TESTING)
     using TestWriteCallback = std::function<void(void*, int32_t)>;
@@ -133,9 +140,12 @@ private:
     const std::shared_ptr<AudioActivityState> activity_;
     AudioPlayerState      state_;
     std::mutex            bufferMutex_;
-    std::vector<uint8_t>  pcmBuffer_;
-    size_t                pcmReadOffset_ = 0;
+    AudioPcmRing          pcmBuffer_;
     AudioQueuePolicyConfig queueConfig_;
+    AudioLatencyProfile   latencyProfile_ = AudioLatencyProfile::Buffered;
+    // Interactive profile: smallest queue since trimWindowStartMs_, under bufferMutex_.
+    size_t                trimWindowMinBytes_ = SIZE_MAX;
+    uint64_t              trimWindowStartMs_ = 0;
     bool                  prebuffering_ = true;
     std::atomic<uint64_t> writeCount_ {0};
     std::atomic<uint64_t> fillCount_ {0};
@@ -161,6 +171,17 @@ private:
     bool rendererStopped_ = false;
     bool destroying_ = false;
     bool suspendedForInactivity_ = false;
+    // Audio focus: another stream (voice input, a call) force-paused or
+    // stopped the renderer. The platform callback only records it; the next
+    // Write restarts the stream, so no OHAudio call runs inside the callback.
+    static constexpr uint64_t kSystemInterruptRetryMs = 3000;
+    std::atomic<int> systemInterruptHint_ {0};
+    std::atomic<bool> sharedDuckRequested_ {false};
+    // The lifecycle lock protects the volume applied to the current renderer.
+    bool sharedDuckApplied_ = false;
+    float requestedVolume_ = 1.0f;
+    std::atomic<bool> systemResumeReady_ {false};
+    std::atomic<uint64_t> systemInterruptRetryAtMs_ {0};
     // A shared-owned Init must keep the object alive after Destroy hands the
     // platform-resource cleanup back to the Init thread.  This is a one-shot
     // handoff hold, not a permanent self-cycle; every Init completion path
@@ -177,6 +198,12 @@ private:
                              bool prebuffering);
     static OH_AudioData_Callback_Result OnWriteData(
         OH_AudioRenderer* renderer, void* userData, void* audioData, int32_t audioDataSize);
+    static void OnInterrupt(OH_AudioRenderer* renderer, void* userData,
+        OH_AudioInterrupt_ForceType type, OH_AudioInterrupt_Hint hint);
+    void RecordSystemInterrupt(OH_AudioInterrupt_ForceType type, OH_AudioInterrupt_Hint hint);
+    void RecoverFromSystemInterruptLocked(uint64_t nowMs);
+    void ApplySharedDuckLocked();
+    void ClearSystemInterruptLocked();
 };
 
 // ============================================================
@@ -186,12 +213,15 @@ private:
 namespace AudioPlayerNapi {
     napi_value Init(napi_env env, napi_value exports);
     int DispatchActiveNative(const uint8_t* data, size_t size, int sampleRate, int channels);
+    // `profile` applies when this call creates the session's player.
     int DispatchActiveNative(const Render::DecoderSessionIdentity& owner,
-                             const uint8_t* data, size_t size, int sampleRate, int channels);
+                             const uint8_t* data, size_t size, int sampleRate, int channels,
+                             AudioLatencyProfile profile = AudioLatencyProfile::Buffered);
     void DestroyActiveNative();
     std::shared_ptr<AudioPlayer> TakeActiveNative();
-    std::shared_ptr<AudioPlayer> TakeActiveNative(const Render::DecoderSessionIdentity& owner);
-    void SetActiveSessionOwner(const Render::DecoderSessionIdentity& owner);
+    std::shared_ptr<AudioPlayer> TakeActiveNative(const Render::DecoderSessionIdentity& owner,
+                                                  int64_t* outHandle = nullptr);
+    void SetActiveSessionOwner(const Render::DecoderSessionIdentity& owner, bool focusRequired = false);
     void ClearActiveSessionOwner(const Render::DecoderSessionIdentity& owner);
     void DestroyDetachedNative(int64_t handle, std::shared_ptr<AudioPlayer> activePlayer);
     void DestroyDetachedNative(int64_t handle, std::shared_ptr<AudioPlayer> activePlayer,
@@ -204,8 +234,14 @@ namespace AudioPlayerNapi {
     bool IsActiveAudioMuted();
     void SetActiveAudioMuted(bool muted);
     void SetActiveAudioMuted(const Render::DecoderSessionIdentity& owner, bool muted);
+    // The session's mute, also before it owns the sinks: it is kept and applied when the session's slot appears.
+    void SetSessionAudioMuted(uint64_t sessionId, bool muted);
+    bool SetActiveAudioVolume(const Render::DecoderSessionIdentity& owner, float volume);
+    float GetActiveAudioVolume(const Render::DecoderSessionIdentity& owner);
     // Only the focused picture session plays while several are live (0: no focus chosen, all play).
     void SetAudioFocusSession(uint64_t sessionId);
+    void ClearAudioFocusSession(uint64_t sessionId);
+    int SetSessionFocusRequired(const Render::DecoderSessionIdentity& owner, bool required);
 #if defined(RDP_NATIVE_CALLBACK_TESTING)
     std::shared_ptr<AudioPlayer> RegisterCallbackTestPlayer(
         const Render::DecoderSessionIdentity& owner, int64_t& handle);

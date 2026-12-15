@@ -1,19 +1,12 @@
 #include "moonlight/media/MoonlightCommonCAdapter.h"
+#include "moonlight/input/MoonlightControllerTuning.h"
 
 #include "common/network_generation_fence.h"
 
-// This is the only project translation unit allowed to see common-c's public C
-// structs, callback signatures, numeric masks, and Li* entry points.
-#include "moonlight/upstream/moonlight-common-c/src/Limelight.h"
+#include "moonlight/media/MoonlightCommonCoreApi.h"
 
 #if !defined(RDP_TESTS_ONLY)
 #include <hilog/log.h>
-#endif
-
-#if !defined(RDP_TESTS_ONLY)
-extern "C" {
-extern STREAM_CONFIGURATION StreamConfig;
-}
 #endif
 
 #include <algorithm>
@@ -52,7 +45,7 @@ constexpr std::size_t kMaximumAudioPayloadBytes = 1400U;
 // A 1080p H.264 IDR can arrive as well over 64 common-c LENTRY nodes when
 // the upstream packet size is small. Keep the per-fragment and total-AU byte
 // limits below, but allow enough nodes for a complete key frame.
-constexpr std::size_t kMaximumVideoFragments = 256U;
+constexpr std::size_t kMaximumVideoFragments = MoonlightVideoLimits {}.maximumFragments;
 constexpr std::size_t kMaximumVideoFragmentBytes = 4U * 1024U * 1024U;
 constexpr std::size_t kMaximumVideoAccessUnitBytes = 16U * 1024U * 1024U;
 constexpr std::size_t kMaximumVideoConfigurationBytes = 1024U * 1024U;
@@ -114,6 +107,15 @@ static_assert(STAGE_PLATFORM_INIT == 1 && STAGE_INPUT_STREAM_START == 11 &&
               STAGE_MAX == 12);
 static_assert(AUDIO_CONFIGURATION_MAX_CHANNEL_COUNT == 8);
 static_assert(ENCFLG_AUDIO == static_cast<int>(MoonlightStreamEncryptAudio));
+// SS_ENC_VIDEO / SS_ENC_AUDIO of the pinned common-c (Limelight-internal.h): what the host enabled in its RTSP
+// ANNOUNCE answer, as opposed to ENCFLG_*, which is what this client offered.
+constexpr std::uint32_t kHostEncryptedVideo = 0x02U;
+constexpr std::uint32_t kHostEncryptedAudio = 0x04U;
+[[maybe_unused]] constexpr std::uint32_t moonlightEncryptionStreamsFromHostFeatures(
+    std::uint32_t features) noexcept {
+    return ((features & kHostEncryptedVideo) != 0U ? MoonlightStreamEncryptVideo : 0U) |
+        ((features & kHostEncryptedAudio) != 0U ? MoonlightStreamEncryptAudio : 0U);
+}
 static_assert(ENCFLG_VIDEO == static_cast<int>(MoonlightStreamEncryptVideo));
 static_assert(VIDEO_FORMAT_H264 == 0x0001 &&
               VIDEO_FORMAT_H264_HIGH8_444 == 0x0004 &&
@@ -153,14 +155,13 @@ static_assert(static_cast<int>(MoonlightVideoFrameType::IdR) == FRAME_TYPE_IDR);
 
 struct ProjectedCommonCVideoUnit final {
     MoonlightVideoDecodeUnitView view;
-    std::array<MoonlightVideoFragmentView, kMaximumVideoFragments> fragments {};
-    std::array<const LENTRY*, kMaximumVideoFragments> sourceEntries {};
+    std::vector<MoonlightVideoFragmentView> fragments;
 };
 
 bool projectCommonCVideoUnit(PDECODE_UNIT source,
                              const MoonlightSessionKey& key,
                              const MoonlightStreamCodecProfile& profile,
-                             ProjectedCommonCVideoUnit& projected) noexcept {
+                             ProjectedCommonCVideoUnit& projected) noexcept try {
     projected = {};
     if (source == nullptr || !key.valid() || source->frameNumber < 0 ||
         (source->frameType != FRAME_TYPE_PFRAME &&
@@ -174,17 +175,12 @@ bool projectCommonCVideoUnit(PDECODE_UNIT source,
         return false;
     }
 
-    std::size_t fragmentCount = 0U;
     std::size_t totalLength = 0U;
     std::size_t configurationLength = 0U;
+    // A cyclic list ends at the fragment limit or the byte limit.
     for (const LENTRY* entry = source->bufferList; entry != nullptr;
          entry = entry->next) {
-        if (fragmentCount == kMaximumVideoFragments ||
-            std::find(projected.sourceEntries.begin(),
-                      projected.sourceEntries.begin() +
-                          static_cast<std::ptrdiff_t>(fragmentCount),
-                      entry) != projected.sourceEntries.begin() +
-                                   static_cast<std::ptrdiff_t>(fragmentCount) ||
+        if (projected.fragments.size() == kMaximumVideoFragments ||
             entry->data == nullptr || entry->length <= 0) {
             return false;
         }
@@ -203,20 +199,18 @@ bool projectCommonCVideoUnit(PDECODE_UNIT source,
             }
             configurationLength += length;
         }
-        projected.sourceEntries[fragmentCount] = entry;
-        projected.fragments[fragmentCount] = {
+        projected.fragments.push_back({
             reinterpret_cast<const std::uint8_t*>(entry->data), length,
-            static_cast<MoonlightVideoBufferType>(entry->bufferType), nullptr};
-        if (fragmentCount != 0U) {
-            projected.fragments[fragmentCount - 1U].next =
-                &projected.fragments[fragmentCount];
-        }
+            static_cast<MoonlightVideoBufferType>(entry->bufferType), nullptr});
         totalLength += length;
-        ++fragmentCount;
     }
-    if (fragmentCount == 0U ||
+    if (projected.fragments.empty() ||
         totalLength != static_cast<std::size_t>(source->fullLength)) {
         return false;
+    }
+    // Link only once the vector has stopped growing.
+    for (std::size_t index = 1U; index < projected.fragments.size(); ++index) {
+        projected.fragments[index - 1U].next = &projected.fragments[index];
     }
 
     projected.view.key = key;
@@ -235,6 +229,8 @@ bool projectCommonCVideoUnit(PDECODE_UNIT source,
     projected.view.hdrActive = source->hdrActive;
     projected.view.colorSpace = source->colorspace;
     return true;
+} catch (...) {
+    return false;
 }
 
 void secureWipe(void* pointer, std::size_t length) noexcept {
@@ -250,16 +246,6 @@ void clearRemoteInputSecrets(void* key, std::size_t keySize,
     secureWipe(key, keySize);
     secureWipe(iv, ivSize);
 }
-
-#if !defined(RDP_TESTS_ONLY)
-void clearCommonCGlobalRemoteInputSecrets() noexcept {
-    clearRemoteInputSecrets(
-        ::StreamConfig.remoteInputAesKey,
-        sizeof(::StreamConfig.remoteInputAesKey),
-        ::StreamConfig.remoteInputAesIv,
-        sizeof(::StreamConfig.remoteInputAesIv));
-}
-#endif
 
 void secureWipeString(std::string& value) noexcept {
     if (!value.empty()) {
@@ -699,6 +685,26 @@ std::int32_t boundedError(std::int32_t error) noexcept {
     return std::max(-bound, std::min(error, bound));
 }
 
+// The video sink copies each decode unit into the decoder's own bounded queue
+// and returns without blocking, so common-c may call it straight from its
+// receive thread (DIRECT_SUBMIT) instead of through a second frame queue.
+// Reference frame invalidation lets the host re-reference an older frame after
+// loss instead of sending a full IDR; it is declared per offered codec. H.264
+// stays on IDR recovery: common-c only uses RFI for the negotiated codec and
+// the hardware H.264 path is not proven to tolerate long-term references.
+std::int32_t moonlightVideoCallbackCapabilities(
+    const MoonlightEffectiveStreamOffer& offer) noexcept {
+    std::int32_t capabilities = CAPABILITY_DIRECT_SUBMIT;
+    for (const auto& offered : offer.offeredCodecs) {
+        if (offered.codec == MoonlightStreamCodec::Hevc) {
+            capabilities |= CAPABILITY_REFERENCE_FRAME_INVALIDATION_HEVC;
+        } else if (offered.codec == MoonlightStreamCodec::Av1) {
+            capabilities |= CAPABILITY_REFERENCE_FRAME_INVALIDATION_AV1;
+        }
+    }
+    return capabilities;
+}
+
 struct WireProjection final {
     std::string address;
     std::string appVersion;
@@ -717,6 +723,7 @@ struct WireProjection final {
     std::int32_t colorSpace = 0;
     std::int32_t colorRange = 0;
     std::int32_t encryptionFlags = 0;
+    std::int32_t videoCapabilities = 0;
     std::array<std::uint8_t, kRemoteInputBytes> remoteInputKey {};
     std::array<std::uint8_t, kRemoteInputBytes> remoteInputIv {};
 
@@ -728,8 +735,8 @@ struct WireProjection final {
             gfeVersion.reset();
         }
         secureWipeString(rtspSessionUrl);
-        secureWipe(remoteInputKey.data(), remoteInputKey.size());
-        secureWipe(remoteInputIv.data(), remoteInputIv.size());
+        clearRemoteInputSecrets(remoteInputKey.data(), remoteInputKey.size(),
+                               remoteInputIv.data(), remoteInputIv.size());
         serverCodecModeSupport = 0;
         width = height = fps = bitrate = packetSize = streamingRemotely = 0;
         audioConfiguration = supportedVideoFormats = clientRefreshRateX100 = 0;
@@ -747,6 +754,8 @@ public:
     // callback. The latter makes common-c hard-gate all predicted frames,
     // which is only appropriate when the decoder cannot accept them.
     virtual void requestIdr() noexcept {}
+    // What the RTSP handshake settled (encryption, ports). False when the driver cannot tell.
+    virtual bool negotiatedTransport(MoonlightCommonCNegotiatedTransport&) noexcept { return false; }
 };
 
 class NullMediaPort final : public MoonlightCommonCMediaPort {
@@ -776,6 +785,14 @@ public:
     int start(const WireProjection&) override { return driver_.start(); }
     void interrupt() override { driver_.interrupt(); }
     void stop() override { driver_.stop(); }
+    bool negotiatedTransport(MoonlightCommonCNegotiatedTransport& out) noexcept override {
+        if (!driver_.negotiatedTransport) { return false; }
+        try {
+            return driver_.negotiatedTransport(out);
+        } catch (...) {
+            return false;
+        }
+    }
 
 private:
     MoonlightCommonCTestDriver driver_;
@@ -793,9 +810,10 @@ struct RouterSlot final {
     std::atomic<std::size_t> staleCallbacks {0U};
 };
 
-RouterSlot& routerSlot() {
-    static RouterSlot slot;
-    return slot;
+RouterSlot& routerSlot(MoonlightCoreSlot slot = MoonlightCoreSlot::Primary) {
+    static RouterSlot primary;
+    static RouterSlot secondary;
+    return slot == MoonlightCoreSlot::Secondary ? secondary : primary;
 }
 
 class Invocation final : public std::enable_shared_from_this<Invocation> {
@@ -803,11 +821,12 @@ public:
     Invocation(AdapterRuntime* runtime, MoonlightSessionOwner* owner,
                std::shared_ptr<DriverPort> driver,
                std::shared_ptr<MoonlightCommonCMediaPort> media,
-               MoonlightCommonCRequest request) noexcept;
+               MoonlightCommonCRequest request, MoonlightCoreSlot slot) noexcept;
 
     int runStart(MoonlightSessionOwner::StartContext& context);
     void runInterrupt();
     void runStop();
+    bool requestPresentationIdr(const MoonlightSessionKey& key) noexcept;
     void noteUserCancel() noexcept;
     void noteNetworkChange() noexcept;
     void acceptKey(const MoonlightSessionKey& key) noexcept;
@@ -902,6 +921,7 @@ private:
     void releaseCallback() noexcept;
     void protocolFailure(MoonlightCommonCCode code,
                          std::int32_t rawError = 0) noexcept;
+    MoonlightCommonCCode acceptRtspNegotiation() noexcept;
     void maybeEmitNegotiatedLocked() noexcept;
     void pushEventLocked(MoonlightCommonCEvent event) noexcept;
     void finalize(bool driverException = false) noexcept;
@@ -920,6 +940,7 @@ private:
     const std::shared_ptr<DriverPort> driver_;
     const std::shared_ptr<MoonlightCommonCMediaPort> media_;
     MoonlightCommonCRequest request_;
+    const MoonlightCoreSlot slot_;
     mutable std::mutex mutex_;
     std::condition_variable callbackCv_;
     MoonlightSessionKey key_ {};
@@ -946,6 +967,7 @@ private:
     bool videoStopped_ = false;
     bool videoCleaned_ = false;
     bool videoIdrRequestPending_ = false;
+    std::chrono::steady_clock::time_point videoIdrRequestedAt_ {};
     bool audioSetupActive_ = false;
     bool audioStartActive_ = false;
     bool audioStarted_ = false;
@@ -964,8 +986,9 @@ private:
     std::deque<MoonlightCommonCEvent> events_;
 };
 
-std::shared_ptr<Invocation> routedInvocation() noexcept {
-    auto& slot = routerSlot();
+std::shared_ptr<Invocation> routedInvocation(
+    MoonlightCoreSlot engine = MoonlightCoreSlot::Primary) noexcept {
+    auto& slot = routerSlot(engine);
     std::lock_guard<std::mutex> lock(slot.mutex);
     auto invocation = slot.invocation.lock();
     if (invocation == nullptr || !slot.key.valid()) {
@@ -975,107 +998,125 @@ std::shared_ptr<Invocation> routedInvocation() noexcept {
     return invocation;
 }
 
-bool routeStageStarting(std::int32_t stage) noexcept {
-    const auto invocation = routedInvocation();
+bool routeStageStarting(std::int32_t stage,
+    MoonlightCoreSlot slot = MoonlightCoreSlot::Primary) noexcept {
+    const auto invocation = routedInvocation(slot);
     return invocation != nullptr && invocation->onStageStarting(stage);
 }
-bool routeStageComplete(std::int32_t stage) noexcept {
-    const auto invocation = routedInvocation();
+bool routeStageComplete(std::int32_t stage,
+    MoonlightCoreSlot slot = MoonlightCoreSlot::Primary) noexcept {
+    const auto invocation = routedInvocation(slot);
     return invocation != nullptr && invocation->onStageComplete(stage);
 }
-bool routeStageFailed(std::int32_t stage, std::int32_t error) noexcept {
-    const auto invocation = routedInvocation();
+bool routeStageFailed(std::int32_t stage, std::int32_t error,
+    MoonlightCoreSlot slot = MoonlightCoreSlot::Primary) noexcept {
+    const auto invocation = routedInvocation(slot);
     return invocation != nullptr && invocation->onStageFailed(stage, error);
 }
-bool routeConnectionStarted() noexcept {
-    const auto invocation = routedInvocation();
+bool routeConnectionStarted(MoonlightCoreSlot slot = MoonlightCoreSlot::Primary) noexcept {
+    const auto invocation = routedInvocation(slot);
     return invocation != nullptr && invocation->onConnectionStarted();
 }
-bool routeConnectionTerminated(std::int32_t error) noexcept {
-    const auto invocation = routedInvocation();
+bool routeConnectionTerminated(std::int32_t error,
+    MoonlightCoreSlot slot = MoonlightCoreSlot::Primary) noexcept {
+    const auto invocation = routedInvocation(slot);
     return invocation != nullptr && invocation->onConnectionTerminated(error);
 }
-bool routeConnectionStatus(std::int32_t status) noexcept {
-    const auto invocation = routedInvocation();
+bool routeConnectionStatus(std::int32_t status,
+    MoonlightCoreSlot slot = MoonlightCoreSlot::Primary) noexcept {
+    const auto invocation = routedInvocation(slot);
     return invocation != nullptr && invocation->onConnectionStatus(status);
 }
-bool routeHdrMode(bool enabled) noexcept {
-    const auto invocation = routedInvocation();
+bool routeHdrMode(bool enabled,
+    MoonlightCoreSlot slot = MoonlightCoreSlot::Primary) noexcept {
+    const auto invocation = routedInvocation(slot);
     return invocation != nullptr && invocation->onHdrMode(enabled);
 }
-bool routeLogNotice() noexcept {
-    const auto invocation = routedInvocation();
+bool routeLogNotice(MoonlightCoreSlot slot = MoonlightCoreSlot::Primary) noexcept {
+    const auto invocation = routedInvocation(slot);
     return invocation != nullptr && invocation->onLogNotice();
 }
 int routeVideoSetup(std::int32_t format, std::int32_t width,
-                    std::int32_t height, std::int32_t redrawRate) noexcept {
-    const auto invocation = routedInvocation();
+                    std::int32_t height, std::int32_t redrawRate,
+    MoonlightCoreSlot slot = MoonlightCoreSlot::Primary) noexcept {
+    const auto invocation = routedInvocation(slot);
     return invocation == nullptr ? -1
                                  : invocation->onVideoSetup(format, width, height,
                                                             redrawRate);
 }
-bool routeVideoStart() noexcept {
-    const auto invocation = routedInvocation();
+bool routeVideoStart(MoonlightCoreSlot slot = MoonlightCoreSlot::Primary) noexcept {
+    const auto invocation = routedInvocation(slot);
     return invocation != nullptr && invocation->onVideoStart();
 }
-bool routeVideoStop() noexcept {
-    const auto invocation = routedInvocation();
+bool routeVideoStop(MoonlightCoreSlot slot = MoonlightCoreSlot::Primary) noexcept {
+    const auto invocation = routedInvocation(slot);
     return invocation != nullptr && invocation->onVideoStop();
 }
-bool routeVideoCleanup() noexcept {
-    const auto invocation = routedInvocation();
+bool routeVideoCleanup(MoonlightCoreSlot slot = MoonlightCoreSlot::Primary) noexcept {
+    const auto invocation = routedInvocation(slot);
     return invocation != nullptr && invocation->onVideoCleanup();
 }
 #if defined(RDP_NATIVE_CALLBACK_TESTING)
-int routeVideoPayload(const MoonlightVideoDecodeUnitView& decodeUnit) noexcept {
-    const auto invocation = routedInvocation();
+int routeVideoPayload(const MoonlightVideoDecodeUnitView& decodeUnit,
+    MoonlightCoreSlot slot = MoonlightCoreSlot::Primary) noexcept {
+    const auto invocation = routedInvocation(slot);
     return invocation == nullptr ? DR_NEED_IDR
                                  : invocation->onVideoPayload(decodeUnit);
 }
 #endif
 #if !defined(RDP_TESTS_ONLY)
-int routeCommonCVideoPayload(PDECODE_UNIT decodeUnit) noexcept {
-    const auto invocation = routedInvocation();
+int routeCommonCVideoPayload(PDECODE_UNIT decodeUnit,
+    MoonlightCoreSlot slot = MoonlightCoreSlot::Primary) noexcept {
+    const auto invocation = routedInvocation(slot);
     return invocation == nullptr ? DR_NEED_IDR
                                  : invocation->onCommonCVideoPayload(decodeUnit);
 }
 #endif
 int routeAudioInit(std::int32_t configuration,
-                   const MoonlightCommonCOpusConfig& opus) noexcept {
-    const auto invocation = routedInvocation();
+                   const MoonlightCommonCOpusConfig& opus,
+    MoonlightCoreSlot slot = MoonlightCoreSlot::Primary) noexcept {
+    const auto invocation = routedInvocation(slot);
     return invocation == nullptr ? -1 : invocation->onAudioInit(configuration, opus);
 }
-bool routeAudioStart() noexcept {
-    const auto invocation = routedInvocation();
+bool routeAudioStart(MoonlightCoreSlot slot = MoonlightCoreSlot::Primary) noexcept {
+    const auto invocation = routedInvocation(slot);
     return invocation != nullptr && invocation->onAudioStart();
 }
-bool routeAudioStop() noexcept {
-    const auto invocation = routedInvocation();
+bool routeAudioStop(MoonlightCoreSlot slot = MoonlightCoreSlot::Primary) noexcept {
+    const auto invocation = routedInvocation(slot);
     return invocation != nullptr && invocation->onAudioStop();
 }
-bool routeAudioCleanup() noexcept {
-    const auto invocation = routedInvocation();
+bool routeAudioCleanup(MoonlightCoreSlot slot = MoonlightCoreSlot::Primary) noexcept {
+    const auto invocation = routedInvocation(slot);
     return invocation != nullptr && invocation->onAudioCleanup();
 }
-bool routeAudioPayload(const std::uint8_t* bytes, std::size_t count) noexcept {
-    const auto invocation = routedInvocation();
+bool routeAudioPayload(const std::uint8_t* bytes, std::size_t count,
+    MoonlightCoreSlot slot = MoonlightCoreSlot::Primary) noexcept {
+    const auto invocation = routedInvocation(slot);
     return invocation != nullptr && invocation->onAudioPayload(bytes, count);
 }
 
-void routeRawAudioPayload(const std::uint8_t* bytes, std::int32_t count) noexcept {
+void routeRawAudioPayload(const std::uint8_t* bytes, std::int32_t count,
+    MoonlightCoreSlot slot = MoonlightCoreSlot::Primary) noexcept {
     if (bytes == nullptr && count == 0) {
-        (void)routeAudioPayload(nullptr, 0U);
+        (void)routeAudioPayload(nullptr, 0U, slot);
     } else if (bytes != nullptr && count > 0) {
-        (void)routeAudioPayload(bytes, static_cast<std::size_t>(count));
+        (void)routeAudioPayload(bytes, static_cast<std::size_t>(count), slot);
     }
 }
 
 #if !defined(RDP_TESTS_ONLY)
-void commonStageStarting(int stage) { (void)routeStageStarting(stage); }
-void commonStageComplete(int stage) { (void)routeStageComplete(stage); }
-void commonStageFailed(int stage, int error) { (void)routeStageFailed(stage, error); }
-void commonConnectionStarted() { (void)routeConnectionStarted(); }
-void commonConnectionTerminated(int error) { (void)routeConnectionTerminated(error); }
+template<MoonlightCoreSlot Slot>
+void commonStageStarting(int stage) { (void)routeStageStarting(stage, Slot); }
+template<MoonlightCoreSlot Slot>
+void commonStageComplete(int stage) { (void)routeStageComplete(stage, Slot); }
+template<MoonlightCoreSlot Slot>
+void commonStageFailed(int stage, int error) { (void)routeStageFailed(stage, error, Slot); }
+template<MoonlightCoreSlot Slot>
+void commonConnectionStarted() { (void)routeConnectionStarted(Slot); }
+template<MoonlightCoreSlot Slot>
+void commonConnectionTerminated(int error) { (void)routeConnectionTerminated(error, Slot); }
+template<MoonlightCoreSlot Slot>
 void commonLogMessage(const char* format, ...) {
     if (!shouldEmitCommonCLog(format)) { return; }
     if (format != nullptr) {
@@ -1098,25 +1139,37 @@ void commonLogMessage(const char* format, ...) {
             }
         }
     }
-    (void)routeLogNotice();
+    (void)routeLogNotice(Slot);
 }
-void commonRumble(unsigned short, unsigned short, unsigned short) {}
-void commonConnectionStatus(int status) { (void)routeConnectionStatus(status); }
-void commonHdrMode(bool enabled) { (void)routeHdrMode(enabled); }
-void commonRumbleTriggers(std::uint16_t, std::uint16_t, std::uint16_t) {}
+void commonRumble(unsigned short controller, unsigned short low, unsigned short high) {
+    if (controller == 0U) { publishMoonlightControllerRumble(low, high); }
+}
+template<MoonlightCoreSlot Slot>
+void commonConnectionStatus(int status) { (void)routeConnectionStatus(status, Slot); }
+template<MoonlightCoreSlot Slot>
+void commonHdrMode(bool enabled) { (void)routeHdrMode(enabled, Slot); }
+void commonRumbleTriggers(std::uint16_t controller, std::uint16_t left, std::uint16_t right) {
+    if (controller == 0U) { publishMoonlightTriggerRumble(left, right); }
+}
 void commonMotionState(std::uint16_t, std::uint8_t, std::uint16_t) {}
 void commonControllerLed(std::uint16_t, std::uint8_t, std::uint8_t, std::uint8_t) {}
 void commonAdaptiveTriggers(std::uint16_t, std::uint8_t, std::uint8_t, std::uint8_t,
                             std::uint8_t*, std::uint8_t*) {}
+template<MoonlightCoreSlot Slot>
 int commonVideoSetup(int format, int width, int height, int redrawRate, void*, int) {
-    return routeVideoSetup(format, width, height, redrawRate);
+    return routeVideoSetup(format, width, height, redrawRate, Slot);
 }
-void commonVideoStart() { (void)routeVideoStart(); }
-void commonVideoStop() { (void)routeVideoStop(); }
-void commonVideoCleanup() { (void)routeVideoCleanup(); }
+template<MoonlightCoreSlot Slot>
+void commonVideoStart() { (void)routeVideoStart(Slot); }
+template<MoonlightCoreSlot Slot>
+void commonVideoStop() { (void)routeVideoStop(Slot); }
+template<MoonlightCoreSlot Slot>
+void commonVideoCleanup() { (void)routeVideoCleanup(Slot); }
+template<MoonlightCoreSlot Slot>
 int commonVideoPayload(PDECODE_UNIT decodeUnit) {
-    return routeCommonCVideoPayload(decodeUnit);
+    return routeCommonCVideoPayload(decodeUnit, Slot);
 }
+template<MoonlightCoreSlot Slot>
 int commonAudioInit(int configuration, const POPUS_MULTISTREAM_CONFIGURATION opus,
                     void*, int) {
     if (opus == nullptr) {
@@ -1129,18 +1182,27 @@ int commonAudioInit(int configuration, const POPUS_MULTISTREAM_CONFIGURATION opu
     mapped.coupledStreams = opus->coupledStreams;
     mapped.samplesPerFrame = opus->samplesPerFrame;
     std::copy(std::begin(opus->mapping), std::end(opus->mapping), mapped.mapping.begin());
-    return routeAudioInit(configuration, mapped);
+    return routeAudioInit(configuration, mapped, Slot);
 }
-void commonAudioStart() { (void)routeAudioStart(); }
-void commonAudioStop() { (void)routeAudioStop(); }
-void commonAudioCleanup() { (void)routeAudioCleanup(); }
+template<MoonlightCoreSlot Slot>
+void commonAudioStart() { (void)routeAudioStart(Slot); }
+template<MoonlightCoreSlot Slot>
+void commonAudioStop() { (void)routeAudioStop(Slot); }
+template<MoonlightCoreSlot Slot>
+void commonAudioCleanup() { (void)routeAudioCleanup(Slot); }
+template<MoonlightCoreSlot Slot>
 void commonAudioPayload(char* bytes, int count) {
-    routeRawAudioPayload(reinterpret_cast<const std::uint8_t*>(bytes), count);
+    routeRawAudioPayload(reinterpret_cast<const std::uint8_t*>(bytes), count, Slot);
 }
 
+template<MoonlightCoreSlot Slot>
 class ProductDriverPort final : public DriverPort {
 public:
     int start(const WireProjection& wire) override {
+        const auto* api = moonlightCommonCoreApi(Slot);
+        if (api == nullptr) {
+            return -1;
+        }
         SERVER_INFORMATION server;
         STREAM_CONFIGURATION stream;
         CONNECTION_LISTENER_CALLBACKS connectionCallbacks;
@@ -1176,40 +1238,40 @@ public:
         std::memcpy(stream.remoteInputAesIv, wire.remoteInputIv.data(),
                     wire.remoteInputIv.size());
 
-        connectionCallbacks.stageStarting = commonStageStarting;
-        connectionCallbacks.stageComplete = commonStageComplete;
-        connectionCallbacks.stageFailed = commonStageFailed;
-        connectionCallbacks.connectionStarted = commonConnectionStarted;
-        connectionCallbacks.connectionTerminated = commonConnectionTerminated;
-        connectionCallbacks.logMessage = commonLogMessage;
+        connectionCallbacks.stageStarting = commonStageStarting<Slot>;
+        connectionCallbacks.stageComplete = commonStageComplete<Slot>;
+        connectionCallbacks.stageFailed = commonStageFailed<Slot>;
+        connectionCallbacks.connectionStarted = commonConnectionStarted<Slot>;
+        connectionCallbacks.connectionTerminated = commonConnectionTerminated<Slot>;
+        connectionCallbacks.logMessage = commonLogMessage<Slot>;
         connectionCallbacks.rumble = commonRumble;
-        connectionCallbacks.connectionStatusUpdate = commonConnectionStatus;
-        connectionCallbacks.setHdrMode = commonHdrMode;
+        connectionCallbacks.connectionStatusUpdate = commonConnectionStatus<Slot>;
+        connectionCallbacks.setHdrMode = commonHdrMode<Slot>;
         connectionCallbacks.rumbleTriggers = commonRumbleTriggers;
         connectionCallbacks.setMotionEventState = commonMotionState;
         connectionCallbacks.setControllerLED = commonControllerLed;
         connectionCallbacks.setAdaptiveTriggers = commonAdaptiveTriggers;
-        videoCallbacks.setup = commonVideoSetup;
-        videoCallbacks.start = commonVideoStart;
-        videoCallbacks.stop = commonVideoStop;
-        videoCallbacks.cleanup = commonVideoCleanup;
-        videoCallbacks.submitDecodeUnit = commonVideoPayload;
-        videoCallbacks.capabilities = 0;
-        audioCallbacks.init = commonAudioInit;
-        audioCallbacks.start = commonAudioStart;
-        audioCallbacks.stop = commonAudioStop;
-        audioCallbacks.cleanup = commonAudioCleanup;
-        audioCallbacks.decodeAndPlaySample = commonAudioPayload;
+        videoCallbacks.setup = commonVideoSetup<Slot>;
+        videoCallbacks.start = commonVideoStart<Slot>;
+        videoCallbacks.stop = commonVideoStop<Slot>;
+        videoCallbacks.cleanup = commonVideoCleanup<Slot>;
+        videoCallbacks.submitDecodeUnit = commonVideoPayload<Slot>;
+        videoCallbacks.capabilities = wire.videoCapabilities;
+        audioCallbacks.init = commonAudioInit<Slot>;
+        audioCallbacks.start = commonAudioStart<Slot>;
+        audioCallbacks.stop = commonAudioStop<Slot>;
+        audioCallbacks.cleanup = commonAudioCleanup<Slot>;
+        audioCallbacks.decodeAndPlaySample = commonAudioPayload<Slot>;
         audioCallbacks.capabilities = 0;
 
-        const int result = LiStartConnection(
+        const int result = api->startConnection(
             &server, &stream, &connectionCallbacks, &videoCallbacks,
             &audioCallbacks, nullptr, 0, nullptr, 0);
         if (result != 0) {
             // A failed LiStartConnection() has already completed its internal
             // LiStopConnection() unwind, so no common-c worker can still read
             // the process-global remote input material.
-            clearCommonCGlobalRemoteInputSecrets();
+            api->clearRemoteInputSecrets();
         }
         secureWipe(&stream, sizeof(stream));
         secureWipe(&server, sizeof(server));
@@ -1218,12 +1280,33 @@ public:
         secureWipe(&audioCallbacks, sizeof(audioCallbacks));
         return result;
     }
-    void interrupt() override { LiInterruptConnection(); }
-    void requestIdr() noexcept override { LiRequestIdrFrame(); }
+    void interrupt() override {
+        if (const auto* api = moonlightCommonCoreApi(Slot); api != nullptr) {
+            api->interruptConnection();
+        }
+    }
+    void requestIdr() noexcept override {
+        if (const auto* api = moonlightCommonCoreApi(Slot); api != nullptr) {
+            api->requestIdrFrame();
+        }
+    }
+    bool negotiatedTransport(MoonlightCommonCNegotiatedTransport& out) noexcept override {
+        const auto* api = moonlightCommonCoreApi(Slot);
+        if (api == nullptr || api->negotiatedTransport == nullptr) {
+            return false;
+        }
+        std::uint32_t features = 0U;
+        api->negotiatedTransport(&features, &out.rtspPort, &out.controlPort,
+                                 &out.videoPort, &out.audioPort);
+        out.encryptionStreams = moonlightEncryptionStreamsFromHostFeatures(features);
+        return true;
+    }
     void stop() override {
-        LiStopConnection();
-        // LiStopConnection() joins/stops every stream before returning.
-        clearCommonCGlobalRemoteInputSecrets();
+        if (const auto* api = moonlightCommonCoreApi(Slot); api != nullptr) {
+            api->stopConnection();
+            // LiStopConnection joins this core's workers before returning.
+            api->clearRemoteInputSecrets();
+        }
     }
 };
 #endif
@@ -1234,8 +1317,8 @@ public:
                    std::shared_ptr<DriverPort> driver,
                    std::shared_ptr<MoonlightCommonCMediaPort> media,
                    std::function<std::uint64_t()> clock,
-                   bool manualClock)
-        : owner_(&owner), driver_(std::move(driver)), media_(std::move(media)),
+                   bool manualClock, MoonlightCoreSlot slot)
+        : owner_(&owner), slot_(slot), driver_(std::move(driver)), media_(std::move(media)),
           clock_(std::move(clock)), manualClock_(manualClock),
           scheduler_([this]() { schedulerLoop(); }) {}
 
@@ -1244,6 +1327,7 @@ public:
     MoonlightCommonCStartResult start(
         MoonlightCommonCRequest request,
         std::shared_ptr<MoonlightCommonCMediaPort> mediaOverride = nullptr) noexcept;
+    bool requestPresentationIdr(const MoonlightSessionKey& key) noexcept;
     MoonlightStopStatus requestStop(const MoonlightSessionKey& key) noexcept;
     MoonlightStopStatus stop(const MoonlightSessionKey& key,
                              std::chrono::milliseconds timeout) noexcept;
@@ -1267,6 +1351,7 @@ private:
         const MoonlightSessionKey& key) const noexcept;
 
     MoonlightSessionOwner* const owner_;
+    const MoonlightCoreSlot slot_;
     const std::shared_ptr<DriverPort> driver_;
     const std::shared_ptr<MoonlightCommonCMediaPort> media_;
     const std::function<std::uint64_t()> clock_;
@@ -1447,10 +1532,10 @@ namespace {
 Invocation::Invocation(AdapterRuntime* runtime, MoonlightSessionOwner* owner,
                        std::shared_ptr<DriverPort> driver,
                        std::shared_ptr<MoonlightCommonCMediaPort> media,
-                       MoonlightCommonCRequest request) noexcept
+                       MoonlightCommonCRequest request, MoonlightCoreSlot slot) noexcept
     : runtime_(runtime), owner_(owner), driver_(std::move(driver)),
-      media_(std::move(media)), request_(std::move(request)),
-      staleBaseline_(routerSlot().staleCallbacks.load(std::memory_order_relaxed)) {}
+      media_(std::move(media)), request_(std::move(request)), slot_(slot),
+      staleBaseline_(routerSlot(slot).staleCallbacks.load(std::memory_order_relaxed)) {}
 
 MoonlightSessionKey Invocation::key() const noexcept {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -1471,7 +1556,7 @@ bool Invocation::installRouter() noexcept {
         }
         installKey = key_;
     }
-    auto& slot = routerSlot();
+    auto& slot = routerSlot(slot_);
     {
         std::lock_guard<std::mutex> lock(slot.mutex);
         if (!slot.invocation.expired() ||
@@ -1498,7 +1583,7 @@ void Invocation::retireRouter() noexcept {
         routerInstalled_ = false;
         retireKey = key_;
     }
-    auto& slot = routerSlot();
+    auto& slot = routerSlot(slot_);
     std::lock_guard<std::mutex> lock(slot.mutex);
     const auto current = slot.invocation.lock();
     if (current.get() == this && slot.key == retireKey) {
@@ -1634,6 +1719,7 @@ int Invocation::runStart(MoonlightSessionOwner::StartContext& context) {
         wire_.encryptionFlags = static_cast<std::int32_t>(
             offer.candidateEncryptionStreams &
             (MoonlightStreamEncryptAudio | MoonlightStreamEncryptVideo));
+        wire_.videoCapabilities = moonlightVideoCallbackCapabilities(offer);
         leaseBound = MoonlightCommonCAdapterAccess::bindAndProject(
             request_.launchLease, key_, wire_);
         if (!leaseBound) {
@@ -1914,8 +2000,59 @@ bool Invocation::onStageComplete(std::int32_t rawStage) noexcept {
         protocolFailure(MoonlightCommonCCode::ProtocolViolation, rawStage);
         return false;
     }
+    if (stage == MoonlightCommonCStage::RtspHandshake) {
+        const auto refusal = acceptRtspNegotiation();
+        if (refusal != MoonlightCommonCCode::None) {
+            lease.reset();
+            protocolFailure(refusal);
+            return false;
+        }
+    }
     runtime_->armDeadline(key(), request_.deadlines.overallMonotonicMs, 0U);
     return true;
+}
+
+// Runs on the connection thread right after the RTSP handshake, before the control, video and audio streams start,
+// so a refusal here stops the connection before any media is sent or received.
+MoonlightCommonCCode Invocation::acceptRtspNegotiation() noexcept {
+    std::uint32_t required = MoonlightStreamEncryptNone;
+    const std::function<bool(const MoonlightCommonCNegotiatedTransport&)>* hook = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (request_.streamConfig.offer.has_value()) {
+            required = request_.streamConfig.offer->requiredEncryptionStreams;
+        }
+        // request_ is fixed after start(); the hook object outlives this callback.
+        if (request_.transportNegotiated) {
+            hook = &request_.transportNegotiated;
+        }
+    }
+    if (required == MoonlightStreamEncryptNone && hook == nullptr) {
+        return MoonlightCommonCCode::None;
+    }
+    MoonlightCommonCNegotiatedTransport negotiated;
+    const bool reported = driver_->negotiatedTransport(negotiated);
+    // Required encryption is accepted only on positive proof: a driver that cannot report what the host enabled
+    // fails closed exactly like a host that declined.
+    if (required != MoonlightStreamEncryptNone &&
+        (!reported || (negotiated.encryptionStreams & required) != required)) {
+        return MoonlightCommonCCode::EncryptionRequiredUnavailable;
+    }
+    if (hook != nullptr) {
+        if (!reported) {
+            negotiated = MoonlightCommonCNegotiatedTransport {};
+        }
+        bool opened = false;
+        try {
+            opened = (*hook)(negotiated);
+        } catch (...) {
+            opened = false;
+        }
+        if (!opened) {
+            return MoonlightCommonCCode::TransportRouteUnavailable;
+        }
+    }
+    return MoonlightCommonCCode::None;
 }
 
 bool Invocation::onStageFailed(std::int32_t rawStage,
@@ -2222,11 +2359,25 @@ bool Invocation::bindVideoIdentityLocked(
     return true;
 }
 
+bool Invocation::requestPresentationIdr(const MoonlightSessionKey& key) noexcept {
+    auto lease = acquireCallback();
+    if (!lease.valid()) { return false; }
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (key_ != key || finalizing_ || terminal_ || !videoStarted_ || !transportReady_) {
+        return false;
+    }
+    videoIdrRequestPending_ = true;
+    driver_->requestIdr();
+    return true;
+}
+
 int Invocation::requestVideoIdrOnceLocked() noexcept {
-    if (videoIdrRequestPending_) {
+    const auto now = std::chrono::steady_clock::now();
+    if (videoIdrRequestPending_ && now - videoIdrRequestedAt_ < std::chrono::seconds(1)) {
         return DR_OK;
     }
     videoIdrRequestPending_ = true;
+    videoIdrRequestedAt_ = now;
     return DR_NEED_IDR;
 }
 
@@ -2247,8 +2398,10 @@ int Invocation::mapVideoSubmitResultLocked(
         // open and request the IDR through its asynchronous control-stream
         // API. Decoder-side admission drops unsafe dependent frames without
         // making common-c freeze its complete video delivery path.
-        if (!videoIdrRequestPending_) {
+        const auto now = std::chrono::steady_clock::now();
+        if (!videoIdrRequestPending_ || now - videoIdrRequestedAt_ >= std::chrono::seconds(1)) {
             videoIdrRequestPending_ = true;
+            videoIdrRequestedAt_ = now;
 #if !defined(RDP_TESTS_ONLY)
             OH_LOG_WARN(LOG_APP,
                         "video pressure: request IDR out of band; decoder owns dependent-frame gate");
@@ -2257,6 +2410,9 @@ int Invocation::mapVideoSubmitResultLocked(
         }
         return DR_OK;
     }
+    // Surface rebind explicitly requests a new IDR through
+    // requestPresentationIdr(). Repeated Needs on the same stream must not
+    // undo the pending request while waiting for an accepted IDR.
     return requestVideoIdrOnceLocked();
 }
 
@@ -2294,6 +2450,11 @@ int Invocation::onCommonCVideoPayload(PDECODE_UNIT decodeUnit) noexcept {
 
     ProjectedCommonCVideoUnit projected;
     if (!projectCommonCVideoUnit(decodeUnit, exactKey, exactProfile, projected)) {
+#if !defined(RDP_TESTS_ONLY)
+        OH_LOG_WARN(LOG_APP, "video unit rejected type=%{public}d bytes=%{public}d",
+                    decodeUnit == nullptr ? -1 : decodeUnit->frameType,
+                    decodeUnit == nullptr ? -1 : decodeUnit->fullLength);
+#endif
         std::lock_guard<std::mutex> lock(mutex_);
         return requestVideoIdrOnceLocked();
     }
@@ -2562,7 +2723,7 @@ MoonlightCommonCSnapshot Invocation::snapshot() const noexcept {
     result.secretsCleared = secretsCleared_;
     result.lastSequence = nextSequence_ == 0U ? 0U : nextSequence_ - 1U;
     result.droppedEvents = droppedEvents_;
-    const auto staleNow = routerSlot().staleCallbacks.load(
+    const auto staleNow = routerSlot(slot_).staleCallbacks.load(
         std::memory_order_relaxed);
     result.staleCallbacks = staleNow >= staleBaseline_
                                 ? staleNow - staleBaseline_
@@ -2605,6 +2766,7 @@ MoonlightCommonCTestWireSnapshot Invocation::testWireSnapshot() const noexcept {
     result.colorSpace = wire_.colorSpace;
     result.colorRange = wire_.colorRange;
     result.encryptionFlags = wire_.encryptionFlags;
+    result.videoCapabilities = wire_.videoCapabilities;
     result.remoteInputKey = wire_.remoteInputKey;
     result.remoteInputIv = wire_.remoteInputIv;
     return result;
@@ -2699,7 +2861,7 @@ MoonlightCommonCStartResult AdapterRuntime::start(
         const auto sessionId = request.sessionId;
         const auto generation = request.generation;
         auto invocation = std::make_shared<Invocation>(
-            this, owner_, driver_, std::move(media), std::move(request));
+            this, owner_, driver_, std::move(media), std::move(request), slot_);
         {
             std::lock_guard<std::mutex> lock(mutex_);
             if (shuttingDown_ || active_ != nullptr) {
@@ -2737,6 +2899,16 @@ MoonlightCommonCStartResult AdapterRuntime::start(
         return {MoonlightCommonCStartStatus::InternalFailure,
                 MoonlightCommonCCode::DriverException, {}};
     }
+}
+
+bool AdapterRuntime::requestPresentationIdr(const MoonlightSessionKey& key) noexcept {
+    std::shared_ptr<Invocation> invocation;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (activeKey_ != key) { return false; }
+        invocation = active_;
+    }
+    return invocation != nullptr && invocation->requestPresentationIdr(key);
 }
 
 MoonlightStopStatus AdapterRuntime::requestStop(
@@ -3006,23 +3178,27 @@ MoonlightCommonCAdapter::MoonlightCommonCAdapter(std::unique_ptr<Impl> impl)
 
 MoonlightCommonCAdapter::~MoonlightCommonCAdapter() = default;
 
-MoonlightCommonCAdapter& MoonlightCommonCAdapter::process() {
+MoonlightCommonCAdapter& MoonlightCommonCAdapter::process(MoonlightCoreSlot slot) {
+    const auto create = [](auto selected) {
+        constexpr MoonlightCoreSlot engine = decltype(selected)::value;
 #if defined(RDP_TESTS_ONLY)
-    static MoonlightCommonCTestDriver rejected {
-        []() { return -1; }, []() {}, []() {}};
-    static MoonlightCommonCAdapter adapter(std::make_unique<Impl>(
-        std::make_unique<AdapterRuntime>(
-            MoonlightSessionOwner::process(),
-            std::make_shared<TestDriverPort>(std::move(rejected)),
-            std::make_shared<NullMediaPort>(), steadyMonotonicMs, false)));
+        MoonlightCommonCTestDriver rejected {[]() { return -1; }, []() {}, []() {}};
+        auto driver = std::make_shared<TestDriverPort>(std::move(rejected));
 #else
-    static MoonlightCommonCAdapter adapter(std::make_unique<Impl>(
-        std::make_unique<AdapterRuntime>(
-            MoonlightSessionOwner::process(),
-            std::make_shared<ProductDriverPort>(),
-            std::make_shared<NullMediaPort>(), steadyMonotonicMs, false)));
+        auto driver = std::make_shared<ProductDriverPort<engine>>();
 #endif
-    return adapter;
+        return std::make_unique<Impl>(std::make_unique<AdapterRuntime>(
+            MoonlightSessionOwner::process(engine), std::move(driver),
+            std::make_shared<NullMediaPort>(), steadyMonotonicMs, false, engine));
+    };
+    if (slot == MoonlightCoreSlot::Secondary) {
+        static MoonlightCommonCAdapter secondary(
+            create(std::integral_constant<MoonlightCoreSlot, MoonlightCoreSlot::Secondary>{}));
+        return secondary;
+    }
+    static MoonlightCommonCAdapter primary(
+        create(std::integral_constant<MoonlightCoreSlot, MoonlightCoreSlot::Primary>{}));
+    return primary;
 }
 
 #if defined(RDP_NATIVE_CALLBACK_TESTING)
@@ -3030,11 +3206,11 @@ std::unique_ptr<MoonlightCommonCAdapter>
 MoonlightCommonCAdapter::createForTesting(
     MoonlightSessionOwner& owner, MoonlightCommonCTestDriver driver,
     std::shared_ptr<MoonlightCommonCMediaPort> mediaPort,
-    std::function<std::uint64_t()> monotonicClock) {
+    std::function<std::uint64_t()> monotonicClock, MoonlightCoreSlot engine) {
     if (!driver.valid() || mediaPort == nullptr || !monotonicClock) {
         return nullptr;
     }
-    auto& slot = routerSlot();
+    auto& slot = routerSlot(engine);
     {
         std::lock_guard<std::mutex> lock(slot.mutex);
         if (slot.invocation.expired()) {
@@ -3047,7 +3223,7 @@ MoonlightCommonCAdapter::createForTesting(
         new MoonlightCommonCAdapter(std::make_unique<Impl>(
             std::make_unique<AdapterRuntime>(
                 owner, std::make_shared<TestDriverPort>(std::move(driver)),
-                std::move(mediaPort), std::move(monotonicClock), true))));
+                std::move(mediaPort), std::move(monotonicClock), true, engine))));
 }
 
 void MoonlightCommonCAdapter::notifyClockForTesting() noexcept {
@@ -3068,6 +3244,10 @@ MoonlightCommonCStartResult MoonlightCommonCAdapter::startWithMedia(
                 MoonlightCommonCCode::RuntimeProofRequired, {}};
     }
     return impl_->runtime->start(std::move(request), std::move(mediaPort));
+}
+
+bool MoonlightCommonCAdapter::requestPresentationIdr(const MoonlightSessionKey& key) noexcept {
+    return impl_->runtime->requestPresentationIdr(key);
 }
 
 MoonlightStopStatus MoonlightCommonCAdapter::requestStop(
@@ -3107,8 +3287,9 @@ int MoonlightCommonCAdapter::productionLinkSmoke() noexcept {
 }
 
 #if defined(RDP_NATIVE_CALLBACK_TESTING)
-bool MoonlightCommonCTestHarness::stageStarting(std::int32_t stage) noexcept {
-    return routeStageStarting(stage);
+bool MoonlightCommonCTestHarness::stageStarting(
+    std::int32_t stage, MoonlightCoreSlot slot) noexcept {
+    return routeStageStarting(stage, slot);
 }
 bool MoonlightCommonCTestHarness::stageComplete(std::int32_t stage) noexcept {
     return routeStageComplete(stage);

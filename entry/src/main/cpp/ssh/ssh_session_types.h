@@ -70,6 +70,8 @@ struct SshSessionSnapshot {
     int port = 22;
     bool backgroundLimited = false;
     std::string lastEventType;
+    /** SSH over RustDesk: 0 not a tunnel or not known yet, 1 unencrypted, 2 encrypted, 3 encrypted + identity verified. */
+    int rustdeskChannelSecurity = 0;
 };
 
 #endif // SSH_SESSION_TYPES_H

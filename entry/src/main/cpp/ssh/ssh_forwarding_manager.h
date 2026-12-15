@@ -112,7 +112,8 @@ public:
 
     // Start and stop only update ownership state. Socket/channel work is
     // performed by the SSH session owner reactor in a later integration step.
-    SshForwardingResult start(const std::string& id, uint64_t sessionGeneration);
+    SshForwardingResult start(const std::string& id, uint64_t sessionGeneration,
+                              uint64_t transferredBeforeReconnect = 0);
     SshForwardingResult markListening(const std::string& id, uint64_t sessionGeneration,
                                       const std::string& actualBindHost = "",
                                       int actualBindPort = 0,

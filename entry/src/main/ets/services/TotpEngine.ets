@@ -183,7 +183,9 @@ const SHA512_K_HI: number[] = [
   0x27B70A85, 0x2E1B2138, 0x4D2C6DFC, 0x53380D13, 0x650A7354, 0x766A0ABB, 0x81C2C92E, 0x92722C85,
   0xA2BFE8A1, 0xA81A664B, 0xC24B8B70, 0xC76C51A3, 0xD192E819, 0xD6990624, 0xF40E3585, 0x106AA070,
   0x19A4C116, 0x1E376C08, 0x2748774C, 0x34B0BCB5, 0x391C0CB3, 0x4ED8AA4A, 0x5B9CCA4F, 0x682E6FF3,
-  0x748F82EE, 0x78A5636F, 0x84C87814, 0x8CC70208, 0x90BEFFFA, 0xA4506CEB, 0xBEF9A3F7, 0xC67178F2
+  0x748F82EE, 0x78A5636F, 0x84C87814, 0x8CC70208, 0x90BEFFFA, 0xA4506CEB, 0xBEF9A3F7, 0xC67178F2,
+  0xCA273ECE, 0xD186B8C7, 0xEADA7DD6, 0xF57D4F7F, 0x06F067AA, 0x0A637DC5, 0x113F9804, 0x1B710B35,
+  0x28DB77F5, 0x32CAAB7B, 0x3C9EBE0A, 0x431D67C4, 0x4CC5D4BE, 0x597F299C, 0x5FCB6FAB, 0x6C44198C
 ];
 const SHA512_K_LO: number[] = [
   0xD728AE22, 0x23EF65CD, 0xEC4D3B2F, 0x8189DBBC, 0xF348B538, 0xB605D019, 0xAF194F9B, 0xDA6D8118,
@@ -191,9 +193,11 @@ const SHA512_K_LO: number[] = [
   0x9EF14AD2, 0x384F25E3, 0x8B8CD5B5, 0x77AC9C65, 0x592B0275, 0x6EA6E483, 0xBD41FBD4, 0x831153B5,
   0xEE66DFAB, 0x2DB43210, 0x98FB213F, 0xBEEF0EE4, 0x3DA88FC2, 0x930AA725, 0xE003826F, 0x0A0E6E70,
   0x46D22FFC, 0x5C26C926, 0x5AC42AED, 0x9D95B3DF, 0x8BAF63DE, 0x3C77B2A8, 0x47EDAEE6, 0x1482353B,
-  0x4CF10364, 0xBC423001, 0xD0F89791, 0x0654BE30, 0xD6EF5218, 0x5565A910, 0x5771202A, 0x32BBD8B8,
-  0x2B0BFC9C, 0x270F25A6, 0x2E1B2138, 0x4D2C6DFC, 0x53380D13, 0x650A7354, 0x766A0ABB, 0x81C2C92E,
-  0x92722C85, 0xA2BFE8A1, 0xA81A664B, 0xC24B8B70, 0xC76C51A3, 0xD192E819, 0xD6990624, 0xF40E3585
+  0x4CF10364, 0xBC423001, 0xD0F89791, 0x0654BE30, 0xD6EF5218, 0x5565A910, 0x5771202A, 0x32BBD1B8,
+  0xB8D2D0C8, 0x5141AB53, 0xDF8EEB99, 0xE19B48A8, 0xC5C95A63, 0xE3418ACB, 0x7763E373, 0xD6B2B8A3,
+  0x5DEFB2FC, 0x43172F60, 0xA1F0AB72, 0x1A6439EC, 0x23631E28, 0xDE82BDE9, 0xB2C67915, 0xE372532B,
+  0xEA26619C, 0x21C0C207, 0xCDE0EB1E, 0xEE6ED178, 0x72176FBA, 0xA2C898A6, 0xBEF90DAE, 0x131C471B,
+  0x23047D84, 0x40C72493, 0x15C9BEBC, 0x9C100D4C, 0xCB3E42B6, 0xFC657E2A, 0x3AD6FAEC, 0x4A475817
 ];
 
 const SHA512_INIT_HI: number[] = [
@@ -246,7 +250,18 @@ function _sha512_Sigma1_hi(xh: number, xl: number): [number, number] {
 }
 
 function _rightRotate64(xh: number, xl: number, n: number): [number, number] {
-  // right-rotate 64-bit value by n bits (0 < n < 64)
+  // right-rotate 64-bit value by n bits (0 < n < 64).
+  // In ArkTS/JS, shift amounts are masked by & 31, so n >= 32 MUST swap hi and lo words.
+  if (n === 32) {
+    return [xl >>> 0, xh >>> 0];
+  }
+  if (n > 32) {
+    const s: number = n - 32;
+    return [
+      ((xl >>> s) | (xh << (32 - s))) >>> 0,
+      ((xh >>> s) | (xl << (32 - s))) >>> 0
+    ];
+  }
   return [
     ((xh >>> n) | (xl << (32 - n))) >>> 0,
     ((xl >>> n) | (xh << (32 - n))) >>> 0
@@ -316,8 +331,8 @@ function _sha512(data: Uint8Array): Uint8Array {
     const off: number = block * 128;
     for (let i = 0; i < 16; i++) {
       const b: number = off + i * 8;
-      wHi[i] = (padded[b] << 24) | (padded[b + 1] << 16) | (padded[b + 2] << 8) | padded[b + 3];
-      wLo[i] = (padded[b + 4] << 24) | (padded[b + 5] << 16) | (padded[b + 6] << 8) | padded[b + 7];
+      wHi[i] = ((padded[b] << 24) | (padded[b + 1] << 16) | (padded[b + 2] << 8) | padded[b + 3]) >>> 0;
+      wLo[i] = ((padded[b + 4] << 24) | (padded[b + 5] << 16) | (padded[b + 6] << 8) | padded[b + 7]) >>> 0;
     }
     for (let i = 16; i < 80; i++) {
       const s0 = _sha512_sigma0_hi(wHi[i - 15], wLo[i - 15]);
@@ -357,14 +372,14 @@ function _sha512(data: Uint8Array): Uint8Array {
       const aNext = _add64(t1[0], t1[1], t2a[0], t2a[1]);
       ahi = aNext[0]; alo = aNext[1];
     }
-    hh[0] = (hh[0] + ahi) >>> 0; hl[0] = (hl[0] + alo) >>> 0;
-    hh[1] = (hh[1] + bhi) >>> 0; hl[1] = (hl[1] + blo) >>> 0;
-    hh[2] = (hh[2] + chi) >>> 0; hl[2] = (hl[2] + clo) >>> 0;
-    hh[3] = (hh[3] + dhi) >>> 0; hl[3] = (hl[3] + dlo) >>> 0;
-    hh[4] = (hh[4] + ehi) >>> 0; hl[4] = (hl[4] + elo) >>> 0;
-    hh[5] = (hh[5] + fhi) >>> 0; hl[5] = (hl[5] + flo) >>> 0;
-    hh[6] = (hh[6] + ghi) >>> 0; hl[6] = (hl[6] + glo) >>> 0;
-    hh[7] = (hh[7] + hhi) >>> 0; hl[7] = (hl[7] + hlo) >>> 0;
+    const h0 = _add64(hh[0], hl[0], ahi, alo); hh[0] = h0[0]; hl[0] = h0[1];
+    const h1 = _add64(hh[1], hl[1], bhi, blo); hh[1] = h1[0]; hl[1] = h1[1];
+    const h2 = _add64(hh[2], hl[2], chi, clo); hh[2] = h2[0]; hl[2] = h2[1];
+    const h3 = _add64(hh[3], hl[3], dhi, dlo); hh[3] = h3[0]; hl[3] = h3[1];
+    const h4 = _add64(hh[4], hl[4], ehi, elo); hh[4] = h4[0]; hl[4] = h4[1];
+    const h5 = _add64(hh[5], hl[5], fhi, flo); hh[5] = h5[0]; hl[5] = h5[1];
+    const h6 = _add64(hh[6], hl[6], ghi, glo); hh[6] = h6[0]; hl[6] = h6[1];
+    const h7 = _add64(hh[7], hl[7], hhi, hlo); hh[7] = h7[0]; hl[7] = h7[1];
   }
   // SHA-512 output: 64 bytes, 8 × 64-bit words big-endian (hi first, then lo)
   const result: Uint8Array = new Uint8Array(64);
@@ -426,12 +441,16 @@ function _hmacSha512(key: Uint8Array, message: Uint8Array): Uint8Array {
 function _generateCode(
   secretBase32: string, algorithm: TotpAlgorithm,
   digits: number, period: number, nowMs: number = Date.now()): TotpCode {
+  const safePeriod: number = Number.isFinite(period) && period >= 1 && period <= 3600
+    ? Math.floor(period) : 30;
+  const safeDigits: number = Number.isFinite(digits) && digits >= 4 && digits <= 10
+    ? Math.floor(digits) : 6;
 
   const now: number = Math.max(0, Math.floor(nowMs / 1000));
-  const counterVal: number = Math.floor(now / period);
-  const remaining: number = period - (now % period);
-  const progress: number = 1.0 - (remaining / period);
-  const validUntilMs: number = (counterVal + 1) * period * 1000;
+  const counterVal: number = Math.floor(now / safePeriod);
+  const remaining: number = safePeriod - (now % safePeriod);
+  const progress: number = 1.0 - (remaining / safePeriod);
+  const validUntilMs: number = (counterVal + 1) * safePeriod * 1000;
 
   const keyBytes: Uint8Array = decodeBase32(secretBase32);
 
@@ -461,11 +480,11 @@ function _generateCode(
     ((hmacResult[offset + 2] & 0xFF) << 8) |
     (hmacResult[offset + 3] & 0xFF);
 
-  const modVal: number = Math.pow(10, digits);
+  const modVal: number = Math.pow(10, safeDigits);
   const codeNum: number = binary % modVal;
 
-  return { code: codeNum.toString().padStart(digits, '0'), remaining: remaining,
-    total: period, progress: progress, counter: counterVal,
+  return { code: codeNum.toString().padStart(safeDigits, '0'), remaining: remaining,
+    total: safePeriod, progress: progress, counter: counterVal,
     validUntilMs: validUntilMs, valid: validUntilMs > nowMs };
 }
 
@@ -495,14 +514,17 @@ export class TotpEngine {
       const labelPart: string = urlPart.substring(0, queryIdx);
       const queryPart: string = urlPart.substring(queryIdx + 1);
 
-      const colonIdx: number = labelPart.indexOf(':');
+      // P1-24: Decode label BEFORE splitting on the first ':' so percent-encoded
+      // separators such as "GitHub%3Aalice" parse cleanly into issuer + account.
+      const decodedLabel: string = decodeURIComponent(labelPart);
+      const colonIdx: number = decodedLabel.indexOf(':');
       let issuer: string = '';
-      let account: string = labelPart;
+      let account: string = decodedLabel;
       if (colonIdx !== -1) {
-        issuer = decodeURIComponent(labelPart.substring(0, colonIdx));
-        account = decodeURIComponent(labelPart.substring(colonIdx + 1));
+        issuer = decodedLabel.substring(0, colonIdx).trim();
+        account = decodedLabel.substring(colonIdx + 1).trim();
       } else {
-        account = decodeURIComponent(labelPart);
+        account = decodedLabel.trim();
       }
 
       const params: Record<string, string> = {};
@@ -510,18 +532,38 @@ export class TotpEngine {
       for (let i = 0; i < pairs.length; i++) {
         const eqIdx: number = pairs[i].indexOf('=');
         if (eqIdx === -1) { continue; }
-        params[decodeURIComponent(pairs[i].substring(0, eqIdx))] =
-          decodeURIComponent(pairs[i].substring(eqIdx + 1));
+        const paramKey: string = decodeURIComponent(pairs[i].substring(0, eqIdx)).toLowerCase();
+        params[paramKey] = decodeURIComponent(pairs[i].substring(eqIdx + 1));
       }
 
-      if (!params['secret']) { return null; }
+      if (!params['secret'] || params['secret'].trim() === '') { return null; }
+
+      // P1-24: Strict bounds on digits (6..8, or valid 4..10 integer) and period (1..3600 integer)
+      // so malformed URIs (period=0/abc, digits=999999999) never produce NaN, div-by-zero, or OOM.
+      let digits: number = 6;
+      if (params['digits'] !== undefined && params['digits'].trim() !== '') {
+        const rawDigits: string = params['digits'].trim();
+        if (!/^\d+$/.test(rawDigits)) { return null; }
+        const parsedDigits: number = Number(rawDigits);
+        if (!Number.isInteger(parsedDigits) || parsedDigits < 4 || parsedDigits > 10) { return null; }
+        digits = parsedDigits;
+      }
+      let period: number = 30;
+      if (params['period'] !== undefined && params['period'].trim() !== '') {
+        const rawPeriod: string = params['period'].trim();
+        if (!/^\d+$/.test(rawPeriod)) { return null; }
+        const parsedPeriod: number = Number(rawPeriod);
+        if (!Number.isInteger(parsedPeriod) || parsedPeriod < 1 || parsedPeriod > 3600) { return null; }
+        period = parsedPeriod;
+      }
+
       const entry: TotpEntry = new TotpEntry();
       entry.id = TotpEntry.generateId();
-      entry.issuer = issuer || params['issuer'] || '';
+      entry.issuer = issuer || (params['issuer'] || '').trim();
       entry.account = account;
-      entry.secret = params['secret'];
-      entry.digits = parseInt(params['digits'] || '6');
-      entry.period = parseInt(params['period'] || '30');
+      entry.secret = params['secret'].trim();
+      entry.digits = digits;
+      entry.period = period;
 
       const algoStr: string = (params['algorithm'] || 'SHA1').toUpperCase();
       if (algoStr === 'SHA256') { entry.algorithm = TotpAlgorithm.SHA256; }

@@ -4,9 +4,29 @@ import {
   SshProxyHopMetadataV1,
   SshProxyProfileV1,
   deserializeSshProxyProfiles,
-  serializeSshProxyProfiles
+  serializeSshProxyProfiles,
+  sshProxyProfileIsPersistable
 } from './SshProxyProfilePolicy';
 import { SshJumpHop } from '../types/rdpnapi';
+import { cloneRustDeskRoutePart, isRustDeskTunnelHostId } from './rustdesktunnel/RustDeskTunnelRoutePolicy';
+import { LocalBackupRestoreFence } from './LocalBackupRestoreReceipt';
+import { activeOwnerScopeId } from './ActiveOwnerScopeBridge';
+import { legacyPrefsMigrationEligible, markLegacyPrefsStoreMigrated } from './LegacyPrefsOwnerMigration';
+
+/**
+ * Where the memory-only profiles of SSH-over-RustDesk hosts (`rdssh:` ids) come from. They are produced from the
+ * device-local tunnel table and the linked RustDesk host, are never read from or written to the shared route store,
+ * and return null while that data is locked, in conflict, in migration or not loaded.
+ */
+export interface SshTunnelProfileSource {
+  profile(hostId: string): SshProxyProfileV1 | null;
+}
+
+let tunnelProfileSource: SshTunnelProfileSource | null = null;
+
+export function setSshTunnelProfileSource(source: SshTunnelProfileSource | null): void {
+  tunnelProfileSource = source;
+}
 
 export const SSH_PROXY_PROFILE_PREFERENCES_NAME: string = 'RemoteDesktopSshProxyProfilePrefs';
 export const SSH_PROXY_PROFILE_PREFERENCES_KEY: string = 'ssh.proxy.profiles.v1';
@@ -78,6 +98,7 @@ function cloneProfile(profile: SshProxyProfileV1): SshProxyProfileV1 {
     }
   };
   if (profile.route.controlId !== undefined) { result.route.controlId = profile.route.controlId; }
+  if (profile.route.rustdesk !== undefined) { result.route.rustdesk = cloneRustDeskRoutePart(profile.route.rustdesk); }
   if (profile.proxyHost !== undefined) { result.proxyHost = profile.proxyHost; }
   if (profile.proxyPort !== undefined) { result.proxyPort = profile.proxyPort; }
   if (profile.proxyUsername !== undefined) { result.proxyUsername = profile.proxyUsername; }
@@ -99,13 +120,57 @@ export class SshProxyProfileStore {
   private initialized: boolean = false;
   private readable: boolean = false;
   private persistedRaw: string = '';
+  private boundOwner: string = '';
+  private restoreFence: LocalBackupRestoreFence | null = null;
+
+  initForBackupRestore(context: common.Context, fence: LocalBackupRestoreFence): boolean {
+    this.restoreFence = fence;
+    return this.init(context);
+  }
+
+  private scopeAllowed(): boolean {
+    return this.restoreFence === null || this.restoreFence.isCurrent();
+  }
+
+  private scopedKey(owner: string): string {
+    return SSH_PROXY_PROFILE_PREFERENCES_KEY + ':scope:' + owner;
+  }
+
+  private ensureCurrentScope(): boolean {
+    if (!this.initialized || this.context === null || !this.scopeAllowed()) { return false; }
+    const owner: string = this.restoreFence?.lease.ownerScopeId ?? activeOwnerScopeId();
+    if (this.boundOwner !== owner) {
+      return this.init(this.context);
+    }
+    return this.readable;
+  }
 
   init(context: common.Context): boolean {
+    if (!this.scopeAllowed()) { return false; }
     this.context = context; this.initialized = true; this.readable = false;
     this.profiles = []; this.persistedRaw = '';
-    const read: SshProxyProfilePreferenceRead = proxyPreferenceAdapter.read(
-      context, SSH_PROXY_PROFILE_PREFERENCES_NAME, SSH_PROXY_PROFILE_PREFERENCES_KEY);
+    const owner: string = this.restoreFence?.lease.ownerScopeId ?? activeOwnerScopeId();
+    this.boundOwner = owner;
+    const key: string = this.scopedKey(owner);
+    let read: SshProxyProfilePreferenceRead = proxyPreferenceAdapter.read(
+      context, SSH_PROXY_PROFILE_PREFERENCES_NAME, key);
     if (!read.ok) { return false; }
+    if (read.value.trim().length === 0) {
+      const legacyRead: SshProxyProfilePreferenceRead = proxyPreferenceAdapter.read(
+        context, SSH_PROXY_PROFILE_PREFERENCES_NAME, SSH_PROXY_PROFILE_PREFERENCES_KEY);
+      if (legacyRead.ok && legacyRead.value.trim().length > 0 &&
+        this.scopeAllowed() && legacyPrefsMigrationEligible(context, 'ssh_proxy_profiles_v1', owner) &&
+        deserializeSshProxyProfiles(legacyRead.value) !== null) {
+        if (this.scopeAllowed() && proxyPreferenceAdapter.write(context, SSH_PROXY_PROFILE_PREFERENCES_NAME, key, legacyRead.value)) {
+          const verify: SshProxyProfilePreferenceRead = proxyPreferenceAdapter.read(
+            context, SSH_PROXY_PROFILE_PREFERENCES_NAME, key);
+          if (verify.ok && verify.value === legacyRead.value && this.scopeAllowed()) {
+            markLegacyPrefsStoreMigrated(context, 'ssh_proxy_profiles_v1', owner);
+            read = verify;
+          }
+        }
+      }
+    }
     const parsed: SshProxyProfileV1[] | null = deserializeSshProxyProfiles(read.value);
     if (parsed === null) { return false; }
     this.profiles = parsed; this.persistedRaw = read.value; this.readable = true; return true;
@@ -113,7 +178,12 @@ export class SshProxyProfileStore {
 
   load(hostId: string): SshProxyProfileV1 | null {
     const id: string = hostId.trim();
-    if (!this.readable || id.length === 0) { return null; }
+    // Tunnel hosts never touch the shared route store (and `load` is called every 160 ms by the preflight, so it
+    // must not query storage for them): their profile is generated from the in-memory projection or is absent.
+    if (isRustDeskTunnelHostId(id)) {
+      return tunnelProfileSource === null ? null : tunnelProfileSource.profile(id);
+    }
+    if (!this.ensureCurrentScope() || id.length === 0) { return null; }
     for (let index: number = 0; index < this.profiles.length; index++) {
       if (this.profiles[index].hostId === id) { return cloneProfile(this.profiles[index]); }
     }
@@ -121,14 +191,18 @@ export class SshProxyProfileStore {
   }
 
   list(hostId: string = ''): SshProxyProfileV1[] {
-    if (!this.readable) { return []; }
+    if (!this.ensureCurrentScope()) { return []; }
     const id: string = hostId.trim();
     return this.profiles.filter((profile: SshProxyProfileV1): boolean => id.length === 0 || profile.hostId === id)
       .map((profile: SshProxyProfileV1): SshProxyProfileV1 => cloneProfile(profile));
   }
 
   upsert(profile: SshProxyProfileV1): boolean {
-    if (!this.initialized || !this.readable) { return false; }
+    // Explicit, before any storage read or serializer: a tunnel route must never touch ssh.proxy.profiles.v1.
+    if (!sshProxyProfileIsPersistable(profile)) { return false; }
+    if (!this.ensureCurrentScope()) { return false; }
+    // Refresh from Preferences before mutating so multiple instances never overwrite each other (P1-23).
+    if (this.context !== null && !this.init(this.context)) { return false; }
     const encodedOne: string | null = serializeSshProxyProfiles([profile]);
     if (encodedOne === null) { return false; }
     const normalized: SshProxyProfileV1[] | null = deserializeSshProxyProfiles(encodedOne);
@@ -142,7 +216,8 @@ export class SshProxyProfileStore {
   }
 
   remove(hostId: string): boolean {
-    if (!this.initialized || !this.readable) { return false; }
+    if (!this.ensureCurrentScope()) { return false; }
+    if (this.context !== null && !this.init(this.context)) { return false; }
     const id: string = hostId.trim();
     const next: SshProxyProfileV1[] = this.profiles.filter((item): boolean => item.hostId !== id);
     if (next.length === this.profiles.length) { return true; }
@@ -152,23 +227,31 @@ export class SshProxyProfileStore {
   }
 
   clear(): boolean {
-    if (!this.initialized || !this.readable) { return false; }
+    if (!this.ensureCurrentScope()) { return false; }
     if (this.profiles.length === 0) { return true; }
     if (!proxyPreferenceAdapter.remove(this.context as common.Context,
-      SSH_PROXY_PROFILE_PREFERENCES_NAME, SSH_PROXY_PROFILE_PREFERENCES_KEY)) { return false; }
+      SSH_PROXY_PROFILE_PREFERENCES_NAME, this.scopedKey(this.boundOwner))) { return false; }
     this.profiles = []; this.persistedRaw = ''; return true;
   }
 
   private write(snapshot: string): boolean {
+    if (!this.scopeAllowed()) { return false; }
+    const key: string = this.scopedKey(this.boundOwner);
     const ok: boolean = proxyPreferenceAdapter.write(this.context as common.Context,
-      SSH_PROXY_PROFILE_PREFERENCES_NAME, SSH_PROXY_PROFILE_PREFERENCES_KEY, snapshot);
-    if (ok) { return true; }
+      SSH_PROXY_PROFILE_PREFERENCES_NAME, key, snapshot);
+    if (ok) {
+      if (this.restoreFence === null) { return true; }
+      const readback: SshProxyProfilePreferenceRead = proxyPreferenceAdapter.read(this.context as common.Context,
+        SSH_PROXY_PROFILE_PREFERENCES_NAME, key);
+      return this.scopeAllowed() && readback.ok && readback.value === snapshot;
+    }
+    if (!this.scopeAllowed()) { return false; }
     if (this.persistedRaw.length > 0) {
       proxyPreferenceAdapter.write(this.context as common.Context,
-        SSH_PROXY_PROFILE_PREFERENCES_NAME, SSH_PROXY_PROFILE_PREFERENCES_KEY, this.persistedRaw);
+        SSH_PROXY_PROFILE_PREFERENCES_NAME, key, this.persistedRaw);
     } else {
       proxyPreferenceAdapter.remove(this.context as common.Context,
-        SSH_PROXY_PROFILE_PREFERENCES_NAME, SSH_PROXY_PROFILE_PREFERENCES_KEY);
+        SSH_PROXY_PROFILE_PREFERENCES_NAME, key);
     }
     return false;
   }

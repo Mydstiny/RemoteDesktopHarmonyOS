@@ -15,6 +15,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <functional>
 #include <mutex>
 #include <string>
 #include <utility>
@@ -48,6 +49,8 @@ struct SshAuthPromptRequest {
     std::string hostKeyRawBase64;
     std::string expectedHostKeyFingerprintSha256;
     bool hostKeyChanged = false;
+    /** RustDesk device questions only: wrong-answer attempts left (0 when not applicable). */
+    uint32_t attemptsRemaining = 0;
 };
 
 struct SshAuthPromptResponse {
@@ -206,6 +209,143 @@ public:
         return result;
     }
 
+    /**
+     * One RustDesk device question (password, 2FA code, approval wait, plain-channel notice). `kind` is one of the
+     * `rustdesk_*` names of ssh_rustdesk_tunnel_policy.h. The request carries one prompt, so the response carries
+     * one string: the answer, or an empty string for an acknowledgement. The wait ends at `absoluteDeadline`
+     * (the device's own limit), never later than the broker's own 120 seconds.
+     */
+    SshAuthPromptWaitResult waitForRustDeskAnswer(
+        uint64_t sessionId, uint64_t generation, const std::string& targetHost,
+        const std::string& kind, uint32_t attemptsRemaining,
+        std::string& answer,
+        std::chrono::steady_clock::time_point absoluteDeadline =
+            std::chrono::steady_clock::time_point::max()) {
+        sshWipeSensitiveString(answer);
+        answer.clear();
+        const auto startedAt = std::chrono::steady_clock::now();
+        const auto deadline = std::min(startedAt + kTimeout, absoluteDeadline);
+        if (deadline <= startedAt) {
+            return SshAuthPromptWaitResult::TimedOut;
+        }
+        const auto remainingMilliseconds =
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                deadline - startedAt).count();
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (closed_ || pending_) {
+                return closed_ ? SshAuthPromptWaitResult::Closed
+                               : SshAuthPromptWaitResult::Cancelled;
+            }
+            SshAuthPromptRequest request;
+            request.requestId = ++nextRequestId_;
+            request.sessionId = sessionId;
+            request.generation = generation;
+            request.targetHost = bounded(targetHost, 255);
+            request.hop = "rustdesk";
+            request.round = ++round_;
+            request.kind = bounded(kind, 48);
+            request.attemptsRemaining = attemptsRemaining;
+            request.prompts.push_back(SshAuthPrompt {std::string(), false});
+            request.expiresAtMs = nowMs() +
+                static_cast<uint64_t>(
+                    std::max<int64_t>(0, remainingMilliseconds));
+            pendingRequest_ = std::move(request);
+            pending_ = true;
+            responseReady_ = false;
+            cancelled_ = false;
+            responseValues_.clear();
+        }
+        cv_.notify_all();
+
+        std::unique_lock<std::mutex> lock(mutex_);
+        while (!responseReady_ && !cancelled_ && !closed_) {
+            if (cv_.wait_until(lock, deadline) == std::cv_status::timeout) {
+                break;
+            }
+        }
+        SshAuthPromptWaitResult result = SshAuthPromptWaitResult::Responded;
+        if (closed_) {
+            result = SshAuthPromptWaitResult::Closed;
+        } else if (cancelled_) {
+            result = SshAuthPromptWaitResult::Cancelled;
+        } else if (!responseReady_) {
+            result = SshAuthPromptWaitResult::TimedOut;
+        } else if (responseValues_.size() == 1) {
+            answer = std::move(responseValues_.front());
+            responseValues_.front().clear();
+        } else {
+            result = SshAuthPromptWaitResult::Cancelled;
+        }
+        clearPendingLocked();
+        return result;
+    }
+
+    /**
+     * Completion of a posted RustDesk question: how it ended and, for Responded, the answer (the caller wipes it).
+     * It runs on the thread that answered, cancelled or closed (never under the broker's own lock), at most once.
+     */
+    using RustDeskAnswerCompletion = std::function<void(SshAuthPromptWaitResult, std::string&&)>;
+
+    /**
+     * The non-blocking form of waitForRustDeskAnswer. The Rust login thread asks a question from inside its login
+     * loop and keeps answering the device's TestDelay while it waits, but only when the callback that carries the
+     * question returns at once. A callback that sleeps until the person answers (up to 120 seconds) stops that
+     * thread from replying, and the device drops the connection. This publishes the prompt and returns; the answer
+     * (respond), a cancellation (cancel, cancelAll), a close or a new connection ends it through `completion`.
+     * False when nothing was posted (the broker is closed, or a different question is pending). A stale posted
+     * question is replaced.
+     */
+    bool postRustDeskPrompt(
+        uint64_t sessionId, uint64_t generation, const std::string& targetHost,
+        const std::string& kind, uint32_t attemptsRemaining,
+        std::chrono::steady_clock::time_point absoluteDeadline,
+        RustDeskAnswerCompletion completion) {
+        const auto startedAt = std::chrono::steady_clock::now();
+        const auto deadline = std::min(startedAt + kTimeout, absoluteDeadline);
+        if (!completion || deadline <= startedAt) { return false; }
+        const auto remainingMilliseconds =
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                deadline - startedAt).count();
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (closed_ || (pending_ && !asyncCompletion_)) { return false; }
+            SshAuthPromptRequest request;
+            request.requestId = ++nextRequestId_;
+            request.sessionId = sessionId;
+            request.generation = generation;
+            request.targetHost = bounded(targetHost, 255);
+            request.hop = "rustdesk";
+            request.round = ++round_;
+            request.kind = bounded(kind, 48);
+            request.attemptsRemaining = attemptsRemaining;
+            request.prompts.push_back(SshAuthPrompt {std::string(), false});
+            request.expiresAtMs = nowMs() +
+                static_cast<uint64_t>(
+                    std::max<int64_t>(0, remainingMilliseconds));
+            clearPendingLocked();
+            pendingRequest_ = std::move(request);
+            pending_ = true;
+            cancelled_ = false;
+            asyncCompletion_ = std::move(completion);
+        }
+        cv_.notify_all();
+        return true;
+    }
+
+    /**
+     * Drops a posted question that nobody answered (the open ended first). Its completion never runs afterwards;
+     * one that is running right now has finished when this returns.
+     */
+    void withdrawRustDeskPrompt() {
+        std::unique_lock<std::mutex> lock(mutex_);
+        if (asyncCompletion_) { clearPendingLocked(); }
+        // A completion taken by respond/cancel/cancelAll/close counts as in flight from the moment it left the slot,
+        // inside the same critical section, so this cannot see "nothing pending" while one is about to run. Must not
+        // be called from inside a completion (it would wait for itself).
+        cv_.wait(lock, [this]() { return asyncInFlight_ == 0; });
+    }
+
     SshAuthPromptWaitResult waitForHostKeyDecision(
         uint64_t sessionId, uint64_t generation, const std::string& targetHost,
         const std::string& hop, const std::string& trustHostId,
@@ -285,7 +425,7 @@ public:
     }
 
     bool respond(SshAuthPromptResponse response) {
-        std::lock_guard<std::mutex> lock(mutex_);
+        std::unique_lock<std::mutex> lock(mutex_);
         if (!pending_ || closed_ || response.requestId != pendingRequest_.requestId ||
             response.sessionId != pendingRequest_.sessionId ||
             response.generation != pendingRequest_.generation || response.cancelled ||
@@ -296,6 +436,15 @@ public:
         for (const std::string& value : response.responses) {
             if (value.size() > kMaxPromptBytes) { return false; }
         }
+        if (asyncCompletion_) {
+            RustDeskAnswerCompletion completion = std::move(asyncCompletion_);
+            ++asyncInFlight_;
+            std::string answer = std::move(response.responses.front());
+            clearPendingLocked();
+            lock.unlock();
+            finishAsync(completion, SshAuthPromptWaitResult::Responded, answer);
+            return true;
+        }
         sshWipeSensitiveStrings(responseValues_);
         responseValues_ = std::move(response.responses);
         responseReady_ = true;
@@ -304,11 +453,20 @@ public:
     }
 
     bool cancel(uint64_t requestId, uint64_t sessionId, uint64_t generation) {
-        std::lock_guard<std::mutex> lock(mutex_);
+        std::unique_lock<std::mutex> lock(mutex_);
         if (!pending_ || closed_ || requestId != pendingRequest_.requestId ||
             sessionId != pendingRequest_.sessionId ||
             generation != pendingRequest_.generation) {
             return false;
+        }
+        if (asyncCompletion_) {
+            RustDeskAnswerCompletion completion = std::move(asyncCompletion_);
+            ++asyncInFlight_;
+            clearPendingLocked();
+            lock.unlock();
+            std::string none;
+            finishAsync(completion, SshAuthPromptWaitResult::Cancelled, none);
+            return true;
         }
         cancelled_ = true;
         cv_.notify_all();
@@ -316,17 +474,38 @@ public:
     }
 
     void cancelAll() {
-        std::lock_guard<std::mutex> lock(mutex_);
-        cancelled_ = true;
-        cv_.notify_all();
+        RustDeskAnswerCompletion completion;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            cancelled_ = true;
+            if (asyncCompletion_) {
+                completion = std::move(asyncCompletion_);
+                ++asyncInFlight_;
+                clearPendingLocked();
+            }
+            cv_.notify_all();
+        }
+        if (completion) {
+            std::string none;
+            finishAsync(completion, SshAuthPromptWaitResult::Cancelled, none);
+        }
     }
 
     void close() {
-        std::lock_guard<std::mutex> lock(mutex_);
-        closed_ = true;
-        cancelled_ = true;
-        clearPendingLocked();
-        cv_.notify_all();
+        RustDeskAnswerCompletion completion;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            closed_ = true;
+            cancelled_ = true;
+            if (asyncCompletion_) { ++asyncInFlight_; }
+            completion = std::move(asyncCompletion_);
+            clearPendingLocked();
+            cv_.notify_all();
+        }
+        if (completion) {
+            std::string none;
+            finishAsync(completion, SshAuthPromptWaitResult::Closed, none);
+        }
     }
 
     void resetForNewConnection() {
@@ -352,7 +531,26 @@ private:
         return value.substr(0, maxLength);
     }
 
+    // Runs a posted question's completion outside the state lock. The caller already counted it in asyncInFlight_
+    // (inside the critical section that took it); this releases the count when the completion has returned, which is
+    // what withdrawRustDeskPrompt() waits for. The answer is wiped afterwards.
+    void finishAsync(const RustDeskAnswerCompletion& completion, SshAuthPromptWaitResult result,
+                     std::string& answer) {
+#if defined(SSH_PROMPT_BROKER_TESTING)
+        if (afterTakeHookForTesting_) { afterTakeHookForTesting_(); }
+#endif
+        completion(result, std::move(answer));
+        sshWipeSensitiveString(answer);
+        answer.clear();
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            --asyncInFlight_;
+        }
+        cv_.notify_all();
+    }
+
     void clearPendingLocked() {
+        asyncCompletion_ = nullptr;
         pending_ = false;
         responseReady_ = false;
         sshWipeSensitiveStrings(responseValues_);
@@ -362,6 +560,16 @@ private:
 
     mutable std::mutex mutex_;
     std::condition_variable cv_;
+    RustDeskAnswerCompletion asyncCompletion_;
+    // Completions taken out of the slot and not yet returned (protected by mutex_).
+    uint32_t asyncInFlight_ = 0;
+#if defined(SSH_PROMPT_BROKER_TESTING)
+public:
+    // Host tests only: runs on the answering thread between taking the completion and calling it.
+    void setAfterTakeHookForTesting(std::function<void()> hook) { afterTakeHookForTesting_ = std::move(hook); }
+private:
+    std::function<void()> afterTakeHookForTesting_;
+#endif
     bool pending_ = false;
     bool responseReady_ = false;
     bool cancelled_ = false;

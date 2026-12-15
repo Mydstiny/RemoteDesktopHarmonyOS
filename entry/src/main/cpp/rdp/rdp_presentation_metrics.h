@@ -15,6 +15,8 @@ enum class RdpPresentResult : int32_t {
     InvalidFrame = -5,
     MakeCurrentFailed = -6,
     SwapFailed = -7,
+    // The renderer cannot take this frame on its GPU path; the caller may convert it itself.
+    Unsupported = -8,
     Exception = -98,
 };
 

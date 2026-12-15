@@ -8,7 +8,10 @@ import {
   shouldKeepRustDeskProSheetOpen,
   rustDeskProPeerIdForConnection,
   shouldOpenRustDeskProPreflight,
-  rustDeskNativeErrorDetail
+  rustDeskNativeErrorDetail,
+  rustDeskProNativeErrorMessage,
+  rustDeskWithheldTokenLoginMessage,
+  rustDeskServerRefusedMessage
 } from '../main/ets/services/RustDeskProConnectionPreflightPolicy';
 import { rustDeskProTokenMatchesConnection } from '../main/ets/model/RustDeskProModels';
 import { RemoteHost } from '../main/ets/model/RemoteHost';
@@ -22,6 +25,14 @@ import { rustDeskCodecConfigValue } from '../main/ets/services/RustDeskDiagnosti
 
 export default function rustDeskProConnectionPreflightPolicyTest(): void {
   describe('RustDeskProConnectionPreflightPolicy', (): void => {
+    it('explains_websocket_TLS_and_upgrade_failures_without_clearing_login', 0, (): void => {
+      const tls = 'RDERR|stage=relay|code=websocket_tls_failed|detail=WebSocket TLS or certificate validation failed';
+      expect(classifyRustDeskProNativeError(tls)).assertEqual('websocket_tls');
+      expect(rustDeskProNativeErrorMessage('websocket_tls', 'password').indexOf('证书') >= 0).assertTrue();
+      expect(classifyRustDeskProNativeError('WebSocket upgrade refused (HTTP 403)')).assertEqual('websocket_upgrade');
+      expect(rustDeskProNativeErrorMessage('websocket_upgrade', 'password').indexOf('Upgrade') >= 0).assertTrue();
+      expect(canInvalidateRustDeskProSession(tls, 'official_server_pro_token', true)).assertFalse();
+    });
     it('routes_only_after_real_authentication_succeeds', 0, (): void => {
       expect(shouldRouteAfterRustDeskProPreflight(RustDeskProPreflightState.IDLE)).assertFalse();
       expect(shouldRouteAfterRustDeskProPreflight(RustDeskProPreflightState.CONNECTING)).assertFalse();
@@ -235,6 +246,54 @@ export default function rustDeskProConnectionPreflightPolicyTest(): void {
       expect(classifyRustDeskProNativeError(
         'RDERR|stage=relay|code=relay_request_failed|attempt=191|detail=invalid_key'))
         .assertEqual('relay_auth');
+    });
+
+    it('turns_a_server_refusal_into_login_guidance', 0, (): void => {
+      expect(classifyRustDeskProNativeError(
+        'RDERR|stage=relay|code=relay_server_refused|attempt=4|detail=server refused: LOGIN REQUIRED'))
+        .assertEqual('relay_server_refused');
+      const untokened: string = rustDeskServerRefusedMessage('server refused: LOGIN REQUIRED', false);
+      expect(untokened).assertContain('LOGIN REQUIRED');
+      expect(untokened).assertContain('Server Pro');
+      expect(rustDeskServerRefusedMessage('server refused: denied', true)).assertContain('账号已附带');
+      expect(rustDeskProNativeErrorMessage('control_plane_incompatible', 'password', 'third_party_api_only'))
+        .assertContain('Server Pro');
+    });
+
+    it('explains_a_login_demand_when_the_token_was_withheld', 0, (): void => {
+      const reason: string = '这个中继还没有登录地址簿账号。';
+      expect(rustDeskWithheldTokenLoginMessage('control_plane_incompatible', true, false, reason))
+        .assertContain(reason);
+      expect(rustDeskWithheldTokenLoginMessage('control_plane_incompatible', true, true, reason)).assertEqual('');
+      expect(rustDeskWithheldTokenLoginMessage('relay_auth', true, false, reason)).assertEqual('');
+      expect(rustDeskWithheldTokenLoginMessage('control_plane_incompatible', false, false, '')).assertEqual('');
+    });
+
+    it('separates_server_pro_seat_limits_from_wrong_keys', 0, (): void => {
+      expect(classifyRustDeskProNativeError(
+        'RDERR|stage=relay|code=relay_license_overuse|attempt=192|detail=server licence has no free device seats'))
+        .assertEqual('relay_license_overuse');
+      expect(classifyRustDeskProNativeError('punch hole refused: LICENSE_OVERUSE'))
+        .assertEqual('relay_license_overuse');
+      expect(rustDeskProNativeErrorMessage('relay_license_overuse', 'password')).assertContain('授权设备数');
+    });
+
+    it('names_the_controlled_peer_when_hbbs_answers_or_stays_silent', 0, (): void => {
+      expect(classifyRustDeskProNativeError(
+        'RDERR|stage=relay|code=peer_unavailable|attempt=193|detail=remote peer is offline on this server'))
+        .assertEqual('peer_missing');
+      expect(classifyRustDeskProNativeError(
+        'RDERR|stage=relay|code=relay_peer_no_response|attempt=194|detail=the remote peer did not answer the relay request'))
+        .assertEqual('peer_no_response');
+      expect(rustDeskProNativeErrorMessage('peer_no_response', 'password')).assertContain('被控端没有响应');
+    });
+
+    it('relay_key_messages_name_the_fix_not_account_binding', 0, (): void => {
+      const wrong: string = rustDeskProNativeErrorMessage('relay_auth', 'password', 'oss_key_only', false);
+      const empty: string = rustDeskProNativeErrorMessage('relay_auth', 'password', 'oss_key_only', true);
+      expect(wrong).assertContain('id_ed25519.pub');
+      expect(empty).assertContain('没有填写');
+      expect(wrong.indexOf('账号绑定') < 0).assertTrue();
     });
 
     it('protects_a_new_token_generation_from_a_late_old_failure', 0, (): void => {

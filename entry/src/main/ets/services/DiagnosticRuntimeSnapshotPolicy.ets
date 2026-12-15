@@ -1,3 +1,4 @@
+import { diagnosticVncFlowFacts } from './VncRuntimeDiagnosticFacts';
 import { videoDiagnosticEvidence, finalVideoSamplingCorners } from './VideoDiagnosticEvidence';
 import {
   RustDeskDiagnosticsSnapshot,
@@ -238,6 +239,7 @@ function connectionPath(value: string): DiagnosticRuntimePath {
     case 'relay': return 'relay';
     case 'gateway': return 'gateway';
     case 'proxy': return 'proxy';
+    case 'lan_v1': return 'lan_v1';
     default: return 'unknown';
   }
 }
@@ -296,6 +298,7 @@ export function diagnosticDesktopRuntimeFacts(moduleId: DiagnosticDesktopModule,
     source.rendererRotationQuarterTurns ?? 0, source.rendererFlipX === true, source.rendererFlipY === true) : [];
   return {
     video: moduleId === 'connection.rustdesk' ? video : undefined,
+    vncFlow: moduleId === 'connection.vnc' ? diagnosticVncFlowFacts(source) : undefined,
     state: source.sessionActive ? 'connected' :
       (source.supported ? 'disconnected' : 'unknown'),
     backend: desktopBackend(source.decoderBackend),
@@ -490,7 +493,9 @@ export function diagnosticRuntimeFactsSignature(facts: DiagnosticRuntimeFacts): 
     JSON.stringify(facts.video?.decoderAttempts),
     facts.rdpGraphics?.evidenceLevel, facts.rdpGraphics?.presentation,
     facts.rdpGraphics?.capsConfirmedVersion, facts.rdpGraphics?.wireCodec,
-    facts.rdpGraphics?.h264Status, facts.rdpGraphics?.fallbackReason
+    facts.rdpGraphics?.h264Status, facts.rdpGraphics?.fallbackReason,
+    (facts.rdpGraphics?.progressiveV2Commands ?? 0) > 0, (facts.rdpGraphics?.decodeFailures ?? 0) > 0,
+    JSON.stringify(facts.rdpTransport)
   ].join('|');
 }
 

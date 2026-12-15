@@ -58,6 +58,6 @@ export class MoonlightDeletionRuntime {
   async execute(lease: AccountSessionLease,
     preview: MoonlightDeletionPreview,
     nowMs: number = Date.now()): Promise<MoonlightDeletionCommandResult> {
-    return await this.commands.execute(lease, preview, nowMs);
+    return this.commands.execute(lease, preview, nowMs);
   }
 }

@@ -1,3 +1,5 @@
+import { t } from './i18n/I18nService';
+
 export enum RdpCertificatePreflightState {
   PROBING = 0,
   TRUST_FIRST_TIME = 1,
@@ -229,6 +231,37 @@ export function rdpStandardSecurityCheckAllowed(endpointMode: string, authentica
     authenticationMode !== 'restricted_admin';
 }
 
+/** The verdict of the credential-free check after a failed connection (rdp_security_layer generation 8 code). */
+export const RDP_SECURITY_CHECK_NOTHING_TO_OFFER: number = 0;
+export const RDP_SECURITY_CHECK_STANDARD_SECURITY: number = -18;
+export const RDP_SECURITY_CHECK_LEGACY_TLS: number = 2;
+export const RDP_SECURITY_CHECK_UNSUPPORTED_CIPHERS: number = 3;
+export const RDP_SECURITY_CHECK_PINNED_HOST_REFUSES_TLS: number = 4;
+
+/** RdpTlsProbePolicy evidence flags carried by the probe. */
+export const RDP_TLS_EVIDENCE_UNSUPPORTED_CIPHERS: number = 16;
+
+/**
+ * What a failed connection's check found, in the order the error screen offers it: the old
+ * Standard RDP Security layer (never for a pinned host: a warning instead), legacy TLS when only
+ * the legacy parameters complete the handshake, or an explanation that the host only offers
+ * ciphers this client cannot use. A choice already used by the failed attempt is not offered again.
+ */
+export function rdpSecurityCheckVerdict(ok: boolean, errorCode: number, riskFlags: string[], tlsEvidenceFlags: number,
+  standardAllowed: boolean, legacyAllowed: boolean, pinned: boolean): number {
+  if (rdpProbeRequiresStandardSecurity(errorCode, riskFlags)) {
+    if (standardAllowed) { return RDP_SECURITY_CHECK_NOTHING_TO_OFFER; }
+    return pinned ? RDP_SECURITY_CHECK_PINNED_HOST_REFUSES_TLS : RDP_SECURITY_CHECK_STANDARD_SECURITY;
+  }
+  if (ok && riskFlags.indexOf('LEGACY_TLS') >= 0) {
+    return legacyAllowed ? RDP_SECURITY_CHECK_NOTHING_TO_OFFER : RDP_SECURITY_CHECK_LEGACY_TLS;
+  }
+  if (!ok && errorCode === -22 && (tlsEvidenceFlags & RDP_TLS_EVIDENCE_UNSUPPORTED_CIPHERS) !== 0) {
+    return RDP_SECURITY_CHECK_UNSUPPORTED_CIPHERS;
+  }
+  return RDP_SECURITY_CHECK_NOTHING_TO_OFFER;
+}
+
 /**
  * The probe's verdict that the host only speaks the old Standard RDP Security
  * layer: no negotiation data, an explicit RDP selection, or a TLS refusal
@@ -284,27 +317,27 @@ export interface RdpCertificateProbeView {
 export function rdpCertificateRiskLabel(flag: string): string {
   switch (flag) {
     case 'UNTRUSTED_ROOT':
-      return '证书链不受信';
+      return t('rdp.rdpcertificatepreflightpolic.fda1a0', undefined, '证书链不受信');
     case 'HOSTNAME_MISMATCH':
-      return '主机名不匹配';
+      return t('rdp.rdpcertificatepreflightpolic.c68013', undefined, '主机名不匹配');
     case 'CERTIFICATE_CHANGED':
-      return '证书已变化';
+      return t('rdp.rdpcertificatepreflightpolic.f81b24', undefined, '证书已变化');
     case 'CERTIFICATE_TIME_INVALID':
-      return '证书时间异常';
+      return t('rdp.rdpcertificatepreflightpolic.7604ea', undefined, '证书时间异常');
     case 'CERTIFICATE_METADATA_UNAVAILABLE':
-      return '证书元数据不完整，无法验证证书链和时间';
+      return t('rdp.rdpcertificatepreflightpolic.883655', undefined, '证书元数据不完整，无法验证证书链和时间');
     case 'STANDARD_RDP_SECURITY':
-      return '服务器未提供 TLS 证书，连接安全性较低';
+      return t('rdp.rdpcertificatepreflightpolic.47bc56', undefined, '服务器未提供 TLS 证书，连接安全性较低');
     case 'TLS_PROBE_RESET':
-      return '预检无法完成，可能是服务端、网关或协议兼容性问题';
+      return t('rdp.rdpcertificatepreflightpolic.4d9fcb', undefined, '预检无法完成，可能是服务端、网关或协议兼容性问题');
     case 'GATEWAY_CERTIFICATE_RISK':
-      return 'Gateway 证书存在风险';
+      return t('rdp.rdpcertificatepreflightpolic.dc6e5b', undefined, '网关证书存在风险');
     case 'TARGET_CERTIFICATE_RISK':
-      return '目标 RDP 证书存在风险';
+      return t('rdp.rdpcertificatepreflightpolic.e76cf1', undefined, '目标 RDP 证书存在风险');
     case 'UNKNOWN_GATEWAY_PROTOCOL':
-      return '当前预检无法识别该网关协议';
+      return t('rdp.rdpcertificatepreflightpolic.d6ef85', undefined, '当前预检无法识别该网关协议');
     case 'LEGACY_TLS':
-      return '这台电脑只支持旧版 TLS（1.0/1.1 或弱加密），加密强度较低';
+      return t('rdp.rdpcertificatepreflightpolic.96cf58', undefined, '这台电脑只支持旧版 TLS（1.0/1.1 或弱加密），加密强度较低');
     default:
       return flag;
   }
@@ -317,20 +350,20 @@ export function rdpCertificateRiskSummary(flags: string[] = []): string {
       unique.push(flag);
     }
   });
-  return unique.map((flag: string): string => rdpCertificateRiskLabel(flag)).join('；');
+  return unique.map((flag: string): string => rdpCertificateRiskLabel(flag)).join(t('common.punct.semicolon_sep', undefined, '；'));
 }
 
 export function rdpPreflightStatusLabel(status: RdpPreflightStatus): string {
   switch (status) {
     case RDP_PREFLIGHT_COMPLETED:
-      return '预检已完成';
+      return t('rdp.rdpcertificatepreflightpolic.499b11', undefined, '预检已完成');
     case RDP_PREFLIGHT_INCONCLUSIVE:
-      return '预检结果不确定';
+      return t('rdp.rdpcertificatepreflightpolic.f24d39', undefined, '预检结果不确定');
     case RDP_PREFLIGHT_TRANSPORT_FAILED:
-      return '连接通道失败';
+      return t('rdp.rdpcertificatepreflightpolic.2ced95', undefined, '连接通道失败');
     case RDP_PREFLIGHT_UNAVAILABLE:
     default:
-      return '预检不可用';
+      return t('rdp.rdpcertificatepreflightpolic.764fed', undefined, '预检不可用');
   }
 }
 
@@ -357,58 +390,58 @@ export function rdpCertificateValidityState(
 export function rdpCertificateErrorTitle(stage: string, errorCode: string): string {
   switch (errorCode) {
     case 'E-RDP-GATEWAY-DNS':
-      return '堡垒机地址解析失败';
+      return t('rdp.rdpcertificatepreflightpolic.55a04b', undefined, '堡垒机地址解析失败');
     case 'E-RDP-GATEWAY-TCP':
-      return '堡垒机连接失败';
+      return t('rdp.rdpcertificatepreflightpolic.c596e4', undefined, '堡垒机连接失败');
     case 'E-RDP-GATEWAY-TLS':
-      return '堡垒机 TLS 检查失败';
+      return t('rdp.rdpcertificatepreflightpolic.270c2d', undefined, '堡垒机 TLS 检查失败');
     case 'E-RDP-GATEWAY-CERT':
-      return '堡垒机证书检查失败';
+      return t('rdp.rdpcertificatepreflightpolic.a1102f', undefined, '堡垒机证书检查失败');
     case 'E-RDP-GATEWAY-TUNNEL':
-      return '堡垒机隧道协商失败';
+      return t('rdp.rdpcertificatepreflightpolic.6f8e3b', undefined, '堡垒机隧道协商失败');
     case 'E-RDP-GATEWAY-AUTH-REQUIRED':
-      return '堡垒机需要认证后才能检查目标证书';
+      return t('rdp.rdpcertificatepreflightpolic.3ac7ad', undefined, '堡垒机需要认证后才能检查目标证书');
     case 'E-RDP-GATEWAY-AUTH':
-      return '堡垒机认证配置无效';
+      return t('rdp.rdpcertificatepreflightpolic.2f14c6', undefined, '堡垒机认证配置无效');
     case 'E-RDP-NEGOTIATION':
-      return '目标 RDP 协商失败';
+      return t('rdp.rdpcertificatepreflightpolic.322686', undefined, '目标 RDP 协商失败');
     case 'E-RDP-TARGET-DNS':
-      return '目标 RDP 地址解析失败';
+      return t('rdp.rdpcertificatepreflightpolic.62b519', undefined, '目标 RDP 地址解析失败');
     case 'E-RDP-TARGET-TCP':
-      return '目标 RDP 连接失败';
+      return t('rdp.rdpcertificatepreflightpolic.2dbbc8', undefined, '目标 RDP 连接失败');
     case 'E-RDP-TARGET-TIMEOUT':
-      return '目标 RDP 连接超时';
+      return t('rdp.rdpcertificatepreflightpolic.2737e2', undefined, '目标 RDP 连接超时');
     case 'E-RDP-TARGET-TLS':
-      return '目标 RDP TLS 检查失败';
+      return t('rdp.rdpcertificatepreflightpolic.9cf7f9', undefined, '目标 RDP TLS 检查失败');
     case 'E-RDP-TARGET-CERT':
-      return '目标 RDP 证书检查失败';
+      return t('rdp.rdpcertificatepreflightpolic.76da59', undefined, '目标 RDP 证书检查失败');
     case 'E-RDP-BASTION-UNSUPPORTED':
-      return '堡垒机类型暂不支持';
+      return t('rdp.rdpcertificatepreflightpolic.a48f2b', undefined, '堡垒机类型暂不支持');
     case 'E-RDP-GATEWAY-AWARE-UNAVAILABLE':
-      return 'Gateway 证书预检不可用';
+      return t('rdp.rdpcertificatepreflightpolic.512dba', undefined, '网关证书预检不可用');
     case 'E-RDP-ENDPOINT':
-      return 'RDP 连接端点配置无效';
+      return t('rdp.rdpcertificatepreflightpolic.ec2551', undefined, 'RDP 连接地址配置无效');
     case 'E-RDP-CERT-ROUTE-STALE':
-      return 'RDP 路由已变化，需要重新检查证书';
+      return t('rdp.rdpcertificatepreflightpolic.1fa980', undefined, 'RDP 线路已变化，需要重新检查证书');
     case 'E-RDP-CERT-PERSIST':
-      return 'RDP 证书信任保存失败';
+      return t('rdp.rdpcertificatepreflightpolic.264ff9', undefined, 'RDP 证书信任保存失败');
     case 'E-RDP-PREFLIGHT-NAPI':
     case 'E-RDP-PREFLIGHT-EXCEPTION':
-      return 'RDP 证书预检失败';
+      return t('rdp.rdpcertificatepreflightpolic.617b0f', undefined, 'RDP 证书预检失败');
     default:
       if (stage === 'endpoint') {
-        return 'RDP 预检端点失败';
+        return t('rdp.rdpcertificatepreflightpolic.0223ab', undefined, 'RDP 预检地址检查失败');
       }
       if (stage === 'gateway') {
-        return '堡垒机 TLS 检查失败';
+        return t('rdp.rdpcertificatepreflightpolic.270c2d', undefined, '堡垒机 TLS 检查失败');
       }
       if (stage === 'tunnel') {
-        return '堡垒机隧道协商失败';
+        return t('rdp.rdpcertificatepreflightpolic.6f8e3b', undefined, '堡垒机隧道协商失败');
       }
       if (stage === 'negotiation') {
-        return '目标 RDP 协商失败';
+        return t('rdp.rdpcertificatepreflightpolic.322686', undefined, '目标 RDP 协商失败');
       }
-      return '目标 RDP 证书检查失败';
+      return t('rdp.rdpcertificatepreflightpolic.76da59', undefined, '目标 RDP 证书检查失败');
   }
 }
 
@@ -420,8 +453,8 @@ export function rdpGatewayTransportSummary(
   const requestedValue: string = requested.trim() !== '' ? requested.trim() : 'auto';
   const observed: string = negotiated === 'http' || negotiated === 'rpc' ||
     negotiated === 'websocket' ? negotiated : 'unknown';
-  const observedLabel: string = observed === 'unknown' ? '未观测' : observed;
-  return 'Gateway 传输策略: 请求 ' + requestedValue + ' · 实际 ' + observedLabel;
+  const observedLabel: string = observed === 'unknown' ? t('rdp.rdpcertificatepreflightpolic.00c46d', undefined, '未观测') : observed;
+  return t('rdp.rdpcertificatepreflightpolic.7b0890', undefined, '网关传输策略：请求 ') + requestedValue + t('rdp.rdpcertificatepreflightpolic.457940', undefined, ' · 实际 ') + observedLabel;
 }
 
 export function rdpCertificateLegacyProbeStage(errorCode: number): string {
@@ -527,20 +560,20 @@ export function rdpCertificateWarningMessage(
   hostMismatch: boolean,
   riskFlags: string[] = []
 ): string {
-  let message: string = '你正在连接到 RDP 主机 “' + hostLabel + '”。';
+  let message: string = t('rdp.rdpcertificatepreflightpolic.a73f64', undefined, '你正在连接到 RDP 主机「') + hostLabel + t('common.punct.quote_stop', undefined, '」。');
   if (riskFlags.indexOf('CERTIFICATE_METADATA_UNAVAILABLE') >= 0) {
-    message += '证书元数据不完整，无法验证证书链和时间。';
+    message += t('rdp.rdpcertificatepreflightpolic.329768', undefined, '证书元数据不完整，无法验证证书链和时间。');
   } else if (!rootTrusted) {
-    message += '无法将证书反向验证到根证书。你的连接可能不安全。是否要继续？';
+    message += t('rdp.rdpcertificatepreflightpolic.7d6152', undefined, '无法将证书反向验证到根证书。你的连接可能不安全。是否要继续？');
   } else {
-    message += '此证书已通过根证书验证。是否继续连接？';
+    message += t('rdp.rdpcertificatepreflightpolic.8170c8', undefined, '此证书已通过根证书验证。是否继续连接？');
   }
   if (hostMismatch) {
-    message += ' 证书名称与当前主机不匹配。';
+    message += t('rdp.rdpcertificatepreflightpolic.9eca28', undefined, '证书名称与当前主机不匹配。');
   }
   if (riskFlags.indexOf('LEGACY_TLS') >= 0) {
-    message += ' 这台电脑只支持旧版 TLS（常见于未更新的 Windows 7 / Server 2008 R2），连接的加密强度较低。' +
-      '选择继续或信任，表示你同意为这台电脑降低 TLS 安全要求。';
+    message += t('rdp.rdpcertificatepreflightpolic.8267e3', undefined, '这台电脑只支持旧版 TLS（常见于未更新的 Windows 7 / Server 2008 R2），连接的加密强度较低。') +
+      t('rdp.rdpcertificatepreflightpolic.e0ca92', undefined, '选择「继续」或「信任」，表示你同意为这台电脑降低 TLS 安全要求。');
   }
   return message;
 }

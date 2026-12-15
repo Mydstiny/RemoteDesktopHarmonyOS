@@ -1,3 +1,4 @@
+import { t } from './i18n/I18nService';
 export type RemotePinchZoomProtocol = 'rdp' | 'rustdesk' | 'ssh' | 'vnc' | 'moonlight';
 
 export const REMOTE_PINCH_ZOOM_PREFERENCE_VERSION: number = 1;
@@ -156,7 +157,7 @@ export function remotePinchZoomSelectionSummary(
       enabledLabels.push(remotePinchZoomProtocolLabel(protocols[i]));
     }
   }
-  if (enabledLabels.length === 0) { return '全部协议关闭'; }
-  if (enabledLabels.length === protocols.length) { return '全部协议开启'; }
-  return '已开启：' + enabledLabels.join('、');
+  if (enabledLabels.length === 0) { return t('common.remotepinchzoompreferencepol.f288ff', undefined, '全部协议关闭'); }
+  if (enabledLabels.length === protocols.length) { return t('common.remotepinchzoompreferencepol.59317f', undefined, '全部协议开启'); }
+  return t('common.remotepinchzoompreferencepol.85505d', undefined, '已开启：') + enabledLabels.join(t('common.punct.enum_sep', undefined, '、'));
 }

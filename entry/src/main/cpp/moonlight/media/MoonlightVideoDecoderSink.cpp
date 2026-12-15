@@ -51,25 +51,42 @@ MoonlightVideoSinkStatus mapSubmitStatus(
 
 bool validDecoderGenerationRebind(
     const MoonlightVideoDecoderBinding& current,
-    const MoonlightVideoDecoderBinding& next) noexcept {
-    if (next.decoderGeneration <= current.decoderGeneration) {
+    const MoonlightVideoDecoderBinding& next,
+    bool codecConfigurationChanged) noexcept {
+    const bool resized = next.width != current.width || next.height != current.height;
+    // A size change is only legal on a new codec configuration and within the
+    // product bounds; a generation may advance with it or on its own.
+    if (resized && !moonlightInStreamDecoderDimensions(codecConfigurationChanged,
+            current.width, current.height, next.width, next.height).accepted) {
+        return false;
+    }
+    if (!resized && next.decoderGeneration <= current.decoderGeneration) {
+        return false;
+    }
+    if (next.decoderGeneration < current.decoderGeneration) {
         return false;
     }
     auto normalized = next;
     normalized.decoderGeneration = current.decoderGeneration;
+    normalized.width = current.width;
+    normalized.height = current.height;
     return normalized == current;
 }
 
-bool validSurfaceRebind(const MoonlightVideoDecoderBinding& current,
+
+} // namespace
+
+bool moonlightValidSurfaceDecoderRebind(const MoonlightVideoDecoderBinding& current,
                         const MoonlightVideoDecoderBinding& next) noexcept {
     if (!validNonProfileBinding(next) || !supportedMvpProfile(next.profile) ||
         !next.runtimeProof.valid() || next.key != current.key ||
         !sameProfile(next.profile, current.profile) ||
         next.width != current.width || next.height != current.height ||
         next.display != current.display ||
-        next.decoderHandle != current.decoderHandle ||
-        next.decoderGeneration != current.decoderGeneration ||
-        next.displayGeneration != current.displayGeneration ||
+        next.decoderGeneration < current.decoderGeneration ||
+        next.displayGeneration < current.displayGeneration ||
+        (next.decoderHandle != current.decoderHandle && next.decoderGeneration == current.decoderGeneration) ||
+        (next.decoderHandle == current.decoderHandle && next.displayGeneration != current.displayGeneration) ||
         next.ownsDecoderHandle != current.ownsDecoderHandle ||
         next.rendererGeneration <= current.rendererGeneration ||
         next.runtimeProof.generation <= current.runtimeProof.generation) {
@@ -77,8 +94,6 @@ bool validSurfaceRebind(const MoonlightVideoDecoderBinding& current,
     }
     return true;
 }
-
-} // namespace
 
 bool operator==(const MoonlightVideoDecoderBinding& left,
                 const MoonlightVideoDecoderBinding& right) noexcept {
@@ -178,6 +193,8 @@ struct MoonlightOwnedVideoDecoderSink::Impl final {
         std::shared_ptr<const MoonlightOwnedVideoAccessUnit> accessUnit) noexcept {
         MoonlightVideoDecoderBinding exact;
         bool submittedIdr = false;
+        const bool configurationChanged =
+            accessUnit != nullptr && accessUnit->codecConfigurationChanged;
         {
             std::lock_guard<std::mutex> lock(mutex);
             if (!active || suspended || !admissionOpen || accessUnit == nullptr ||
@@ -217,7 +234,8 @@ struct MoonlightOwnedVideoDecoderSink::Impl final {
         }
         if (portResult.bindingChanged) {
             if (portResult.status != MoonlightDecoderPortSubmitStatus::Accepted ||
-                !validDecoderGenerationRebind(exact, portResult.binding)) {
+                !validDecoderGenerationRebind(exact, portResult.binding,
+                                              configurationChanged)) {
                 admissionOpen = false;
                 return portResult.status ==
                         MoonlightDecoderPortSubmitStatus::Accepted
@@ -313,7 +331,7 @@ struct MoonlightOwnedVideoDecoderSink::Impl final {
         if (!supportedMvpProfile(requested.profile)) {
             return MoonlightVideoDecoderRebindStatus::Unsupported;
         }
-        if (!validSurfaceRebind(current, requested)) {
+        if (!moonlightValidSurfaceDecoderRebind(current, requested)) {
             return MoonlightVideoDecoderRebindStatus::InvalidRequest;
         }
 

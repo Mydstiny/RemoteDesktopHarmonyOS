@@ -1,5 +1,14 @@
 import { RustDeskRelayConfig } from '../model/RustDeskRelayConfig';
 import { EndpointAddressResult, endpointTransportHost, parseEndpointAuthority } from './EndpointAddressPolicy';
+import { t } from './i18n/I18nService';
+
+/** HTTP API URLs cannot be silently used as RustDesk transports. */
+export function rustDeskRelayTcpEndpointInputMessage(value: string): string {
+  if (/^https?:\/\//i.test(value.trim())) {
+    return t('rustdesk.rustdeskrelayhealthpolicy.8f5e8f', undefined, '填写的是网页或 API 地址。请在这里填写服务器域名/IP 和端口，或服务商提供的完整 WS/WSS 入口；账号 API 地址应填写在「地址簿 API 地址」中。');
+  }
+  return '';
+}
 
 /**
  * Return the socket families that a hostname health probe must try.

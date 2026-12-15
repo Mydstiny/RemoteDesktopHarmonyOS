@@ -2,18 +2,28 @@
  * vnc_rfb_protocol.cpp - pure RFB/UltraVNC wire-contract helpers.
  */
 #include "vnc_rfb_protocol.h"
+#include "vnc_pixel_rows.h"
+#include "vnc_update_flow.h"
 #include "vnc_cursor_protocol.h"
+#include "rdp/rdp_keymap.h"
 
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <condition_variable>
 #include <cstring>
 #include <limits>
 #include <mutex>
 #include <new>
+#include <optional>
+#include <tuple>
 #include <thread>
 #include <utility>
 #include <zlib.h>
+
+#include <openssl/bn.h>
+#include <openssl/evp.h>
+#include <openssl/rand.h>
 
 namespace {
 
@@ -21,7 +31,7 @@ bool isPrintableTargetByte(uint8_t value) {
     return value >= 0x21 && value <= 0x7e;
 }
 
-bool decodeNextUtf8Codepoint(const std::string& text, size_t& offset,
+bool decodeNextUtf8Codepoint(std::string_view text, size_t& offset,
                              uint32_t& codepoint) {
     if (offset >= text.size()) {
         return false;
@@ -95,14 +105,8 @@ bool codepointToKeysym(uint32_t codepoint, uint32_t& keysym) {
 }
 
 void appendKeyEvent(std::vector<uint8_t>& packet, uint32_t keysym, bool pressed) {
-    packet.push_back(4);
-    packet.push_back(static_cast<uint8_t>(pressed ? 1 : 0));
-    packet.push_back(0);
-    packet.push_back(0);
-    packet.push_back(static_cast<uint8_t>(keysym >> 24));
-    packet.push_back(static_cast<uint8_t>(keysym >> 16));
-    packet.push_back(static_cast<uint8_t>(keysym >> 8));
-    packet.push_back(static_cast<uint8_t>(keysym));
+    const auto key = VncRfbProtocol::buildKeyEvent(keysym, pressed);
+    packet.insert(packet.end(), key.begin(), key.end());
 }
 
 bool checkedMultiply(size_t left, size_t right, size_t& result) {
@@ -244,7 +248,7 @@ public:
     explicit CompactPixelDecoder(const VncRfbProtocol::PixelFormat& format,
                                  bool blueFirst = false)
         : format_(format), bytes_(VncRfbProtocol::compactPixelBytes(format)),
-          blueFirst_(blueFirst) {
+          blueFirst_(blueFirst), rowConverter_(format, true, blueFirst) {
         if (bytes_ <= 2) {
             const size_t tableSize = static_cast<size_t>(1U) << (bytes_ * 8U);
             try {
@@ -263,8 +267,31 @@ public:
         }
     }
 
+    bool readRaw(ByteReader& reader, size_t count, uint8_t* output) const {
+        if (rowConverter_.isByteLayout()) {
+            const uint8_t* bytes = nullptr;
+            return reader.readBytes(count * bytes_, bytes) &&
+                rowConverter_.convert(bytes, count * bytes_, output, count * 4, count);
+        }
+        // Keep the existing packed lookup for 8/16-bit ZRLE tiles.
+        for (size_t n = 0; n < count; ++n) {
+            uint32_t pixel = 0;
+            if (!readPacked(reader, pixel)) return false;
+            writePixel(output, pixel);
+        }
+        return true;
+    }
+
     bool ready() const {
         return !allocationFailed_;
+    }
+
+    bool matches(const VncRfbProtocol::PixelFormat& format) const {
+        const auto fields = [](const auto& value) {
+            return std::tie(value.bitsPerPixel, value.depth, value.bigEndian, value.trueColor,
+                value.redMax, value.greenMax, value.blueMax, value.redShift, value.greenShift, value.blueShift);
+        };
+        return fields(format_) == fields(format);
     }
 
     bool readPacked(ByteReader& reader, uint32_t& pixel) const {
@@ -317,11 +344,12 @@ private:
             r | (g << 8U) | (b << 16U) | 0xFF000000U;
     }
 
-    const VncRfbProtocol::PixelFormat& format_;
+    const VncRfbProtocol::PixelFormat format_;
     size_t bytes_ = 0;
     std::vector<uint32_t> packedPixels_;
     bool allocationFailed_ = false;
     bool blueFirst_ = false;
+    VncPixels::RowConverter rowConverter_;
 };
 
 bool readRunLength(ByteReader& reader, size_t remainingPixels, size_t& runLength) {
@@ -358,14 +386,9 @@ bool decodeZrleTile(ByteReader& reader, const CompactPixelDecoder& decoder,
     }
 
     if (subencoding == 0) {
-        uint8_t* output = tile.data();
-        for (size_t index = 0; index < pixelCount; ++index) {
-            uint32_t pixel = 0;
-            if (!decoder.readPacked(reader, pixel)) {
-                error = "VNC ZRLE raw tile is truncated";
-                return false;
-            }
-            writePixel(output, pixel);
+        if (!decoder.readRaw(reader, pixelCount, tile.data())) {
+            error = "VNC ZRLE raw tile is truncated";
+            return false;
         }
         return true;
     }
@@ -385,7 +408,7 @@ bool decodeZrleTile(ByteReader& reader, const CompactPixelDecoder& decoder,
 
     if (subencoding >= 2 && subencoding <= 16) {
         const size_t paletteSize = subencoding;
-        std::vector<uint32_t> palette(paletteSize);
+        std::array<uint32_t, 16> palette;
         for (size_t index = 0; index < paletteSize; ++index) {
             if (!decoder.readPacked(reader, palette[index])) {
                 error = "VNC ZRLE packed palette is truncated";
@@ -411,7 +434,7 @@ bool decodeZrleTile(ByteReader& reader, const CompactPixelDecoder& decoder,
                 const uint8_t mask = static_cast<uint8_t>((1U << bitsPerIndex) - 1U);
                 const size_t paletteIndex =
                     static_cast<size_t>((packed[bitOffset / 8U] >> shift) & mask);
-                if (paletteIndex >= palette.size()) {
+                if (paletteIndex >= paletteSize) {
                     error = "VNC ZRLE packed palette index is out of range";
                     return false;
                 }
@@ -449,7 +472,7 @@ bool decodeZrleTile(ByteReader& reader, const CompactPixelDecoder& decoder,
         error = "VNC ZRLE palette RLE size is invalid";
         return false;
     }
-    std::vector<uint32_t> palette(paletteSize);
+    std::array<uint32_t, 127> palette;
     for (size_t index = 0; index < paletteSize; ++index) {
         if (!decoder.readPacked(reader, palette[index])) {
             error = "VNC ZRLE palette RLE palette is truncated";
@@ -465,7 +488,7 @@ bool decodeZrleTile(ByteReader& reader, const CompactPixelDecoder& decoder,
             return false;
         }
         const size_t paletteIndex = encodedIndex & 0x7FU;
-        if (paletteIndex >= palette.size()) {
+        if (paletteIndex >= paletteSize) {
             error = "VNC ZRLE palette RLE index is out of range";
             return false;
         }
@@ -626,11 +649,159 @@ bool buildZrleTileJobs(int width, int height, size_t compactBytes,
     return true;
 }
 
+void copyZrleTile(const ZrleTileJob& job, const std::vector<uint8_t>& tile,
+                  uint8_t* destination, size_t destinationStride) {
+    const size_t copyBytes = static_cast<size_t>(job.width) * 4U;
+    for (int row = 0; row < job.height; ++row) {
+        const size_t offset = static_cast<size_t>(job.y + row) * destinationStride +
+            static_cast<size_t>(job.x) * 4U;
+        std::memcpy(destination + offset, tile.data() + static_cast<size_t>(row) * copyBytes, copyBytes);
+    }
+}
+
+struct ZrleBatch {
+    const CompactPixelDecoder& decoder;
+    const std::vector<ZrleTileJob>& jobs;
+    const uint8_t* data;
+    uint8_t* destination;
+    size_t stride;
+    std::string error;
+    std::atomic<size_t> next {0};
+    std::atomic<bool> failed {false};
+
+    void fail(std::string& detail) noexcept {
+        if (!failed.exchange(true, std::memory_order_relaxed)) error.swap(detail);
+    }
+
+    void decode(std::vector<uint8_t>& tile) {
+        try {
+            std::string tileError;
+            while (!failed.load(std::memory_order_relaxed)) {
+                const size_t index = next.fetch_add(1, std::memory_order_relaxed);
+                if (index >= jobs.size()) return;
+                const ZrleTileJob& job = jobs[index];
+                ByteReader reader(data + job.offset, job.size);
+                if (!decodeZrleTile(reader, decoder, job.width, job.height, tile, tileError) ||
+                    reader.remaining() != 0) {
+                    if (tileError.empty()) tileError = "VNC ZRLE tile decoder did not consume its bounded input";
+                    fail(tileError);
+                    return;
+                }
+                copyZrleTile(job, tile, destination, stride);
+            }
+        } catch (const std::bad_alloc&) {
+            failed.store(true, std::memory_order_relaxed);
+        }
+    }
+};
+
+// One synchronous rectangle at a time per connection. The calling thread
+// participates and waits for every worker before the input and output can move.
+class ZrleWorkers {
+public:
+    ~ZrleWorkers() {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            stopping_ = true;
+        }
+        ready_.notify_all();
+        for (auto& worker : workers_) {
+            if (worker.joinable()) worker.join();
+        }
+    }
+
+    size_t start() {
+        if (started_) return workerCount_;
+        started_ = true;
+        const auto hardware = std::thread::hardware_concurrency();
+        const size_t count = std::min<size_t>(workers_.size(), hardware == 0 ? 1 : hardware - 1);
+        try {
+            for (; workerCount_ < count; ++workerCount_) {
+                workers_[workerCount_] = std::thread(&ZrleWorkers::work, this);
+            }
+        } catch (const std::system_error&) {
+            // The caller and any threads already created still consume the batch.
+        }
+        return workerCount_;
+    }
+
+    void run(ZrleBatch& batch, std::vector<uint8_t>& tile) {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            batch_ = &batch;
+            remaining_ = workerCount_;
+            ++generation_;
+        }
+        ready_.notify_all();
+        batch.decode(tile);
+        std::unique_lock<std::mutex> lock(mutex_);
+        done_.wait(lock, [&] { return remaining_ == 0; });
+        batch_ = nullptr;
+    }
+
+private:
+    void work() {
+        std::vector<uint8_t> tile;
+        size_t seen = 0;
+        std::unique_lock<std::mutex> lock(mutex_);
+        while (true) {
+            ready_.wait(lock, [&] { return stopping_ || generation_ != seen; });
+            if (stopping_) return;
+            seen = generation_;
+            auto& batch = *batch_;
+            lock.unlock();
+            batch.decode(tile);
+            lock.lock();
+            if (--remaining_ == 0) done_.notify_one();
+        }
+    }
+
+    std::mutex mutex_;
+    std::condition_variable ready_, done_;
+    std::array<std::thread, 3> workers_;
+    ZrleBatch* batch_ = nullptr;
+    size_t workerCount_ = 0, remaining_ = 0, generation_ = 0;
+    bool started_ = false, stopping_ = false;
+};
+
+struct ZrleScratch {
+    std::vector<uint8_t> tile;
+    std::vector<ZrleTileJob> jobs;
+    ZrleWorkers workers;
+};
+
+bool decodeZrleSerial(int width, int height, const uint8_t* data, size_t size,
+                      const CompactPixelDecoder& decoder, ZrleScratch& scratch,
+                      uint8_t* destination, size_t stride, std::string& error) {
+    ByteReader reader(data, size);
+    try {
+        for (int y = 0; y < height; y += 64) {
+            for (int x = 0; x < width; x += 64) {
+                const ZrleTileJob tile{x, y, std::min(64, width - x), std::min(64, height - y)};
+                if (!decodeZrleTile(reader, decoder, tile.width, tile.height, scratch.tile, error)) return false;
+                // Preserve single-tile validation before writing output. On multi-tile error,
+                // the protocol requires retiring the frame, so earlier decoded tiles are harmless.
+                if (tile.width == width && tile.height == height && reader.remaining() != 0) {
+                    error = "VNC ZRLE tile decoder did not consume its bounded input";
+                    return false;
+                }
+                copyZrleTile(tile, scratch.tile, destination, stride);
+            }
+        }
+    } catch (const std::bad_alloc&) {
+        error = "VNC ZRLE tile decode allocation failed";
+        return false;
+    }
+    if (reader.remaining() == 0) return true;
+    error = "VNC ZRLE rectangle has trailing decompressed data";
+    return false;
+}
+
 bool decodeZrleTilesInto(const VncRfbProtocol::PixelFormat& format,
                          int width, int height, const uint8_t* data, size_t size,
                          uint8_t* destination, size_t destinationSize,
-                         size_t destinationStride, bool blueFirst,
-                         std::string& error) {
+                         size_t destinationStride, bool blueFirst, std::string& error,
+                         ZrleScratch& scratch, const CompactPixelDecoder* cached = nullptr) {
     if (width <= 0 || height <= 0 || data == nullptr || size == 0 ||
         destination == nullptr || !validPixelFormat(format)) {
         error = "VNC ZRLE rectangle input is invalid";
@@ -651,93 +822,32 @@ bool decodeZrleTilesInto(const VncRfbProtocol::PixelFormat& format,
         return false;
     }
 
-    std::vector<ZrleTileJob> jobs;
-    if (!buildZrleTileJobs(width, height, compactBytes, data, size, jobs, error)) {
-        return false;
-    }
-    CompactPixelDecoder decoder(format, blueFirst);
+    std::optional<CompactPixelDecoder> localDecoder;
+    if (cached == nullptr) cached = &localDecoder.emplace(format, blueFirst);
+    const auto& decoder = *cached;
     if (!decoder.ready()) {
         error = "VNC ZRLE pixel lookup allocation failed";
         return false;
     }
-
     size_t pixelCount = 0;
-    if (!checkedMultiply(static_cast<size_t>(width), static_cast<size_t>(height),
-                         pixelCount)) {
+    if (!checkedMultiply(static_cast<size_t>(width), static_cast<size_t>(height), pixelCount)) {
         error = "VNC ZRLE rectangle size overflows";
         return false;
     }
-    size_t workerCount = 1;
-    if (pixelCount >= 256U * 1024U && jobs.size() >= 8U) {
-        const unsigned hardwareWorkers = std::thread::hardware_concurrency();
-        const size_t availableWorkers = hardwareWorkers == 0 ? 2U :
-            static_cast<size_t>(hardwareWorkers);
-        workerCount = std::min({static_cast<size_t>(4), availableWorkers, jobs.size()});
+    const auto columns = (static_cast<size_t>(width) + 63U) / 64U;
+    const auto rows = (static_cast<size_t>(height) + 63U) / 64U;
+    if (pixelCount < 256U * 1024U || columns * rows < 8U || scratch.workers.start() == 0) {
+        return decodeZrleSerial(width, height, data, size, decoder, scratch,
+            destination, destinationStride, error);
     }
 
-    std::atomic<size_t> nextJob {0};
-    std::atomic<bool> failed {false};
-    std::mutex errorMutex;
-    const auto fail = [&](const std::string& workerError) -> void {
-        if (!failed.exchange(true, std::memory_order_acq_rel)) {
-            std::lock_guard<std::mutex> lock(errorMutex);
-            error = workerError;
-        }
-    };
-    const auto worker = [&]() -> void {
-        std::vector<uint8_t> tile;
-        try {
-            while (!failed.load(std::memory_order_acquire)) {
-                const size_t index = nextJob.fetch_add(1, std::memory_order_relaxed);
-                if (index >= jobs.size()) {
-                    return;
-                }
-                const ZrleTileJob& job = jobs[index];
-                ByteReader tileReader(data + job.offset, job.size);
-                std::string tileError;
-                if (!decodeZrleTile(tileReader, decoder, job.width, job.height,
-                                    tile, tileError) || tileReader.remaining() != 0) {
-                    fail(tileError.empty() ?
-                        "VNC ZRLE tile decoder did not consume its bounded input" : tileError);
-                    return;
-                }
-                const size_t copyBytes = static_cast<size_t>(job.width) * 4U;
-                for (int row = 0; row < job.height; ++row) {
-                    const size_t sourceOffset = static_cast<size_t>(row) * copyBytes;
-                    const size_t destinationOffset =
-                        static_cast<size_t>(job.y + row) * destinationStride +
-                        static_cast<size_t>(job.x) * 4U;
-                    std::memcpy(destination + destinationOffset,
-                                tile.data() + sourceOffset, copyBytes);
-                }
-            }
-        } catch (const std::bad_alloc&) {
-            fail("VNC ZRLE tile decode allocation failed");
-        } catch (const std::exception&) {
-            fail("VNC ZRLE tile worker failed");
-        }
-    };
-
-    std::vector<std::thread> workers;
-    if (workerCount > 1) {
-        try {
-            workers.reserve(workerCount - 1U);
-            for (size_t index = 1; index < workerCount; ++index) {
-                workers.emplace_back(worker);
-            }
-        } catch (const std::exception&) {
-            // Already-started workers and the caller thread can safely finish
-            // the shared atomic work queue; a thread-creation failure only
-            // reduces parallelism.
-        }
-    }
-    worker();
-    for (std::thread& decodeThread : workers) {
-        if (decodeThread.joinable()) {
-            decodeThread.join();
-        }
-    }
-    return !failed.load(std::memory_order_acquire);
+    scratch.jobs.clear();
+    if (!buildZrleTileJobs(width, height, compactBytes, data, size, scratch.jobs, error)) return false;
+    ZrleBatch batch{decoder, scratch.jobs, data, destination, destinationStride, {}};
+    scratch.workers.run(batch, scratch.tile);
+    if (!batch.failed.load(std::memory_order_relaxed)) return true;
+    error = batch.error.empty() ? "VNC ZRLE tile decode allocation failed" : std::move(batch.error);
+    return false;
 }
 
 } // namespace
@@ -761,6 +871,136 @@ bool protocolBannerIsSupported(const uint8_t* data, size_t size) {
 
 namespace VncRfbProtocol {
 
+uint32_t keySymForHarmonyCode(uint32_t keyCode) {
+    // HarmonyOS KeyCode values used by RemoteDesktop.ets. The mapper lives in
+    // native VNC code so RDP scancodes and RustDesk private codes never leak
+    // into the VNC protocol.
+    // Second media code set (KEYCODE_NEXT/PLAYPAUSE/PREVIOUS/STOPCD) → media keys.
+    if (keyCode == 2629) keyCode = 12;
+    else if (keyCode == 2630) keyCode = 10;
+    else if (keyCode == 2631) keyCode = 13;
+    else if (keyCode == 2632) keyCode = 11;
+    if (keyCode >= 2000 && keyCode <= 2009) return '0' + (keyCode - 2000);
+    if (keyCode >= 2017 && keyCode <= 2042) return 'a' + (keyCode - 2017);
+    if (keyCode >= 2090 && keyCode <= 2101) return 0xFFBE + (keyCode - 2090);
+    if (keyCode >= 2816 && keyCode <= 2827) return 0xFFCA + (keyCode - 2816);
+    if (keyCode >= 2103 && keyCode <= 2112) return 0xFFB0 + (keyCode - 2103);
+    switch (keyCode) {
+        case 10: return 0x1008FF14; // XF86AudioPlay
+        case 11: return 0x1008FF15; // XF86AudioStop
+        case 22: return 0x1008FF12; // XF86AudioMute
+        case 12: return 0x1008FF17; // XF86AudioNext
+        case 13: return 0x1008FF16; // XF86AudioPrev
+        case 16: return 0x1008FF13; // XF86AudioRaiseVolume
+        case 17: return 0x1008FF11; // XF86AudioLowerVolume
+        case 2045: return 0xFFE9; // Alt left
+        case 2046: return 0xFFEA; // Alt right
+        case 2047: return 0xFFE1; // Shift left
+        case 2048: return 0xFFE2; // Shift right
+        case 2049: return 0xFF09;
+        case 2050: return 0x20;
+        case 2054: return 0xFF0D;
+        case 2055: return 0xFF08;
+        case 2067: return 0xFF67;
+        case 2068: return 0xFF55;
+        case 2069: return 0xFF56;
+        case 2070: return 0xFF1B;
+        case 2071: return 0xFFFF;
+        case 2072: return 0xFFE3;
+        case 2073: return 0xFFE4;
+        case 2074: return 0xFFE5;
+        case 2075: return 0xFF14;
+        case 2076: return 0xFFEB;
+        case 2077: return 0xFFEC;
+        case 2081: return 0xFF50;
+        case 2082: return 0xFF57;
+        case 2083: return 0xFF63;
+        case 2102: return 0xFF7F;
+        case 2079: return 0xFF61; // Print Screen / SysRq
+        case 2080: return 0xFF13; // Pause / Break
+        case 2113: return 0xFFAF; // Keypad divide
+        case 2114: return 0xFFAA; // Keypad multiply
+        case 2115: return 0xFFAD; // Keypad subtract
+        case 2116: return 0xFFAB; // Keypad add
+        case 2117: return 0xFFAE; // Keypad decimal
+        case 2118: return 0xFFAC; // Keypad separator/comma
+        case 2119: return 0xFF8D; // Keypad enter
+        case 2120: return 0xFFBD; // Keypad equals
+        case 2121: return '('; // Keypad left parenthesis (X11 has no KP_ keysym for it)
+        case 2122: return ')'; // Keypad right parenthesis
+        // ISO / JIS / Korean keys.
+        case 2601: return 0xFF2A; // Zenkaku_Hankaku
+        case 2602: return '<';    // ISO 102nd key (US-ISO less-than position)
+        case 2603: return '\\';   // JIS Ro (backslash/underscore key)
+        case 2606: return 0xFF23; // Henkan
+        case 2607: return 0xFF27; // Hiragana_Katakana
+        case 2608: return 0xFF22; // Muhenkan
+        case 2613: return 0xFF31; // Hangul
+        case 2614: return 0xFF34; // Hangul_Hanja
+        case 2615: return '\\';  // Yen key: backslash in the X jp layout and on Japanese Windows
+        case 2078: return 0;      // Fn is a local layer selector, not an RFB key
+        case 2012: return 0xFF52;
+        case 2013: return 0xFF54;
+        case 2014: return 0xFF51;
+        case 2015: return 0xFF53;
+        case 2043: return ',';
+        case 2044: return '.';
+        case 2056: return '`';
+        case 2057: return '-';
+        case 2058: return '=';
+        case 2059: return '[';
+        case 2060: return ']';
+        case 2061: return '\\';
+        case 2062: return ';';
+        case 2063: return '\'';
+        case 2064: return '/';
+        case 2065: return '@';
+        case 2066: return '+';
+        case 0x10039: return 0xFFE5;
+        // Printable keysyms (ASCII/Latin-1/0x01000000+) arrive pre-resolved from ArkTS.
+        // An unmapped Harmony key code (2000-2999) or a control character is not a
+        // keysym: sending it typed private-use or Arabic characters on the remote.
+        default:
+            if (keyCode >= 2000 && keyCode < 3000) return 0;
+            if (keyCode < 0x20) return 0;
+            return keyCode <= 0x10FFFF || (keyCode >= 0x01000000 && keyCode <= 0x0110FFFF) ? keyCode : 0;
+    }
+}
+
+KeyEvent buildKeyEvent(uint32_t keysym, bool pressed) {
+    return {4, static_cast<uint8_t>(pressed), 0, 0,
+        static_cast<uint8_t>(keysym >> 24), static_cast<uint8_t>(keysym >> 16),
+        static_cast<uint8_t>(keysym >> 8), static_cast<uint8_t>(keysym)};
+}
+
+PhysicalKeyEvent buildPhysicalKeyEvent(uint32_t keyCode, bool pressed, bool qemuExtended) {
+    PhysicalKeyEvent packet;
+    const uint32_t keysym = keySymForHarmonyCode(keyCode);
+    uint8_t xtCode = 0;
+    // IME/soft-symbol keys remain keysyms. The shared physical table is XT
+    // Set 1, with E0 extended bytes represented as a separate prefix.
+    if (qemuExtended && rdpSymbolKeyText(keyCode) == 0 && keyCode != 2120) {
+        const uint32_t scan = mapHarmonyKeyCodeToRdpScancode(keyCode);
+        if (keyCode == 2079) xtCode = 0x54;
+        else if (isHarmonyPauseKeyCode(keyCode)) xtCode = 0xc6;
+        else if (scan != 0 && scan < 0x7f) xtCode = static_cast<uint8_t>(scan);
+        else if ((scan & 0xff80U) == 0xe000U && (scan & 0x7fU) < 0x7fU) {
+            xtCode = 0x80U | static_cast<uint8_t>(scan);
+        }
+    }
+    if (xtCode != 0) {
+        packet.bytes = {255, 0, 0, static_cast<uint8_t>(pressed),
+            static_cast<uint8_t>(keysym >> 24), static_cast<uint8_t>(keysym >> 16),
+            static_cast<uint8_t>(keysym >> 8), static_cast<uint8_t>(keysym), 0, 0, 0, xtCode};
+        packet.length = packet.bytes.size();
+    } else if (keysym != 0) {
+        const auto standard = buildKeyEvent(keysym, pressed);
+        std::copy(standard.begin(), standard.end(), packet.bytes.begin());
+        packet.length = standard.size();
+    }
+    return packet;
+}
+
 uint8_t clientInitSharedFlag() {
     return 1;
 }
@@ -768,7 +1008,203 @@ uint8_t clientInitSharedFlag() {
 int normalizeRfbMinor(int advertisedMinor) {
     if (advertisedMinor == 7) return 7;
     if (advertisedMinor == 8) return 8;
+    if (advertisedMinor == kAppleRfbMinor) return 8;
     return 3;
+}
+
+bool isAppleRfbMinor(int advertisedMinor) {
+    return advertisedMinor == kAppleRfbMinor;
+}
+
+uint8_t selectSecurityType(const std::vector<uint8_t>& offered, bool hasUsername,
+                           bool hasPassword, bool allowNone, bool requireRsaAes) {
+    const auto has = [&offered](uint8_t type) {
+        return std::find(offered.begin(), offered.end(), type) != offered.end();
+    };
+    if (requireRsaAes) {
+        if (!hasPassword) return 0;
+        for (uint8_t type : {kSecurityTypeRa2_256, kSecurityTypeRa2, kSecurityTypeRa2ne_256,
+                             kSecurityTypeRa2ne}) {
+            if (has(type)) return type;
+        }
+        return 0;
+    }
+    if (hasUsername && hasPassword && has(kSecurityTypeAppleRemoteDesktop)) {
+        return kSecurityTypeAppleRemoteDesktop;
+    }
+    if (hasPassword) {
+        for (uint8_t type : {kSecurityTypeRa2_256, kSecurityTypeRa2, kSecurityTypeRa2ne_256,
+                             kSecurityTypeRa2ne}) {
+            if (has(type)) return type;
+        }
+    }
+    if (hasPassword && has(kSecurityTypeVncAuth)) return kSecurityTypeVncAuth;
+    if (allowNone && has(kSecurityTypeNone)) return kSecurityTypeNone;
+    return 0;
+}
+
+bool securityPolicyRequiresRsaAesSession(const std::string& policy, bool tls) {
+    return !tls && (policy.empty() || policy == "secure_only");
+}
+
+bool isRealVncSecurityType(uint8_t type) {
+    return (type >= 3 && type <= 15) || type >= 128;
+}
+
+std::string securityTypeList(const std::vector<uint8_t>& offered) {
+    std::string list;
+    for (uint8_t type : offered) {
+        if (!list.empty()) list += ',';
+        list += std::to_string(static_cast<int>(type));
+    }
+    return list.empty() ? "none" : list;
+}
+
+std::array<uint8_t, kArdCredentialBlockBytes> buildArdCredentialBlock(
+    const std::string& username, const std::string& password,
+    const uint8_t* filler) {
+    std::array<uint8_t, kArdCredentialBlockBytes> block {};
+    if (filler != nullptr) {
+        std::memcpy(block.data(), filler, block.size());
+    }
+    constexpr size_t kHalf = kArdCredentialBlockBytes / 2;
+    const size_t userBytes = std::min<size_t>(username.size(), kHalf - 1);
+    const size_t passBytes = std::min<size_t>(password.size(), kHalf - 1);
+    std::memcpy(block.data(), username.data(), userBytes);
+    block[userBytes] = 0;
+    std::memcpy(block.data() + kHalf, password.data(), passBytes);
+    block[kHalf + passBytes] = 0;
+    return block;
+}
+
+namespace {
+
+struct BnCtxDeleter { void operator()(BN_CTX* value) const { BN_CTX_free(value); } };
+struct BnDeleter { void operator()(BIGNUM* value) const { BN_clear_free(value); } };
+struct CipherDeleter {
+    void operator()(EVP_CIPHER_CTX* value) const { EVP_CIPHER_CTX_free(value); }
+};
+struct DigestDeleter { void operator()(EVP_MD_CTX* value) const { EVP_MD_CTX_free(value); } };
+using BnPtr = std::unique_ptr<BIGNUM, BnDeleter>;
+
+void secureWipe(void* data, size_t size) {
+    if (data != nullptr && size > 0) OPENSSL_cleanse(data, size);
+}
+
+} // namespace
+
+bool buildArdAuthResponse(uint16_t generator, const uint8_t* prime,
+                          const uint8_t* peerPublicKey, size_t keyLen,
+                          const std::string& username, const std::string& password,
+                          std::vector<uint8_t>& response, std::string& error,
+                          const uint8_t* testPrivateKey, size_t testPrivateKeyLen,
+                          const uint8_t* testFiller) {
+    response.clear();
+    if (prime == nullptr || peerPublicKey == nullptr || keyLen == 0 ||
+        keyLen > kArdMaxKeyBytes || generator < 2) {
+        error = "ARD Diffie-Hellman parameters are invalid";
+        return false;
+    }
+    std::unique_ptr<BN_CTX, BnCtxDeleter> ctx(BN_CTX_new());
+    BnPtr p(BN_bin2bn(prime, static_cast<int>(keyLen), nullptr));
+    BnPtr peer(BN_bin2bn(peerPublicKey, static_cast<int>(keyLen), nullptr));
+    BnPtr g(BN_new());
+    BnPtr priv(BN_new());
+    BnPtr pub(BN_new());
+    BnPtr secret(BN_new());
+    BnPtr pMinusOne(BN_new());
+    if (!ctx || !p || !peer || !g || !priv || !pub || !secret || !pMinusOne ||
+        BN_set_word(g.get(), generator) != 1) {
+        error = "ARD Diffie-Hellman allocation failed";
+        return false;
+    }
+    // Reject a degenerate group or peer key (0, 1, p-1, >= p), which would
+    // make the shared secret predictable.
+    if (BN_num_bits(p.get()) < 64 || !BN_is_odd(p.get()) ||
+        BN_copy(pMinusOne.get(), p.get()) == nullptr ||
+        BN_sub_word(pMinusOne.get(), 1) != 1 ||
+        BN_cmp(g.get(), pMinusOne.get()) >= 0 ||
+        BN_is_zero(peer.get()) || BN_is_one(peer.get()) ||
+        BN_cmp(peer.get(), pMinusOne.get()) >= 0) {
+        error = "ARD Diffie-Hellman group or server key is invalid";
+        return false;
+    }
+    if (testPrivateKey != nullptr && testPrivateKeyLen > 0) {
+        if (BN_bin2bn(testPrivateKey, static_cast<int>(testPrivateKeyLen), priv.get()) == nullptr) {
+            error = "ARD Diffie-Hellman private key is invalid";
+            return false;
+        }
+    } else if (BN_priv_rand_range(priv.get(), pMinusOne.get()) != 1) {
+        error = "ARD Diffie-Hellman random key generation failed";
+        return false;
+    }
+    if (BN_is_zero(priv.get()) || BN_is_one(priv.get())) {
+        if (BN_set_word(priv.get(), 2) != 1) {
+            error = "ARD Diffie-Hellman private key is invalid";
+            return false;
+        }
+    }
+    BN_set_flags(priv.get(), BN_FLG_CONSTTIME);
+    if (BN_mod_exp(pub.get(), g.get(), priv.get(), p.get(), ctx.get()) != 1 ||
+        BN_mod_exp(secret.get(), peer.get(), priv.get(), p.get(), ctx.get()) != 1) {
+        error = "ARD Diffie-Hellman exponentiation failed";
+        return false;
+    }
+    std::vector<uint8_t> secretBytes(keyLen, 0);
+    std::vector<uint8_t> publicBytes(keyLen, 0);
+    if (BN_bn2binpad(secret.get(), secretBytes.data(), static_cast<int>(keyLen)) < 0 ||
+        BN_bn2binpad(pub.get(), publicBytes.data(), static_cast<int>(keyLen)) < 0) {
+        secureWipe(secretBytes.data(), secretBytes.size());
+        error = "ARD Diffie-Hellman key encoding failed";
+        return false;
+    }
+    uint8_t key[EVP_MAX_MD_SIZE] = {0};
+    unsigned int keyBytes = 0;
+    {
+        std::unique_ptr<EVP_MD_CTX, DigestDeleter> md(EVP_MD_CTX_new());
+        const bool ok = md && EVP_DigestInit_ex(md.get(), EVP_md5(), nullptr) == 1 &&
+            EVP_DigestUpdate(md.get(), secretBytes.data(), secretBytes.size()) == 1 &&
+            EVP_DigestFinal_ex(md.get(), key, &keyBytes) == 1 && keyBytes == 16;
+        secureWipe(secretBytes.data(), secretBytes.size());
+        if (!ok) {
+            secureWipe(key, sizeof(key));
+            error = "ARD MD5 key derivation failed";
+            return false;
+        }
+    }
+    std::array<uint8_t, kArdCredentialBlockBytes> filler {};
+    if (testFiller != nullptr) {
+        std::memcpy(filler.data(), testFiller, filler.size());
+    } else if (RAND_bytes(filler.data(), static_cast<int>(filler.size())) != 1) {
+        secureWipe(key, sizeof(key));
+        error = "ARD credential padding generation failed";
+        return false;
+    }
+    std::array<uint8_t, kArdCredentialBlockBytes> block =
+        buildArdCredentialBlock(username, password, filler.data());
+    secureWipe(filler.data(), filler.size());
+    std::vector<uint8_t> ciphertext(kArdCredentialBlockBytes + 16, 0);
+    int written = 0;
+    int finalWritten = 0;
+    std::unique_ptr<EVP_CIPHER_CTX, CipherDeleter> cipher(EVP_CIPHER_CTX_new());
+    const bool encrypted = cipher &&
+        EVP_EncryptInit_ex(cipher.get(), EVP_aes_128_ecb(), nullptr, key, nullptr) == 1 &&
+        EVP_CIPHER_CTX_set_padding(cipher.get(), 0) == 1 &&
+        EVP_EncryptUpdate(cipher.get(), ciphertext.data(), &written, block.data(),
+                          static_cast<int>(block.size())) == 1 &&
+        EVP_EncryptFinal_ex(cipher.get(), ciphertext.data() + written, &finalWritten) == 1 &&
+        written + finalWritten == static_cast<int>(kArdCredentialBlockBytes);
+    secureWipe(key, sizeof(key));
+    secureWipe(block.data(), block.size());
+    if (!encrypted) {
+        secureWipe(ciphertext.data(), ciphertext.size());
+        error = "ARD AES credential encryption failed";
+        return false;
+    }
+    ciphertext.resize(kArdCredentialBlockBytes);
+    response = std::move(ciphertext);
+    response.insert(response.end(), publicBytes.begin(), publicBytes.end());
+    return true;
 }
 
 bool keepsLocalCursorDuringBootstrap(int negotiatedMinor) {
@@ -797,17 +1233,18 @@ std::vector<uint8_t> buildFramebufferUpdateRequest(bool incremental,
     };
 }
 
-std::vector<uint8_t> buildPointerWheelBurst(int buttonMask, int x, int y,
-                                            int delta, int framebufferWidth,
-                                            int framebufferHeight) {
+namespace {
+std::vector<uint8_t> buildPointerButtonBurst(int buttonMask, int x, int y, int delta,
+                                             int positiveBit, int negativeBit,
+                                             int framebufferWidth, int framebufferHeight) {
     if (delta == 0) {
         return {};
     }
     const int64_t magnitude = delta > 0 ? static_cast<int64_t>(delta) :
         -static_cast<int64_t>(delta);
     const int steps = static_cast<int>(std::min<int64_t>(kMaxWheelBurstSteps, magnitude));
-    const int preservedButtons = buttonMask & 0x07;
-    const int wheelBit = delta > 0 ? 8 : 16;
+    const int preservedButtons = buttonMask & 0x87;
+    const int wheelBit = delta > 0 ? positiveBit : negativeBit;
     const int maxX = std::max(0, framebufferWidth - 1);
     const int maxY = std::max(0, framebufferHeight - 1);
     const int clampedX = std::max(0, std::min(x, maxX));
@@ -830,25 +1267,52 @@ std::vector<uint8_t> buildPointerWheelBurst(int buttonMask, int x, int y,
     }
     return packets;
 }
+}  // namespace
+
+std::vector<uint8_t> buildPointerWheelBurst(int buttonMask, int x, int y,
+                                            int delta, int framebufferWidth,
+                                            int framebufferHeight) {
+    // Button 4 (bit 3) scrolls up for a positive delta, button 5 (bit 4) down.
+    return buildPointerButtonBurst(buttonMask, x, y, delta, 8, 16, framebufferWidth, framebufferHeight);
+}
+
+std::vector<uint8_t> buildPointerEvent(int buttonMask, int x, int y, bool extendedMouseButtons) {
+    const uint16_t px = static_cast<uint16_t>(std::max(0, std::min(x, 0xFFFF)));
+    const uint16_t py = static_cast<uint16_t>(std::max(0, std::min(y, 0xFFFF)));
+    const int sideButtons = buttonMask & (kPointerBackBit | kPointerForwardBit);
+    if (extendedMouseButtons && sideButtons != 0) {
+        return {5, static_cast<uint8_t>(0x80 | (buttonMask & 0x7F)),
+                static_cast<uint8_t>(px >> 8), static_cast<uint8_t>(px),
+                static_cast<uint8_t>(py >> 8), static_cast<uint8_t>(py),
+                static_cast<uint8_t>(sideButtons >> 7)};
+    }
+    return {5, static_cast<uint8_t>(buttonMask & 0xFF),
+            static_cast<uint8_t>(px >> 8), static_cast<uint8_t>(px),
+            static_cast<uint8_t>(py >> 8), static_cast<uint8_t>(py)};
+}
+
+std::vector<uint8_t> buildPointerHorizontalWheelBurst(int buttonMask, int x, int y,
+                                                      int delta, int framebufferWidth,
+                                                      int framebufferHeight) {
+    // Button 7 (bit 6) scrolls right for a positive delta, button 6 (bit 5) left.
+    return buildPointerButtonBurst(buttonMask, x, y, delta, 64, 32, framebufferWidth, framebufferHeight);
+}
 
 int effectiveTrueColorDepth(const std::string& requestedDepth,
                             const std::string& qualityPreset,
                             uint64_t desktopPixels,
-                            int negotiatedMinor) {
+                            int negotiatedMinor, bool tightJpeg) {
     int requested = 32;
     if (requestedDepth == "8") {
         requested = 8;
     } else if (requestedDepth == "16") {
         requested = 16;
-    } else if (requestedDepth == "32" || qualityPreset == "quality") {
+    } else if (requestedDepth == "32" || qualityPreset == "quality" || tightJpeg) {
         requested = 32;
-    // An explicit speed preset must materially reduce ZRLE work. Retina-sized
-    // sessions also need the same reduction under balanced+auto: live traces
-    // show RGB565 ZRLE inflate alone can exceed 300 ms under sustained load.
-    // Explicit 16/32-bit choices and the quality preset still win above.
-    } else if (qualityPreset == "speed" ||
-               desktopPixels > 4ULL * 1024ULL * 1024ULL) {
+    } else if (qualityPreset == "speed") {
         requested = 8;
+    } else if (desktopPixels > 4ULL * 1024ULL * 1024ULL) {
+        requested = 16;
     }
     // Apple Screen Sharing advertises RFB 3.3 but closes the socket immediately
     // after receiving RGB332 followed by the initial framebuffer request. RFB
@@ -888,19 +1352,43 @@ std::vector<uint8_t> buildSetPixelFormat(int colorDepth) {
     };
 }
 
-std::vector<uint8_t> buildSetEncodings(const std::string& preferredEncoding) {
+std::vector<uint8_t> buildSetEncodings(const std::string& preferredEncoding, int jpegQuality,
+                                      bool flowExtensions, bool desktopExtensions, bool extendedClipboard) {
+    if (jpegQuality < -1 || jpegQuality > 9 || (jpegQuality >= 0 && preferredEncoding != "tight")) return {};
     std::vector<int32_t> requested;
-    if (preferredEncoding != "raw") {
+    if (preferredEncoding == "tight") {
+        requested.push_back(kTightEncoding);
         requested.push_back(kZrleEncoding);
+        requested.push_back(kHextileEncoding);
+    } else if (preferredEncoding == "hextile") {
+        requested.push_back(kHextileEncoding);
+        requested.push_back(kZrleEncoding);
+    } else if (preferredEncoding == "auto" || preferredEncoding == "zrle") {
+        requested.push_back(kZrleEncoding);
+        requested.push_back(kHextileEncoding);
+    } else if (preferredEncoding != "raw") {
+        return {};
     }
     requested.push_back(kCopyRectEncoding);
     requested.push_back(kRawEncoding);
     requested.push_back(VncCursorProtocol::kEncoding);
     requested.push_back(kDesktopSizeEncoding);
+    if (desktopExtensions) {
+        requested.push_back(kExtendedDesktopSizeEncoding);
+        requested.push_back(kQemuExtendedKeyEncoding);
+    }
     requested.push_back(kLastRectEncoding);
     // UltraVNC ignores unknown encodings; this pseudo-encoding is the
     // documented capability request for its monitor-info server message.
     requested.push_back(kUltraVncMonitorInfoEncoding);
+    // Mouse side buttons 8/9; servers ignore unknown pseudo-encodings. Kept before the JPEG quality level.
+    requested.push_back(kExtendedMouseButtonsEncoding);
+    if (jpegQuality >= 0) requested.push_back(-32 + jpegQuality);
+    if (flowExtensions) {
+        requested.push_back(VncFlow::kFenceEncoding);
+        requested.push_back(VncFlow::kContinuousEncoding);
+    }
+    if (extendedClipboard) requested.push_back(Clipboard::kEncoding);
 
     std::vector<uint8_t> packet;
     packet.reserve(4U + requested.size() * 4U);
@@ -917,6 +1405,144 @@ std::vector<uint8_t> buildSetEncodings(const std::string& preferredEncoding) {
     }
     return packet;
 }
+
+namespace Clipboard {
+namespace {
+uint32_t readU32(const uint8_t* bytes) {
+    return (uint32_t{bytes[0]} << 24) | (uint32_t{bytes[1]} << 16) |
+           (uint32_t{bytes[2]} << 8) | uint32_t{bytes[3]};
+}
+
+void appendU32(std::vector<uint8_t>& bytes, uint32_t word) {
+    for (const auto shift : {24, 16, 8, 0}) bytes.push_back(static_cast<uint8_t>(word >> shift));
+}
+
+std::vector<uint8_t> header(uint32_t flags, size_t dataBytes) {
+    std::vector<uint8_t> packet{6, 0, 0, 0};
+    appendU32(packet, 0U - static_cast<uint32_t>(4 + dataBytes));
+    appendU32(packet, flags);
+    return packet;
+}
+
+bool validText(std::string_view text) {
+    for (size_t offset = 0; offset < text.size();) {
+        uint32_t codepoint = 0;
+        if (!decodeNextUtf8Codepoint(text, offset, codepoint) || codepoint == 0) return false;
+    }
+    return true;
+}
+
+bool syncFlushed(const std::vector<uint8_t>& body) {
+    // TigerVNC ends its per-message stream with Z_SYNC_FLUSH rather than
+    // Z_FINISH. A truncated stream without this boundary is still invalid.
+    constexpr std::array<uint8_t, 4> marker{0, 0, 255, 255};
+    return body.size() >= 4 + marker.size() &&
+        std::equal(marker.begin(), marker.end(), body.end() - marker.size());
+}
+} // namespace
+
+bool parseMessage(const std::vector<uint8_t>& body, Message& message) {
+    if (body.size() < 4) return false;
+    const uint32_t flags = readU32(body.data());
+    const uint32_t action = flags & kActionMask;
+    message = {flags, 0};
+    if ((action & kCaps) != 0) {
+        size_t formats = 0;
+        for (uint32_t bits = flags & kFormatMask; bits; bits &= bits - 1) ++formats;
+        if (body.size() != 4 + formats * 4) return false;
+        if (flags & kText) message.unsolicitedTextBytes = readU32(body.data() + 4);
+        return true;
+    }
+    if (action == kProvide) return body.size() > 4;
+    return body.size() == 4 && (action == kNotify || action == kRequest || action == kPeek);
+}
+
+std::vector<uint8_t> buildControl(uint32_t flags) {
+    const bool advertiseText = (flags & (kCaps | kText)) == (kCaps | kText);
+    auto packet = header(flags, advertiseText ? 4 : 0);
+    if (advertiseText) appendU32(packet, 0); // Request text explicitly instead of receiving unsolicited bytes.
+    return packet;
+}
+
+bool makeWireText(std::string_view text, std::string& wire) {
+    if (text.size() >= kMaxTextBytes || !validText(text)) return false;
+    wire.clear();
+    wire.reserve(text.size() + 1);
+    for (size_t offset = 0; offset < text.size(); ++offset) {
+        if (text[offset] == '\r' || text[offset] == '\n') {
+            if (text[offset] == '\r' && offset + 1 < text.size() && text[offset + 1] == '\n') ++offset;
+            wire.append("\r\n");
+        } else {
+            wire.push_back(text[offset]);
+        }
+        if (wire.size() >= kMaxTextBytes) return false;
+    }
+    wire.push_back('\0');
+    return true;
+}
+
+std::vector<uint8_t> buildProvide(const std::string& wireText) {
+    if (wireText.empty() || wireText.size() > kMaxTextBytes || wireText.back() != '\0') return {};
+    std::vector<uint8_t> plain;
+    plain.reserve(4 + wireText.size());
+    appendU32(plain, static_cast<uint32_t>(wireText.size()));
+    plain.insert(plain.end(), wireText.begin(), wireText.end());
+    uLongf compressedBytes = compressBound(static_cast<uLong>(plain.size()));
+    std::vector<uint8_t> compressed(compressedBytes);
+    if (compress2(compressed.data(), &compressedBytes, plain.data(),
+                  static_cast<uLong>(plain.size()), Z_DEFAULT_COMPRESSION) != Z_OK) {
+        return {};
+    }
+    auto packet = header(kText | kProvide, compressedBytes);
+    packet.insert(packet.end(), compressed.begin(), compressed.begin() + compressedBytes);
+    return packet;
+}
+
+bool decodeProvide(const std::vector<uint8_t>& body, std::string& text) {
+    if (body.size() <= 4 || body.size() > kMaxMessageBytes ||
+        readU32(body.data()) != (kText | kProvide)) {
+        return false;
+    }
+    z_stream stream{};
+    if (inflateInit(&stream) != Z_OK) return false;
+    struct EndInflate {
+        z_stream& stream;
+        ~EndInflate() { inflateEnd(&stream); }
+    } end{stream};
+    stream.next_in = const_cast<Bytef*>(body.data() + 4);
+    stream.avail_in = static_cast<uInt>(body.size() - 4);
+    std::array<uint8_t, 4> sizeBytes{};
+    stream.next_out = sizeBytes.data();
+    stream.avail_out = static_cast<uInt>(sizeBytes.size());
+    if (inflate(&stream, Z_SYNC_FLUSH) != Z_OK || stream.avail_out != 0) return false;
+    const size_t textBytes = readU32(sizeBytes.data());
+    if (textBytes == 0 || textBytes > kMaxTextBytes) return false;
+
+    // One extra output byte catches undeclared decoded data without ever
+    // inflating a multi-format or oversized clipboard into memory.
+    std::string plain(textBytes + 1, '\0');
+    stream.next_out = reinterpret_cast<Bytef*>(plain.data());
+    stream.avail_out = static_cast<uInt>(plain.size());
+    const int status = inflate(&stream, Z_SYNC_FLUSH);
+    if (stream.avail_in != 0 || stream.avail_out != 1 || plain[textBytes - 1] != '\0' ||
+        (status != Z_STREAM_END && (status != Z_OK || !syncFlushed(body)))) {
+        return false;
+    }
+    const std::string_view wire(plain.data(), textBytes - 1);
+    if (!validText(wire)) return false;
+    text.clear();
+    text.reserve(wire.size());
+    for (size_t offset = 0; offset < wire.size(); ++offset) {
+        if (wire[offset] == '\r') {
+            if (offset + 1 < wire.size() && wire[offset + 1] == '\n') ++offset;
+            text.push_back('\n');
+        } else {
+            text.push_back(wire[offset]);
+        }
+    }
+    return true;
+}
+} // namespace Clipboard
 
 std::vector<uint8_t> buildUltraVncSetMonitor(uint8_t monitor) {
     return {kUltraVncSetMonitorMessage, monitor, 0, 0};
@@ -1133,9 +1759,10 @@ bool decodeZrleTiles(const PixelFormat& format, int width, int height,
         return false;
     }
 
+    ZrleScratch scratch;
     if (!decodeZrleTilesInto(format, width, height, data, size,
                              rgba.data(), rgba.size(),
-                             static_cast<size_t>(width) * 4U, false, error)) {
+                             static_cast<size_t>(width) * 4U, false, error, scratch)) {
         rgba.clear();
         return false;
     }
@@ -1146,9 +1773,32 @@ bool decodeZrleTilesToBgra(const PixelFormat& format, int width, int height,
                            const uint8_t* data, size_t size,
                            uint8_t* destination, size_t destinationSize,
                            size_t destinationStride, std::string& error) {
+    ZrleScratch scratch;
     return decodeZrleTilesInto(format, width, height, data, size,
                                destination, destinationSize,
-                               destinationStride, true, error);
+                               destinationStride, true, error, scratch);
+}
+
+struct ZrleBgraDecoder::Impl {
+    std::optional<CompactPixelDecoder> pixels;
+    ZrleScratch scratch;
+};
+
+ZrleBgraDecoder::ZrleBgraDecoder() : impl_(std::make_unique<Impl>()) {}
+ZrleBgraDecoder::~ZrleBgraDecoder() = default;
+
+bool ZrleBgraDecoder::decode(const PixelFormat& format, int width, int height,
+    const uint8_t* data, size_t size, uint8_t* destination, size_t destinationSize,
+    size_t destinationStride, std::string& error) {
+    if (!validPixelFormat(format)) {
+        error = "VNC ZRLE rectangle input is invalid";
+        return false;
+    }
+    if (!impl_->pixels || !impl_->pixels->matches(format)) {
+        impl_->pixels.emplace(format, true);
+    }
+    return decodeZrleTilesInto(format, width, height, data, size, destination, destinationSize,
+        destinationStride, true, error, impl_->scratch, &*impl_->pixels);
 }
 
 struct ZrleInflater::Impl {

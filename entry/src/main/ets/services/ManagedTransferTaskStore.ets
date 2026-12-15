@@ -108,12 +108,33 @@ export class ManagedTransferTaskStore {
         }
       }
     } catch (error) {
-      // Do not overwrite an unreadable manifest: leave the scope unloaded.
+      // Preserve unreadable manifest on implicit load (fail-closed) so silent writes never clobber it;
+      // callers may invoke recoverCorruptManifest(accountScopeId) to back up and reset to empty (P3-5).
       return;
     }
     this.records.set(accountScopeId, values);
     this.loaded.add(accountScopeId);
     if (changed) { this.pending.add(accountScopeId); this.version++; this.scheduleFlush(); }
+  }
+
+  /** Explicit recovery for a corrupt manifest: backs up raw text, resets to empty, and flushes synchronously (P3-5). */
+  recoverCorruptManifest(accountScopeId: string): boolean {
+    if (this.context === null || !managedTransferIdentifier(accountScopeId)) { return false; }
+    try {
+      const prefs: preferences.Preferences = preferences.getPreferencesSync(this.context, { name: 'ManagedTransferTasksV1' });
+      const corruptRaw: Object = prefs.getSync('account:' + accountScopeId, '');
+      if (typeof corruptRaw === 'string' && corruptRaw.length > 0) {
+        prefs.putSync('account_corrupt_backup:' + accountScopeId, corruptRaw.slice(0, 65536));
+      }
+      prefs.putSync('account:' + accountScopeId, '[]');
+      prefs.flushSync();
+      this.records.set(accountScopeId, []);
+      this.loaded.add(accountScopeId);
+      this.pending.delete(accountScopeId);
+      return true;
+    } catch (_backupError) {
+      return false;
+    }
   }
 
   private scheduleFlush(): void {

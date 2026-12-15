@@ -5,6 +5,7 @@
  * 主机绑定: RemoteHost → rustdeskRelayId + rustdeskAccountId 二级锁定。
  */
 import { cryptoFramework } from '@kit.CryptoArchitectureKit';
+import { t } from '../services/i18n/I18nService';
 
 export interface RustDeskAccountJSON {
   id: string
@@ -26,7 +27,7 @@ export class RustDeskAccount {
   createdAt: number = Date.now();
 
   displayName(): string {
-    return this.username !== '' ? this.username : '(未命名账户)';
+    return this.username !== '' ? this.username : t('rustdesk.rustdeskaccount.a85d25', undefined, '（未命名账号）');
   }
 
   toJSON(): RustDeskAccountJSON {

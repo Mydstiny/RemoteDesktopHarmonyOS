@@ -91,10 +91,66 @@ RDP_TEST_CASE(vnc_rfb_minor_normalization_is_fail_closed) {
     RDP_ASSERT_EQ(VncRfbProtocol::normalizeRfbMinor(4), 3);
     RDP_ASSERT_EQ(VncRfbProtocol::normalizeRfbMinor(6), 3);
     RDP_ASSERT_EQ(VncRfbProtocol::normalizeRfbMinor(9), 3);
-    RDP_ASSERT_EQ(VncRfbProtocol::normalizeRfbMinor(889), 3);
+    // macOS Screen Sharing's RFB 3.889 is a 3.8 superset (noVNC/libvncclient).
+    RDP_ASSERT_EQ(VncRfbProtocol::normalizeRfbMinor(889), 8);
+    RDP_ASSERT(VncRfbProtocol::isAppleRfbMinor(889));
+    RDP_ASSERT(!VncRfbProtocol::isAppleRfbMinor(8));
     RDP_ASSERT(VncRfbProtocol::keepsLocalCursorDuringBootstrap(3));
     RDP_ASSERT(!VncRfbProtocol::keepsLocalCursorDuringBootstrap(7));
     RDP_ASSERT(!VncRfbProtocol::keepsLocalCursorDuringBootstrap(8));
+}
+
+RDP_TEST_CASE(vnc_rfb_security_selection_prefers_rsa_aes_over_vnc_password) {
+    RDP_ASSERT_EQ(VncRfbProtocol::selectSecurityType({2, 5, 6, 129, 130}, false, true, false),
+                  VncRfbProtocol::kSecurityTypeRa2_256);
+    RDP_ASSERT_EQ(VncRfbProtocol::selectSecurityType({2, 6, 5}, false, true, false),
+                  VncRfbProtocol::kSecurityTypeRa2);
+    RDP_ASSERT_EQ(VncRfbProtocol::selectSecurityType({2, 6, 130}, true, true, false),
+                  VncRfbProtocol::kSecurityTypeRa2ne_256);
+    RDP_ASSERT_EQ(VncRfbProtocol::selectSecurityType({2, 6}, false, true, false),
+                  VncRfbProtocol::kSecurityTypeRa2ne);
+    // RA2 needs a password; RA2r (13/133) is not implemented.
+    RDP_ASSERT_EQ(VncRfbProtocol::selectSecurityType({5, 129, 1}, false, false, true),
+                  VncRfbProtocol::kSecurityTypeNone);
+    RDP_ASSERT_EQ(VncRfbProtocol::selectSecurityType({13, 133}, true, true, true), static_cast<uint8_t>(0));
+    RDP_ASSERT_EQ(VncRfbProtocol::selectSecurityType({30, 5}, true, true, false),
+                  VncRfbProtocol::kSecurityTypeAppleRemoteDesktop);
+    RDP_ASSERT(VncRfbProtocol::isRealVncSecurityType(13) && VncRfbProtocol::isRealVncSecurityType(133));
+    RDP_ASSERT(!VncRfbProtocol::isRealVncSecurityType(2) && !VncRfbProtocol::isRealVncSecurityType(30) &&
+               !VncRfbProtocol::isRealVncSecurityType(16));
+}
+
+RDP_TEST_CASE(vnc_rfb_security_selection_pinned_rsa_aes_refuses_downgrade) {
+    // A pinned RSA key: only RA2 types qualify, ahead of ARD, VNC password and None.
+    RDP_ASSERT_EQ(VncRfbProtocol::selectSecurityType({30, 2, 1, 6}, true, true, true, true),
+                  VncRfbProtocol::kSecurityTypeRa2ne);
+    RDP_ASSERT_EQ(VncRfbProtocol::selectSecurityType({30, 2, 1}, true, true, true, true),
+                  static_cast<uint8_t>(0));
+    RDP_ASSERT_EQ(VncRfbProtocol::selectSecurityType({5, 129}, false, false, true, true),
+                  static_cast<uint8_t>(0));
+}
+
+RDP_TEST_CASE(vnc_rfb_secure_only_without_tls_requires_rsa_aes_session) {
+    RDP_ASSERT(VncRfbProtocol::securityPolicyRequiresRsaAesSession("secure_only", false));
+    RDP_ASSERT(VncRfbProtocol::securityPolicyRequiresRsaAesSession("", false));
+    RDP_ASSERT(!VncRfbProtocol::securityPolicyRequiresRsaAesSession("secure_only", true));
+    RDP_ASSERT(!VncRfbProtocol::securityPolicyRequiresRsaAesSession("trusted_network", false));
+    RDP_ASSERT(!VncRfbProtocol::securityPolicyRequiresRsaAesSession("allow_plaintext", false));
+}
+
+RDP_TEST_CASE(vnc_rfb_security_selection_prefers_ard_only_with_username) {
+    RDP_ASSERT_EQ(VncRfbProtocol::selectSecurityType({30, 2}, true, true, false),
+                  VncRfbProtocol::kSecurityTypeAppleRemoteDesktop);
+    RDP_ASSERT_EQ(VncRfbProtocol::selectSecurityType({30, 2}, false, true, false),
+                  VncRfbProtocol::kSecurityTypeVncAuth);
+    RDP_ASSERT_EQ(VncRfbProtocol::selectSecurityType({30}, false, true, false),
+                  static_cast<uint8_t>(0));
+    RDP_ASSERT_EQ(VncRfbProtocol::selectSecurityType({1, 2}, false, false, true),
+                  VncRfbProtocol::kSecurityTypeNone);
+    RDP_ASSERT_EQ(VncRfbProtocol::selectSecurityType({1}, false, false, false),
+                  static_cast<uint8_t>(0));
+    RDP_ASSERT(VncRfbProtocol::securityTypeList({30, 33, 36}) == "30,33,36");
+    RDP_ASSERT(VncRfbProtocol::securityTypeList({}) == "none");
 }
 
 RDP_TEST_CASE(vnc_rfb_security_result_contract_matches_version) {
@@ -162,6 +218,32 @@ RDP_TEST_CASE(vnc_pointer_wheel_burst_preserves_buttons_direction_and_coordinate
     RDP_ASSERT(VncRfbProtocol::buildPointerWheelBurst(0, 0, 0, 0, 1, 1).empty());
 }
 
+RDP_TEST_CASE(vnc_pointer_horizontal_wheel_burst_uses_buttons_six_and_seven) {
+    const std::vector<uint8_t> right =
+        VncRfbProtocol::buildPointerHorizontalWheelBurst(1, 10, 20, 2, 640, 480);
+    RDP_ASSERT_EQ(right.size(), static_cast<size_t>(24));
+    RDP_ASSERT_EQ(right[1], static_cast<uint8_t>(65));
+    RDP_ASSERT_EQ(right[7], static_cast<uint8_t>(1));
+    const std::vector<uint8_t> left =
+        VncRfbProtocol::buildPointerHorizontalWheelBurst(0, 10, 20, -1, 640, 480);
+    RDP_ASSERT_EQ(left.size(), static_cast<size_t>(12));
+    RDP_ASSERT_EQ(left[1], static_cast<uint8_t>(32));
+    RDP_ASSERT_EQ(left[7], static_cast<uint8_t>(0));
+    RDP_ASSERT(VncRfbProtocol::buildPointerHorizontalWheelBurst(0, 0, 0, 0, 1, 1).empty());
+}
+
+RDP_TEST_CASE(vnc_qemu_physical_scan_codes_use_exact_xt_make_codes) {
+    const auto right = VncRfbProtocol::buildPhysicalKeyEvent(2015, true, true);
+    const std::array<uint8_t, 12> wanted{255, 0, 0, 1, 0, 0, 0xff, 0x53, 0, 0, 0, 0xcd};
+    RDP_ASSERT(right.length == wanted.size() && right.bytes == wanted);
+    const auto release = VncRfbProtocol::buildPhysicalKeyEvent(2015, false, true);
+    RDP_ASSERT(release.bytes[3] == 0 && release.bytes[11] == 0xcd);
+    RDP_ASSERT_EQ(VncRfbProtocol::buildPhysicalKeyEvent(2079, true, true).bytes[11], 0x54U);
+    RDP_ASSERT_EQ(VncRfbProtocol::buildPhysicalKeyEvent(2080, true, true).bytes[11], 0xc6U);
+    const auto symbol = VncRfbProtocol::buildPhysicalKeyEvent(2065, true, true);
+    RDP_ASSERT(symbol.length == 8 && symbol.bytes[0] == 4);
+}
+
 RDP_TEST_CASE(vnc_pixel_format_policy_is_bounded_and_wire_exact) {
     RDP_ASSERT_EQ(VncRfbProtocol::effectiveTrueColorDepth("32", "speed", 9000000), 32);
     RDP_ASSERT_EQ(VncRfbProtocol::effectiveTrueColorDepth("16", "quality", 100), 16);
@@ -170,7 +252,11 @@ RDP_TEST_CASE(vnc_pixel_format_policy_is_bounded_and_wire_exact) {
     RDP_ASSERT_EQ(VncRfbProtocol::effectiveTrueColorDepth("auto", "speed",
         9ULL * 1024ULL * 1024ULL), 8);
     RDP_ASSERT_EQ(VncRfbProtocol::effectiveTrueColorDepth("auto", "balanced",
-        5ULL * 1024ULL * 1024ULL), 8);
+        5ULL * 1024ULL * 1024ULL), 16);
+    RDP_ASSERT_EQ(VncRfbProtocol::effectiveTrueColorDepth("auto", "balanced",
+        5ULL * 1024ULL * 1024ULL, 8, true), 32);
+    RDP_ASSERT_EQ(VncRfbProtocol::effectiveTrueColorDepth("16", "balanced",
+        5ULL * 1024ULL * 1024ULL, 8, true), 16);
     RDP_ASSERT_EQ(VncRfbProtocol::effectiveTrueColorDepth("auto", "balanced",
         4ULL * 1024ULL * 1024ULL), 32);
     RDP_ASSERT_EQ(VncRfbProtocol::effectiveTrueColorDepth("auto", "balanced",
@@ -207,14 +293,16 @@ RDP_TEST_CASE(vnc_set_encodings_advertises_cursor_and_bounded_zrle_with_raw_fall
     const std::vector<uint8_t> automatic =
         VncRfbProtocol::buildSetEncodings("auto");
     const std::vector<uint8_t> expectedAutomatic = {
-        2, 0, 0, 7,
+        2, 0, 0, 9,
         0, 0, 0, 16,
+        0, 0, 0, 5,
         0, 0, 0, 1,
         0, 0, 0, 0,
         255, 255, 255, 17,
         255, 255, 255, 33,
         255, 255, 255, 32,
         255, 255, 128, 5,
+        255, 255, 254, 196,
     };
     RDP_ASSERT(automatic == expectedAutomatic);
     RDP_ASSERT(VncRfbProtocol::buildSetEncodings("zrle") == expectedAutomatic);
@@ -222,15 +310,30 @@ RDP_TEST_CASE(vnc_set_encodings_advertises_cursor_and_bounded_zrle_with_raw_fall
     const std::vector<uint8_t> raw =
         VncRfbProtocol::buildSetEncodings("raw");
     const std::vector<uint8_t> expectedRaw = {
-        2, 0, 0, 6,
+        2, 0, 0, 7,
         0, 0, 0, 1,
         0, 0, 0, 0,
         255, 255, 255, 17,
         255, 255, 255, 33,
         255, 255, 255, 32,
         255, 255, 128, 5,
+        255, 255, 254, 196,
     };
     RDP_ASSERT(raw == expectedRaw);
+}
+
+RDP_TEST_CASE(vnc_pointer_event_extended_mouse_buttons_carry_back_and_forward) {
+    using Bytes = std::vector<uint8_t>;
+    // Classic form: Back stays on bit 7 (button 8); Forward has no classic bit.
+    RDP_ASSERT(VncRfbProtocol::buildPointerEvent(1 | VncRfbProtocol::kPointerBackBit, 300, 2, false) ==
+               Bytes({5, 0x81, 1, 44, 0, 2}));
+    // Extended form after the server's acknowledgement: marker bit 7, then buttons 8/9 in the trailing byte.
+    RDP_ASSERT(VncRfbProtocol::buildPointerEvent(VncRfbProtocol::kPointerBackBit, 1, 2, true) ==
+               Bytes({5, 0x80, 0, 1, 0, 2, 1}));
+    RDP_ASSERT(VncRfbProtocol::buildPointerEvent(4 | VncRfbProtocol::kPointerForwardBit, 1, 2, true) ==
+               Bytes({5, 0x84, 0, 1, 0, 2, 2}));
+    // No side button held: the classic 6-byte form even when extended buttons are negotiated.
+    RDP_ASSERT(VncRfbProtocol::buildPointerEvent(2, 1, 2, true) == Bytes({5, 2, 0, 1, 0, 2}));
 }
 
 RDP_TEST_CASE(ultravnc_monitor_selection_wire_contract_is_explicit) {
@@ -474,6 +577,40 @@ RDP_TEST_CASE(vnc_zrle_parallel_direct_decode_matches_rgba_reference) {
     }
 }
 
+RDP_TEST_CASE(vnc_zrle_connection_decoder_reuses_workers_and_scratch_across_rectangles) {
+    VncRfbProtocol::ZrleBgraDecoder decoder;
+    const auto trueColor = rgba8888Format();
+    const auto reduced = rgb565Format();
+    std::string error;
+    // Exercise parallel, multi-tile serial, and single-tile paths in the
+    // same retained decoder and cross the cached pixel-format boundary.
+    for (int trial = 0; trial < 24; ++trial) {
+        const int widths[] = {640, 70, 32};
+        const int width = widths[trial % 3];
+        const int height = trial % 3 == 0 ? 512 : 48;
+        const bool red = trial % 2 == 0;
+        std::vector<uint8_t> stream;
+        for (int y = 0; y < height; y += 64) {
+            for (int x = 0; x < width; x += 64) {
+                if (red) stream.insert(stream.end(), {1, 0, 0, 255});
+                else stream.insert(stream.end(), {1, 0x1F, 0});
+            }
+        }
+        const size_t stride = static_cast<size_t>(width) * 4U + 19;
+        std::vector<uint8_t> dst(stride * height, 0xA5);
+        RDP_ASSERT(decoder.decode(red ? trueColor : reduced, width, height,
+            stream.data(), stream.size(), dst.data(), dst.size(), stride, error));
+        for (int row = 0; row < height; ++row) {
+            for (int col = 0; col < width; ++col) {
+                const auto at = row * stride + col * 4U;
+                RDP_ASSERT(dst[at] == (red ? 0 : 255) && dst[at+1] == 0 &&
+                           dst[at+2] == (red ? 255 : 0) && dst[at+3] == 255);
+            }
+            RDP_ASSERT_EQ(dst[row * stride + width * 4U], 0xA5);
+        }
+    }
+}
+
 RDP_TEST_CASE(vnc_zrle_direct_decode_fails_without_crossing_destination_bounds) {
     const VncRfbProtocol::PixelFormat format = rgba8888Format();
     const std::vector<uint8_t> malformed = {128, 0, 0, 255, 5};
@@ -655,4 +792,19 @@ RDP_TEST_CASE(vnc_ultravnc_target_validation_rejects_empty_control_and_overflow)
     RDP_ASSERT(!VncRfbProtocol::buildRepeaterTargetField("bad\nID", field, error));
     RDP_ASSERT(!VncRfbProtocol::buildRepeaterTargetField(
         std::string(VncRfbProtocol::kUltraVncRepeaterFieldBytes - 2, 'x'), field, error));
+}
+
+RDP_TEST_CASE(vnc_wheel_burst_preserves_back_button_bit_and_clears_transient_wheel_bits) {
+    // Hold Left (0x01) + Back (0x80), plus stray transient wheel bits (0x78) that must not persist.
+    const std::vector<uint8_t> vertical =
+        VncRfbProtocol::buildPointerWheelBurst(0x81 | 0x38, 100, 200, 1, 1920, 1080);
+    RDP_ASSERT_EQ(vertical.size(), static_cast<size_t>(12));
+    RDP_ASSERT_EQ(vertical[1], static_cast<uint8_t>(0x81 | 8));
+    RDP_ASSERT_EQ(vertical[7], static_cast<uint8_t>(0x81));
+
+    const std::vector<uint8_t> horizontal =
+        VncRfbProtocol::buildPointerHorizontalWheelBurst(0x80 | 0x40, 100, 200, -1, 1920, 1080);
+    RDP_ASSERT_EQ(horizontal.size(), static_cast<size_t>(12));
+    RDP_ASSERT_EQ(horizontal[1], static_cast<uint8_t>(0x80 | 32));
+    RDP_ASSERT_EQ(horizontal[7], static_cast<uint8_t>(0x80));
 }

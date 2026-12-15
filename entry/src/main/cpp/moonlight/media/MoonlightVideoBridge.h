@@ -137,7 +137,10 @@ enum class MoonlightVideoStopStatus : std::uint8_t {
 };
 
 struct REMOTEDESK_MOONLIGHT_VIDEO_HIDDEN MoonlightVideoLimits final {
-    std::size_t maximumFragments = 256U;
+    // common-c hands over one fragment per network packet, about 1.4 KB each.
+    // A 4K keyframe is often over 1 MB; 256 fragments (350 KB) rejected those
+    // and left the picture black or frozen.
+    std::size_t maximumFragments = 16384U;
     std::size_t maximumFragmentBytes = 4U * 1024U * 1024U;
     std::size_t maximumAccessUnitBytes = 16U * 1024U * 1024U;
     std::size_t maximumCodecConfigurationBytes = 1024U * 1024U;
@@ -221,6 +224,9 @@ public:
         const MoonlightSessionKey& key,
         std::chrono::milliseconds timeout = std::chrono::seconds(5)) noexcept;
     MoonlightVideoSnapshot snapshot(const MoonlightSessionKey& key) const noexcept;
+    // Surface rebind starts a new decoder lifecycle: drop the stale IDR gate
+    // so the next dependent frame re-arms a fresh IDR request.
+    void resetIdrGateForRebind(const MoonlightSessionKey& key) noexcept;
     std::optional<MoonlightVideoCodecConfiguration> configuration(
         const MoonlightSessionKey& key) const noexcept;
 

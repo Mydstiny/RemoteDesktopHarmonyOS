@@ -25,6 +25,8 @@ enum class SshRouteKind : uint8_t {
     FrpStcp,
     FrpSudp,
     FrpXtcp,
+    /** SSH over a RustDesk port-forward channel (rustdesk/rustdesk_channel_ffi.h). Local-only; see ssh_rustdesk_tunnel_policy.h. */
+    RustDeskPortForward,
 };
 
 struct SshJumpHop {
@@ -37,6 +39,32 @@ struct SshJumpHop {
     uint32_t connectTimeoutMs = 10000;
 };
 
+/**
+ * Where a RustDesk tunnel goes. Every field is non-secret metadata; the device password, the server key and the
+ * Server Pro token travel in the transient handoff (ConnectionConfig::sshProxyPassword,
+ * sshRustDeskServerKey, sshRustDeskToken).
+ */
+struct SshRustDeskRoute {
+    std::string peerId;
+    /** true: the peer's direct listener at serverHost:serverPort; false: rendezvous server + relay. */
+    bool direct = false;
+    std::string serverHost;
+    int serverPort = 0;
+    std::string relayHost;
+    int relayPort = 0;
+    /** 0 auto, 1 server public key, 2 shared access key (same numbering as the desktop path). */
+    int serverKeyMode = 0;
+    /** Resolved on the controlled device. Never part of ConnectionConfig::host. */
+    std::string targetHost;
+    int targetPort = 0;
+    /** The caller can show questions (password, 2FA, approval, plain notice). False for helper operations. */
+    bool allowInteractive = false;
+    /** The user already accepted sending credentials over an unencrypted channel (D17 plainack). */
+    bool allowUnverifiedLogin = false;
+    /** Log in by asking the controlled device's user to accept; no password is sent. */
+    bool requestApproval = false;
+};
+
 /** Frozen route shape. Secrets are supplied through the transient handoff. */
 struct SshRoute {
     uint32_t schemaVersion = 1;
@@ -46,6 +74,8 @@ struct SshRoute {
     std::vector<SshJumpHop> hops;
     std::string controlId;
     uint32_t connectTimeoutMs = 10000;
+    /** Meaningful only when kind == RustDeskPortForward. */
+    SshRustDeskRoute rustdesk;
 };
 
 /** Per-hop secret material. This object only lives in a session handoff. */
@@ -60,7 +90,11 @@ inline bool sshRouteTypeIsKnown(const std::string& type) {
     return type.empty() || type == "direct" || type == "http_connect" ||
            type == "socks5" || type == "frp_tcp" || type == "frp_visitor" ||
            type == "frp_stcp" || type == "frp_sudp" || type == "frp_xtcp" ||
-           type == "ssh_jump";
+           type == "ssh_jump" || type == "rustdesk_port_forward";
+}
+
+inline bool sshRouteTypeIsRustDeskTunnel(const std::string& type) {
+    return type == "rustdesk_port_forward";
 }
 
 inline bool sshRouteTypeUsesRawTcpEndpoint(const std::string& type) {
@@ -79,7 +113,8 @@ inline bool sshRouteTypeNeedsFrpControlPlane(const std::string& type) {
 
 inline bool sshRouteTypeHasNativeTransport(const std::string& type) {
     return type.empty() || type == "direct" || type == "http_connect" ||
-           type == "socks5" || type == "frp_tcp" || type == "ssh_jump";
+           type == "socks5" || type == "frp_tcp" || type == "ssh_jump" ||
+           type == "rustdesk_port_forward";
 }
 
 inline bool sshRouteTypeNeedsProxyEndpoint(const std::string& type) {
@@ -97,6 +132,10 @@ inline SshRouteKind sshRouteKindFromType(const std::string& type) {
     if (type == "frp_stcp") return SshRouteKind::FrpStcp;
     if (type == "frp_sudp") return SshRouteKind::FrpSudp;
     if (type == "frp_xtcp") return SshRouteKind::FrpXtcp;
+    if (type == "rustdesk_port_forward") return SshRouteKind::RustDeskPortForward;
+    // Direct is the default for an unrecognised string. Callers validate with sshRouteTypeIsKnown() first, and
+    // every known type except "direct" and the empty string must map to a non-Direct kind (checked by the
+    // route policy test), so a new route can never silently become a direct connection.
     return SshRouteKind::Direct;
 }
 

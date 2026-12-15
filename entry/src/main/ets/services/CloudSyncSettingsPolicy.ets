@@ -8,15 +8,25 @@ const CLOUD_USER_SETTING_NAMES: string[] = [
   'haloColorDark',
   'hostAddMode',
   'totpLogoMode',
-  'settingsVisualStyle'
+  'settingsVisualStyle',
+  // 会话工具栏: button names, the phone/Pad rail and the buttons follow the user; the PC window items stay local.
+  'sessionToolbarLabels',
+  'sessionRailSide',
+  'sessionRailAutoCollapse',
+  'sessionRailHandle',
+  'sessionToolbarButtons'
 ];
 
-// Structured organization/workspace rows share usersettings. Values are
-// serialized JSON strings so CloudStore keeps its primitive-value contract.
+// Structured rows share usersettings. Values are serialized JSON strings so CloudStore keeps its primitive-value
+// contract. The pro.* rows belong to features this edition no longer has: nothing here writes them, but rows another
+// install synced stay syncable so they pass through unchanged instead of being dropped or deleted.
 const PRO_STRUCTURED_SETTING_PREFIXES: string[] = [
   'pro.org.groups.v1',
   'pro.org.membership.v1',
-  'pro.ws.'
+  'pro.ws.',
+  'pro.proxy.',
+  // 会话设置跟随主机 (plan 2026-12-09 §9.2): one row per host item, `{"v","at"}` or a `{"deleted":true}` tombstone.
+  'host.session.v1.'
 ];
 
 /**
@@ -31,6 +41,10 @@ const DEVICE_LOCAL_USER_SETTING_NAMES: string[] = [
   'liveViewEnabled',
   'liveViewMode',
   'virtualMouseStyle',
+  'virtualMouseStyleRdp',
+  'virtualMouseStyleRustDesk',
+  'virtualMouseStyleVnc',
+  'virtualMouseStyleMoonlight',
   'sshTerminalForegroundColor',
   'sshTerminalFontSize',
   'sshTerminalLineSpacing',
@@ -72,6 +86,8 @@ const DEVICE_LOCAL_USER_SETTING_NAMES: string[] = [
   'remotePortraitSidebarHeightMode',
   'rdpPortraitDisplayEnabled',
   'rdpPortraitDisplayMode',
+  'rdpPortraitDisplayFit',
+  'rdpPortraitFollowRotation',
   'rustdeskPortraitDisplayEnabled',
   'rustdeskPortraitDisplayMode',
   'vncPortraitDisplayEnabled',
@@ -86,6 +102,7 @@ const DEVICE_LOCAL_USER_SETTING_NAMES: string[] = [
   'remoteKeyboardPlacement',
   'remoteKeyboardGapVp',
   'rustdeskImageQuality',
+  'rustdeskQualityMoreEnabled',
   'rustdeskFps',
   'rustdeskCodec',
   'rustdeskDirectIp',
@@ -110,6 +127,14 @@ export function deviceLocalUserSettingNames(): string[] {
 
 export function cloudUserSettingIsDeviceLocal(key: string): boolean {
   return DEVICE_LOCAL_USER_SETTING_NAMES.indexOf(key) >= 0;
+}
+
+/**
+ * Synced keys that are also runtime preferences (RemoteDesktopAppPrefs + AppStorage). Structured rows (`pro.*`,
+ * `host.session.v1.*`) are read from CloudStore by their own stores and must never be copied into the global prefs.
+ */
+export function cloudUserSettingIsRuntimePreference(key: string): boolean {
+  return CLOUD_USER_SETTING_NAMES.indexOf(key) >= 0;
 }
 
 /** 仅同步可跨设备复用的外观、分组与工作区数据；设备、协议运行时、账号和临时会话状态留在本机。 */

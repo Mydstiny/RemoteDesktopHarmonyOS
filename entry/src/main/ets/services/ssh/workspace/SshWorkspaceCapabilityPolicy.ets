@@ -1,3 +1,4 @@
+import { t } from '../../i18n/I18nService';
 export type SshWorkspaceLayoutEngine = 'static' | 'dynamic_layout';
 export type SshWorkspaceContainerEngine = 'window_breakpoint' | 'container_reader';
 export type SshWorkspaceChromeTreatment = 'solid' | 'system_material';
@@ -29,8 +30,6 @@ export interface SshWorkspaceCapabilities {
   reason: string;
 }
 
-export const SSH_WORKBENCH_V2_FLAG_KEY: string = 'sshWorkbenchV2';
-export const SSH_WORKBENCH_V2_DEFAULT_ENABLED: boolean = false;
 export const SSH_DYNAMIC_LAYOUT_MIN_API: number = 24;
 export const SSH_UI_DESIGN_TARGET_API: number = 26;
 
@@ -48,7 +47,7 @@ export function defaultSshWorkspacePlatformFacts(): SshWorkspacePlatformFacts {
   return {
     protocol: 'ssh',
     apiVersion: 23,
-    featureFlagEnabled: SSH_WORKBENCH_V2_DEFAULT_ENABLED,
+    featureFlagEnabled: true,
     dynamicLayoutDeclared: false,
     containerReaderDeclared: false,
     uiDesignKitDeclared: false,
@@ -88,13 +87,13 @@ export function resolveSshWorkspaceCapabilities(
   }
   let reason: string = '';
   if (!protocolEligible) {
-    reason = 'SSH 工作台能力不适用于非 SSH 协议';
+    reason = t('ssh.sshworkspacecapabilitypolicy.67b539', undefined, 'SSH 工作台能力不适用于非 SSH 协议');
   } else if (!enabled) {
-    reason = 'sshWorkbenchV2 默认关闭，继续使用现有 SSH 页面';
+    reason = t('ssh.sshworkspacecapabilitypolicy.e1752a', undefined, '当前平台未启用 SSH 工作台');
   } else if (!dynamicLayout) {
-    reason = 'DynamicLayout 未经当前 SDK 证明，使用静态语义布局';
+    reason = t('ssh.sshworkspacecapabilitypolicy.b4d551', undefined, 'DynamicLayout 未经当前 SDK 证明，使用静态语义布局');
   } else if (!containerReader) {
-    reason = 'ContainerReader 未经 API 26 SDK 证明，组件尺寸沿用窗口断点输入';
+    reason = t('ssh.sshworkspacecapabilitypolicy.509d22', undefined, 'ContainerReader 未经 API 26 SDK 证明，组件尺寸沿用窗口断点输入');
   }
   return {
     workbenchEnabled: enabled,

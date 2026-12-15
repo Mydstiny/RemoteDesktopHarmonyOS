@@ -5,6 +5,7 @@
  * 规范化为 MicrosoftAccount 域；企业/学校账号可走 AzureAD 格式。
  */
 import { cryptoFramework } from '@kit.CryptoArchitectureKit';
+import { t } from '../services/i18n/I18nService';
 
 export interface RdpCredentialJSON {
   id: string
@@ -27,7 +28,7 @@ export class RdpCredential {
 
   displayName(): string {
     if (this.label !== '') { return this.label; }
-    return this.username !== '' ? this.username : '(未命名凭据)';
+    return this.username !== '' ? this.username : t('rdp.rdpcredential.e97299', undefined, '（未命名凭据）');
   }
 
   toJSON(): RdpCredentialJSON {

@@ -85,6 +85,14 @@ ConnectResult ConnectTcpCandidates(
     const std::vector<ResolvedAddress>& addresses,
     const ConnectOptions& options);
 
+#if defined(RDP_TESTS_ONLY)
+// Host tests: stands in for getaddrinfo in lookup workers (NET-09 DNS-outage checks), and the slot counters.
+using ResolverHookForTest = std::function<int(const char*, const char*, const addrinfo*, addrinfo**)>;
+void SetResolverHookForTest(ResolverHookForTest hook);
+int ActiveResolversForTest();
+int ResolverThreadsForTest();
+#endif
+
 ResolveResult ResolveAndConnectTcp(
     const std::string& host,
     const std::string& service,

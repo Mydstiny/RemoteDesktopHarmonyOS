@@ -1,8 +1,41 @@
 #include "rdp_damage_accumulator.h"
 
 #include <algorithm>
+#include <array>
 #include <cstring>
 #include <new>
+
+class RdpDamageAccumulator::StorageAccess {
+public:
+    explicit StorageAccess(const RdpDamageAccumulator& owner)
+        : owner_(owner), lock_(owner.mutex_, std::defer_lock) {
+        if ((owner_.storageState_.load(std::memory_order_acquire) & kStorageRetired) != 0) {
+            return;
+        }
+        lock_.lock();
+        // Only one holder can claim frame storage at a time. Retirement can
+        // race the lock acquisition and then this holder must leave it alone.
+        unsigned idle = 0;
+        admitted_ = owner_.storageState_.compare_exchange_strong(
+            idle, kStorageInUse, std::memory_order_acq_rel, std::memory_order_acquire);
+    }
+
+    ~StorageAccess() {
+        if (admitted_ &&
+            owner_.storageState_.fetch_and(~kStorageInUse, std::memory_order_acq_rel) ==
+                (kStorageInUse | kStorageRetired)) {
+            lock_.unlock();
+            owner_.releaseRetiredStorage();
+        }
+    }
+
+    explicit operator bool() const { return admitted_; }
+
+private:
+    const RdpDamageAccumulator& owner_;
+    std::unique_lock<std::mutex> lock_;
+    bool admitted_ = false;
+};
 
 RdpDamageRect RdpDamageAccumulator::ClipRect(int frameWidth, int frameHeight,
                                              int x, int y, int width, int height) {
@@ -60,65 +93,22 @@ bool RdpDamageAccumulator::CoversFullThreshold(const RdpDamageRect& rect,
     return damagePixels * 100U >= framePixels * kFullFrameThresholdPercent;
 }
 
-bool RdpDamageAccumulator::LooksLikeBroadRefresh(const RdpDamageRect& rect,
-                                                 int frameWidth, int frameHeight) {
-    if (!rect.valid || frameWidth <= 0 || frameHeight <= 0) {
-        return false;
-    }
-    // Browser/document refreshes may arrive as medium-width horizontal bands,
-    // not only as full-width strips. The live device trace showed widths from
-    // roughly 20% to 70% of the desktop. Keep small cursor updates dirty-only,
-    // while a large band/area opens the visual commit fence.
-    const bool horizontalBand = static_cast<int64_t>(rect.width) * 100 >=
-        static_cast<int64_t>(frameWidth) * 20 &&
-        static_cast<int64_t>(rect.height) * 100 <=
-            static_cast<int64_t>(frameHeight) * 30 &&
-        (rect.height >= 2 || static_cast<int64_t>(rect.width) * 100 >=
-            static_cast<int64_t>(frameWidth) * 75);
-    const bool verticalBand = static_cast<int64_t>(rect.height) * 100 >=
-        static_cast<int64_t>(frameHeight) * 20 &&
-        static_cast<int64_t>(rect.width) * 100 <=
-            static_cast<int64_t>(frameWidth) * 30 &&
-        (rect.width >= 2 || static_cast<int64_t>(rect.height) * 100 >=
-            static_cast<int64_t>(frameHeight) * 75);
-    const uint64_t damagePixels = static_cast<uint64_t>(rect.width) *
-        static_cast<uint64_t>(rect.height);
-    const uint64_t framePixels = static_cast<uint64_t>(frameWidth) *
-        static_cast<uint64_t>(frameHeight);
-    const bool largeArea = damagePixels * 100U >= framePixels * 25U;
-    return horizontalBand || verticalBand || largeArea;
-}
-
-bool RdpDamageAccumulator::LooksLikeRefreshContinuation(const RdpDamageRect& rect,
-                                                        int frameWidth, int frameHeight) {
-    if (!rect.valid || frameWidth <= 0 || frameHeight <= 0) {
-        return false;
-    }
-
-    // Once a visual refresh fence is already active, the remaining RDP GDI
-    // updates can be narrower than the first band. Treat a meaningful strip
-    // as part of that same episode, but leave tiny cursor/toolbar updates on
-    // the low-latency dirty path. The absolute minimums keep the rule useful
-    // on small test frames without classifying a 1x1 cursor as a repaint.
-    const int64_t minimumHorizontalLength = std::max<int64_t>(8, frameWidth * 8LL / 100LL);
-    const int64_t minimumVerticalLength = std::max<int64_t>(8, frameHeight * 8LL / 100LL);
-    const int64_t minimumHorizontalThickness = 2;
-    const int64_t minimumVerticalThickness = 2;
-    const bool horizontalStrip = static_cast<int64_t>(rect.width) >= minimumHorizontalLength &&
-        static_cast<int64_t>(rect.height) >= minimumHorizontalThickness &&
-        static_cast<int64_t>(rect.height) * 100 <= static_cast<int64_t>(frameHeight) * 12;
-    const bool verticalStrip = static_cast<int64_t>(rect.height) >= minimumVerticalLength &&
-        static_cast<int64_t>(rect.width) >= minimumVerticalThickness &&
-        static_cast<int64_t>(rect.width) * 100 <= static_cast<int64_t>(frameWidth) * 12;
-    return horizontalStrip || verticalStrip;
+RdpDamageUpdateResult RdpDamageAccumulator::update(
+    const uint8_t* data, size_t size, int width, int height, int sourceStride,
+    int dirtyX, int dirtyY, int dirtyWidth, int dirtyHeight,
+    uint64_t rendererGeneration, bool forceFullResync) {
+    return update(data, size, width, height, sourceStride, dirtyX, dirtyY,
+                  dirtyWidth, dirtyHeight, rendererGeneration, forceFullResync, nullptr, 0);
 }
 
 RdpDamageUpdateResult RdpDamageAccumulator::update(
     const uint8_t* data, size_t size, int width, int height, int sourceStride,
     int dirtyX, int dirtyY, int dirtyWidth, int dirtyHeight,
-    uint64_t rendererGeneration, bool forceFullResync) {
+    uint64_t rendererGeneration, bool forceFullResync,
+    const RdpDamageRect* exactRects, size_t exactRectCount) {
     RdpDamageUpdateResult result;
-    if (!data || width <= 0 || height <= 0 || sourceStride < width * 4 ||
+    if (!data || width <= 0 || width > std::numeric_limits<int>::max() / 4 ||
+        height <= 0 || sourceStride < width * 4 ||
         rendererGeneration == 0) {
         return result;
     }
@@ -131,7 +121,10 @@ RdpDamageUpdateResult RdpDamageAccumulator::update(
 
     const RdpDamageRect clipped = ClipRect(
         width, height, dirtyX, dirtyY, dirtyWidth, dirtyHeight);
-    std::lock_guard<std::mutex> lock(mutex_);
+    const StorageAccess access(*this);
+    if (!access) {
+        return result;
+    }
     const size_t frameBytes = static_cast<size_t>(width) *
         static_cast<size_t>(height) * 4U;
     const bool dimensionsChanged = width_ != width || height_ != height ||
@@ -143,8 +136,7 @@ RdpDamageUpdateResult RdpDamageAccumulator::update(
     // next GDI dirty rectangle. This keeps recovery from turning the first
     // post-refresh cursor/window update into another 1920x1080 copy/upload.
     if (!forceFullResync && !dimensionsChanged && !generationChanged && clipped.valid &&
-        stagingNeedsFullResync_ && !stagingHasCurrentFrame_ &&
-        retainedFrame_.size() == frameBytes && retainedFrameVersion_ != 0) {
+        stagingNeedsFullResync_ && !stagingHasCurrentFrame_ && hasCompleteRetainedFrame(frameBytes)) {
         staging_.swap(retainedFrame_);
         stagingHasCurrentFrame_ = true;
         stagingNeedsFullResync_ = false;
@@ -179,9 +171,9 @@ RdpDamageUpdateResult RdpDamageAccumulator::update(
             if (fullFrameSpare_.size() != frameBytes) {
                 fullFrameSpare_.resize(frameBytes);
             }
-            if (retainedFrame_.size() != frameBytes) {
-                retainedFrame_.resize(frameBytes);
+            if (dimensionsChanged || retainedFrame_.size() != frameBytes) {
                 retainedFrameVersion_ = 0;
+                retainedFrame_.resize(frameBytes);
             }
             fullFrameSpareSynchronized_ = !fullFrameSpare_.empty();
             bootstrapSpareAvailable_ = false;
@@ -194,32 +186,59 @@ RdpDamageUpdateResult RdpDamageAccumulator::update(
             stagingHasCurrentFrame_ = true;
             pendingDamage_ = {0, 0, width, height, true};
             pendingFullFrame_ = true;
-            // A full resync establishes the visible canvas immediately. Do
-            // not hold it behind a quiet-period fence: the frame pump already
-            // owns the latest frame and can replace stale work safely.
-            visualCommitActive_ = false;
-            visualCommitBurstDetected_ = false;
-            visualCommitContinuation_ = false;
-            visualCommitStartedUs_ = 0;
-            visualCommitLastUpdateUs_ = 0;
             result.copiedBytes = static_cast<uint64_t>(tightStride) *
                 static_cast<uint64_t>(height);
         } else {
-            const size_t rowBytes = static_cast<size_t>(clipped.width) * 4U;
-            for (int row = 0; row < clipped.height; ++row) {
-                const size_t sourceOffset =
-                    static_cast<size_t>(clipped.y + row) * static_cast<size_t>(sourceStride) +
-                    static_cast<size_t>(clipped.x) * 4U;
-                const size_t destinationOffset =
-                    static_cast<size_t>(clipped.y + row) * static_cast<size_t>(stride_) +
-                    static_cast<size_t>(clipped.x) * 4U;
-                std::memcpy(staging_.data() + destinationOffset, data + sourceOffset, rowBytes);
+            const auto copyRect = [&](const RdpDamageRect& rect) {
+                const size_t rowBytes = static_cast<size_t>(rect.width) * 4U;
+                const size_t xBytes = static_cast<size_t>(rect.x) * 4U;
+                for (int row = 0; row < rect.height; ++row) {
+                    const size_t y = static_cast<size_t>(rect.y + row);
+                    std::memcpy(staging_.data() + y * static_cast<size_t>(stride_) + xBytes,
+                                data + y * static_cast<size_t>(sourceStride) + xBytes, rowBytes);
+                }
+                result.copiedBytes += static_cast<uint64_t>(rowBytes) * static_cast<uint64_t>(rect.height);
+            };
+
+            // FreeRDP records each invalidation in addition to its bounding
+            // rectangle. Fall back to the bounds if the list is incomplete,
+            // or would copy as many pixels as a single bounding read.
+            bool copiedExact = false;
+            if (exactRects && exactRectCount > 1 && exactRectCount <= kMaxExactDamageRects) {
+                std::array<RdpDamageRect, kMaxExactDamageRects> rects;
+                size_t count = 0;
+                RdpDamageRect bounds;
+                uint64_t pixels = 0;
+                bool complete = true;
+                for (size_t i = 0; i < exactRectCount; ++i) {
+                    const auto& exact = exactRects[i];
+                    if (!exact.valid) {
+                        complete = false;
+                        break;
+                    }
+                    const auto rect = ClipRect(width, height, exact.x, exact.y, exact.width, exact.height);
+                    if (!rect.valid) continue;
+                    rects[count++] = rect;
+                    bounds = UnionRect(bounds, rect);
+                    pixels += static_cast<uint64_t>(rect.width) * static_cast<uint64_t>(rect.height);
+                }
+                const uint64_t boundingPixels =
+                    static_cast<uint64_t>(clipped.width) * static_cast<uint64_t>(clipped.height);
+                if (complete && bounds.valid && bounds.x == clipped.x && bounds.y == clipped.y &&
+                    bounds.width == clipped.width && bounds.height == clipped.height && pixels < boundingPixels) {
+                    for (size_t i = 0; i < count; ++i) {
+                        copyRect(rects[i]);
+                    }
+                    copiedExact = true;
+                }
             }
+            if (!copiedExact) {
+                copyRect(clipped);
+            }
+
             ++stagingVersion_;
             stagingHasCurrentFrame_ = true;
             pendingDamage_ = UnionRect(pendingDamage_, clipped);
-            result.copiedBytes = static_cast<uint64_t>(rowBytes) *
-                static_cast<uint64_t>(clipped.height);
             if (CoversFullThreshold(pendingDamage_, width_, height_)) {
                 pendingDamage_ = {0, 0, width_, height_, true};
                 pendingFullFrame_ = true;
@@ -238,36 +257,43 @@ RdpDamageUpdateResult RdpDamageAccumulator::update(
     return result;
 }
 
+bool RdpDamageAccumulator::hasCompleteRetainedFrame(size_t frameBytes) const {
+    return retainedFrameVersion_ != 0 && retainedFrameVersion_ == stagingVersion_ &&
+        retainedFrame_.size() == frameBytes;
+}
+
 bool RdpDamageAccumulator::requestFullSnapshot(uint64_t rendererGeneration) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (rendererGeneration == 0 ||
-        ((!stagingHasCurrentFrame_ || staging_.empty()) && retainedFrame_.empty()) ||
-        width_ <= 0 || height_ <= 0) {
+    const StorageAccess access(*this);
+    if (!access || rendererGeneration == 0 || width_ <= 0 || height_ <= 0) {
+        return false;
+    }
+    const size_t frameBytes = static_cast<size_t>(stride_) * static_cast<size_t>(height_);
+    if ((!stagingHasCurrentFrame_ || staging_.size() != frameBytes) &&
+        !hasCompleteRetainedFrame(frameBytes)) {
+        // Keep the current renderer generation so the borrowed complete
+        // frame can still be reclaimed when its consumer returns it.
         return false;
     }
     rendererGeneration_ = rendererGeneration;
     pendingDamage_ = {0, 0, width_, height_, true};
     pendingFullFrame_ = true;
     preferRetainedRefresh_ = true;
-    visualCommitActive_ = false;
-    visualCommitBurstDetected_ = false;
-    visualCommitContinuation_ = false;
-    visualCommitStartedUs_ = 0;
-    visualCommitLastUpdateUs_ = 0;
-    visualCommitLastCommitUs_ = 0;
     return true;
 }
 
 RdpDamageSnapshot RdpDamageAccumulator::takeSnapshot() {
     RdpDamageSnapshot snapshot;
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (!pendingDamage_.valid ||
-        ((!stagingHasCurrentFrame_ || staging_.empty()) &&
-         (!pendingFullFrame_ || retainedFrame_.empty()))) {
+    const StorageAccess access(*this);
+    if (!access || !pendingDamage_.valid) {
         return snapshot;
     }
 
     const bool fullFrame = pendingFullFrame_;
+    const size_t frameBytes = static_cast<size_t>(stride_) * static_cast<size_t>(height_);
+    const bool hasCurrentStaging = stagingHasCurrentFrame_ && staging_.size() == frameBytes;
+    if (!hasCurrentStaging && (!fullFrame || !hasCompleteRetainedFrame(frameBytes))) {
+        return snapshot;
+    }
     const RdpDamageRect damage = fullFrame ?
         RdpDamageRect{0, 0, width_, height_, true} : pendingDamage_;
     const int snapshotStride = damage.width * 4;
@@ -285,7 +311,7 @@ RdpDamageSnapshot RdpDamageAccumulator::takeSnapshot() {
             // GDI callback; the retained slot gives the renderer a third
             // ownership state so a fast producer never falls back to a full
             // mirror copy.
-            if (stagingHasCurrentFrame_ && !staging_.empty()) {
+            if (hasCurrentStaging) {
                 if (fullFrameSpare_.empty() && retainedFrame_.empty()) {
                     snapshot.deferred = true;
                     return snapshot;
@@ -296,9 +322,10 @@ RdpDamageSnapshot RdpDamageAccumulator::takeSnapshot() {
                     staging_.swap(fullFrameSpare_);
                 } else {
                     staging_.swap(retainedFrame_);
+                    retainedFrameVersion_ = 0;
                 }
                 stagingHasCurrentFrame_ = false;
-            } else if (!retainedFrame_.empty()) {
+            } else {
                 snapshot.pixels.swap(retainedFrame_);
                 sourceVersion = retainedFrameVersion_;
                 retainedFrameVersion_ = 0;
@@ -342,11 +369,6 @@ RdpDamageSnapshot RdpDamageAccumulator::takeSnapshot() {
     pendingDamage_ = RdpDamageRect();
     pendingFullFrame_ = false;
     preferRetainedRefresh_ = false;
-    visualCommitActive_ = false;
-    visualCommitBurstDetected_ = false;
-    visualCommitContinuation_ = false;
-    visualCommitStartedUs_ = 0;
-    visualCommitLastUpdateUs_ = 0;
     return snapshot;
 }
 
@@ -354,7 +376,10 @@ void RdpDamageAccumulator::recycleSnapshot(RdpDamageSnapshot&& snapshot) {
     if (!snapshot.valid || snapshot.pixels.empty()) {
         return;
     }
-    std::lock_guard<std::mutex> lock(mutex_);
+    const StorageAccess access(*this);
+    if (!access) {
+        return;
+    }
     if (!snapshot.fullFrame) {
         dirtySnapshotScratch_.swap(snapshot.pixels);
         return;
@@ -363,6 +388,7 @@ void RdpDamageAccumulator::recycleSnapshot(RdpDamageSnapshot&& snapshot) {
     const size_t frameBytes = static_cast<size_t>(width_) *
         static_cast<size_t>(height_) * 4U;
     if (snapshot.rendererGeneration != rendererGeneration_ ||
+        snapshot.width != width_ || snapshot.height != height_ || snapshot.stride != stride_ ||
         snapshot.pixels.size() != frameBytes) {
         return;
     }
@@ -374,8 +400,7 @@ void RdpDamageAccumulator::recycleSnapshot(RdpDamageSnapshot&& snapshot) {
     // callback can update only its changed rows.  If a newer update did
     // arrive, leave its staging buffer untouched and use the consumed frame
     // as retained/spare storage instead.
-    const bool producerAdvanced = stagingHasCurrentFrame_ &&
-        stagingVersion_ != snapshot.sourceVersion;
+    const bool producerAdvanced = stagingVersion_ != snapshot.sourceVersion;
     if (!producerAdvanced && snapshot.retainOnRecycle) {
         retainedFrame_.swap(snapshot.pixels);
         retainedFrameVersion_ = snapshot.sourceVersion;
@@ -405,7 +430,10 @@ void RdpDamageAccumulator::recycleSnapshot(RdpDamageSnapshot&& snapshot) {
 }
 
 void RdpDamageAccumulator::clear() {
-    std::lock_guard<std::mutex> lock(mutex_);
+    const StorageAccess access(*this);
+    if (!access) {
+        return;
+    }
     staging_.clear();
     fullFrameSpare_.clear();
     retainedFrame_.clear();
@@ -423,20 +451,49 @@ void RdpDamageAccumulator::clear() {
     stagingVersion_ = 0;
     retainedFrameVersion_ = 0;
     preferRetainedRefresh_ = false;
-    visualCommitActive_ = false;
-    visualCommitBurstDetected_ = false;
-    visualCommitContinuation_ = false;
-    visualCommitStartedUs_ = 0;
-    visualCommitLastUpdateUs_ = 0;
-    visualCommitLastCommitUs_ = 0;
+}
+
+void RdpDamageAccumulator::retire() noexcept {
+    // Once retired, no new access can claim frame storage. An admitted
+    // holder frees it on exit, even if no one touches the accumulator again.
+    if (storageState_.fetch_or(kStorageRetired, std::memory_order_acq_rel) == 0) {
+        releaseRetiredStorage();
+    }
+}
+
+void RdpDamageAccumulator::releaseRetiredStorage() const noexcept {
+    // Snapshots already moved to the worker remain its own storage.
+    std::vector<uint8_t>().swap(staging_);
+    std::vector<uint8_t>().swap(fullFrameSpare_);
+    std::vector<uint8_t>().swap(retainedFrame_);
+    std::vector<uint8_t>().swap(dirtySnapshotScratch_);
+    storageState_.store(kStorageRetired | kStorageReleased, std::memory_order_release);
+}
+
+std::optional<size_t> RdpDamageAccumulator::allocatedFrameBytesForTest(
+    const std::function<void()>& whileLocked) const {
+    const StorageAccess access(*this);
+    if (!access) {
+        if ((storageState_.load(std::memory_order_acquire) & kStorageReleased) != 0) {
+            return 0;
+        }
+        return std::nullopt;
+    }
+    if (whileLocked) {
+        whileLocked();
+    }
+    return staging_.capacity() + fullFrameSpare_.capacity() +
+        retainedFrame_.capacity() + dirtySnapshotScratch_.capacity();
 }
 
 bool RdpDamageAccumulator::hasPending() const {
-    std::lock_guard<std::mutex> lock(mutex_);
-    return pendingDamage_.valid;
+    const StorageAccess access(*this);
+    return access && pendingDamage_.valid;
 }
 
 void RdpDamageAccumulator::setSnapshotAllocationLimitForTest(size_t limit) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    snapshotAllocationLimit_ = limit;
+    const StorageAccess access(*this);
+    if (access) {
+        snapshotAllocationLimit_ = limit;
+    }
 }

@@ -39,3 +39,26 @@ RDP_TEST_CASE(ssh_sftp_operation_classifies_before_queued_recovery) {
     RDP_ASSERT(trace[1] == "classification");
     RDP_ASSERT(trace[2] == "recovery");
 }
+
+RDP_TEST_CASE(ssh_sftp_writer_keeps_its_owner_until_its_primitive_completes) {
+    SshSftpWriteRetryGate<int> gate;
+    int first = 1, second = 2;
+    gate.observe(first, true, false);
+    RDP_ASSERT(gate.blocks() && gate.blocks(&second) && !gate.blocks(&first));
+    gate.observe(second, true, false);
+    gate.observe(second, false, false);
+    RDP_ASSERT(gate.owner() == &first);
+    gate.observe(first, true, true);
+    RDP_ASSERT(gate.blocks(&second) && !gate.blocks(&first));
+    gate.observe(first, false, true);
+    RDP_ASSERT(!gate.blocks());
+    gate.observe(second, true, true);
+    RDP_ASSERT(!gate.blocks());
+    gate.observe(second, true, false);
+    RDP_ASSERT(gate.owner() == &second);
+    gate.observe(second, false, false);
+    RDP_ASSERT(!gate.blocks());
+    gate.observe(first, true, false);
+    gate.reset();
+    RDP_ASSERT(!gate.blocks());
+}

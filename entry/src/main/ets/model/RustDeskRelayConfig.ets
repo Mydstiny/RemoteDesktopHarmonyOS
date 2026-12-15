@@ -12,6 +12,7 @@ import {
   normalizeRustDeskControlPlaneProfile,
   RUSTDESK_CONTROL_PLANE_DEFAULT
 } from '../services/RustDeskControlPlanePolicy';
+import { t } from '../services/i18n/I18nService';
 
 export interface RustDeskRelayCloudJSON {
   id: string
@@ -68,7 +69,7 @@ export class RustDeskRelayConfig {
   /** 外部显示名: 直接用 ID 服务器域名或 IP */
   displayName(): string {
     if (this.idServer !== '') { return this.idServer; }
-    return '(未命名中继)';
+    return t('rustdesk.rustdeskrelayconfig.6aa5a2', undefined, '（未命名中继）');
   }
 
   /** 验证必填字段 */

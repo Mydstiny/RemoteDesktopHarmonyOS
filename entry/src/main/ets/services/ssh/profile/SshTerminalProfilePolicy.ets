@@ -2,8 +2,12 @@ import {
   isValidSshTerminalFontSize,
   isValidSshTerminalForegroundColor,
   isValidSshTerminalLineSpacing,
+  SSH_DEFAULT_TERMINAL_BACKGROUND_COLOR,
+  SSH_DEFAULT_TERMINAL_FOREGROUND_COLOR,
+  SSH_DEFAULT_TERMINAL_LINE_SPACING,
   SshTerminalAppearance
 } from '../../SshSettingsPolicy';
+import { t } from '../../i18n/I18nService';
 
 export type SshTerminalFontFamily = 'monospace' | 'HarmonyOS Sans SC' | 'Menlo' | 'JetBrains Mono';
 export type SshTerminalFontWeight = 'normal' | 'bold';
@@ -92,10 +96,10 @@ export function sshTerminalSessionProfileScopeKey(hostId: string,
 }
 
 const DEFAULT_PALETTE: string[] = [
-  '#0D0D0D', '#CD3131', '#0DBC79', '#E5E510',
-  '#2472C8', '#BC3FBC', '#11A8CD', '#E5E5E5',
-  '#666666', '#F14C4C', '#23D18B', '#F5F543',
-  '#3B8EEA', '#D670D6', '#29B8DB', '#FFFFFF'
+  '#2A3140', '#F07178', '#A6D875', '#FFCB6B',
+  '#82AAFF', '#C792EA', '#7FDBCA', '#D6DEEB',
+  '#66728A', '#FF8B92', '#C3E88D', '#FFE082',
+  '#9CC4FF', '#DDB3FF', '#A1EFE4', '#FFFFFF'
 ];
 
 const DEFAULT_ACCESSORY_KEYS: string[] = [
@@ -137,18 +141,18 @@ export function emptySshTerminalProfileSettings(): SshTerminalProfileSettingsV1 
 
 export function defaultSshTerminalResolvedProfile(): SshTerminalResolvedProfile {
   return {
-    foregroundColor: '#33FF33',
-    backgroundColor: '#0D0D0D',
+    foregroundColor: SSH_DEFAULT_TERMINAL_FOREGROUND_COLOR,
+    backgroundColor: SSH_DEFAULT_TERMINAL_BACKGROUND_COLOR,
     palette: cloneStrings(DEFAULT_PALETTE),
     fontFamily: 'monospace',
     fontSize: 18,
-    lineSpacing: 1.12,
+    lineSpacing: SSH_DEFAULT_TERMINAL_LINE_SPACING,
     fontWeight: 'normal',
     cursorStyle: 'bar',
     cursorBlink: true,
     scrollback: 10000,
     bellStyle: 'none',
-    linkHandling: false,
+    linkHandling: true,
     copyOnSelect: false,
     rightClickPaste: false,
     bracketedPaste: true,
@@ -412,7 +416,7 @@ export function legacySshTerminalProfileDocument(
   const profile: SshTerminalProfileV1 = {
     schemaVersion: 1,
     id: SSH_TERMINAL_PROFILE_LEGACY_ID,
-    name: '已迁移的终端外观',
+    name: t('ssh.sshterminalprofilepolicy.192034', undefined, '已迁移的终端外观'),
     settings,
     updatedAtMs: 0
   };

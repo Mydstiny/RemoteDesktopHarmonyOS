@@ -28,3 +28,35 @@ export function shouldApplyConnectionAttempt(activeGeneration: number, resultGen
   return activeGeneration === resultGeneration && activeHostId.length > 0 &&
     activeHostId === resultHostId;
 }
+
+/**
+ * Snapshot of every legitimate in-flight owner of a HostListPage connection
+ * attempt lock. When an active host lock remains set while every owner is
+ * false, the lock is orphaned and safe to reconcile so the host list never
+ * wedges indefinitely.
+ */
+export interface ConnectionAttemptLivenessSnapshot {
+  activeHostId: string;
+  asyncPrepActive: boolean;
+  remoteHostSheetActiveOrClosing: boolean;
+  pendingSheetOpenTimerActive: boolean;
+  pendingAttemptTransitionActive: boolean;
+  activeRdpCertificateProbe: boolean;
+  queuedProtocolPreflight: boolean;
+  activeHeadlessPreflight: boolean;
+}
+
+export function shouldReconcileOrphanConnectionAttempt(
+  snapshot: ConnectionAttemptLivenessSnapshot
+): boolean {
+  if (snapshot.activeHostId.trim().length === 0) {
+    return false;
+  }
+  return !snapshot.asyncPrepActive &&
+    !snapshot.remoteHostSheetActiveOrClosing &&
+    !snapshot.pendingSheetOpenTimerActive &&
+    !snapshot.pendingAttemptTransitionActive &&
+    !snapshot.activeRdpCertificateProbe &&
+    !snapshot.queuedProtocolPreflight &&
+    !snapshot.activeHeadlessPreflight;
+}

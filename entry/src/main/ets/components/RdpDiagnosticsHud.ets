@@ -5,11 +5,19 @@ import {
   DiagnosticRdpGraphicsFacts,
   rdpGfxCapsLabel,
   rdpGraphicsFactsFromRenderStats,
+  rdpDecodeLabel,
   rdpGraphicsPresentationLabel,
+  rdpProgressiveV2Label,
+  rdpWireCodecBadge,
+  rdpWireCodecMixLabel,
+  rdpH264P95GainLabel,
   rdpH264StatusLabel,
   rdpWireCodecLabel
 } from '../services/RdpGraphicsEvidencePolicy';
-import { Palette, buildDark } from '../common/Theme';
+import { Palette, themePalette } from '../common/Theme';
+import { rdpTransportStatusFor } from '../services/RdpTransportPolicy';
+import { appUiAccentInk } from '../common/AppUiColorPolicy';
+import { t, I18N_STORAGE_REVISION_KEY } from '../services/i18n/I18nService';
 
 export const EMPTY_RDP_RENDER_STATS: RdpRenderStats = {
   paintCount: 0,
@@ -113,11 +121,11 @@ function ageMs(value: number): string {
 }
 
 function resultLabel(value: number, lastRemoteUpdateAgeMs: number): string {
-  if (!Number.isFinite(lastRemoteUpdateAgeMs) || lastRemoteUpdateAgeMs < 0) { return '待采样'; }
-  if (value >= 0) { return '正常'; }
+  if (!Number.isFinite(lastRemoteUpdateAgeMs) || lastRemoteUpdateAgeMs < 0) { return t('rdp.rdpdiagnosticshud.04f6b5', undefined, '待采样'); }
+  if (value >= 0) { return t('rdp.rdpdiagnosticshud.f78d03', undefined, '正常'); }
   if (value === -3) { return 'surface detached'; }
   if (value === -4) { return 'generation mismatch'; }
-  return '送显恢复中';
+  return t('rdp.rdpdiagnosticshud.a90f44', undefined, '画面恢复中');
 }
 
 /** Panel width when there is room; the tucked tab's size; how close to an edge a drop tucks it. */
@@ -133,8 +141,12 @@ const TUCK_DISTANCE: number = 28;
  */
 @Component
 export struct RdpDiagnosticsHud {
+  @StorageProp(I18N_STORAGE_REVISION_KEY) i18nRevision: number = 0;
   @Prop traffic: SessionTrafficView = new SessionTrafficView();
   @Prop stats: RdpRenderStats = EMPTY_RDP_RENDER_STATS;
+  @Prop tcpRecovery: boolean = false;
+  @Prop transportPausedUntil: number = 0;
+  @Prop transportConnectedAt: number = 0;
   @Prop @Watch('onViewportChange') availableWidth: number = 360;
   @Prop @Watch('onViewportChange') availableHeight: number = 640;
   @Prop @Watch('onViewportChange') topInset: number = 0;
@@ -147,7 +159,7 @@ export struct RdpDiagnosticsHud {
   @State private dragX: number = 0;
   @State private dragY: number = 0;
 
-  private pal(): Palette { return buildDark(this.accentColor); }
+  private pal(): Palette { return themePalette('dark', this.accentColor); }
 
   private panelWidth(): number {
     return Math.max(44, Math.min(PANEL_WIDTH, this.availableWidth - 16));
@@ -218,7 +230,7 @@ export struct RdpDiagnosticsHud {
 
   private graphicsBadge(): string {
     const facts: DiagnosticRdpGraphicsFacts = this.graphicsFacts();
-    return facts.wireCodec !== 'none' ? rdpWireCodecLabel(facts) :
+    return facts.wireCodec !== 'none' ? rdpWireCodecBadge(facts) :
       this.stats.graphicsMode.toUpperCase();
   }
 
@@ -230,39 +242,51 @@ export struct RdpDiagnosticsHud {
   @Builder
   private details() {
     SessionTrafficHud({ traffic: this.traffic, expanded: this.expanded })
-    this.metric({ label: '状态', value: resultLabel(this.stats.lastRenderResult, this.stats.lastRemoteUpdateAgeMs) })
-    this.metric({ label: '队列 P95', value: durationUs(this.stats.queueP95Us) })
-    this.metric({ label: '远端更新年龄', value: ageMs(this.stats.lastRemoteUpdateAgeMs) })
+    this.metric({ label: t('rdp.rdpdiagnosticshud.62e951', undefined, '状态', this.i18nRevision), value: resultLabel(this.stats.lastRenderResult, this.stats.lastRemoteUpdateAgeMs) })
+    this.metric({ label: t('rdp.rdpdiagnosticshud.14b6b3', undefined, '传输', this.i18nRevision), value: rdpTransportStatusFor(this.stats.udp, this.tcpRecovery, this.transportPausedUntil,
+      this.transportConnectedAt) })
+    this.metric({ label: t('rdp.rdpdiagnosticshud.5c47da', undefined, '队列 P95', this.i18nRevision), value: durationUs(this.stats.queueP95Us) })
+    this.metric({ label: t('rdp.rdpdiagnosticshud.c29b58', undefined, '远端更新年龄', this.i18nRevision), value: ageMs(this.stats.lastRemoteUpdateAgeMs) })
     if (this.expanded) {
       Divider().color('rgba(255,255,255,0.14)').margin({ top: 3, bottom: 3 })
       this.metric({
-        label: '送显 / 替换',
+        label: t('rdp.rdpdiagnosticshud.0dbff5', undefined, '送显 / 替换', this.i18nRevision),
         value: this.stats.presentationWindowSamples.toString() + ' / ' + this.stats.pumpReplaced.toString()
       })
-      this.metric({ label: '事件循环年龄', value: ageMs(this.stats.eventLoopAgeMs) })
-      this.metric({ label: '事件循环阻塞', value: durationUs(this.stats.eventLoopBlockMaxUs) })
-      this.metric({ label: '上传 P95', value: durationUs(this.stats.uploadP95Us) })
-      this.metric({ label: '绘制 P95', value: durationUs(this.stats.drawP95Us) })
+      this.metric({ label: t('rdp.rdpdiagnosticshud.a4984b', undefined, '事件循环年龄', this.i18nRevision), value: ageMs(this.stats.eventLoopAgeMs) })
+      this.metric({ label: t('rdp.rdpdiagnosticshud.c22bc8', undefined, '事件循环阻塞', this.i18nRevision), value: durationUs(this.stats.eventLoopBlockMaxUs) })
+      this.metric({ label: t('rdp.rdpdiagnosticshud.b94e75', undefined, '上传 P95', this.i18nRevision), value: durationUs(this.stats.uploadP95Us) })
+      this.metric({ label: t('rdp.rdpdiagnosticshud.ca777d', undefined, '绘制 P95', this.i18nRevision), value: durationUs(this.stats.drawP95Us) })
       this.metric({ label: 'swap P95', value: durationUs(this.stats.swapP95Us) })
       this.metric({
-        label: '画面尺寸',
+        label: t('rdp.rdpdiagnosticshud.5c27f6', undefined, '画面尺寸', this.i18nRevision),
         value: this.stats.desktopWidth.toString() + ' × ' + this.stats.desktopHeight.toString()
       })
-      this.metric({ label: '图形管线', value: rdpGraphicsPresentationLabel(this.graphicsFacts()) })
+      this.metric({ label: t('rdp.rdpdiagnosticshud.ff26fd', undefined, '图形管线', this.i18nRevision), value: rdpGraphicsPresentationLabel(this.graphicsFacts()) })
       this.metric({
-        label: '动态布局',
+        label: t('rdp.rdpdiagnosticshud.7593ed', undefined, '动态布局', this.i18nRevision),
         value: this.stats.displayControlDisabled ? 'fallback' :
           (this.stats.displayControlReady ? this.stats.displayLastResult : 'unavailable')
       })
-      this.metric({ label: 'GFX 能力', value: rdpGfxCapsLabel(this.graphicsFacts()) })
-      this.metric({ label: '线上编码', value: rdpWireCodecLabel(this.graphicsFacts()) })
+      this.metric({ label: t('rdp.rdpdiagnosticshud.64d4e6', undefined, 'GFX 能力', this.i18nRevision), value: rdpGfxCapsLabel(this.graphicsFacts()) })
+      this.metric({ label: t('rdp.rdpdiagnosticshud.9586a1', undefined, '线上编码', this.i18nRevision), value: rdpWireCodecMixLabel(this.graphicsFacts()) })
+      this.metric({ label: t('rdp.rdpdiagnosticshud.d4f3c5', undefined, '解码耗时', this.i18nRevision), value: rdpDecodeLabel(this.graphicsFacts()) })
+      if (rdpProgressiveV2Label(this.graphicsFacts()) !== '') {
+        this.metric({ label: 'Progressive v2', value: rdpProgressiveV2Label(this.graphicsFacts()) })
+      }
       this.metric({ label: 'H.264', value: rdpH264StatusLabel(this.graphicsFacts()) })
+      if (this.stats.h264Avc420Reason !== undefined && this.stats.h264Avc420Reason !== 'stats-unavailable') {
+        this.metric({ label: 'AVC420', value: this.stats.h264Avc420Reason })
+        this.metric({ label: 'AVC444', value: this.stats.h264Avc444Reason ?? '-' })
+        this.metric({ label: 'H.264 Direct Texture', value: this.stats.h264DirectTextureReason ?? '-' })
+        this.metric({ label: 'H.264 P95', value: rdpH264P95GainLabel(this.stats) })
+      }
       this.metric({
-        label: '停滞 / 拒绝',
+        label: t('rdp.rdpdiagnosticshud.03536e', undefined, '停滞 / 拒绝', this.i18nRevision),
         value: this.stats.pumpRejected.toString() + ' / ' + this.stats.presentationRejected.toString()
       })
       this.metric({
-        label: '输入失败 / 网络检查',
+        label: t('rdp.rdpdiagnosticshud.918018', undefined, '输入失败 / 网络检查', this.i18nRevision),
         value: this.stats.inputPostFailures.toString() + ' / ' + this.stats.networkCheckFailures.toString()
       })
     }
@@ -273,17 +297,17 @@ export struct RdpDiagnosticsHud {
     Column() {
       Row() {
         Column().width(7).height(7).borderRadius(4).backgroundColor(this.statusColor())
-        Text('RDP 性能监视').fontSize(11).fontWeight(FontWeight.Medium).fontColor('#FFFFFF')
-          .margin({ left: 7 }).maxLines(1)
+        Text(t('rdp.rdpdiagnosticshud.6441f8', undefined, 'RDP 性能监视', this.i18nRevision)).fontSize(11).fontWeight(FontWeight.Medium).fontColor('#FFFFFF')
+          .margin({ left: 7 }).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
         Blank().layoutWeight(1)
-        Text(this.graphicsBadge()).fontSize(9).fontColor(this.accentColor).fontWeight(FontWeight.Bold).maxLines(1)
+        Text(this.graphicsBadge()).fontSize(9).fontColor(appUiAccentInk(this.accentColor, this.pal().text)).fontWeight(FontWeight.Bold).maxLines(1)
         SymbolGlyph(this.expanded ? $r('sys.symbol.chevron_up') : $r('sys.symbol.chevron_down'))
           .fontSize(12).fontColor(['rgba(255,255,255,0.72)']).margin({ left: 8 })
         // 收起到边 (the nearer edge).
         SymbolGlyph(this.panelX + this.panelWidth() / 2 < this.availableWidth / 2 ?
           $r('sys.symbol.chevron_left') : $r('sys.symbol.chevron_right'))
           .fontSize(12).fontColor(['rgba(255,255,255,0.72)']).margin({ left: 6 })
-          .padding(6).accessibilityText('收起到边上')
+          .padding(6).accessibilityText(t('rdp.rdpdiagnosticshud.72f0a1', undefined, '收起到边上', this.i18nRevision))
           .onClick((): void => {
             this.tuck(this.panelX + this.panelWidth() / 2 < this.availableWidth / 2 ? 'left' : 'right');
           })
@@ -330,7 +354,7 @@ export struct RdpDiagnosticsHud {
     .shadow({ radius: 8, color: 'rgba(0,0,0,0.30)', offsetY: 2 })
     .position({ x: this.side === 'left' ? 0 : this.availableWidth - TAB_WIDTH, y: this.topInset + this.panelY })
     .translate({ y: this.dragY })
-    .accessibilityText('展开 RDP 性能监视')
+    .accessibilityText(t('rdp.rdpdiagnosticshud.6cc0d8', undefined, '展开 RDP 性能监视', this.i18nRevision))
     .hitTestBehavior(HitTestMode.BLOCK_HIERARCHY)
     .gesture(
       GestureGroup(GestureMode.Exclusive,

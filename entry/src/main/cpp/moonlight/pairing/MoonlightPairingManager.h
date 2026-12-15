@@ -60,6 +60,11 @@ enum class MoonlightPairingCode : std::uint8_t {
     CommitFailed,
     RepairRequired,
     ShuttingDown,
+    // The host answered and refused the request (XML or HTTP status), so the
+    // network path itself is not what failed.
+    HostRejected,
+    HostBusy,
+    AlreadyPaired,
 };
 
 enum class MoonlightTrustDecision : std::uint8_t {
@@ -173,6 +178,11 @@ struct REMOTEDESK_MOONLIGHT_PAIRING_HIDDEN MoonlightPairingResult final {
     int lastHttpStatus = 0;
     std::int32_t lastXmlStatus = 0;
     std::size_t transportAttempts = 0;
+    // Evidence from the last pairing-owned Host API attempt. Cleanup never
+    // overwrites it, so diagnostics keep naming the original failure.
+    MoonlightTransportStage lastTransportStage = MoonlightTransportStage::None;
+    MoonlightTransportSendState lastSendState = MoonlightTransportSendState::NotSent;
+    std::uint16_t lastPort = 0;
     std::string certificateSha256;
     MoonlightTrustChange trustChange = MoonlightTrustChange::Unknown;
     MoonlightRemoteCleanup remoteCleanup = MoonlightRemoteCleanup::NotNeeded;
@@ -183,6 +193,22 @@ struct REMOTEDESK_MOONLIGHT_PAIRING_HIDDEN MoonlightPairingResult final {
 
     bool ok() const noexcept { return code == MoonlightPairingCode::Ok; }
 };
+
+// Fixed lower-case tokens only: no address, certificate, PIN or host text.
+struct REMOTEDESK_MOONLIGHT_PAIRING_HIDDEN MoonlightPairingDiagnosticTokens final {
+    const char* stage = "none";
+    const char* code = "none";
+    const char* hostError = "none";
+    const char* transportStage = "none";
+    const char* sendState = "not_sent";
+    const char* portClass = "none";
+    const char* remoteCleanup = "not_needed";
+};
+
+REMOTEDESK_MOONLIGHT_PAIRING_HIDDEN const char* moonlightHostErrorDiagnosticToken(
+    MoonlightHostError error) noexcept;
+REMOTEDESK_MOONLIGHT_PAIRING_HIDDEN MoonlightPairingDiagnosticTokens
+moonlightPairingDiagnosticTokens(const MoonlightPairingResult& result) noexcept;
 
 class REMOTEDESK_MOONLIGHT_PAIRING_HIDDEN MoonlightPairingTrustPort {
 public:

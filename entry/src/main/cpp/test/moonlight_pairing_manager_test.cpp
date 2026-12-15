@@ -2,6 +2,7 @@
 #include "common/network_generation_fence.h"
 #include "test_runner.h"
 
+#include <cstring>
 #include <openssl/bio.h>
 #include <openssl/evp.h>
 #include <openssl/pem.h>
@@ -526,6 +527,12 @@ enum class ServerFault : std::uint8_t {
     MalformedXmlAtServerResponse,
     RejectClientSecret,
     RejectFinalChallenge,
+    FinalChallengeUnreachableTwice,
+    FinalChallengeNotAuthorized,
+    FinalChallengeTrustConflict,
+    PairingSessionExists,
+    PairingSessionsFull,
+    MaybeSentAtCertificate,
     MaybeSentAtClientChallenge,
     UnpairUnknown,
 };
@@ -574,14 +581,39 @@ public:
                 return failure(MoonlightTransportError::TrustConflict,
                                MoonlightTransportSendState::NotSent);
             }
+            if (fault_ == ServerFault::FinalChallengeTrustConflict) {
+                return failure(MoonlightTransportError::TrustConflict,
+                               MoonlightTransportSendState::NotSent);
+            }
+            if (fault_ == ServerFault::FinalChallengeNotAuthorized) {
+                return response("<root status_code=\"401\"/>");
+            }
+            if (fault_ == ServerFault::FinalChallengeUnreachableTwice &&
+                finalChallengeFailures_.load() < 2U) {
+                finalChallengeFailures_.fetch_add(1U);
+                return failure(MoonlightTransportError::ConnectFailure,
+                               MoonlightTransportSendState::NotSent);
+            }
             return fault_ == ServerFault::RejectFinalChallenge
                        ? response("<root status_code=\"200\"><paired>0</paired></root>")
                        : pairedResponse();
         }
         if (queryValue(request.url(), "phrase") == "getservercert") {
+            if (onServerCertificate_) { onServerCertificate_(); }
+            if (fault_ == ServerFault::MaybeSentAtCertificate) {
+                return failure(MoonlightTransportError::Timeout,
+                               MoonlightTransportSendState::SentResponseUnknown);
+            }
+            if (fault_ == ServerFault::PairingSessionExists) {
+                return response("<root status_code=\"409\"><paired>0</paired></root>");
+            }
+            if (fault_ == ServerFault::PairingSessionsFull) {
+                return response("<root status_code=\"503\"><paired>0</paired></root>");
+            }
             return getCertificate(request.url());
         }
         if (!queryValue(request.url(), "clientchallenge").empty()) {
+            if (onClientChallenge_) { onClientChallenge_(); }
             if (fault_ == ServerFault::MaybeSentAtClientChallenge) {
                 return failure(MoonlightTransportError::Timeout,
                                MoonlightTransportSendState::SentResponseUnknown);
@@ -599,13 +631,29 @@ public:
     }
 
     void setFault(ServerFault fault) noexcept { fault_ = fault; }
+    void setStepHooks(std::function<void()> onServerCertificate,
+                      std::function<void()> onClientChallenge) {
+        onServerCertificate_ = std::move(onServerCertificate);
+        onClientChallenge_ = std::move(onClientChallenge);
+    }
     void setLegacySha1(bool value) noexcept { legacySha1_ = value; }
     void setPemCertificate(bool value) noexcept { pemCertificate_ = value; }
     const std::vector<CapturedPairStep>& captures() const noexcept { return captures_; }
     std::size_t unpairCount() const noexcept { return unpairCount_; }
+    std::size_t finalChallengeCount() const {
+        return static_cast<std::size_t>(std::count_if(
+            captures_.begin(), captures_.end(), [](const CapturedPairStep& step) {
+                return step.operation == MoonlightHostOperation::PairChallenge;
+            }));
+    }
+    bool finalChallengeFailed() const noexcept { return finalChallengeFailures_.load() != 0U; }
     bool transcriptVerified() const noexcept { return transcriptVerified_; }
 
 private:
+    std::function<void()> onServerCertificate_;
+    std::function<void()> onClientChallenge_;
+    std::atomic<std::size_t> finalChallengeFailures_{0U};
+
     MoonlightTransportOutcome response(const std::string& body) const {
         MoonlightTransportOutcome result;
         result.stage = MoonlightTransportStage::Body;
@@ -998,6 +1046,44 @@ RDP_TEST_CASE(moonlight_pairing_rejects_invalid_pin_and_absolute_deadline_before
     }
 }
 
+RDP_TEST_CASE(moonlight_pairing_pin_accepted_at_the_deadline_still_finishes_and_stays_bounded) {
+    const auto base = std::chrono::steady_clock::time_point(3000ms);
+    const auto withClock = [&base](PairingFixture& fixture,
+                                   const std::shared_ptr<std::atomic<std::int64_t>>& elapsedMs) {
+        fixture.manager = std::make_unique<MoonlightPairingManager>(
+            fixture.host, fixture.identity, fixture.trust, fixture.tls, fixture.commit,
+            [](std::uint8_t* output, std::size_t size) {
+                std::fill_n(output, size, static_cast<std::uint8_t>(0x77U));
+                return true;
+            },
+            [base, elapsedMs]() {
+                return base + std::chrono::milliseconds(elapsedMs->load());
+            });
+    };
+    {
+        // Only 50ms of the PIN window is left when the host answers.
+        PairingFixture fixture;
+        auto elapsedMs = std::make_shared<std::atomic<std::int64_t>>(0);
+        withClock(fixture, elapsedMs);
+        fixture.transport->setStepHooks([elapsedMs]() { elapsedMs->store(119950); }, {});
+        const auto result = fixture.manager->execute(requestFor(19U));
+        RDP_ASSERT_EQ(result.code, MoonlightPairingCode::Ok);
+        RDP_ASSERT_EQ(fixture.commit->commitCount_.load(), static_cast<std::size_t>(1));
+    }
+    {
+        // The extra time is a budget, not an open-ended wait.
+        PairingFixture fixture;
+        auto elapsedMs = std::make_shared<std::atomic<std::int64_t>>(0);
+        withClock(fixture, elapsedMs);
+        fixture.transport->setStepHooks(
+            [elapsedMs]() { elapsedMs->store(119950); },
+            [elapsedMs]() { elapsedMs->store(119950 + 76000); });
+        const auto result = fixture.manager->execute(requestFor(29U));
+        RDP_ASSERT_EQ(result.code, MoonlightPairingCode::DeadlineExceeded);
+        RDP_ASSERT_EQ(fixture.commit->commitCount_.load(), static_cast<std::size_t>(0));
+    }
+}
+
 RDP_TEST_CASE(moonlight_pairing_maps_wrong_pin_and_server_signature_mitm_and_cleans_remote) {
     {
         PairingFixture fixture;
@@ -1019,15 +1105,18 @@ RDP_TEST_CASE(moonlight_pairing_maps_wrong_pin_and_server_signature_mitm_and_cle
 
 RDP_TEST_CASE(moonlight_pairing_rejects_empty_malformed_certificate_and_malformed_hex_shape) {
     for (const auto item :
-         {std::pair{ServerFault::EmptyCertificate, MoonlightPairingCode::AlreadyInProgress},
+         {std::pair{ServerFault::EmptyCertificate, MoonlightPairingCode::AlreadyPaired},
+          std::pair{ServerFault::MaybeSentAtCertificate, MoonlightPairingCode::MutationOutcomeUnknown},
           std::pair{ServerFault::MalformedCertificate, MoonlightPairingCode::CertificateInvalid},
           std::pair{ServerFault::MalformedChallenge, MoonlightPairingCode::ProtocolFailure}}) {
         PairingFixture fixture;
         fixture.transport->setFault(item.first);
         const auto result = fixture.manager->execute(requestFor(30U));
+        const bool afterCertificate = item.first == ServerFault::MalformedChallenge;
         RDP_ASSERT_EQ(result.code, item.second);
-        RDP_ASSERT_EQ(result.remoteCleanup, MoonlightRemoteCleanup::Confirmed);
-        RDP_ASSERT_EQ(fixture.transport->unpairCount(), static_cast<std::size_t>(1));
+        RDP_ASSERT_EQ(result.remoteCleanup, afterCertificate ?
+            MoonlightRemoteCleanup::Confirmed : MoonlightRemoteCleanup::NotNeeded);
+        RDP_ASSERT_EQ(fixture.transport->unpairCount(), afterCertificate ? 1U : 0U);
     }
 }
 
@@ -1038,7 +1127,7 @@ RDP_TEST_CASE(moonlight_pairing_rejects_oversized_and_late_stage_protocol_failur
           std::pair{ServerFault::MalformedServerSecret,
                     MoonlightPairingCode::MutationOutcomeUnknown},
           std::pair{ServerFault::HttpFailureAtServerResponse,
-                    MoonlightPairingCode::TransportFailure},
+                    MoonlightPairingCode::HostRejected},
           std::pair{ServerFault::MalformedXmlAtServerResponse,
                     MoonlightPairingCode::MutationOutcomeUnknown},
           std::pair{ServerFault::RejectClientSecret,
@@ -1048,11 +1137,112 @@ RDP_TEST_CASE(moonlight_pairing_rejects_oversized_and_late_stage_protocol_failur
         PairingFixture fixture;
         fixture.transport->setFault(item.first);
         const auto result = fixture.manager->execute(requestFor(32U));
+        const bool afterCertificate = item.first != ServerFault::OversizedCertificate;
         RDP_ASSERT_EQ(result.code, item.second);
-        RDP_ASSERT_EQ(result.remoteCleanup, MoonlightRemoteCleanup::Confirmed);
+        RDP_ASSERT_EQ(result.remoteCleanup, afterCertificate ?
+            MoonlightRemoteCleanup::Confirmed : MoonlightRemoteCleanup::NotNeeded);
         RDP_ASSERT_EQ(fixture.commit->commitCount_.load(), static_cast<std::size_t>(0));
-        RDP_ASSERT_EQ(fixture.transport->unpairCount(), static_cast<std::size_t>(1));
+        RDP_ASSERT_EQ(fixture.transport->unpairCount(), afterCertificate ? 1U : 0U);
     }
+}
+
+RDP_TEST_CASE(moonlight_pairing_diagnostics_name_the_failed_step_and_host_error) {
+    {
+        PairingFixture fixture;
+        fixture.transport->setFault(ServerFault::HttpFailureAtServerResponse);
+        const auto result = fixture.manager->execute(requestFor(33U));
+        RDP_ASSERT_EQ(result.code, MoonlightPairingCode::HostRejected);
+        const auto tokens = moonlightPairingDiagnosticTokens(result);
+        RDP_ASSERT_EQ(std::strcmp(tokens.code, "host_rejected"), 0);
+        RDP_ASSERT_EQ(std::strcmp(tokens.hostError, "http_failure"), 0);
+        RDP_ASSERT_EQ(std::strcmp(tokens.remoteCleanup, "confirmed"), 0);
+    }
+    {
+        PairingFixture fixture;
+        fixture.transport->setFault(ServerFault::RejectFinalChallenge);
+        const auto result = fixture.manager->execute(requestFor(34U));
+        const auto tokens = moonlightPairingDiagnosticTokens(result);
+        RDP_ASSERT_EQ(std::strcmp(tokens.code, "protocol_failure"), 0);
+        RDP_ASSERT_EQ(std::strcmp(tokens.stage, "final_challenge"), 0);
+        RDP_ASSERT_EQ(std::strcmp(tokens.hostError, "none"), 0);
+    }
+    {
+        PairingFixture fixture;
+        const auto result = fixture.manager->execute(requestFor(35U));
+        RDP_ASSERT_EQ(result.code, MoonlightPairingCode::Ok);
+        const auto tokens = moonlightPairingDiagnosticTokens(result);
+        RDP_ASSERT_EQ(std::strcmp(tokens.stage, "paired"), 0);
+        RDP_ASSERT_EQ(std::strcmp(tokens.remoteCleanup, "not_needed"), 0);
+    }
+}
+
+RDP_TEST_CASE(moonlight_pairing_retries_final_challenge_until_the_pinned_path_answers) {
+    PairingFixture fixture;
+    fixture.transport->setFault(ServerFault::FinalChallengeUnreachableTwice);
+    const auto result = fixture.manager->execute(requestFor(36U));
+    RDP_ASSERT_EQ(result.code, MoonlightPairingCode::Ok);
+    RDP_ASSERT_EQ(fixture.transport->finalChallengeCount(), static_cast<std::size_t>(3));
+    RDP_ASSERT_EQ(fixture.commit->commitCount_.load(), static_cast<std::size_t>(1));
+    RDP_ASSERT_EQ(fixture.transport->unpairCount(), static_cast<std::size_t>(0));
+}
+
+RDP_TEST_CASE(moonlight_pairing_reports_a_host_refusal_at_the_final_step_as_rejection) {
+    PairingFixture fixture;
+    fixture.transport->setFault(ServerFault::FinalChallengeNotAuthorized);
+    const auto result = fixture.manager->execute(requestFor(37U));
+    RDP_ASSERT_EQ(result.code, MoonlightPairingCode::HostRejected);
+    RDP_ASSERT_EQ(result.lastXmlStatus, 401);
+    RDP_ASSERT_EQ(fixture.transport->finalChallengeCount(), static_cast<std::size_t>(3));
+    RDP_ASSERT_EQ(fixture.commit->commitCount_.load(), static_cast<std::size_t>(0));
+    const auto tokens = moonlightPairingDiagnosticTokens(result);
+    RDP_ASSERT_EQ(std::strcmp(tokens.stage, "final_challenge"), 0);
+    RDP_ASSERT_EQ(std::strcmp(tokens.hostError, "xml_status_rejected"), 0);
+}
+
+RDP_TEST_CASE(moonlight_pairing_never_retries_a_final_challenge_pin_conflict) {
+    PairingFixture fixture;
+    fixture.transport->setFault(ServerFault::FinalChallengeTrustConflict);
+    const auto result = fixture.manager->execute(requestFor(38U));
+    RDP_ASSERT_EQ(result.code, MoonlightPairingCode::TransportFailure);
+    RDP_ASSERT_EQ(result.lastHostError, MoonlightHostError::TrustConflict);
+    RDP_ASSERT_EQ(fixture.transport->finalChallengeCount(), static_cast<std::size_t>(1));
+    RDP_ASSERT_EQ(fixture.commit->commitCount_.load(), static_cast<std::size_t>(0));
+}
+
+RDP_TEST_CASE(moonlight_pairing_treats_a_pending_host_session_as_already_in_progress) {
+    PairingFixture fixture;
+    fixture.transport->setFault(ServerFault::PairingSessionExists);
+    const auto result = fixture.manager->execute(requestFor(39U));
+    RDP_ASSERT_EQ(result.code, MoonlightPairingCode::AlreadyInProgress);
+    RDP_ASSERT_EQ(result.lastXmlStatus, 409);
+    RDP_ASSERT_EQ(result.remoteCleanup, MoonlightRemoteCleanup::NotNeeded);
+    RDP_ASSERT_EQ(fixture.transport->unpairCount(), static_cast<std::size_t>(0));
+}
+
+RDP_TEST_CASE(moonlight_pairing_reports_full_host_sessions_as_host_busy_without_cleanup) {
+    PairingFixture fixture;
+    fixture.transport->setFault(ServerFault::PairingSessionsFull);
+    const auto result = fixture.manager->execute(requestFor(40U));
+    RDP_ASSERT_EQ(result.code, MoonlightPairingCode::HostBusy);
+    RDP_ASSERT_EQ(result.remoteCleanup, MoonlightRemoteCleanup::NotNeeded);
+    RDP_ASSERT_EQ(fixture.transport->unpairCount(), static_cast<std::size_t>(0));
+    RDP_ASSERT_EQ(std::strcmp(moonlightPairingDiagnosticTokens(result).code, "host_busy"), 0);
+}
+
+RDP_TEST_CASE(moonlight_pairing_cancel_during_final_challenge_backoff_stops_the_retry) {
+    PairingFixture fixture;
+    fixture.transport->setFault(ServerFault::FinalChallengeUnreachableTwice);
+    auto request = requestFor(41U);
+    const auto key = request.key;
+    MoonlightPairingResult result;
+    std::thread worker([&]() { result = fixture.manager->execute(std::move(request)); });
+    while (!fixture.transport->finalChallengeFailed()) {
+        std::this_thread::sleep_for(std::chrono::milliseconds{5});
+    }
+    RDP_ASSERT(fixture.manager->cancel(key));
+    worker.join();
+    RDP_ASSERT_EQ(result.code, MoonlightPairingCode::Cancelled);
+    RDP_ASSERT_EQ(fixture.commit->commitCount_.load(), static_cast<std::size_t>(0));
 }
 
 RDP_TEST_CASE(moonlight_pairing_rejects_cross_stage_response_fields) {

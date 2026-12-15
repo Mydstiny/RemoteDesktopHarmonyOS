@@ -6,7 +6,7 @@
  * remain in the in-process coordinator.
  */
 
-export type RemoteSessionWindowTarget = 'remote_desktop' | 'ssh_terminal' | 'moonlight_stream';
+export type RemoteSessionWindowTarget = 'remote_desktop' | 'ssh_terminal' | 'moonlight_stream' | 'rustdesk_terminal';
 export type RemoteSessionWindowProtocol = 'rdp' | 'rustdesk' | 'vnc' | 'ssh' | 'moonlight';
 
 export interface RemoteSessionWindowRequest {
@@ -38,6 +38,7 @@ export function remoteSessionWindowPage(target: RemoteSessionWindowTarget): stri
   if (target === 'remote_desktop') { return 'pages/RemoteDesktop'; }
   if (target === 'ssh_terminal') { return 'pages/SshTerminal'; }
   if (target === 'moonlight_stream') { return 'pages/MoonlightStreamPage'; }
+  if (target === 'rustdesk_terminal') { return 'pages/RustDeskTerminal'; }
   return '';
 }
 
@@ -49,12 +50,27 @@ export function remoteSessionWindowRequestIsValid(request: RemoteSessionWindowRe
     return false;
   }
   if (request.target === 'remote_desktop') {
-    return request.protocol === 'rdp' || request.protocol === 'rustdesk' || request.protocol === 'vnc';
+    return request.protocol === 'rdp' || request.protocol === 'rustdesk' ||
+      request.protocol === 'vnc';
   }
   if (request.target === 'ssh_terminal') {
     return request.protocol === 'ssh';
   }
+  if (request.target === 'rustdesk_terminal') {
+    // The native RustDesk terminal runs on the RustDesk protocol; it hands no live session over (it connects itself).
+    return request.protocol === 'rustdesk';
+  }
   return request.target === 'moonlight_stream' && request.protocol === 'moonlight';
+}
+
+/**
+ * The native RustDesk terminal's window ticket and its target belong together. A terminal ticket carries no live
+ * session, so it must never open a desktop window (which would then have nothing to take over), and a desktop ticket
+ * must never open a terminal. The other targets are unchanged.
+ */
+export function remoteSessionWindowTicketMatchesTarget(ticketIsTerminal: boolean,
+  target: RemoteSessionWindowTarget): boolean {
+  return ticketIsTerminal === (target === 'rustdesk_terminal');
 }
 
 /** StartOptions geometry is px while its min/max constraints are vp. */

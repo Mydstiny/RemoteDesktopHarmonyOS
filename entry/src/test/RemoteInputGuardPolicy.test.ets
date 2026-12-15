@@ -168,5 +168,23 @@ export default function remoteInputGuardPolicyTest(): void {
       expect(shouldReleaseMouseButtonsBeforeSwapChange(true, true, [2])).assertFalse();
       expect(shouldReleaseMouseButtonsBeforeSwapChange(false, true, [])).assertFalse();
     });
+
+    it('tracks_and_releases_back_and_forward_side_buttons_without_swapping_them', 0, (): void => {
+      let down: Array<number> = remoteMouseButtonsAfterEvent([], 4, true);
+      down = remoteMouseButtonsAfterEvent(down, 5, true);
+      expect(down.length).assertEqual(2);
+      expect(down[0]).assertEqual(4);
+      expect(down[1]).assertEqual(5);
+      expect(mouseButtonForRemote(4, true)).assertEqual(4);
+      expect(mouseButtonForRemote(5, true)).assertEqual(5);
+      expect(resolvePhysicalMouseReleaseButton(4, down)).assertEqual(4);
+      expect(shouldReleaseAllMouseButtonsForAmbiguousUp(-1, down)).assertTrue();
+      down = remoteMouseButtonsAfterEvent(down, 4, false);
+      expect(resolvePhysicalMouseReleaseButton(-1, down)).assertEqual(5);
+      down = remoteMouseButtonsAfterEvent(down, 5, false);
+      expect(down.length).assertEqual(0);
+      // Invalid button 3 remains rejected.
+      expect(remoteMouseButtonsAfterEvent([], 3, true).length).assertEqual(0);
+    });
   });
 }

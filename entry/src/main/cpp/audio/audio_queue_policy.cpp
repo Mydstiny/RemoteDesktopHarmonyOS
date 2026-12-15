@@ -63,8 +63,40 @@ AudioQueuePolicyConfig AudioQueuePolicyForIncomingPcm(int sampleRate, int channe
     return config;
 }
 
+AudioQueuePolicyConfig AudioQueuePolicyFor(AudioLatencyProfile profile, int sampleRate, int channels,
+                                           size_t incomingBytes) {
+    if (profile != AudioLatencyProfile::Interactive) {
+        return AudioQueuePolicyForIncomingPcm(sampleRate, channels, incomingBytes);
+    }
+    AudioQueuePolicyConfig config;
+    config.sampleRate = sampleRate > 0 ? sampleRate : 48000;
+    config.channels = channels > 0 ? channels : 2;
+    config.prebufferMs = kInteractiveAudioPrebufferMs;
+    config.maxBufferMs = kInteractiveAudioMaxBufferMs;
+    return config;
+}
+
+size_t InteractiveAudioTrimBytes(const AudioQueuePolicyConfig& config, size_t windowMinimumQueuedBytes) {
+    const size_t target = AudioBytesForDurationMs(config.sampleRate, config.channels, config.prebufferMs);
+    const size_t slack = AudioBytesForDurationMs(config.sampleRate, config.channels, kInteractiveAudioTrimSlackMs);
+    if (windowMinimumQueuedBytes <= target + slack) {
+        return 0;
+    }
+    const size_t step = AudioBytesForDurationMs(config.sampleRate, config.channels, kInteractiveAudioTrimStepMs);
+    const size_t excess = windowMinimumQueuedBytes - target;
+    const size_t frame = FrameBytes(config.channels);
+    const size_t drop = excess < step ? excess : step;
+    return drop - drop % frame;
+}
+
 size_t MaxAudioQueueBytes(const AudioQueuePolicyConfig& config) {
     return AudioBytesForDurationMs(config.sampleRate, config.channels, config.maxBufferMs);
+}
+
+size_t AudioQueueCapacityBytes(AudioLatencyProfile profile, int sampleRate, int channels) {
+    const uint32_t maxMs = profile == AudioLatencyProfile::Interactive
+        ? kInteractiveAudioMaxBufferMs : RecommendedMaxBufferMsForPrebuffer(kMaxPrebufferMs);
+    return AudioBytesForDurationMs(sampleRate, channels, maxMs);
 }
 
 bool ShouldReleaseAudioFromPrebuffer(const AudioQueuePolicyConfig& config, size_t queuedBytes) {

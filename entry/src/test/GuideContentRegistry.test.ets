@@ -33,8 +33,8 @@ export default function guideContentRegistryTest(): void {
       const phone: GuideContentPage[] = firstInstallGuidePages('phone');
       const desktop: GuideContentPage[] = firstInstallGuidePages('desktop');
       const settings: GuideContentPage[] = settingsUsageGuidePages('phone');
-      expect(phone.length).assertEqual(8);
-      expect(containsPage(phone, 'home-at-a-glance')).assertTrue();
+      expect(phone.length).assertEqual(7);
+      expect(containsPage(phone, 'pro-features')).assertFalse();
       expect(containsPage(phone, 'security-locks')).assertTrue();
       phone.forEach((page: GuideContentPage): void => { expect(/^#[0-9A-F]{6}$/.test(page.hue ?? '')).assertTrue(); });
       expect(settings.length).assertEqual(phone.length);
@@ -67,7 +67,7 @@ export default function guideContentRegistryTest(): void {
     it('keeps_swiper_content_non_empty_and_index_in_range', 0, (): void => {
       const empty: GuideContentPage[] = [];
       const fallback: GuideContentPage[] = ensureGuidePages(empty, 'desktop');
-      expect(fallback.length).assertEqual(8);
+      expect(fallback.length).assertEqual(7);
       expect(containsPage(fallback, 'device-path-desktop')).assertTrue();
       expect(clampGuidePageIndex(-1, fallback.length)).assertEqual(0);
       expect(clampGuidePageIndex(99, fallback.length)).assertEqual(fallback.length - 1);
@@ -89,6 +89,14 @@ export default function guideContentRegistryTest(): void {
       expect(containsLesson(phoneRdp, 'common-phone-controls')).assertFalse();
       expect(containsLesson(phoneRdp, 'rdp-prepare')).assertTrue();
       expect(containsLesson(phoneRdp, 'ssh-sftp')).assertFalse();
+      expect(containsLesson(phoneRdp, 'rdp-graphics')).assertTrue();
+      let graphicsText: string = '';
+      for (let index: number = 0; index < phoneRdp.length; index++) {
+        if (phoneRdp[index].id === 'rdp-graphics') { graphicsText = phoneRdp[index].steps.join('\n') + phoneRdp[index].note; }
+      }
+      expect(graphicsText.includes('远程会话环境')).assertTrue();
+      expect(graphicsText.includes('没有向服务器声明 AVC')).assertTrue();
+      expect(graphicsText.includes('vGPU')).assertTrue();
       expect(desktopMoonlight[0].id).assertEqual('moonlight-prepare');
       expect(containsLesson(desktopMoonlight, 'common-desktop-controls')).assertFalse();
       expect(containsLesson(desktopMoonlight, 'moonlight-desktop-control')).assertTrue();

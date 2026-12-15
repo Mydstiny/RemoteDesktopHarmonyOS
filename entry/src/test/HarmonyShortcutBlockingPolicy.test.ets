@@ -1,5 +1,8 @@
 import { describe, expect, it } from '@ohos/hypium';
 import {
+  HARMONY_VOLUME_KEY_FORWARD_DEFAULT,
+  harmonyLocalVolumeStep,
+  harmonyVolumeOrMediaKeyCode,
   commitHarmonyShortcutBlockingPreferences,
   decodeHarmonyShortcutBlockingPreferences,
   defaultHarmonyShortcutBlockingPreferences,
@@ -77,31 +80,46 @@ function readyCaptureEligibility(): HarmonyShortcutCaptureEligibility {
 
 export default function harmonyShortcutBlockingPolicyTest(): void {
   describe('HarmonyShortcutBlockingPolicy', (): void => {
-    it('defaults_pc_protocols_to_blocked_and_resolves_physical_device_class', 0, (): void => {
+    it('defaults_every_device_and_protocol_to_blocked_and_resolves_physical_device_class', 0, (): void => {
       const defaults = defaultHarmonyShortcutBlockingPreferences();
-      expect(harmonyShortcutBlockingSelectionCount(defaults)).assertEqual(4);
-      expect(harmonyShortcutBlockingSelectionSummary(defaults)).assertEqual('已启用 4 项');
-      expect(harmonyShortcutBlockingEnabled(defaults, 'pc', 'rdp')).assertTrue();
-      expect(harmonyShortcutBlockingEnabled(defaults, 'pc', 'rustdesk')).assertTrue();
-      expect(harmonyShortcutBlockingEnabled(defaults, 'pc', 'vnc')).assertTrue();
-      expect(harmonyShortcutBlockingEnabled(defaults, 'pc', 'moonlight')).assertTrue();
-      expect(harmonyShortcutBlockingEnabled(defaults, 'pc', 'ssh')).assertFalse();
-      expect(harmonyShortcutBlockingEnabled(defaults, 'phone', 'rdp')).assertFalse();
-      expect(harmonyShortcutBlockingEnabled(defaults, 'pad', 'rdp')).assertFalse();
+      expect(harmonyShortcutBlockingSelectionCount(defaults)).assertEqual(18);
+      expect(harmonyShortcutBlockingSelectionSummary(defaults)).assertEqual('全部设备与可用协议');
+      expect(harmonyShortcutBlockingEnabled(defaults, 'pc', 'ssh')).assertTrue();
+      expect(harmonyShortcutBlockingEnabled(defaults, 'phone', 'rdp')).assertTrue();
+      expect(harmonyShortcutBlockingEnabled(defaults, 'pad', 'moonlight')).assertTrue();
+      expect(HARMONY_VOLUME_KEY_FORWARD_DEFAULT).assertFalse();
       expect(harmonyShortcutDeviceClass(false, false)).assertEqual('phone');
       expect(harmonyShortcutDeviceClass(false, true)).assertEqual('pad');
       expect(harmonyShortcutDeviceClass(true, true)).assertEqual('pc');
     });
 
+    it('keeps_volume_keys_local_unless_forwarded', 0, (): void => {
+      expect(harmonyVolumeOrMediaKeyCode(16)).assertTrue();
+      expect(harmonyVolumeOrMediaKeyCode(17)).assertTrue();
+      expect(harmonyVolumeOrMediaKeyCode(22)).assertTrue();
+      expect(harmonyVolumeOrMediaKeyCode(10)).assertTrue();
+      expect(harmonyVolumeOrMediaKeyCode(2630)).assertTrue();
+      expect(harmonyVolumeOrMediaKeyCode(2017)).assertFalse();
+      expect(harmonyVolumeOrMediaKeyCode(2072)).assertFalse();
+      expect(harmonyLocalVolumeStep(16, 5, 0, 15, -1).level).assertEqual(6);
+      expect(harmonyLocalVolumeStep(16, 15, 0, 15, -1).level).assertEqual(15);
+      expect(harmonyLocalVolumeStep(17, 0, 0, 15, -1).level).assertEqual(0);
+      const muted = harmonyLocalVolumeStep(22, 7, 0, 15, -1);
+      expect(muted.level).assertEqual(0);
+      expect(muted.mutedFrom).assertEqual(7);
+      expect(harmonyLocalVolumeStep(22, 0, 0, 15, muted.mutedFrom).level).assertEqual(7);
+      expect(harmonyLocalVolumeStep(10, 5, 0, 15, -1).level).assertEqual(-1);
+    });
+
     it('updates_only_the_selected_device_and_protocol', 0, (): void => {
       const updated = withHarmonyShortcutBlockingPreference(
-        defaultHarmonyShortcutBlockingPreferences(), 'pad', 'rustdesk', true);
-      expect(harmonyShortcutBlockingEnabled(updated, 'pad', 'rustdesk')).assertTrue();
-      expect(harmonyShortcutBlockingEnabled(updated, 'phone', 'rustdesk')).assertFalse();
-      expect(harmonyShortcutBlockingEnabled(updated, 'pad', 'rdp')).assertFalse();
+        defaultHarmonyShortcutBlockingPreferences(), 'pad', 'rustdesk', false);
+      expect(harmonyShortcutBlockingEnabled(updated, 'pad', 'rustdesk')).assertFalse();
+      expect(harmonyShortcutBlockingEnabled(updated, 'phone', 'rustdesk')).assertTrue();
+      expect(harmonyShortcutBlockingEnabled(updated, 'pad', 'ssh')).assertTrue();
       expect(harmonyShortcutBlockingEnabled(updated, 'pc', 'rustdesk')).assertTrue();
-      expect(harmonyShortcutBlockingSelectionCount(updated)).assertEqual(5);
-      expect(harmonyShortcutBlockingSelectionSummary(updated)).assertEqual('已启用 5 项');
+      expect(harmonyShortcutBlockingSelectionCount(updated)).assertEqual(17);
+      expect(harmonyShortcutBlockingSelectionSummary(updated)).assertEqual('已启用 17 项');
     });
 
     it('round_trips_and_normalizes_the_persisted_matrix', 0, (): void => {
@@ -110,9 +128,9 @@ export default function harmonyShortcutBlockingPolicyTest(): void {
       updated = withHarmonyShortcutBlockingPreference(updated, 'pc', 'moonlight', false);
       const restored = decodeHarmonyShortcutBlockingPreferences(
         encodeHarmonyShortcutBlockingPreferences(updated));
-      expect(harmonyShortcutBlockingSelectionCount(restored)).assertEqual(8);
+      expect(harmonyShortcutBlockingSelectionCount(restored)).assertEqual(17);
       expect(harmonyShortcutBlockingEnabled(restored, 'phone', 'ssh')).assertTrue();
-      expect(harmonyShortcutBlockingEnabled(restored, 'pad', 'ssh')).assertFalse();
+      expect(harmonyShortcutBlockingEnabled(restored, 'pad', 'ssh')).assertTrue();
       expect(harmonyShortcutBlockingEnabled(restored, 'pc', 'moonlight')).assertFalse();
       expect(restored.version).assertEqual(1);
     });
@@ -135,7 +153,7 @@ export default function harmonyShortcutBlockingPolicyTest(): void {
       const absent = readHarmonyShortcutBlockingPreferences(absentStorage);
       expect(absent === null).assertFalse();
       if (absent !== null) {
-        expect(harmonyShortcutBlockingSelectionCount(absent)).assertEqual(4);
+        expect(harmonyShortcutBlockingSelectionCount(absent)).assertEqual(18);
         expect(harmonyShortcutBlockingEnabled(absent, 'pc', 'rdp')).assertTrue();
       }
 
@@ -164,21 +182,22 @@ export default function harmonyShortcutBlockingPolicyTest(): void {
     it('keeps_pc_defaults_when_the_first_mutation_creates_storage', 0, (): void => {
       const storage = new FakeHarmonyShortcutStorage();
       const updated = mutateHarmonyShortcutBlockingPreferences(
-        storage, 'phone', 'rdp', true);
+        storage, 'phone', 'rdp', false);
       expect(updated === null).assertFalse();
       if (updated !== null) {
-        expect(harmonyShortcutBlockingSelectionCount(updated)).assertEqual(5);
-        expect(harmonyShortcutBlockingEnabled(updated, 'phone', 'rdp')).assertTrue();
+        expect(harmonyShortcutBlockingSelectionCount(updated)).assertEqual(17);
+        expect(harmonyShortcutBlockingEnabled(updated, 'phone', 'rdp')).assertFalse();
+        expect(harmonyShortcutBlockingEnabled(updated, 'pad', 'rdp')).assertTrue();
         expect(harmonyShortcutBlockingEnabled(updated, 'pc', 'moonlight')).assertTrue();
       }
     });
 
-    it('supports_all_fifteen_device_protocol_cells', 0, (): void => {
+    it('supports_all_device_protocol_cells', 0, (): void => {
       let selected = defaultHarmonyShortcutBlockingPreferences();
       selected = withHarmonyShortcutDeviceSelection(selected, 'phone', true);
       selected = withHarmonyShortcutDeviceSelection(selected, 'pad', true);
       selected = withHarmonyShortcutDeviceSelection(selected, 'pc', true);
-      expect(harmonyShortcutBlockingSelectionCount(selected)).assertEqual(15);
+      expect(harmonyShortcutBlockingSelectionCount(selected)).assertEqual(18);
       expect(harmonyShortcutBlockingSelectionSummary(selected)).assertEqual('全部设备与可用协议');
       expect(harmonyShortcutBlockingEnabled(selected, 'phone', 'ssh')).assertTrue();
     });
@@ -249,7 +268,7 @@ export default function harmonyShortcutBlockingPolicyTest(): void {
         storage, 'pc', 'moonlight', false);
       expect(updated === null).assertFalse();
       if (updated !== null) {
-        expect(harmonyShortcutBlockingSelectionCount(updated)).assertEqual(8);
+        expect(harmonyShortcutBlockingSelectionCount(updated)).assertEqual(17);
         expect(harmonyShortcutBlockingEnabled(updated, 'phone', 'rustdesk')).assertTrue();
         expect(harmonyShortcutBlockingEnabled(updated, 'pad', 'rdp')).assertTrue();
         expect(harmonyShortcutBlockingEnabled(updated, 'pc', 'moonlight')).assertFalse();

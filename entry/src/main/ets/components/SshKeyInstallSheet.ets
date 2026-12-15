@@ -7,15 +7,15 @@
  *   3. locked Host/Key → showLockGate
  *   4. 安装公钥 → 验证新密钥 → 可选切换 Host
  */
-import { promptAction } from '@kit.ArkUI';
+import { requestCryptoUnlock } from '../services/CryptoUnlockCoordinator';
 import { common } from '@kit.AbilityKit';
 import { cryptoFramework } from '@kit.CryptoArchitectureKit';
 import { util } from '@kit.ArkTS';
 import { RemoteHost } from '../model/RemoteHost';
 import { SshKey } from '../model/SshKey';
-import { Palette, buildDark, buildLight, AppTheme } from '../common/Theme';
+import { Palette, AppTheme, themePalette } from '../common/Theme';
 import { showLockGate, lockGateErrorMessage } from './LockGate';
-import { appUiOnAccentText, appUiTint } from '../common/AppUiColorPolicy';
+import { appUiSwitchOnColor, appUiAccentInk, appUiOnAccentText, appUiTint } from '../common/AppUiColorPolicy';
 import { ExtensionLoader, SshNativeOperationPromise } from '../services/ExtensionLoader';
 import { DataCrypto } from '../services/DataCrypto';
 import { HostSyncService } from '../services/HostSyncService';
@@ -36,6 +36,9 @@ import {
   SshOperationRouteSecretScope,
   SshOperationRouteSecretService
 } from '../services/SshOperationRouteSecretService';
+import { AppToastKind, appToast } from './ui/AppFeedback';
+import { t, I18N_STORAGE_REVISION_KEY } from '../services/i18n/I18nService';
+import { liquidSwitch } from './ui/LiquidSwitch';
 
 interface SshKeyInstallHostView {
   id: string;
@@ -55,6 +58,7 @@ interface SshKeyInstallTargetView {
 
 @Component
 export struct SshKeyInstallSheet {
+  @StorageProp(I18N_STORAGE_REVISION_KEY) i18nRevision: number = 0;
   @Prop targetKeyId: string;
   @StorageLink('currentTheme') theme: string = 'light';
   @StorageProp('accentColor') accentColor: string = '#007DFF';
@@ -87,7 +91,7 @@ export struct SshKeyInstallSheet {
   private hostDataUnsubscribe: (() => void) | null = null;
 
   private pal(): Palette {
-    return this.theme === 'light' ? buildLight(this.accentColor) : buildDark(this.accentColor);
+    return themePalette(this.theme, this.accentColor);
   }
 
   private font(): string { return AppTheme.fontFamily; }
@@ -109,6 +113,9 @@ export struct SshKeyInstallSheet {
   }
 
   aboutToDisappear(): void {
+    this.installGeneration++;
+    this.installing = false;
+    this.verifying = false;
     this.cancelOperation();
     if (this.hostDataUnsubscribe) {
       this.hostDataUnsubscribe();
@@ -130,7 +137,7 @@ export struct SshKeyInstallSheet {
     this.installing = false;
     this.verifying = false;
     this.backToHostChoice();
-    promptAction.showToast({ message: verifying ? '已取消验证；公钥已写入这台主机' : '已取消安装', duration: 2000 });
+    appToast(verifying ? t('ssh.sshkeyinstallsheet.e17dc6', undefined, '已取消验证；公钥已写入这台主机', this.i18nRevision) : t('ssh.sshkeyinstallsheet.08fc62', undefined, '已取消安装', this.i18nRevision), AppToastKind.INFO);
   }
 
   private backToHostChoice(): void {
@@ -163,7 +170,7 @@ export struct SshKeyInstallSheet {
         (host: SshKeyInstallHostView): boolean => host.id === selectedId);
       this.selectedHostId = refreshed === undefined ? '' : refreshed.id;
       if (refreshed === undefined && this.step === 0 && !this.installing) {
-        promptAction.showToast({ message: '所选 SSH 主机已被删除，请重新选择', duration: 2000 });
+        appToast(t('ssh.sshkeyinstallsheet.155d2e', undefined, '所选 SSH 主机已被删除，请重新选择', this.i18nRevision), AppToastKind.ERROR);
       }
     }
   }
@@ -201,145 +208,149 @@ export struct SshKeyInstallSheet {
 
   // ====== 安装流程 ======
   private async doInstall(): Promise<void> {
+    if (this.installing) { return; }
     const selectedView: SshKeyInstallHostView | undefined = this.hosts.find(
       (host: SshKeyInstallHostView): boolean => host.id === this.selectedHostId);
     if (selectedView === undefined) {
-      promptAction.showToast({ message: '请选择目标主机', duration: 1500 });
+      appToast(t('ssh.sshkeyinstallsheet.c9571f', undefined, '请选择目标主机', this.i18nRevision), AppToastKind.ERROR);
       return;
     }
-
-    // 鉴权
-    if (selectedView.locked) {
-      const r = await showLockGate(selectedView.label, 'biometric');
-      if (!r.ok) { const m = lockGateErrorMessage(r); if (m !== '') { promptAction.showToast({ message: m, duration: 2000 }); } return; }
-    }
-    const targetView: SshKeyInstallTargetView | null = this.targetView();
-    if (targetView === null) {
-      promptAction.showToast({ message: '所选 SSH 密钥已不存在，请重新选择', duration: 2000 });
-      return;
-    }
-    if (targetView.locked) {
-      const r = await showLockGate(targetView.label, 'biometric');
-      if (!r.ok) { const m = lockGateErrorMessage(r); if (m !== '') { promptAction.showToast({ message: m, duration: 2000 }); } return; }
-    }
-
-    const crypto: DataCrypto = DataCrypto.getInstance();
-    if (crypto.isSetupComplete() && !crypto.isReady()) {
-      promptAction.showToast({ message: '本地加密仓库已锁定，请先解锁后重试', duration: 2000 });
-      return;
-    }
-    const host: RemoteHost | undefined = this.hostSync.getHost(this.selectedHostId);
-    const targetKey: SshKey | undefined = this.kvs.getSshKey(this.targetKeyId);
-    if (host === undefined || host.protocol !== 'ssh') {
-      promptAction.showToast({ message: '所选 SSH 主机已变化，请重新选择', duration: 2000 });
-      this.loadHosts();
-      return;
-    }
-    if (targetKey === undefined) {
-      promptAction.showToast({ message: '所选 SSH 密钥已不存在，请重新选择', duration: 2000 });
-      return;
-    }
-    if ((host.locked && !selectedView.locked) || (targetKey.locked && !targetView.locked)) {
-      promptAction.showToast({ message: '安全锁状态已变化，请重新验证后重试', duration: 2000 });
-      this.loadHosts();
-      return;
-    }
-
-    // 校验公钥
-    if (!this.loader.validatePublicKeyForAuthorizedKeys(targetKey.publicKey)) {
-      promptAction.showToast({ message: '这把密钥的公钥无效，无法安装', duration: 2000 });
-      return;
-    }
-
-    let authPrivateKey: string = '';
-    let authPassphrase: string = '';
-    if (host.sshUseKey) {
-      authPassphrase = host.sshKeyPassphrase;
-      if (host.sshKeyId !== '') {
-        const authKey: SshKey | undefined = this.kvs.getSshKey(host.sshKeyId);
-        if (authKey === undefined || authKey.privateKey === '') {
-          promptAction.showToast({ message: '当前主机的认证私钥不可用，请检查密钥保险库', duration: 2000 });
-          return;
-        }
-        authPrivateKey = authKey.privateKey;
-      } else {
-        authPrivateKey = host.sshKeyData;
-      }
-      if (authPrivateKey === '') {
-        promptAction.showToast({ message: '当前主机的认证私钥不可用，请先解锁或重新配置', duration: 2000 });
-        return;
-      }
-      if (host.sshKeyPassphraseConfigured && authPassphrase === '') {
-        promptAction.showToast({ message: '当前私钥密码不可用，请先解锁后重试', duration: 2000 });
-        return;
-      }
-    } else if (host.password === '') {
-      promptAction.showToast({ message: host.passwordConfigured ?
-        '服务器密码不可用，请先解锁后重试' : '当前主机未配置服务器密码', duration: 2000 });
-      return;
-    }
-    if (targetKey.privateKey === '') {
-      promptAction.showToast({ message: '所选 SSH 私钥不可用，请先解锁后重试', duration: 2000 });
-      return;
-    }
-    if (!this.proxyProfilesReady) {
-      promptAction.showToast({ message: 'SSH 连接方式存储不可读，请重新打开后重试', duration: 2200 });
-      return;
-    }
-    const plan: SshProxyRuntimePlan = resolveSshProxyRuntimePlan(
-      host, this.proxyProfiles.load(host.id));
-    const currentScope = AccountSessionCoordinator.getInstance().currentScope();
-    const routeScope: SshOperationRouteSecretScope = {
-      ownerScopeId: currentScope.ownerScopeId,
-      storeIdentity: currentScope.storeIdentity,
-      accountGeneration: currentScope.generation
-    };
-    const routeSecrets: SshOperationRouteSecretResult =
-      SshOperationRouteSecretService.getInstance().resolve(host, plan, '', routeScope);
-    if (!routeSecrets.ok) {
-      const retryHint: string =
-        routeSecrets.code === 'E-SSH-OPERATION-HOP-INTERACTIVE-NONREPLAYABLE' ? '' :
-          '；请先连接一次这台主机（完成跳板机验证），再在 60 秒内重试';
-      promptAction.showToast({
-        message: routeSecrets.message + retryHint, duration: 3000
-      });
-      return;
-    }
-    const installAuth: SshOperationTargetAuth = {
-      authMethod: host.sshUseKey ? 'publickey' : 'password',
-      password: host.sshUseKey ? '' : host.password,
-      privateKeyPem: authPrivateKey,
-      privateKeyPassphrase: host.sshUseKey ? authPassphrase : '',
-      keyboardInteractiveResponses: []
-    };
-    const installConfig: SshOperationConfigResult = buildSshOperationSessionConfig(
-      host, plan, 'install', installAuth, routeSecrets.secrets);
-    if (!installConfig.ok || installConfig.config === null) {
-      promptAction.showToast({ message: installConfig.message, duration: 2600 });
-      return;
-    }
-    const verifyAuth: SshOperationTargetAuth = {
-      authMethod: 'publickey', password: '', privateKeyPem: targetKey.privateKey,
-      privateKeyPassphrase: '', keyboardInteractiveResponses: []
-    };
-    const verifyConfig: SshOperationConfigResult = buildSshOperationSessionConfig(
-      host, plan, 'key_auth', verifyAuth, routeSecrets.secrets);
-    if (!verifyConfig.ok || verifyConfig.config === null) {
-      promptAction.showToast({ message: verifyConfig.message, duration: 2600 });
-      return;
-    }
-    const hostOperationIdentity: string = this.hostOperationIdentity(host);
-    const targetKeyOperationIdentity: string = this.targetKeyOperationIdentity(targetKey);
 
     this.installing = true;
-    this.step = 1;
-    this.installResult = null;
-    this.verifyResult = null;
-    this.verifySkipped = false;
-    this.hostSwitchSaveError = '';
     const generation: number = ++this.installGeneration;
-
+    let begun: boolean = false;
     try {
+      // 鉴权
+      if (selectedView.locked) {
+        const r = await showLockGate(selectedView.label, 'biometric');
+        if (generation !== this.installGeneration) { return; }
+        if (!r.ok) { const m = lockGateErrorMessage(r); if (m !== '') { appToast(m, AppToastKind.ERROR); } return; }
+      }
+      const targetView: SshKeyInstallTargetView | null = this.targetView();
+      if (targetView === null) {
+        appToast(t('ssh.sshkeyinstallsheet.6435b6', undefined, '所选 SSH 密钥已不存在，请重新选择', this.i18nRevision), AppToastKind.ERROR);
+        return;
+      }
+      if (targetView.locked) {
+        const r = await showLockGate(targetView.label, 'biometric');
+        if (generation !== this.installGeneration) { return; }
+        if (!r.ok) { const m = lockGateErrorMessage(r); if (m !== '') { appToast(m, AppToastKind.ERROR); } return; }
+      }
+
+      const crypto: DataCrypto = DataCrypto.getInstance();
+      if (crypto.isSetupComplete() && !crypto.isReady()) {
+        appToast(t('ssh.sshkeyinstallsheet.87c3a6', undefined, '本地加密仓库已锁定，请先解锁后重试', this.i18nRevision), AppToastKind.ERROR);
+        void requestCryptoUnlock(this.getUIContext(), getContext(this) as common.Context, t('ssh.sshkeyinstallsheet.e0422a', undefined, '解锁后可继续此操作。', this.i18nRevision));
+        return;
+      }
+      const host: RemoteHost | undefined = this.hostSync.getHost(this.selectedHostId);
+      const targetKey: SshKey | undefined = this.kvs.getSshKey(this.targetKeyId);
+      if (host === undefined || host.protocol !== 'ssh') {
+        appToast(t('ssh.sshkeyinstallsheet.cf734f', undefined, '所选 SSH 主机已变化，请重新选择', this.i18nRevision), AppToastKind.ERROR);
+        this.loadHosts();
+        return;
+      }
+      if (targetKey === undefined) {
+        appToast(t('ssh.sshkeyinstallsheet.6435b6', undefined, '所选 SSH 密钥已不存在，请重新选择', this.i18nRevision), AppToastKind.ERROR);
+        return;
+      }
+      if ((host.locked && !selectedView.locked) || (targetKey.locked && !targetView.locked)) {
+        appToast(t('ssh.sshkeyinstallsheet.1a99d6', undefined, '安全锁状态已变化，请重新验证后重试', this.i18nRevision), AppToastKind.ERROR);
+        this.loadHosts();
+        return;
+      }
+
+      // 校验公钥
+      if (!this.loader.validatePublicKeyForAuthorizedKeys(targetKey.publicKey)) {
+        appToast(t('ssh.sshkeyinstallsheet.bdbed5', undefined, '这把密钥的公钥无效，无法安装', this.i18nRevision), AppToastKind.ERROR);
+        return;
+      }
+
+      let authPrivateKey: string = '';
+      let authPassphrase: string = '';
+      if (host.sshUseKey) {
+        authPassphrase = host.sshKeyPassphrase;
+        if (host.sshKeyId !== '') {
+          const authKey: SshKey | undefined = this.kvs.getSshKey(host.sshKeyId);
+          if (authKey === undefined || authKey.privateKey === '') {
+            appToast(t('ssh.sshkeyinstallsheet.a3b307', undefined, '当前主机的认证私钥不可用，请检查密钥保险库', this.i18nRevision), AppToastKind.ERROR);
+            return;
+          }
+          authPrivateKey = authKey.privateKey;
+        } else {
+          authPrivateKey = host.sshKeyData;
+        }
+        if (authPrivateKey === '') {
+          appToast(t('ssh.sshkeyinstallsheet.27bd47', undefined, '当前主机的认证私钥不可用，请先解锁或重新配置', this.i18nRevision), AppToastKind.ERROR);
+          return;
+        }
+        if (host.sshKeyPassphraseConfigured && authPassphrase === '') {
+          appToast(t('ssh.sshkeyinstallsheet.18769a', undefined, '当前私钥密码不可用，请先解锁后重试', this.i18nRevision), AppToastKind.ERROR);
+          return;
+        }
+      } else if (host.password === '') {
+        appToast(host.passwordConfigured ?
+          t('ssh.sshkeyinstallsheet.7b5fa5', undefined, '服务器密码不可用，请先解锁后重试', this.i18nRevision) : t('ssh.sshkeyinstallsheet.2f44c7', undefined, '当前主机未配置服务器密码', this.i18nRevision), AppToastKind.ERROR);
+        return;
+      }
+      if (targetKey.privateKey === '') {
+        appToast(t('ssh.sshkeyinstallsheet.7286c8', undefined, '所选 SSH 私钥不可用，请先解锁后重试', this.i18nRevision), AppToastKind.ERROR);
+        return;
+      }
+      if (!this.proxyProfilesReady) {
+        appToast(t('ssh.sshkeyinstallsheet.520869', undefined, 'SSH 连接方式存储不可读，请重新打开后重试', this.i18nRevision), AppToastKind.ERROR);
+        return;
+      }
+      const plan: SshProxyRuntimePlan = resolveSshProxyRuntimePlan(
+        host, this.proxyProfiles.load(host.id));
+      const currentScope = AccountSessionCoordinator.getInstance().currentScope();
+      const routeScope: SshOperationRouteSecretScope = {
+        ownerScopeId: currentScope.ownerScopeId,
+        storeIdentity: currentScope.storeIdentity,
+        accountGeneration: currentScope.generation
+      };
+      const routeSecrets: SshOperationRouteSecretResult =
+        SshOperationRouteSecretService.getInstance().resolve(host, plan, '', routeScope);
+      if (!routeSecrets.ok) {
+        const retryHint: string =
+          routeSecrets.code === 'E-SSH-OPERATION-HOP-INTERACTIVE-NONREPLAYABLE' ? '' :
+            t('ssh.sshkeyinstallsheet.cbbc57', undefined, '；请先连接一次这台主机（完成跳板机验证），再在 60 秒内重试', this.i18nRevision);
+        appToast(routeSecrets.message + retryHint, AppToastKind.ERROR);
+        return;
+      }
+      const installAuth: SshOperationTargetAuth = {
+        authMethod: host.sshUseKey ? 'publickey' : 'password',
+        password: host.sshUseKey ? '' : host.password,
+        privateKeyPem: authPrivateKey,
+        privateKeyPassphrase: host.sshUseKey ? authPassphrase : '',
+        keyboardInteractiveResponses: []
+      };
+      const installConfig: SshOperationConfigResult = buildSshOperationSessionConfig(
+        host, plan, 'install', installAuth, routeSecrets.secrets);
+      if (!installConfig.ok || installConfig.config === null) {
+        appToast(installConfig.message, AppToastKind.ERROR);
+        return;
+      }
+      const verifyAuth: SshOperationTargetAuth = {
+        authMethod: 'publickey', password: '', privateKeyPem: targetKey.privateKey,
+        privateKeyPassphrase: '', keyboardInteractiveResponses: []
+      };
+      const verifyConfig: SshOperationConfigResult = buildSshOperationSessionConfig(
+        host, plan, 'key_auth', verifyAuth, routeSecrets.secrets);
+      if (!verifyConfig.ok || verifyConfig.config === null) {
+        appToast(verifyConfig.message, AppToastKind.ERROR);
+        return;
+      }
+      const hostOperationIdentity: string = this.hostOperationIdentity(host);
+      const targetKeyOperationIdentity: string = this.targetKeyOperationIdentity(targetKey);
+
+      begun = true;
+      this.step = 1;
+      this.installResult = null;
+      this.verifyResult = null;
+      this.verifySkipped = false;
+      this.hostSwitchSaveError = '';
+
       const installOperation: SshNativeOperationPromise<SshPublicKeyInstallResult> =
         this.loader.installSshPublicKeyOperationAsync(
           installConfig.config, targetKey.publicKey, 60000);
@@ -374,9 +385,8 @@ export struct SshKeyInstallSheet {
           const currentCrypto: DataCrypto = DataCrypto.getInstance();
           if (currentCrypto.isSetupComplete() && !currentCrypto.isReady()) {
             this.hostSwitchSaveError =
-              '新密钥已安装并验证成功，但本地加密仓库已锁定；未保存认证方式。';
+              t('ssh.sshkeyinstallsheet.d3b9ee', undefined, '新密钥已安装并验证成功，但本地加密仓库已锁定；未保存认证方式。', this.i18nRevision);
             this.step = 3;
-            this.installing = false;
             return;
           }
           const latestHost: RemoteHost | undefined = this.hostSync.getHost(host.id);
@@ -386,9 +396,8 @@ export struct SshKeyInstallSheet {
             this.hostOperationIdentity(latestHost) !== hostOperationIdentity ||
             this.targetKeyOperationIdentity(latestTargetKey) !== targetKeyOperationIdentity) {
             this.hostSwitchSaveError =
-              '新密钥已安装并验证成功，但主机或密钥配置已变化；未保存认证方式，请重新打开后确认。';
+              t('ssh.sshkeyinstallsheet.057863', undefined, '新密钥已安装并验证成功，但主机或密钥配置已变化；未保存认证方式，请重新打开后确认。', this.i18nRevision);
             this.step = 3;
-            this.installing = false;
             return;
           }
           const updated: RemoteHost = latestHost.runtimeClone();
@@ -402,8 +411,8 @@ export struct SshKeyInstallSheet {
           updated.sshKeyPassphraseConfigured = false;
           updated.sshKeyPath = 'KeyVault: ' + latestTargetKey.label;
           if (!this.hostSync.updateHost(updated)) {
-            this.hostSwitchSaveError = '新密钥已安装并验证成功，但主机认证方式未能保存；请返回主机编辑页重试。';
-            promptAction.showToast({ message: this.hostSwitchSaveError, duration: 3000 });
+            this.hostSwitchSaveError = t('ssh.sshkeyinstallsheet.c40082', undefined, '新密钥已安装并验证成功，但主机认证方式未能保存；请返回主机编辑页重试。', this.i18nRevision);
+            appToast(this.hostSwitchSaveError, AppToastKind.ERROR);
           }
         }
 
@@ -414,20 +423,21 @@ export struct SshKeyInstallSheet {
       if (this.verifying) {
         // The install had already succeeded: this was the verification failing.
         this.verifying = false;
-        const failed: SshAuthTestResult = { ok: false, code: -1, message: '验证时出错，请重试' };
+        const failed: SshAuthTestResult = { ok: false, code: -1, message: t('ssh.sshkeyinstallsheet.21f1ae', undefined, '验证时出错，请重试', this.i18nRevision) };
         this.verifyResult = failed;
         this.step = 3;
+      } else if (begun) {
+        this.installResult = {
+          ok: false, alreadyInstalled: false, verified: false, code: -99,
+          message: t('ssh.sshkeyinstallsheet.edb41f', undefined, '安装时出错，请检查网络和主机后重试', this.i18nRevision)
+        };
+      }
+    } finally {
+      if (generation === this.installGeneration) {
         this.cancelOperation();
         this.installing = false;
-        return;
       }
-      this.installResult = {
-        ok: false, alreadyInstalled: false, verified: false, code: -99,
-        message: '安装时出错，请检查网络和主机后重试'
-      };
     }
-    this.cancelOperation();
-    this.installing = false;
   }
 
   // ====== Host 列表项 ======
@@ -435,31 +445,31 @@ export struct SshKeyInstallSheet {
     Row() {
       Column() {
         Text(host.label).fontSize(14).fontWeight(FontWeight.Medium)
-          .fontColor(this.pal().text).fontFamily(this.font()).maxLines(1)
+          .fontColor(this.pal().text).fontFamily(this.font()).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
         Text(formatUserAtHost(host.username, host.host, host.port))
           .fontSize(11).fontColor(this.pal().text3).maxLines(1)
         // 认证方式
         Row() {
           if (host.passwordConfigured) {
-            Text('密码').fontSize(10).fontColor(this.pal().success)
+            Text(t('ssh.sshkeyinstallsheet.c839a8', undefined, '密码', this.i18nRevision)).fontSize(10).fontColor(this.pal().success)
               .padding({ left: 4, right: 4, top: 1, bottom: 1 })
-              .borderRadius(3).backgroundColor(this.pal().success + '18')
+              .borderRadius(3).backgroundColor(appUiTint(this.pal().success, '18'))
           }
           if (host.keyConfigured) {
-            Text('密钥').fontSize(10).fontColor(this.accentColor)
+            Text(t('ssh.sshkeyinstallsheet.0d1965', undefined, '密钥', this.i18nRevision)).fontSize(10).fontColor(appUiAccentInk(this.accentColor, this.pal().text))
               .padding({ left: 4, right: 4, top: 1, bottom: 1 })
               .borderRadius(3).backgroundColor(appUiTint(this.accentColor, '18'))
               .margin({ left: 4 })
           }
           if (host.locked) {
-            SymbolGlyph($r('sys.symbol.ohos_lock')).fontSize(10).fontColor([this.accentColor]).margin({ left: 4 })
+            SymbolGlyph($r('sys.symbol.ohos_lock')).fontSize(10).fontColor([appUiAccentInk(this.accentColor, this.pal().text)]).margin({ left: 4 })
           }
         }.margin({ top: 2 })
       }.alignItems(HorizontalAlign.Start).layoutWeight(1)
 
       if (this.selectedHostId === host.id) {
         SymbolGlyph($r('sys.symbol.checkmark_circle_fill'))
-          .fontSize(20).fontColor([this.accentColor])
+          .fontSize(20).fontColor([appUiAccentInk(this.accentColor, this.pal().text)])
       } else {
         Column().width(20).height(20).borderRadius(10)
           .border({ width: 2, color: this.pal().text3, style: BorderStyle.Solid })
@@ -476,15 +486,15 @@ export struct SshKeyInstallSheet {
     Column() {
       if (this.step === 0) {
         // ====== 选择主机 ======
-        Text('选择目标 SSH 主机，公钥将写入 ~/.ssh/authorized_keys')
+        Text(t('ssh.sshkeyinstallsheet.b58852', undefined, '选择目标 SSH 主机，公钥将写入 ~/.ssh/authorized_keys', this.i18nRevision))
           .fontSize(12).fontColor(this.pal().text3).fontFamily(this.font())
           .margin({ bottom: 14 }).width('100%')
 
         if (this.hosts.length === 0) {
           Column() {
-            Text('还没有 SSH 主机').fontSize(14).fontColor(this.pal().text2)
+            Text(t('ssh.sshkeyinstallsheet.bec18c', undefined, '还没有 SSH 主机', this.i18nRevision)).fontSize(14).fontColor(this.pal().text2)
               .fontFamily(this.font()).margin({ bottom: 6 })
-            Text('先在「远程主机」里添加一台 SSH 主机，再回来安装公钥')
+            Text(t('ssh.sshkeyinstallsheet.318ea8', undefined, '先在「远程主机」里添加一台 SSH 主机，再回来安装公钥', this.i18nRevision))
               .fontSize(12).fontColor(this.pal().text3).textAlign(TextAlign.Center)
           }.width('100%').padding(24).justifyContent(FlexAlign.Center)
         } else {
@@ -493,23 +503,24 @@ export struct SshKeyInstallSheet {
               ForEach(this.hosts, (host: SshKeyInstallHostView) => {
                 this.hostItem(host)
                 Blank().height(6)
-              }, (host: RemoteHost) => host.id + ':' + this.hostViewRevision.toString())
+              }, (host: SshKeyInstallHostView) => host.id + ':' + this.hostViewRevision.toString())
             }.width('100%')
           }.constraintSize({ maxHeight: 240 }).scrollBar(BarState.Off)
         }
 
         // The option comes before the button it changes.
         Row() {
-          Text(this.targetEncrypted() ? '这把密钥设有密码，安装后不会自动切换主机的登录方式' :
-            '安装成功后，这台主机改用新密钥登录')
+          Text(this.targetEncrypted() ? t('ssh.sshkeyinstallsheet.751666', undefined, '这把密钥设有密码，安装后不会自动切换主机的登录方式', this.i18nRevision) :
+            t('ssh.sshkeyinstallsheet.5c068b', undefined, '安装成功后，这台主机改用新密钥登录', this.i18nRevision))
             .fontSize(11).fontColor(this.pal().text3).fontFamily(this.font()).layoutWeight(1)
           Toggle({ type: ToggleType.Switch, isOn: this.switchToNewKey && !this.targetEncrypted() })
+              .contentModifier(liquidSwitch(appUiSwitchOnColor(this.accentColor, this.pal().text)))
             .enabled(!this.targetEncrypted())
             .onChange((v: boolean) => { this.switchToNewKey = v; })
             .margin({ left: 8 })
         }.width('100%').margin({ top: 12 })
 
-        Button('安装公钥').width('100%').height(40).fontSize(14).fontWeight(FontWeight.Medium)
+        Button(t('ssh.sshkeyinstallsheet.ccccb5', undefined, '安装公钥', this.i18nRevision)).width('100%').height(40).fontSize(14).fontWeight(FontWeight.Medium)
           .backgroundColor(this.selectedHostId !== '' ? this.accentColor : this.pal().surface)
           .fontColor(this.selectedHostId !== '' ? appUiOnAccentText(this.accentColor) : this.pal().text3)
           .borderRadius(10).margin({ top: 10 })
@@ -520,13 +531,13 @@ export struct SshKeyInstallSheet {
         Column() {
           // Step indicators
           Row() {
-            this.stepDot(1, this.step >= 1 ? (this.installResult ? (this.installResult['ok'] ? 'done' : 'fail') : 'active') : 'pending', '安装')
+            this.stepDot(1, this.step >= 1 ? (this.installResult ? (this.installResult['ok'] ? 'done' : 'fail') : 'active') : 'pending', t('ssh.sshkeyinstallsheet.087db6', undefined, '安装', this.i18nRevision))
             this.stepLine(1)
             this.stepDot(2, this.verifySkipped ? 'pending' :
-              (this.step >= 2 ? (this.verifyResult ? (this.verifyResult['ok'] ? 'done' : 'fail') : 'active') : 'pending'), '验证')
+              (this.step >= 2 ? (this.verifyResult ? (this.verifyResult['ok'] ? 'done' : 'fail') : 'active') : 'pending'), t('ssh.sshkeyinstallsheet.80144e', undefined, '验证', this.i18nRevision))
             this.stepLine(2)
             this.stepDot(3, this.step >= 3 ?
-              (this.hostSwitchSaveError === '' ? 'done' : 'fail') : 'pending', '完成')
+              (this.hostSwitchSaveError === '' ? 'done' : 'fail') : 'pending', t('ssh.sshkeyinstallsheet.33246f', undefined, '完成', this.i18nRevision))
           }.width('100%').justifyContent(FlexAlign.Center).margin({ bottom: 16 })
 
           if (this.installResult !== null) {
@@ -534,7 +545,7 @@ export struct SshKeyInstallSheet {
               Row() {
                 SymbolGlyph(this.installResult['ok'] ? $r('sys.symbol.checkmark_circle') : $r('sys.symbol.xmark_circle'))
                   .fontSize(18).fontColor([this.installResult['ok'] ? this.pal().success : this.pal().danger])
-                Text(this.installResult['ok'] ? '安装成功' : '安装失败')
+                Text(this.installResult['ok'] ? t('ssh.sshkeyinstallsheet.055c68', undefined, '安装成功', this.i18nRevision) : t('ssh.sshkeyinstallsheet.31d1bb', undefined, '安装失败', this.i18nRevision))
                   .fontSize(14).fontWeight(FontWeight.Medium)
                   .fontColor(this.installResult['ok'] ? this.pal().success : this.pal().danger)
                   .fontFamily(this.font()).margin({ left: 6 })
@@ -550,13 +561,13 @@ export struct SshKeyInstallSheet {
               Row() {
                 SymbolGlyph(this.verifyResult['ok'] ? $r('sys.symbol.checkmark_circle') : $r('sys.symbol.xmark_circle'))
                   .fontSize(18).fontColor([this.verifyResult['ok'] ? this.pal().success : this.pal().danger])
-                Text(this.verifyResult['ok'] ? '新密钥验证成功' : '验证失败')
+                Text(this.verifyResult['ok'] ? t('ssh.sshkeyinstallsheet.7dc0b6', undefined, '新密钥验证成功', this.i18nRevision) : t('ssh.sshkeyinstallsheet.31231e', undefined, '验证失败', this.i18nRevision))
                   .fontSize(14).fontWeight(FontWeight.Medium)
                   .fontColor(this.verifyResult['ok'] ? this.pal().success : this.pal().danger)
                   .fontFamily(this.font()).margin({ left: 6 })
               }.margin({ bottom: 4 })
               if (!this.verifyResult['ok']) {
-                Text('公钥已写入但新密钥无法登录。请检查服务器配置。')
+                Text(t('ssh.sshkeyinstallsheet.bcc659', undefined, '公钥已写入但新密钥无法登录。请检查服务器配置。', this.i18nRevision))
                   .fontSize(11).fontColor(this.pal().text2).maxLines(3)
               }
             }.width('100%').padding(12).borderRadius(10)
@@ -564,7 +575,7 @@ export struct SshKeyInstallSheet {
           }
 
           if (this.verifySkipped) {
-            Text('这把密钥设有密码，无法在这里验证登录，已跳过验证；主机仍用原来的方式登录。要改用新密钥，请在主机编辑里选择它并填写密码。')
+            Text(t('ssh.sshkeyinstallsheet.d721a2', undefined, '这把密钥设有密码，无法在这里验证登录，已跳过验证；主机仍用原来的方式登录。要改用新密钥，请在主机编辑里选择它并填写密码。', this.i18nRevision))
               .fontSize(12).fontColor(this.pal().text2).lineHeight(18)
               .width('100%').padding(12).borderRadius(10)
               .backgroundColor(this.pal().card).margin({ bottom: 8 })
@@ -579,17 +590,17 @@ export struct SshKeyInstallSheet {
 
           if (this.installing || this.verifying) {
             LoadingProgress().width(32).height(32).color(this.accentColor)
-            Button('取消').width('100%').height(40).fontSize(14)
+            Button(t('ssh.sshconnectionpreflightsheet.4d0b46', undefined, '取消', this.i18nRevision)).width('100%').height(40).fontSize(14)
               .backgroundColor(this.pal().surface).fontColor(this.pal().text2).borderRadius(10)
               .margin({ top: 12 })
               .onClick(() => { this.cancelInstall(); })
           } else if (this.step < 3) {
             // A failed install or verification is not a dead end: retry, or go back to choose another host.
             Row() {
-              Button('返回').layoutWeight(1).height(40).fontSize(14)
+              Button(t('ssh.sshkeyinstallsheet.11d024', undefined, '返回', this.i18nRevision)).layoutWeight(1).height(40).fontSize(14)
                 .backgroundColor(this.pal().surface).fontColor(this.pal().text2).borderRadius(10)
                 .onClick(() => { this.backToHostChoice(); })
-              Button('重试').layoutWeight(1).height(40).fontSize(14).fontWeight(FontWeight.Medium)
+              Button(t('ssh.sshkeyinstallsheet.e2d53a', undefined, '重试', this.i18nRevision)).layoutWeight(1).height(40).fontSize(14).fontWeight(FontWeight.Medium)
                 .backgroundColor(this.accentColor).fontColor(appUiOnAccentText(this.accentColor)).borderRadius(10)
                 .margin({ left: 10 })
                 .onClick(() => { void this.doInstall(); })
@@ -598,14 +609,14 @@ export struct SshKeyInstallSheet {
 
           if (this.step >= 3 && this.verifyResult !== null && !this.verifyResult['ok']) {
             // A failed verification can be run again; the public key is already on the host.
-            Button('重新安装并验证').width('100%').height(40).fontSize(14)
-              .backgroundColor(this.pal().surface).fontColor(this.accentColor).borderRadius(10)
+            Button(t('ssh.sshkeyinstallsheet.2a7e74', undefined, '重新安装并验证', this.i18nRevision)).width('100%').height(40).fontSize(14)
+              .backgroundColor(this.pal().surface).fontColor(appUiAccentInk(this.accentColor, this.pal().text)).borderRadius(10)
               .margin({ top: 12 })
               .onClick(() => { void this.doInstall(); })
           }
 
           if (this.step >= 3) {
-            Button(this.hostSwitchSaveError === '' ? '完成' : '关闭（配置未保存）')
+            Button(this.hostSwitchSaveError === '' ? t('ssh.sshkeyinstallsheet.33246f', undefined, '完成', this.i18nRevision) : t('ssh.sshkeyinstallsheet.5517ac', undefined, '关闭（配置未保存）', this.i18nRevision))
               .width('100%').height(40).fontSize(14).fontWeight(FontWeight.Medium)
               .backgroundColor(this.accentColor).fontColor(appUiOnAccentText(this.accentColor)).borderRadius(10)
               .margin({ top: 12 })
@@ -644,7 +655,7 @@ export struct SshKeyInstallSheet {
   @Builder stepLine(idx: number) {
     Column()
       .width(32).height(2)
-      .backgroundColor(this.step > idx ? this.accentColor : this.pal().text3 + '44')
+      .backgroundColor(this.step > idx ? this.accentColor : appUiTint(this.pal().text3, '44'))
       .margin({ left: 4, right: 4, bottom: 16 })
   }
 }

@@ -8,6 +8,9 @@ import {
   RemoteDisplayProtocol,
   isRdpDeviceScalePercent,
   normalizeRdpDesktopScalePercent,
+  remoteDisplayExplicitFields,
+  legacyRemoteDisplayExplicitFields,
+  RemoteDisplayLocalViewDefault,
   validateRemoteDisplayGeometry
 } from './RemoteDisplayProfilePolicy';
 
@@ -15,6 +18,10 @@ export const REMOTE_DISPLAY_PROFILE_STORAGE_NAME: string = 'RemoteDesktopAppPref
 export const REMOTE_DISPLAY_PROFILE_STORAGE_KEY_PREFIX: string = 'remoteDisplayProfile.v1:';
 export const REMOTE_DISPLAY_PROFILE_LEGACY_MIGRATION_KEY_PREFIX: string =
   'remoteDisplayProfile.v1:legacy-migration:';
+export const RDP_DISPLAY_DEFAULTS_KEY_PREFIX: string = 'remoteDisplayProfile.v1:rdp-defaults:';
+export const RDP_DISPLAY_DEFAULTS_HOST_ID: string = 'settings-default';
+export const RUSTDESK_DISPLAY_DEFAULTS_KEY_PREFIX: string = 'remoteDisplayProfile.v1:rustdesk-defaults:';
+const RDP_DISPLAY_DEFAULTS_LEGACY_GUARD_KEY: string = 'remoteDisplayProfile.v1:explicit-defaults';
 
 export interface RemoteDisplayProfileScope {
   ownerScopeId: string;
@@ -38,6 +45,11 @@ export interface RemoteDisplayProfileEnvelopeV1 {
 export interface RemoteDisplayProfilePreferenceRead {
   ok: boolean;
   value: string;
+}
+
+export interface RemoteDisplayDefaultsRead {
+  ok: boolean;
+  profile: RemoteDisplayProfile | null;
 }
 
 export interface RemoteDisplayProfilePreferenceAdapter {
@@ -154,6 +166,9 @@ function cloneProfile(profile: RemoteDisplayProfile): RemoteDisplayProfile {
     localViewMode: profile.localViewMode,
     localViewCustomPercent: profile.localViewCustomPercent,
     windowSizing: normalizeRemoteWindowSizingMode(profile.windowSizing),
+    rdpDefaultsRevision: profile.rdpDefaultsRevision ?? 0,
+    explicitFields: profile.explicitFields === undefined || profile.explicitFields === null ? undefined :
+      remoteDisplayExplicitFields(profile),
     createdAt: profile.createdAt,
     updatedAt: profile.updatedAt
   };
@@ -185,6 +200,9 @@ export function normalizeRemoteDisplayProfile(profile: RemoteDisplayProfile): Re
       !Number.isFinite(profile.localViewCustomPercent)) {
     return null;
   }
+  if (profile.rdpDefaultsRevision !== undefined && !validTimestamp(profile.rdpDefaultsRevision)) {
+    return null;
+  }
   const geometry = validateRemoteDisplayGeometry(profile.resolution.width, profile.resolution.height);
   if (!geometry.accepted || !Number.isSafeInteger(profile.resolution.width) ||
       !Number.isSafeInteger(profile.resolution.height) ||
@@ -208,6 +226,51 @@ export function remoteDisplayProfileLegacyMigrationKey(
 ): string {
   return REMOTE_DISPLAY_PROFILE_LEGACY_MIGRATION_KEY_PREFIX + encodeURIComponent(
     scope.ownerScopeId.trim() + '|' + scope.deviceScope);
+}
+
+export function rdpDisplayDefaultsStorageKey(scope: RemoteDisplayProfileMigrationScope): string {
+  return RDP_DISPLAY_DEFAULTS_KEY_PREFIX + encodeURIComponent(
+    scope.ownerScopeId.trim() + '|' + scope.deviceScope);
+}
+
+/** RustDesk 显示器与分辨率 defaults (M4): 设为所有主机默认 writes them; hosts that never chose their own follow. */
+export function rustDeskDisplayDefaultsStorageKey(scope: RemoteDisplayProfileMigrationScope): string {
+  return RUSTDESK_DISPLAY_DEFAULTS_KEY_PREFIX + encodeURIComponent(
+    scope.ownerScopeId.trim() + '|' + scope.deviceScope);
+}
+
+/** The defaults key of a protocol's display profile. */
+export function remoteDisplayDefaultsStorageKey(protocol: RemoteDisplayProtocol,
+  scope: RemoteDisplayProfileMigrationScope): string {
+  return protocol === 'rustdesk' ? rustDeskDisplayDefaultsStorageKey(scope) : rdpDisplayDefaultsStorageKey(scope);
+}
+
+/**
+ * The 设置 default reaches the fields this host never set on its own (Q1): explicit fields keep the host's value,
+ * the others take the default's. A profile saved before host-follow settings has no `explicitFields` and counts as
+ * all explicit (the upgrade freezes it); the result always carries the list it was decided with.
+ */
+export function adoptRdpDisplayDefaults(profile: RemoteDisplayProfile,
+  defaults: RemoteDisplayProfile | null): RemoteDisplayProfile {
+  return adoptRemoteDisplayDefaults(profile, defaults);
+}
+
+/**
+ * Both protocols (M4): a profile adopts only its own protocol's default (RustDesk never takes an RDP default), and
+ * RustDesk has no Windows scale; its chosen remote display stays the host's own.
+ */
+export function adoptRemoteDisplayDefaults(profile: RemoteDisplayProfile,
+  defaults: RemoteDisplayProfile | null): RemoteDisplayProfile {
+  const result: RemoteDisplayProfile = cloneProfile(profile);
+  const explicit: string[] = remoteDisplayExplicitFields(result);
+  result.explicitFields = explicit;
+  if (defaults === null || defaults.protocol !== result.protocol) { return result; }
+  const snapshot: RemoteDisplayProfile = cloneProfile(defaults);
+  if (explicit.indexOf('resolution') < 0) { result.resolution = snapshot.resolution; }
+  if (result.protocol === 'rdp' && explicit.indexOf('rdpScale') < 0) { result.rdpScale = snapshot.rdpScale; }
+  if (explicit.indexOf('windowSizing') < 0) { result.windowSizing = snapshot.windowSizing; }
+  result.rdpDefaultsRevision = snapshot.updatedAt;
+  return result;
 }
 
 export function serializeRemoteDisplayProfileEnvelope(
@@ -259,6 +322,78 @@ export class RemoteDisplayProfileStore {
     return true;
   }
 
+  readRdpDefaults(scope: RemoteDisplayProfileMigrationScope): RemoteDisplayDefaultsRead {
+    return this.readDisplayDefaults('rdp', scope);
+  }
+
+  /** The saved default of a protocol's display profile (`rdp-defaults` / `rustdesk-defaults`). */
+  readDisplayDefaults(protocol: RemoteDisplayProtocol,
+    scope: RemoteDisplayProfileMigrationScope): RemoteDisplayDefaultsRead {
+    if (!this.initialized || this.context === null || !validMigrationScope(scope)) {
+      return { ok: false, profile: null };
+    }
+    const read: RemoteDisplayProfilePreferenceRead = remoteDisplayProfilePreferenceAdapter.read(
+      this.context, REMOTE_DISPLAY_PROFILE_STORAGE_NAME, remoteDisplayDefaultsStorageKey(protocol, scope));
+    if (!read.ok) { return { ok: false, profile: null }; }
+    const profile: RemoteDisplayProfile | null = deserializeRemoteDisplayProfileEnvelope(read.value);
+    const matching: boolean = profile !== null && profile.hostId === RDP_DISPLAY_DEFAULTS_HOST_ID &&
+      profile.protocol === protocol && profile.deviceScope === scope.deviceScope && profile.updatedAt > 0;
+    return { ok: true, profile: matching ? profile : null };
+  }
+
+  loadRdpDefaults(scope: RemoteDisplayProfileMigrationScope): RemoteDisplayProfile | null {
+    return this.readRdpDefaults(scope).profile;
+  }
+
+  loadDisplayDefaults(protocol: RemoteDisplayProtocol,
+    scope: RemoteDisplayProfileMigrationScope): RemoteDisplayProfile | null {
+    return this.readDisplayDefaults(protocol, scope).profile;
+  }
+
+  /** Saves a protocol's display default; RDP keeps its legacy-seed guard (saveRdpDefaults). */
+  saveDisplayDefaults(protocol: RemoteDisplayProtocol, scope: RemoteDisplayProfileMigrationScope,
+    profile: RemoteDisplayProfile): boolean {
+    if (protocol === 'rdp') { return this.saveRdpDefaults(scope, profile); }
+    if (!this.initialized || this.context === null || !validMigrationScope(scope) ||
+        profile.hostId !== RDP_DISPLAY_DEFAULTS_HOST_ID || profile.protocol !== protocol ||
+        profile.deviceScope !== scope.deviceScope) { return false; }
+    const key: string = remoteDisplayDefaultsStorageKey(protocol, scope);
+    const previousRead: RemoteDisplayProfilePreferenceRead = remoteDisplayProfilePreferenceAdapter.read(
+      this.context, REMOTE_DISPLAY_PROFILE_STORAGE_NAME, key);
+    if (!previousRead.ok) { return false; }
+    const previous: RemoteDisplayProfile | null = deserializeRemoteDisplayProfileEnvelope(previousRead.value);
+    const snapshot: RemoteDisplayProfile = cloneProfile(profile);
+    snapshot.targetDisplay = -1;
+    snapshot.explicitFields = [];
+    snapshot.updatedAt = Math.max(1, snapshot.updatedAt, (previous?.updatedAt ?? 0) + 1);
+    const serialized: string | null = serializeRemoteDisplayProfileEnvelope(snapshot);
+    if (serialized === null) { return false; }
+    return remoteDisplayProfilePreferenceAdapter.write(this.context, REMOTE_DISPLAY_PROFILE_STORAGE_NAME, key,
+      serialized);
+  }
+
+  saveRdpDefaults(scope: RemoteDisplayProfileMigrationScope, profile: RemoteDisplayProfile): boolean {
+    if (!this.initialized || this.context === null || !validMigrationScope(scope) ||
+        profile.hostId !== RDP_DISPLAY_DEFAULTS_HOST_ID || profile.protocol !== 'rdp' ||
+        profile.deviceScope !== scope.deviceScope) { return false; }
+    const previousRead: RemoteDisplayProfilePreferenceRead = remoteDisplayProfilePreferenceAdapter.read(
+      this.context, REMOTE_DISPLAY_PROFILE_STORAGE_NAME, rdpDisplayDefaultsStorageKey(scope));
+    if (!previousRead.ok) { return false; }
+    const previous: RemoteDisplayProfile | null = deserializeRemoteDisplayProfileEnvelope(previousRead.value);
+    const snapshot: RemoteDisplayProfile = cloneProfile(profile);
+    snapshot.updatedAt = Math.max(1, snapshot.updatedAt, (previous?.updatedAt ?? 0) + 1);
+    const serialized: string | null = serializeRemoteDisplayProfileEnvelope(snapshot);
+    const ownerGuardKey: string = RDP_DISPLAY_DEFAULTS_LEGACY_GUARD_KEY + ':' + scope.ownerScopeId;
+    if (serialized === null ||
+      !remoteDisplayProfilePreferenceAdapter.write(
+        this.context, REMOTE_DISPLAY_PROFILE_STORAGE_NAME, ownerGuardKey, '1') ||
+      !remoteDisplayProfilePreferenceAdapter.write(
+        this.context, REMOTE_DISPLAY_PROFILE_STORAGE_NAME,
+        RDP_DISPLAY_DEFAULTS_LEGACY_GUARD_KEY, scope.ownerScopeId)) { return false; }
+    return remoteDisplayProfilePreferenceAdapter.write(
+      this.context, REMOTE_DISPLAY_PROFILE_STORAGE_NAME, rdpDisplayDefaultsStorageKey(scope), serialized);
+  }
+
   load(scope: RemoteDisplayProfileScope): RemoteDisplayProfile | null {
     if (!this.initialized || this.context === null || !validProfileScope(scope)) {
       return null;
@@ -282,8 +417,37 @@ export class RemoteDisplayProfileStore {
       this.cache.set(key, { readable: profile === null, profile: null });
       return null;
     }
+    // A profile saved before host-follow settings decides its explicit fields once, against today's defaults, and
+    // keeps them (written back, so a later default change cannot turn an untouched field into the host's own).
+    // RustDesk (M4) follows the same rule against its own default (built-in before anything was saved).
+    if (profile.explicitFields === undefined || profile.explicitFields === null) {
+      const defaults: RemoteDisplayProfile | null = this.loadDisplayDefaults(profile.protocol, {
+        ownerScopeId: scope.ownerScopeId, deviceScope: scope.deviceScope
+      });
+      profile.explicitFields = legacyRemoteDisplayExplicitFields(profile, defaults, this.globalLocalView());
+      const migrated: string | null = serializeRemoteDisplayProfileEnvelope(profile);
+      if (migrated !== null) {
+        remoteDisplayProfilePreferenceAdapter.write(this.context, REMOTE_DISPLAY_PROFILE_STORAGE_NAME, key, migrated);
+      }
+    }
     this.cache.set(key, { readable: true, profile });
     return cloneProfile(profile);
+  }
+
+  /** The global 显示缩放 (RemoteDesktopAppPrefs), what a host that never chose its own local view follows. */
+  private globalLocalView(): RemoteDisplayLocalViewDefault {
+    try {
+      const prefs = preferences.getPreferencesSync(this.context as common.Context,
+        { name: REMOTE_DISPLAY_PROFILE_STORAGE_NAME });
+      const mode: Object = prefs.getSync('remoteDisplayScaleMode', 'fit') as Object;
+      const percent: Object = prefs.getSync('remoteDisplayCustomScalePercent', 100) as Object;
+      return {
+        mode: typeof mode === 'string' && mode !== '' ? mode as string : 'fit',
+        percent: typeof percent === 'number' ? percent as number : 100
+      };
+    } catch (_error) {
+      return { mode: 'fit', percent: 100 };
+    }
   }
 
   upsert(scope: RemoteDisplayProfileScope, profile: RemoteDisplayProfile): boolean {
@@ -313,6 +477,17 @@ export class RemoteDisplayProfileStore {
     if (!this.initialized || this.context === null || !validMigrationScope(scope)) {
       return true;
     }
+    // Explicit settings edits are isolated by owner scope. Also keep the cross-account guard
+    // so another owner's legacy UI mirrors are never mistaken for an unowned upgrade seed (P1-23).
+    const ownerGuardKey: string = RDP_DISPLAY_DEFAULTS_LEGACY_GUARD_KEY + ':' + scope.ownerScopeId;
+    const ownerExplicit: RemoteDisplayProfilePreferenceRead = remoteDisplayProfilePreferenceAdapter.read(
+      this.context, REMOTE_DISPLAY_PROFILE_STORAGE_NAME, ownerGuardKey);
+    if (!ownerExplicit.ok || ownerExplicit.value === '1') { return true; }
+    const explicit: RemoteDisplayProfilePreferenceRead = remoteDisplayProfilePreferenceAdapter.read(
+      this.context, REMOTE_DISPLAY_PROFILE_STORAGE_NAME,
+      RDP_DISPLAY_DEFAULTS_LEGACY_GUARD_KEY);
+    if (!explicit.ok || explicit.value === '1' ||
+      (explicit.value !== '' && explicit.value !== scope.ownerScopeId)) { return true; }
     const key: string = remoteDisplayProfileLegacyMigrationKey(scope);
     if (this.legacyFallbackBlocked.has(key)) {
       return true;
@@ -360,5 +535,76 @@ export class RemoteDisplayProfileStore {
     }
     this.cache.delete(key);
     return true;
+  }
+}
+
+/** D3 P3-2: Remove all per-device/display/orientation profiles stored for a deleted host under ownerScopeId. */
+export function clearRemoteDisplayProfilesForHost(
+  context: common.Context,
+  ownerScopeId: string,
+  hostId: string
+): void {
+  const owner: string = ownerScopeId.trim();
+  const host: string = hostId.trim();
+  if (owner.length === 0 || host.length === 0) { return; }
+  const prefix: string = REMOTE_DISPLAY_PROFILE_STORAGE_KEY_PREFIX +
+    encodeURIComponent(owner + '|' + host + '|');
+  try {
+    const prefs = preferences.getPreferencesSync(context, { name: REMOTE_DISPLAY_PROFILE_STORAGE_NAME });
+    const all: Record<string, Object> = prefs.getAllSync() as Record<string, Object>;
+    const keys: string[] = Object.keys(all);
+    let removed: boolean = false;
+    for (let i = 0; i < keys.length; i++) {
+      if (keys[i].startsWith(prefix)) {
+        prefs.deleteSync(keys[i]);
+        removed = true;
+      }
+    }
+    if (removed) { prefs.flushSync(); }
+  } catch (_error) { /* best effort cleanup */ }
+}
+
+/**
+ * 主机副本: write every per-device/display/orientation profile of sourceHostId again under targetHostId (same
+ * owner). Returns false when the preferences could not be read or a profile could not be written.
+ */
+export function copyRemoteDisplayProfilesForHost(
+  context: common.Context,
+  ownerScopeId: string,
+  sourceHostId: string,
+  targetHostId: string
+): boolean {
+  const owner: string = ownerScopeId.trim();
+  const source: string = sourceHostId.trim();
+  const target: string = targetHostId.trim();
+  if (owner.length === 0 || source.length === 0 || target.length === 0 || source === target) { return false; }
+  const prefix: string = REMOTE_DISPLAY_PROFILE_STORAGE_KEY_PREFIX +
+    encodeURIComponent(owner + '|' + source + '|');
+  try {
+    const prefs = preferences.getPreferencesSync(context, { name: REMOTE_DISPLAY_PROFILE_STORAGE_NAME });
+    const all: Record<string, Object> = prefs.getAllSync() as Record<string, Object>;
+    const keys: string[] = Object.keys(all);
+    let written: boolean = false;
+    let complete: boolean = true;
+    for (let i = 0; i < keys.length; i++) {
+      if (!keys[i].startsWith(prefix)) { continue; }
+      const raw: Object = all[keys[i]];
+      if (typeof raw !== 'string') { continue; }
+      const profile: RemoteDisplayProfile | null = deserializeRemoteDisplayProfileEnvelope(raw as string);
+      if (profile === null || profile.hostId !== source) { continue; }
+      profile.hostId = target;
+      const scope: RemoteDisplayProfileScope = {
+        ownerScopeId: owner, hostId: target, protocol: profile.protocol, deviceScope: profile.deviceScope,
+        displayScope: profile.displayScope, orientationScope: profile.orientationScope
+      };
+      const snapshot: string | null = serializeRemoteDisplayProfileEnvelope(profile);
+      if (snapshot === null) { complete = false; continue; }
+      prefs.putSync(remoteDisplayProfileStorageKey(scope), snapshot);
+      written = true;
+    }
+    if (written) { prefs.flushSync(); }
+    return complete;
+  } catch (_error) {
+    return false;
   }
 }

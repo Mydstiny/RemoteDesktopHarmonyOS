@@ -7,18 +7,29 @@
  */
 import { promptAction, display } from '@kit.ArkUI';
 import { pasteboard, BusinessError } from '@kit.BasicServicesKit';
-import { picker, fileIo } from '@kit.CoreFileKit';
+import { picker } from '@kit.CoreFileKit';
 import { util } from '@kit.ArkTS';
+import { saveSshDocument } from '../services/ssh/SshDocumentExport';
 import { SshKey, SshKeyType } from '../model/SshKey';
-import { Palette, buildDark, buildLight, AppTheme } from '../common/Theme';
+import { Palette, AppTheme, themePalette } from '../common/Theme';
 import { showLockGate, lockGateErrorMessage } from './LockGate';
 import { ExtensionLoader } from '../services/ExtensionLoader';
+import { AccountSessionCoordinator } from '../services/AccountSessionCoordinator';
+import { AccountScopeToken } from '../services/AccountScopePolicy';
 import { GeneratedSshKeyPair, SshPrivateKeyInfo } from '../types/rdpnapi';
-import { appUiOnAccentText } from '../common/AppUiColorPolicy';
+import { appUiAccentInk, appUiOnAccentText, appUiTint } from '../common/AppUiColorPolicy';
 import { sshKeyTypePending, sshPublicKeyMissingHint } from '../services/KeyVaultFormPolicy';
+import {
+  isOpenSshPrivateKeyText,
+  sshPrivateKeyExportFileName,
+  sshPrivateKeyNeedsExportConversion
+} from '../services/SshKeyImportService';
+import { AppToastKind, appConfirm, appToast } from './ui/AppFeedback';
+import { t, I18N_STORAGE_REVISION_KEY } from '../services/i18n/I18nService';
 
 @Component
 export struct SshKeyManagerSheet {
+  @StorageProp(I18N_STORAGE_REVISION_KEY) i18nRevision: number = 0;
   @Prop sshKey: SshKey;
   @StorageLink('currentTheme') theme: string = 'light';
   @StorageProp('accentColor') accentColor: string = '#007DFF';
@@ -45,9 +56,11 @@ export struct SshKeyManagerSheet {
   @State savingPrivateKey: boolean = false;
 
   private loader: ExtensionLoader = ExtensionLoader.getInstance();
+  private exporting: boolean = false;
+  private exportGeneration: number = 0;
 
   private pal(): Palette {
-    return this.theme === 'light' ? buildLight(this.accentColor) : buildDark(this.accentColor);
+    return themePalette(this.theme, this.accentColor);
   }
 
   private font(): string { return AppTheme.fontFamily; }
@@ -70,15 +83,28 @@ export struct SshKeyManagerSheet {
   }
 
   aboutToAppear(): void {
+    this.exportGeneration++;
     this.editLabel = this.sshKey.label;
     this.editComment = this.sshKey.comment;
     this.editPrivateKey = this.sshKey.privateKey;
   }
 
+  aboutToDisappear(): void {
+    this.exportGeneration++;
+    this.exporting = false;
+  }
+
+  private exportCurrent(generation: number, keyId: string, scope: AccountScopeToken): boolean {
+    const now = AccountSessionCoordinator.getInstance().currentScope();
+    return this.exportGeneration === generation && this.sshKey.id === keyId &&
+      now.ownerScopeId === scope.ownerScopeId && now.generation === scope.generation &&
+      now.storeIdentity === scope.storeIdentity;
+  }
+
   // ====== 基本信息保存 ======
   private saveBasicInfo(): void {
     if (this.editLabel.trim() === '') {
-      promptAction.showToast({ message: '名称不能为空', duration: 1500 });
+      appToast(t('ssh.sshkeymanagersheet.ca8984', undefined, '名称不能为空', this.i18nRevision), AppToastKind.ERROR);
       return;
     }
     this.saving = true;
@@ -99,7 +125,7 @@ export struct SshKeyManagerSheet {
     updated.formatVersion = this.sshKey.formatVersion;
     updated.privateKeyEncrypted = this.sshKey.privateKeyEncrypted;
     const saved: boolean = this.onChange ? this.onChange(updated) : false;
-    promptAction.showToast({ message: saved ? '已保存' : '没有保存，请重试', duration: saved ? 1500 : 2200 });
+    appToast(saved ? t('ssh.sshkeymanagersheet.cdfab9', undefined, '已保存', this.i18nRevision) : t('ssh.sshkeymanagersheet.86cbd0', undefined, '没有保存，请重试', this.i18nRevision), saved ? AppToastKind.SUCCESS : AppToastKind.ERROR);
     this.saving = false;
   }
 
@@ -108,20 +134,20 @@ export struct SshKeyManagerSheet {
     if (this.savingPrivateKey) { return; }
     const pem: string = this.editPrivateKey.trim();
     if (pem === '') {
-      this.editKeyError = '私钥内容不能为空';
+      this.editKeyError = t('ssh.sshkeymanagersheet.31133f', undefined, '私钥内容不能为空', this.i18nRevision);
       return;
     }
     if (!SshKey.looksLikeOpenSshPrivateKey(pem)) {
-      this.editKeyError = '不是有效的 OpenSSH 私钥格式（缺少 BEGIN/END PRIVATE KEY 标记）';
+      this.editKeyError = t('ssh.sshkeymanagersheet.c9e552', undefined, '不是有效的 OpenSSH 私钥格式（缺少 BEGIN/END PRIVATE KEY 标记）', this.i18nRevision);
       return;
     }
     const info: SshPrivateKeyInfo = this.loader.inspectSshPrivateKey(pem, this.editKeyPassphrase);
     if (!info.ok) {
       if (info.encrypted && this.editKeyPassphrase === '') {
-        this.editKeyError = '私钥已加密，请输入当前私钥密码后保存';
+        this.editKeyError = t('ssh.sshkeymanagersheet.95694a', undefined, '私钥已加密，请输入当前私钥密码后保存', this.i18nRevision);
         return;
       }
-      this.editKeyError = '私钥校验失败: ' + (info.error || '无法解析该私钥');
+      this.editKeyError = t('ssh.sshkeymanagersheet.b60584', undefined, '私钥校验失败：', this.i18nRevision) + (info.error || t('ssh.sshkeymanagersheet.606161', undefined, '无法解析该私钥', this.i18nRevision));
       return;
     }
     this.savingPrivateKey = true;
@@ -143,10 +169,10 @@ export struct SshKeyManagerSheet {
     const saved: boolean = this.onChange ? this.onChange(updated) : false;
     this.savingPrivateKey = false;
     if (!saved) {
-      this.editKeyError = '私钥没有保存，请重试';
+      this.editKeyError = t('ssh.sshkeymanagersheet.7b453c', undefined, '私钥没有保存，请重试', this.i18nRevision);
       return;
     }
-    promptAction.showToast({ message: '私钥已保存', duration: 1500 });
+    appToast(t('ssh.sshkeymanagersheet.8cd6ff', undefined, '私钥已保存', this.i18nRevision), AppToastKind.SUCCESS);
     this.showPrivateKeyEditor = false;
     this.editKeyPassphrase = '';
     this.editKeyError = '';
@@ -163,96 +189,131 @@ export struct SshKeyManagerSheet {
   // ====== 复制公钥 ======
   private async copyPublicKey(): Promise<void> {
     if (this.publicKeyMissing()) {
-      promptAction.showToast({ message: sshPublicKeyMissingHint(), duration: 3200 });
+      appToast(sshPublicKeyMissingHint(), AppToastKind.ERROR, 3200);
       return;
     }
     if (this.sshKey.locked) {
       const r = await showLockGate(this.sshKey.label, 'biometric');
-      if (!r.ok) { const m = lockGateErrorMessage(r); if (m !== '') { promptAction.showToast({ message: m, duration: 2000 }); } return; }
+      if (!r.ok) { const m = lockGateErrorMessage(r); if (m !== '') { appToast(m, AppToastKind.ERROR); } return; }
     }
     try {
       const data = pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, this.sshKey.publicKey);
       pasteboard.getSystemPasteboard().setDataSync(data);
-      promptAction.showToast({ message: '公钥已复制', duration: 1500 });
+      appToast(t('ssh.sshkeycard.3a2a3b', undefined, '公钥已复制', this.i18nRevision), AppToastKind.SUCCESS);
     } catch (err) {
-      promptAction.showToast({ message: '复制失败', duration: 1500 });
+      appToast(t('ssh.sshkeycard.f2c6b5', undefined, '复制失败', this.i18nRevision), AppToastKind.ERROR);
     }
   }
 
   // ====== 导出公钥文件 ======
   private async exportPublicKey(): Promise<void> {
+    if (this.exporting) { return; }
     if (this.publicKeyMissing()) {
-      promptAction.showToast({ message: sshPublicKeyMissingHint(), duration: 3200 });
+      appToast(sshPublicKeyMissingHint(), AppToastKind.ERROR, 3200);
       return;
     }
+    const generation: number = this.exportGeneration;
+    const keyId: string = this.sshKey.id;
+    const publicKey: string = this.sshKey.publicKey;
+    const scope = AccountSessionCoordinator.getInstance().currentScope();
+    const isCurrent = (): boolean => this.exportCurrent(generation, keyId, scope) &&
+      this.sshKey.publicKey === publicKey;
+    this.exporting = true;
     try {
       const pickerInstance = new picker.DocumentViewPicker();
       const safeName: string = this.sshKey.label.replace(/[^a-zA-Z0-9_-]/g, '_');
       const saveOptions: picker.DocumentSaveOptions = { newFileNames: [safeName + '.pub'] };
       const uris: string[] = await pickerInstance.save(saveOptions);
-      if (uris.length === 0) { return; }
-      const file = fileIo.openSync(uris[0], fileIo.OpenMode.CREATE | fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.TRUNC);
-      const content: string = this.sshKey.publicKey + '\n';
-      const encoder = new util.TextEncoder();
-      const buf = encoder.encodeInto(content);
-      fileIo.writeSync(file.fd, buf.buffer as ArrayBuffer);
-      fileIo.closeSync(file);
-      promptAction.showToast({ message: '公钥已导出', duration: 1500 });
+      if (!isCurrent() || uris.length === 0) { return; }
+      const buf: Uint8Array = new util.TextEncoder().encodeInto(publicKey + '\n');
+      const result = await saveSshDocument(uris[0], buf, false, isCurrent);
+      if (!isCurrent() || result === 'stale') { return; }
+      if (result !== 'ok') {
+        appToast(t('ssh.sshkeymanagersheet.de7992', undefined, '公钥没有导出：', this.i18nRevision) + result, AppToastKind.ERROR);
+        return;
+      }
+      appToast(t('ssh.sshkeymanagersheet.be309c', undefined, '公钥已导出', this.i18nRevision), AppToastKind.SUCCESS);
     } catch (err) {
       const be: BusinessError = err as BusinessError;
-      if (be.code !== 0) {
-        promptAction.showToast({ message: '公钥没有导出：' + be.message, duration: 2200 });
+      if (isCurrent() && be.code !== 0) {
+        appToast(t('ssh.sshkeymanagersheet.de7992', undefined, '公钥没有导出：', this.i18nRevision) + be.message, AppToastKind.ERROR);
       }
+    } finally {
+      if (this.exportGeneration === generation) { this.exporting = false; }
     }
   }
 
   // ====== 导出私钥文件 ======
   private async exportPrivateKey(): Promise<void> {
-    // 鉴权
-    if (this.sshKey.locked) {
-      const r = await showLockGate(this.sshKey.label, 'biometric');
-      if (!r.ok) { const m = lockGateErrorMessage(r); if (m !== '') { promptAction.showToast({ message: m, duration: 2000 }); } return; }
-    }
-    // 未加密私钥二次确认
-    if (!this.sshKey.privateKeyEncrypted) {
-      const confirmed: boolean = await new Promise<boolean>((resolve: (v: boolean) => void) => {
-        promptAction.showDialog({
-          title: '安全提示',
-          message: '此私钥未设置密码。导出的文件可直接用于登录服务器。\n\n建议先设置密码再导出。\n\n确定导出未加密私钥？',
-          buttons: [
-            { text: '取消', color: this.pal().text2 },
-            { text: '添加密码', color: this.accentColor },
-            { text: '仍然导出', color: this.pal().danger }
-          ]
-        }).then((r: Object) => {
-          const result: Record<string, number> = r as Record<string, number>;
-          if (result['index'] === 2) { resolve(true); }
-          else if (result['index'] === 1) {
-            if (this.onManagePassphrase) { this.onManagePassphrase(this.sshKey, false); }
-            resolve(false);
-          } else { resolve(false); }
-        });
-      });
-      if (!confirmed) { return; }
-    }
-
+    if (this.exporting) { return; }
+    const generation: number = this.exportGeneration;
+    const keyId: string = this.sshKey.id;
+    const privateKey: string = this.sshKey.privateKey;
+    const locked: boolean = this.sshKey.locked;
+    const encrypted: boolean = this.sshKey.privateKeyEncrypted;
+    const scope = AccountSessionCoordinator.getInstance().currentScope();
+    const isCurrent = (): boolean => this.exportCurrent(generation, keyId, scope) &&
+      this.sshKey.privateKey === privateKey && this.sshKey.locked === locked &&
+      this.sshKey.privateKeyEncrypted === encrypted;
+    this.exporting = true;
     try {
+      if (locked) {
+        const gate = await showLockGate(this.sshKey.label, 'biometric');
+        if (!isCurrent()) { return; }
+        if (!gate.ok) {
+          const message: string = lockGateErrorMessage(gate);
+          if (message !== '') { appToast(message, AppToastKind.ERROR); }
+          return;
+        }
+      }
+      if (!encrypted) {
+        const confirmed: boolean = await new Promise<boolean>((resolve: (v: boolean) => void) => {
+          promptAction.showDialog({
+            title: t('ssh.sshkeymanagersheet.9cc20b', undefined, '安全提示', this.i18nRevision),
+            message: t('ssh.sshkeymanagersheet.ff725d', undefined, '此私钥未设置密码。导出的文件可直接用于登录服务器。\n\n建议先设置密码再导出。\n\n确定导出未加密私钥？', this.i18nRevision),
+            buttons: [
+              { text: t('ssh.sshconnectionpreflightsheet.4d0b46', undefined, '取消', this.i18nRevision), color: this.pal().text2 },
+              { text: t('ssh.sshkeymanagersheet.da1b9a', undefined, '添加密码', this.i18nRevision), color: this.accentColor },
+              { text: t('ssh.sshkeymanagersheet.3262b8', undefined, '仍然导出', this.i18nRevision), color: this.pal().danger }
+            ]
+          }).then((r: Object) => {
+            const result: Record<string, number> = r as Record<string, number>;
+            if (result['index'] === 1 && isCurrent() && this.onManagePassphrase) {
+              this.onManagePassphrase(this.sshKey, false);
+            }
+            resolve(result['index'] === 2);
+          }).catch(() => resolve(false));
+        });
+        if (!confirmed || !isCurrent()) { return; }
+      }
+
+      // Convert old unencrypted key files when possible; keep their original format on failure.
+      let content: string = privateKey;
+      if (sshPrivateKeyNeedsExportConversion(content, encrypted)) {
+        const converted: string = this.loader.convertSshPrivateKeyToOpenSsh(content);
+        if (isOpenSshPrivateKeyText(converted)) { content = converted; }
+      }
       const pickerInstance = new picker.DocumentViewPicker();
-      const safeName: string = this.sshKey.label.replace(/[^a-zA-Z0-9_-]/g, '_');
-      const saveOptions: picker.DocumentSaveOptions = { newFileNames: [safeName + '.pem'] };
+      const saveOptions: picker.DocumentSaveOptions = {
+        newFileNames: [sshPrivateKeyExportFileName(this.sshKey.label, content)]
+      };
       const uris: string[] = await pickerInstance.save(saveOptions);
-      if (uris.length === 0) { return; }
-      const file = fileIo.openSync(uris[0], fileIo.OpenMode.CREATE | fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.TRUNC);
-      const encoder = new util.TextEncoder();
-      const buf = encoder.encodeInto(this.sshKey.privateKey);
-      fileIo.writeSync(file.fd, buf.buffer as ArrayBuffer);
-      fileIo.closeSync(file);
-      promptAction.showToast({ message: '私钥已导出', duration: 1500 });
+      if (!isCurrent() || uris.length === 0) { return; }
+      const buf: Uint8Array = new util.TextEncoder().encodeInto(content);
+      const result = await saveSshDocument(uris[0], buf, false, isCurrent);
+      if (!isCurrent() || result === 'stale') { return; }
+      if (result !== 'ok') {
+        appToast(t('ssh.sshkeymanagersheet.642ff5', undefined, '私钥没有导出：', this.i18nRevision) + result, AppToastKind.ERROR);
+        return;
+      }
+      appToast(t('ssh.sshkeymanagersheet.e0dcd9', undefined, '私钥已导出', this.i18nRevision), AppToastKind.SUCCESS);
     } catch (err) {
       const be: BusinessError = err as BusinessError;
-      if (be.code !== 0) {
-        promptAction.showToast({ message: '私钥没有导出：' + be.message, duration: 2200 });
+      if (isCurrent() && be.code !== 0) {
+        appToast(t('ssh.sshkeymanagersheet.642ff5', undefined, '私钥没有导出：', this.i18nRevision) + be.message, AppToastKind.ERROR);
       }
+    } finally {
+      if (this.exportGeneration === generation) { this.exporting = false; }
     }
   }
 
@@ -260,31 +321,27 @@ export struct SshKeyManagerSheet {
   private async deleteKey(): Promise<void> {
     if (this.sshKey.locked) {
       const r = await showLockGate(this.sshKey.label, 'biometric');
-      if (!r.ok) { const m = lockGateErrorMessage(r); if (m !== '') { promptAction.showToast({ message: m, duration: 2000 }); } return; }
+      if (!r.ok) { const m = lockGateErrorMessage(r); if (m !== '') { appToast(m, AppToastKind.ERROR); } return; }
     }
-    promptAction.showDialog({
-      title: '确认删除',
-      message: '确定要删除密钥 "' + this.sshKey.label + '" 吗？此操作不可恢复。',
-      buttons: [
-        { text: '取消', color: this.pal().text2 },
-        { text: '删除', color: this.pal().danger }
-      ]
-    }).then((result: Object): void => {
-      const r: Record<string, number> = result as Record<string, number>;
-      if (r['index'] === 1 && this.onDelete) { this.onDelete(this.sshKey.id); }
+    const confirmed: boolean = await appConfirm({
+      title: t('ssh.sshkeymanagersheet.3c06ab', undefined, '确认删除', this.i18nRevision),
+      message: t('ssh.sshkeymanagersheet.52ca41', undefined, '确定要删除密钥「', this.i18nRevision) + this.sshKey.label + t('ssh.sshkeymanagersheet.e0ce49', undefined, '」吗？此操作不可恢复。', this.i18nRevision),
+      confirmLabel: t('ssh.sshkeycard.3755f5', undefined, '删除', this.i18nRevision),
+      destructive: true
     });
+    if (confirmed && this.onDelete) { this.onDelete(this.sshKey.id); }
   }
 
   build() {
     Scroll() {
       Column() {
         // ========== 摘要区 ==========
-        this.sectionHeader('密钥信息')
+        this.sectionHeader(t('ssh.sshkeymanagersheet.0a85be', undefined, '密钥信息', this.i18nRevision))
         Column() {
           // Legacy warning
           if (this.sshKey.isLegacyFormat()) {
             Row() {
-              Text('这把密钥是旧版本生成的格式，不能安装到主机或导出。请重新生成密钥，或导入 OpenSSH 格式的私钥。')
+              Text(t('ssh.sshkeymanagersheet.f6425b', undefined, '这把密钥是旧版本生成的格式，不能安装到主机或导出。请重新生成密钥，或导入 OpenSSH 格式的私钥。', this.i18nRevision))
                 .fontSize(13).fontColor('#FF9500').fontFamily(this.font())
             }
             .width('100%').padding(10).borderRadius(8)
@@ -294,8 +351,8 @@ export struct SshKeyManagerSheet {
 
           // 类型 + 指纹
           Row() {
-            Text(this.sshKey.isLegacyFormat() ? '旧格式' :
-              (sshKeyTypePending(this.sshKey.privateKey, this.sshKey.publicKey) ? '类型待识别' : SshKey.typeLabel(this.sshKey.keyType)))
+            Text(this.sshKey.isLegacyFormat() ? t('ssh.sshkeycard.b12cb4', undefined, '旧格式', this.i18nRevision) :
+              (sshKeyTypePending(this.sshKey.privateKey, this.sshKey.publicKey) ? t('ssh.sshkeycard.cb4be1', undefined, '类型待识别', this.i18nRevision) : SshKey.typeLabel(this.sshKey.keyType)))
               .fontSize(12).fontWeight(FontWeight.Medium)
               .fontColor(this.sshKey.isLegacyFormat() ? '#FFFFFF' : appUiOnAccentText(this.accentColor))
               .padding({ left: 10, right: 10, top: 4, bottom: 4 })
@@ -303,13 +360,13 @@ export struct SshKeyManagerSheet {
               .backgroundColor(this.sshKey.isLegacyFormat() ? '#FF9500' : this.accentColor)
             Blank()
             if (this.sshKey.locked) {
-              SymbolGlyph($r('sys.symbol.ohos_lock')).fontSize(14).fontColor([this.accentColor]).margin({ right: 8 })
+              SymbolGlyph($r('sys.symbol.ohos_lock')).fontSize(14).fontColor([appUiAccentInk(this.accentColor, this.pal().text)]).margin({ right: 8 })
             }
             if (this.sshKey.privateKeyEncrypted) {
               SymbolGlyph($r('sys.symbol.key_fill')).fontSize(14).fontColor([this.pal().text2]).margin({ right: 4 })
-              Text('有密码').fontSize(13).fontColor(this.pal().text2).fontFamily(this.font())
+              Text(t('ssh.sshkeymanagersheet.41c482', undefined, '有密码', this.i18nRevision)).fontSize(13).fontColor(this.pal().text2).fontFamily(this.font())
             } else {
-              Text('无密码').fontSize(13).fontColor(this.pal().text3).fontFamily(this.font())
+              Text(t('ssh.sshkeymanagersheet.7ad46d', undefined, '无密码', this.i18nRevision)).fontSize(13).fontColor(this.pal().text3).fontFamily(this.font())
             }
           }.width('100%').margin({ bottom: 8 })
 
@@ -332,12 +389,12 @@ export struct SshKeyManagerSheet {
         .margin({ bottom: 16 })
 
         // ========== 基本信息区 ==========
-        this.sectionHeader('基本信息')
+        this.sectionHeader(t('ssh.sshkeymanagersheet.b122f8', undefined, '基本信息', this.i18nRevision))
         Column() {
-          this._input('名称', '如 myserver-key', this.editLabel, (v: string) => { this.editLabel = v; })
-          this._input('备注', '如 user@host.com', this.editComment, (v: string) => { this.editComment = v; })
+          this._input(t('ssh.sshkeymanagersheet.1be7ae', undefined, '名称', this.i18nRevision), t('ssh.sshkeymanagersheet.d032a9', undefined, '如 myserver-key', this.i18nRevision), this.editLabel, (v: string) => { this.editLabel = v; })
+          this._input(t('ssh.sshkeymanagersheet.e03614', undefined, '备注', this.i18nRevision), t('ssh.sshkeymanagersheet.1fcd39', undefined, '如 user@host.com', this.i18nRevision), this.editComment, (v: string) => { this.editComment = v; })
 
-          Button('保存修改')
+          Button(t('ssh.sshkeymanagersheet.60b4ae', undefined, '保存修改', this.i18nRevision))
             .width('100%').height(44).fontSize(14).fontWeight(FontWeight.Medium)
             .backgroundColor(this.accentColor).fontColor(appUiOnAccentText(this.accentColor)).borderRadius(10)
             .enabled(!this.saving)
@@ -350,13 +407,13 @@ export struct SshKeyManagerSheet {
 
         // ========== 私钥内容区 (仅标准格式) ==========
         if (!this.sshKey.isLegacyFormat()) {
-          this.sectionHeader('私钥内容')
+          this.sectionHeader(t('ssh.sshkeymanagersheet.2e4c3b', undefined, '私钥内容', this.i18nRevision))
           Column() {
             Row() {
-              Text(this.sshKey.privateKeyEncrypted ? '私钥设有密码，保存修改时需要输入密码' : '私钥未设密码')
+              Text(this.sshKey.privateKeyEncrypted ? t('ssh.sshkeymanagersheet.4e950d', undefined, '私钥设有密码，保存修改时需要输入密码', this.i18nRevision) : t('ssh.sshkeymanagersheet.50774b', undefined, '私钥未设密码', this.i18nRevision))
                 .fontSize(11).fontColor(this.pal().text3).fontFamily(this.font())
                 .layoutWeight(1).margin({ right: 8 })
-              this._actionBtn(this.showPrivateKeyEditor ? '收起' : '编辑私钥', () => {
+              this._actionBtn(this.showPrivateKeyEditor ? t('ssh.sshkeymanagersheet.5d5815', undefined, '收起', this.i18nRevision) : t('ssh.sshkeymanagersheet.ec40d4', undefined, '编辑私钥', this.i18nRevision), () => {
                 this.showPrivateKeyEditor = !this.showPrivateKeyEditor;
                 if (this.showPrivateKeyEditor && this.editPrivateKey === '') {
                   this.editPrivateKey = this.sshKey.privateKey;
@@ -365,7 +422,7 @@ export struct SshKeyManagerSheet {
             }.width('100%').margin({ bottom: 8 })
 
             if (this.showPrivateKeyEditor) {
-              TextArea({ placeholder: '粘贴 OpenSSH 格式私钥...', text: this.editPrivateKey })
+              TextArea({ placeholder: t('ssh.sshkeymanagersheet.c8d773', undefined, '粘贴 OpenSSH 格式私钥…', this.i18nRevision), text: this.editPrivateKey })
                 .height(160)
                 .backgroundColor(this.pal().surface).borderRadius(10)
                 .fontColor(this.pal().text).placeholderColor(this.pal().text3)
@@ -375,7 +432,7 @@ export struct SshKeyManagerSheet {
                 .onChange((v: string) => { this.editPrivateKey = v; this.editKeyError = ''; })
 
               if (this.sshKey.privateKeyEncrypted) {
-                TextInput({ placeholder: '当前私钥密码 (验证用)', text: this.editKeyPassphrase })
+                TextInput({ placeholder: t('ssh.sshkeymanagersheet.155d5d', undefined, '当前私钥密码（用于验证）', this.i18nRevision), text: this.editKeyPassphrase })
                   .type(InputType.Password).height(38)
                   .backgroundColor(this.pal().surface).borderRadius(8)
                   .fontColor(this.pal().text).placeholderColor(this.pal().text3)
@@ -390,7 +447,7 @@ export struct SshKeyManagerSheet {
                   .fontFamily(this.font()).width('100%').margin({ top: 6 })
               }
 
-              Button('保存私钥')
+              Button(t('ssh.sshkeymanagersheet.765335', undefined, '保存私钥', this.i18nRevision))
                 .width('100%').height(40).fontSize(13).fontWeight(FontWeight.Medium)
                 .backgroundColor(this.accentColor).fontColor(appUiOnAccentText(this.accentColor)).borderRadius(8)
                 .margin({ top: 10 }).enabled(!this.savingPrivateKey)
@@ -405,7 +462,7 @@ export struct SshKeyManagerSheet {
 
         // ========== 公钥区 (仅标准格式) ==========
         if (!this.sshKey.isLegacyFormat()) {
-          this.sectionHeader('公钥')
+          this.sectionHeader(t('ssh.sshkeymanagersheet.b6965e', undefined, '公钥', this.i18nRevision))
           Column() {
             if (this.publicKeyMissing()) {
               Text(sshPublicKeyMissingHint()).fontSize(12).fontColor('#B66A00').lineHeight(18)
@@ -422,16 +479,16 @@ export struct SshKeyManagerSheet {
 
             // Wraps on a phone, where four buttons in one row would push 展开 out of the card.
             Flex({ wrap: FlexWrap.Wrap }) {
-              this._actionBtn('复制', () => { this.copyPublicKey(); })
-              this._actionBtn('安装到主机', () => {
+              this._actionBtn(t('ssh.sshkeymanagersheet.4edd1d', undefined, '复制', this.i18nRevision), () => { this.copyPublicKey(); })
+              this._actionBtn(t('ssh.sshkeymanagersheet.0c039b', undefined, '安装到主机', this.i18nRevision), () => {
                 if (this.publicKeyMissing()) {
-                  promptAction.showToast({ message: sshPublicKeyMissingHint(), duration: 3200 });
+                  appToast(sshPublicKeyMissingHint(), AppToastKind.ERROR, 3200);
                   return;
                 }
                 if (this.onInstallToHost) { this.onInstallToHost(this.sshKey); }
               })
-              this._actionBtn('导出.pub', () => { this.exportPublicKey(); })
-              this._actionBtn(this.showFullPublicKey ? '收起' : '展开', () => {
+              this._actionBtn(t('ssh.sshkeymanagersheet.a94337', undefined, '导出 .pub', this.i18nRevision), () => { this.exportPublicKey(); })
+              this._actionBtn(this.showFullPublicKey ? t('ssh.sshkeymanagersheet.5d5815', undefined, '收起', this.i18nRevision) : t('ssh.sshkeymanagersheet.b0e248', undefined, '展开', this.i18nRevision), () => {
                 this.showFullPublicKey = !this.showFullPublicKey;
               })
             }.width('100%')
@@ -444,12 +501,12 @@ export struct SshKeyManagerSheet {
 
         // ========== 私钥保护区 (仅标准格式) ==========
         if (!this.sshKey.isLegacyFormat()) {
-          this.sectionHeader('私钥保护')
+          this.sectionHeader(t('ssh.sshkeymanagersheet.f9e872', undefined, '私钥保护', this.i18nRevision))
           Column() {
             Row() {
               SymbolGlyph($r('sys.symbol.lock_fill'))
                 .fontSize(16).fontColor([this.sshKey.privateKeyEncrypted ? this.pal().success : this.pal().text3])
-              Text(this.sshKey.privateKeyEncrypted ? '已有密码保护' : '未设置密码')
+              Text(this.sshKey.privateKeyEncrypted ? t('ssh.sshkeymanagersheet.536926', undefined, '已有密码保护', this.i18nRevision) : t('ssh.sshkeymanagersheet.eb0094', undefined, '未设置密码', this.i18nRevision))
                 .fontSize(13).fontColor(this.pal().text).fontFamily(this.font())
                 .margin({ left: 6 })
               Blank()
@@ -457,21 +514,21 @@ export struct SshKeyManagerSheet {
 
             Row() {
               if (this.sshKey.privateKeyEncrypted) {
-                this._actionBtn('修改密码', () => {
+                this._actionBtn(t('ssh.sshkeymanagersheet.0ae20a', undefined, '修改密码', this.i18nRevision), () => {
                   if (this.onManagePassphrase) { this.onManagePassphrase(this.sshKey, false); }
                 })
-                this._actionBtn('移除密码', () => {
-                  promptAction.showDialog({
-                    title: '移除私钥密码？',
-                    message: '移除后，这把私钥不再需要密码就能使用。下一步需要输入当前密码确认。',
-                    buttons: [{ text: '取消', color: this.pal().text2 }, { text: '继续', color: this.pal().danger }]
-                  }).then((result: Object): void => {
-                    const r: Record<string, number> = result as Record<string, number>;
-                    if (r['index'] === 1 && this.onManagePassphrase) { this.onManagePassphrase(this.sshKey, true); }
-                  }).catch((): void => {});
+                this._actionBtn(t('ssh.sshkeymanagersheet.51ebe1', undefined, '移除密码', this.i18nRevision), () => {
+                  appConfirm({
+                    title: t('ssh.sshkeymanagersheet.91c667', undefined, '移除私钥密码？', this.i18nRevision),
+                    message: t('ssh.sshkeymanagersheet.2ec772', undefined, '移除后，这把私钥不再需要密码就能使用。下一步需要输入当前密码确认。', this.i18nRevision),
+                    confirmLabel: t('ssh.sshconnectionpreflightsheet.1fc1af', undefined, '继续', this.i18nRevision),
+                    destructive: true
+                  }).then((confirmed: boolean): void => {
+                    if (confirmed && this.onManagePassphrase) { this.onManagePassphrase(this.sshKey, true); }
+                  });
                 })
               } else {
-                this._actionBtn('设置密码', () => {
+                this._actionBtn(t('ssh.sshkeymanagersheet.364ecf', undefined, '设置密码', this.i18nRevision), () => {
                   if (this.onManagePassphrase) { this.onManagePassphrase(this.sshKey, false); }
                 })
               }
@@ -485,11 +542,15 @@ export struct SshKeyManagerSheet {
 
         // ========== 导出区 (仅标准格式) ==========
         if (!this.sshKey.isLegacyFormat()) {
-          this.sectionHeader('导出')
+          this.sectionHeader(t('ssh.sshkeymanagersheet.188896', undefined, '导出', this.i18nRevision))
           Column() {
-            this._exportRow('导出公钥文件', '<name>.pub', () => { this.exportPublicKey(); })
+            this._exportRow(t('ssh.sshkeymanagersheet.affbf0', undefined, '导出公钥文件', this.i18nRevision), '<name>.pub', () => { this.exportPublicKey(); })
             Divider().strokeWidth(0.5).color(this.pal().cardBorder).margin({ top: 8, bottom: 8 })
-            this._exportRow('导出私钥文件', '<name>.pem', async () => { await this.exportPrivateKey(); })
+            this._exportRow(t('ssh.sshkeymanagersheet.5cf592', undefined, '导出私钥文件', this.i18nRevision),
+              isOpenSshPrivateKeyText(this.sshKey.privateKey) ||
+                sshPrivateKeyNeedsExportConversion(this.sshKey.privateKey, this.sshKey.privateKeyEncrypted) ?
+                t('ssh.sshkeymanagersheet.9a2eeb', undefined, 'OpenSSH 格式', this.i18nRevision) : '<name>.pem',
+              async () => { await this.exportPrivateKey(); })
           }
           .width('100%').padding(14).borderRadius(12)
           .backgroundColor(this.pal().card)
@@ -502,13 +563,13 @@ export struct SshKeyManagerSheet {
         Button() {
           Row() {
             SymbolGlyph($r('sys.symbol.ohos_trash')).fontSize(16).fontColor([this.pal().danger])
-            Text('删除此密钥').fontSize(14).fontColor(this.pal().danger)
+            Text(t('ssh.sshkeymanagersheet.678e4d', undefined, '删除此密钥', this.i18nRevision)).fontSize(14).fontColor(this.pal().danger)
               .fontWeight(FontWeight.Medium).fontFamily(this.font()).margin({ left: 6 })
           }
         }
         .width('100%').height(44)
         .backgroundColor(this.pal().card).borderRadius(10)
-        .border({ width: 1, color: this.pal().danger + '44', style: BorderStyle.Solid })
+        .border({ width: 1, color: appUiTint(this.pal().danger, '44'), style: BorderStyle.Solid })
         .onClick(() => { this.deleteKey(); })
 
         // Passphrase sub-sheet
@@ -542,7 +603,7 @@ export struct SshKeyManagerSheet {
   @Builder _actionBtn(label: string, onClick: () => void) {
     Button(label).fontSize(13)
       .height(36).padding({ left: 12, right: 12 })
-      .backgroundColor(this.pal().surface).fontColor(this.accentColor)
+      .backgroundColor(this.pal().surface).fontColor(appUiAccentInk(this.accentColor, this.pal().text))
       .borderRadius(8).margin({ right: 6, bottom: 6 })
       .onClick(onClick)
   }
@@ -554,7 +615,7 @@ export struct SshKeyManagerSheet {
         Text(hint).fontSize(11).fontColor(this.pal().text3)
       }.alignItems(HorizontalAlign.Start).layoutWeight(1)
 
-      Button('导出').fontSize(13).height(34).padding({ left: 14, right: 14 })
+      Button(t('ssh.sshkeymanagersheet.188896', undefined, '导出', this.i18nRevision)).fontSize(13).height(34).padding({ left: 14, right: 14 })
         .backgroundColor(this.accentColor).fontColor(appUiOnAccentText(this.accentColor)).borderRadius(8)
         .onClick(onClick)
     }.width('100%').padding({ top: 4, bottom: 4 })
@@ -566,6 +627,7 @@ export struct SshKeyManagerSheet {
  */
 @Component
 export struct SshKeyPassphraseSubSheet {
+  @StorageProp(I18N_STORAGE_REVISION_KEY) i18nRevision: number = 0;
   @Prop sshKey: SshKey;
   /** 移除密码: only the current password is asked for. */
   @Prop removeMode: boolean = false;
@@ -579,6 +641,20 @@ export struct SshKeyPassphraseSubSheet {
   @State @Watch('reportDirty') newPass: string = '';
   @State @Watch('reportDirty') confirmPass: string = '';
   private typedDirty: boolean = false;
+  @State saving: boolean = false;
+  private submission: number = 0;
+  private active: boolean = false;
+
+  aboutToAppear(): void { this.active = true; }
+
+  aboutToDisappear(): void {
+    this.active = false;
+    this.submission++;
+    this.saving = false;
+    this.oldPass = '';
+    this.newPass = '';
+    this.confirmPass = '';
+  }
 
   private reportDirty(): void {
     const dirty: boolean = this.oldPass !== '' || this.newPass !== '' || this.confirmPass !== '';
@@ -593,37 +669,52 @@ export struct SshKeyPassphraseSubSheet {
   private loader: ExtensionLoader = ExtensionLoader.getInstance();
 
   private pal(): Palette {
-    return this.theme === 'light' ? buildLight(this.accentColor) : buildDark(this.accentColor);
+    return themePalette(this.theme, this.accentColor);
   }
 
   private font(): string { return AppTheme.fontFamily; }
 
-  private submit(): void {
+  private async submit(): Promise<void> {
+    if (this.saving || !this.active) { return; }
     this.error = '';
 
     // 验证
     if (!this.removeMode && this.newPass !== this.confirmPass) {
-      this.error = '两次输入的新密码不一致';
+      this.error = t('ssh.sshkeymanagersheet.d0b9c5', undefined, '两次输入的新密码不一致', this.i18nRevision);
       return;
     }
     if (!this.removeMode && this.newPass === '') {
-      this.error = '请输入新密码';
+      this.error = t('ssh.sshkeymanagersheet.23ba22', undefined, '请输入新密码', this.i18nRevision);
       return;
     }
     if (this.sshKey.privateKeyEncrypted && this.oldPass === '') {
-      this.error = '请输入当前密码';
+      this.error = t('ssh.sshkeymanagersheet.4b0b00', undefined, '请输入当前密码', this.i18nRevision);
       return;
     }
 
     const oldPass: string = this.sshKey.privateKeyEncrypted ? this.oldPass : '';
-    const newPass: string = this.removeMode ? '' : this.newPass; // "" means remove
+    const removeMode: boolean = this.removeMode;
+    const newPass: string = removeMode ? '' : this.newPass;
+    const confirmation: string = this.confirmPass;
 
-    const result: string = this.loader.changeSshPrivateKeyPassphrase(
-      this.sshKey.privateKey, oldPass, newPass);
+    const keyId: string = this.sshKey.id;
+    const privateKey: string = this.sshKey.privateKey;
+    const account: AccountSessionCoordinator = AccountSessionCoordinator.getInstance();
+    const scope = account.currentScope();
+    const request: number = ++this.submission;
+    this.saving = true;
+    const result: string = await this.loader.changeSshPrivateKeyPassphraseAsync(privateKey, oldPass, newPass);
+    if (this.submission !== request || !this.active) { return; }
+    this.saving = false;
+    const currentScope = account.currentScope();
+    if (currentScope.ownerScopeId !== scope.ownerScopeId || currentScope.generation !== scope.generation ||
+      this.sshKey.id !== keyId || this.sshKey.privateKey !== privateKey || this.removeMode !== removeMode ||
+      (this.sshKey.privateKeyEncrypted && this.oldPass !== oldPass) ||
+      (!removeMode && (this.newPass !== newPass || this.confirmPass !== confirmation))) { return; }
 
     if (result === '' || result.length < 20) {
-      this.error = '密码修改失败。' +
-        (this.sshKey.privateKeyEncrypted ? '请确认旧密码是否正确。' : '请重试。');
+      this.error = t('ssh.sshkeymanagersheet.88cae6', undefined, '密码修改失败。', this.i18nRevision) +
+        (this.sshKey.privateKeyEncrypted ? t('ssh.sshkeymanagersheet.235132', undefined, '请确认旧密码是否正确。', this.i18nRevision) : t('ssh.sshkeymanagersheet.a7e79b', undefined, '请重试。', this.i18nRevision));
       return;
     }
 
@@ -635,16 +726,16 @@ export struct SshKeyPassphraseSubSheet {
   build() {
     Column() {
       if (this.sshKey.privateKeyEncrypted) {
-        this._pwField('当前密码', '输入现有密码', this.oldPass,
+        this._pwField(t('ssh.sshkeymanagersheet.33abf7', undefined, '当前密码', this.i18nRevision), t('ssh.sshkeymanagersheet.616c7a', undefined, '输入现有密码', this.i18nRevision), this.oldPass,
           this.showOldPass, (v: string) => { this.oldPass = v; },
           () => { this.showOldPass = !this.showOldPass; })
       }
 
       if (!this.removeMode) {
-        this._pwField('新密码', '输入新密码', this.newPass,
+        this._pwField(t('ssh.sshkeymanagersheet.d22c9c', undefined, '新密码', this.i18nRevision), t('ssh.sshkeymanagersheet.743012', undefined, '输入新密码', this.i18nRevision), this.newPass,
           this.showNewPass, (v: string) => { this.newPass = v; },
           () => { this.showNewPass = !this.showNewPass; })
-        this._pwField('确认新密码', '再次输入新密码', this.confirmPass,
+        this._pwField(t('ssh.sshkeymanagersheet.d4477a', undefined, '确认新密码', this.i18nRevision), t('ssh.sshkeymanagersheet.e03274', undefined, '再次输入新密码', this.i18nRevision), this.confirmPass,
           false, (v: string) => { this.confirmPass = v; }, undefined)
       }
 
@@ -653,15 +744,16 @@ export struct SshKeyPassphraseSubSheet {
           .fontFamily(this.font()).width('100%').margin({ top: 8, bottom: 8 })
       }
 
-      Button(this.removeMode ? '移除密码' : this.sshKey.privateKeyEncrypted ? '修改密码' : '设置密码')
+      Button(this.removeMode ? t('ssh.sshkeymanagersheet.51ebe1', undefined, '移除密码', this.i18nRevision) : this.sshKey.privateKeyEncrypted ? t('ssh.sshkeymanagersheet.0ae20a', undefined, '修改密码', this.i18nRevision) : t('ssh.sshkeymanagersheet.364ecf', undefined, '设置密码', this.i18nRevision))
         .width('100%').height(40).fontSize(14).fontWeight(FontWeight.Medium)
         .backgroundColor(this.removeMode ? this.pal().danger : this.accentColor)
         .fontColor(this.removeMode ? '#FFFFFF' : appUiOnAccentText(this.accentColor)).borderRadius(10)
         .margin({ top: 12 })
-        .onClick(() => { this.submit(); })
+        .enabled(!this.saving)
+        .onClick((): void => { void this.submit(); })
 
       if (this.removeMode) {
-        Text('移除后，这把私钥不再需要密码就能使用')
+        Text(t('ssh.sshkeymanagersheet.305672', undefined, '移除后，这把私钥不再需要密码就能使用', this.i18nRevision))
           .fontSize(11).fontColor(this.pal().text3).fontFamily(this.font())
           .margin({ top: 8 }).width('100%').textAlign(TextAlign.Center)
       }

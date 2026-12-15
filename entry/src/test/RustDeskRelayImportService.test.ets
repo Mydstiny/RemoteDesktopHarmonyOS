@@ -53,7 +53,10 @@ export default function rustDeskRelayImportServiceTest(): void {
       const resolved = resolveRustDeskRelayKey(result.key, 'auto', false);
       expect(resolved.ok).assertTrue();
       expect(resolved.mode).assertEqual('shared_access_key');
-      expect(resolved.value).assertEqual(rawKey);
+      // Auto mode drops copied edge whitespace like the official client;
+      // the explicit shared mode remains the exact-text path.
+      expect(resolved.value).assertEqual('=tenant-key:42/abc=');
+      expect(resolveRustDeskRelayKey(result.key, 'shared_access_key', false).value).assertEqual(rawKey);
     });
 
     it('parses_bracketed_ipv6_endpoints', 0, (): void => {

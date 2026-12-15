@@ -69,7 +69,8 @@ struct RustDeskDiagnosticsStats {
     uint64_t qualityAppliedGeneration = 0;
     int qualityUpdateStatus = 0;
     // The peer's extras (PeerInfo.platform_additions) and the last privacy-mode answer (BackNotification).
-    bool peerInstalled = false;
+    bool peerInstalled = false; // peerInstalledState == 1 (kept for older readers)
+    int peerInstalledState = 0; // platform_additions.is_installed: 0 unknown (absent), 1 installed, 2 not installed
     int peerSasState = 0; // PeerInfo.sas_enabled: 0 unknown, 1 yes, 2 no
     int peerScrollWire = 0; // 0 whole notches, 1 WHEEL_DELTA units (Windows), 2 pixels (macOS)
     int virtualDisplayImpl = 0; // 0 none, 1 rustdesk_idd, 2 amyuni_idd
@@ -78,6 +79,11 @@ struct RustDeskDiagnosticsStats {
     bool privacySupported = false;
     int privacyState = 0;
     uint32_t privacyGeneration = 0;
+    // Privacy implementations the peer lists (bit n-1: code n, 1 mag, 2 exclude-from-capture, 3 virtual display,
+    // 4 macOS), the implementation of the last answer and why it failed (0 none … 15 other).
+    uint32_t privacyImplMask = 0;
+    int privacyAnswerImpl = 0;
+    int privacyDetailsCode = 0;
     std::string peerPlatform = "unknown";
     bool remoteInputPermissionKnown = false;
     bool remoteInputAllowed = true;
@@ -174,7 +180,7 @@ struct RustDeskFfiConfig {
 struct RustDeskFfiConfigV6 {
     RustDeskFfiConfig legacy;
     int      connection_strategy; // 0=force relay, 1=direct IP, 2=AUTO
-    uint32_t nat_traversal_flags;  // product remains zero until device acceptance
+    uint32_t nat_traversal_flags;  // AUTO only, and only bits the rollout publishes (0 by default)
     int      nat_probe_serial;
     uint32_t reserved;
 };
@@ -195,7 +201,9 @@ struct RustDeskFfiTransportCapabilitiesV1 {
     uint32_t connectionStrategyMask;
     uint32_t peerCandidateTransportMask;
     uint32_t natTraversalFlags;
-    uint32_t reserved[3];
+    uint32_t rolloutSupportedMask;  // rollout bits the Rust core implements
+    uint32_t rolloutEnabledMask;    // rollout bits currently published
+    uint32_t reserved;
 };
 
 /** Result of a non-authenticating RustDesk peer presence probe. */
@@ -227,7 +235,9 @@ static_assert(alignof(RustDeskFfiTransportCapabilitiesV1) == 4,
               "RustDesk transport capability ABI alignment changed");
 static_assert(offsetof(RustDeskFfiTransportCapabilitiesV1, connectionStrategyMask) == 8,
               "RustDesk transport capability strategy offset changed");
-static_assert(offsetof(RustDeskFfiTransportCapabilitiesV1, reserved) == 20,
+static_assert(offsetof(RustDeskFfiTransportCapabilitiesV1, rolloutSupportedMask) == 20,
+              "RustDesk transport capability rollout offset changed");
+static_assert(offsetof(RustDeskFfiTransportCapabilitiesV1, reserved) == 28,
               "RustDesk transport capability reserved offset changed");
 
 enum class RustDeskMode {
@@ -330,12 +340,42 @@ public:
     bool            setCustomFps(int fps);
     /** Windows secure attention sequence (official ControlKey::CtrlAltDel), not three key presses. */
     bool            sendCtrlAltDel();
-    /** Live privacy mode (Misc.toggle_privacy_mode); the peer's answer shows up in getDiagnostics().privacyState. */
-    bool            togglePrivacyMode(bool on);
+    /**
+     * Live privacy mode (Misc.toggle_privacy_mode) for one implementation code (0: the peer's first, or for off the
+     * one it answered for); the peer's answer shows up in getDiagnostics().privacyState.
+     */
+    bool            togglePrivacyMode(bool on, int implCode = 0);
+    /** PeerInfo.windows_sessions: current sid, then one `sid<TAB>name` line per session; empty when not asked. */
+    std::string     windowsSessionsText();
+    /** Answer the peer's session question with Misc.selected_sid. */
+    bool            selectWindowsSession(uint32_t sid);
     /** Plug a Windows peer's virtual display in or out (display -1 with on=false: all). */
     bool            toggleVirtualDisplay(int display, bool on);
     /** Live codec preference (0 auto … 5 H265) and remote audio. */
     bool            setStreamOptions(int codec, bool audioEnabled);
+    bool            reportAv1Unavailable(uint64_t sessionId, uint64_t generation, uint64_t ownerToken);
+    /** 语音对讲: ask the peer for a voice call (connect) or hang up. */
+    bool            voiceCall(bool connect);
+    /**
+     * 0 idle, 1 requesting, 2 active, 3 rejected, 4 ended by peer, 5 failed. Also opens the local microphone
+     * while active and closes it otherwise; the caller polls it.
+     */
+    int             voiceCallState();
+    /**
+     * A voice call the peer asked for: its request timestamp (ms), 0 when there is none. Polling marks it seen;
+     * the Rust core refuses it after 30 s without an answer (5 s if nobody polled), so the peer never hangs.
+     */
+    int64_t         incomingVoiceCall();
+    /** Answer the peer's voice call; accepting arms the microphone like voiceCall(true). */
+    bool            answerVoiceCall(bool accept, int64_t reqTimestamp);
+    /** Text chat to the peer (UTF-8, non-blank, at most 4096 bytes). */
+    bool            sendChatMessage(const std::string& text);
+    /** Oldest chat text from the peer: 1 taken into `text`, 0 none, negative on error. */
+    int             takeChatMessage(std::string& text);
+    /** Restart the peer's machine; refused unless the peer explicitly granted the restart permission. */
+    bool            restartRemote();
+    /** Block or unblock the peer's local input; refused unless the block-input permission is granted. */
+    bool            toggleBlockInput(bool on);
     bool            reportVideoPressureForSession(uint64_t sessionId,
                                                   uint64_t generation,
                                                   uint64_t ownerToken,
@@ -343,6 +383,7 @@ public:
 
     // ---- 输入事件 ----
     void sendKey(uint32_t scancode, bool pressed) override;
+    bool sendLockState(uint32_t lockFlags) override;
     bool sendKeyEvents(const std::vector<RemoteKeyEvent>& events) override;
     void sendMouse(int x, int y, MouseButton button, bool pressed) override;
     void sendMouseWheel(int x, int y, int delta) override;

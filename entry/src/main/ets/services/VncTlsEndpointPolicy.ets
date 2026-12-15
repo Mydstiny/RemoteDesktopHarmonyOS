@@ -214,9 +214,7 @@ export function resolveVncTlsEndpoint(host: VncTlsHostInput,
     if (host.gatewayId.trim() !== '' || gateway !== null) {
       return failure(host, 'E-VNC-ENDPOINT-OWNER');
     }
-    if (host.securityPolicy === 'secure_only' && !host.tls) {
-      return failure(host, 'E-VNC-TLS-REQUIRED');
-    }
+    // secure_only without TLS stays valid: the RFB engine then requires RSA-AES.
     const ownerType: VncTlsEndpointOwnerType = 'host';
     const endpointBindingFingerprint: string = bindingFingerprint(
       ownerType, hostId, userId, storeIdentityFingerprint, host.transport,
@@ -266,9 +264,7 @@ export function resolveVncTlsEndpoint(host: VncTlsHostInput,
   if (!gatewayEndpoint.ok) { return failure(host, 'E-VNC-ENDPOINT-BINDING'); }
   const gatewayConnectHost: string = endpointTransportHost(gatewayEndpoint.endpoint);
   const gatewayServerName: string = gatewayEndpoint.endpoint.canonicalHost;
-  if (host.securityPolicy === 'secure_only' && !gateway.tls) {
-    return failure(host, 'E-VNC-TLS-REQUIRED');
-  }
+  // secure_only through a plain gateway: RSA-AES with the target server still protects the session.
   let target: string = host.targetId.trim();
   let usedLegacyTargetFallback: boolean = false;
   if (target === '') {

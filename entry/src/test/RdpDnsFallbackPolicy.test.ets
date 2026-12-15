@@ -6,8 +6,15 @@ import {
   rdpDnsFallbackShouldEnumerate,
   rdpDnsFallbackProbeCanReuseTransport,
   rdpDnsFallbackNeedsResolution,
+  rdpErrorIsDnsFailure,
+  rdpGatewayDnsFallbackEligible,
+  rdpGatewayDnsFallbackRetryableProbeError,
+  rdpLiveDnsFallbackEligible,
+  rdpLiveDnsFallbackShouldAdvanceCandidate,
   rdpLocalNameEligible,
-  rdpSearchDomainNames
+  rdpReconnectTransportHostPolicy,
+  rdpSearchDomainNames,
+  shouldResetRdpLiveDnsFallbackOnReconnect
 } from '../main/ets/services/RdpDnsFallbackPolicy';
 
 export default function rdpDnsFallbackPolicyTest() {
@@ -73,6 +80,52 @@ export default function rdpDnsFallbackPolicyTest() {
       expect(rdpDnsFallbackNeedsResolution(-12)).assertTrue();
       expect(rdpDnsFallbackNeedsResolution(-22)).assertFalse();
       expect(rdpDnsFallbackNeedsResolution(0)).assertFalse();
+    });
+
+    it('detects_freerdp_live_dns_failures_and_guards_live_fallback', 0, (): void => {
+      const msg20005: string = 'FreeRDP 连接错误: ERRCONNECT_DNS_NAME_NOT_FOUND [E-CONN-0x00020005]';
+      const msg20004: string = 'FreeRDP 连接错误: ERRCONNECT_DNS_ERROR [E-CONN-0x00020004]';
+      expect(rdpErrorIsDnsFailure(msg20005)).assertTrue();
+      expect(rdpErrorIsDnsFailure(msg20004)).assertTrue();
+      expect(rdpErrorIsDnsFailure('0x20005')).assertTrue();
+      expect(rdpErrorIsDnsFailure('[E-RDP-TARGET-CERT]')).assertFalse();
+
+      expect(rdpLiveDnsFallbackEligible('home.example.test', 'direct_rdp', false, msg20005)).assertTrue();
+      expect(rdpLiveDnsFallbackEligible('home.example.test', 'direct_rdp', true, msg20005)).assertFalse();
+      expect(rdpLiveDnsFallbackEligible('192.0.2.10', 'direct_rdp', false, msg20005)).assertFalse();
+      expect(rdpLiveDnsFallbackEligible('home.example.test', 'microsoft_rd_gateway', false, msg20005)).assertFalse();
+      expect(rdpLiveDnsFallbackEligible('home.example.test', 'direct_rdp', false, '[E-RDP-TARGET-CERT]')).assertFalse();
+
+      expect(rdpGatewayDnsFallbackEligible('gw.example.test', 'microsoft_rd_gateway', 'E-RDP-GATEWAY-DNS')).assertTrue();
+      expect(rdpGatewayDnsFallbackEligible('gw.example.test', 'microsoft_rd_gateway', msg20005)).assertTrue();
+      expect(rdpGatewayDnsFallbackEligible('192.0.2.10', 'microsoft_rd_gateway', 'E-RDP-GATEWAY-DNS')).assertFalse();
+      expect(rdpGatewayDnsFallbackEligible('gw.example.test', 'direct_rdp', 'E-RDP-GATEWAY-DNS')).assertFalse();
+    });
+
+    it('retains_transport_host_on_same_network_retry_and_re_resolves_on_auto_reconnect', 0, (): void => {
+      expect(rdpReconnectTransportHostPolicy('rdp-udp-tcp-retry')).assertEqual('retain_same_network');
+      expect(rdpReconnectTransportHostPolicy('rdp-graphics-mode-reconnect')).assertEqual('retain_same_network');
+      expect(rdpReconnectTransportHostPolicy('rdp-auto-reconnect')).assertEqual('re_resolve');
+      expect(rdpReconnectTransportHostPolicy('connect-failed')).assertEqual('re_resolve');
+      expect(shouldResetRdpLiveDnsFallbackOnReconnect('rdp-live-dns-fallback-retry')).assertFalse();
+      expect(shouldResetRdpLiveDnsFallbackOnReconnect('rdp-udp-tcp-retry')).assertFalse();
+      expect(shouldResetRdpLiveDnsFallbackOnReconnect('rdp-auto-reconnect')).assertTrue();
+      expect(shouldResetRdpLiveDnsFallbackOnReconnect('rdp-user-retry')).assertTrue();
+    });
+
+    it('advances_live_dns_candidates_only_on_transport_dns_or_timeout_failures', 0, (): void => {
+      expect(rdpLiveDnsFallbackShouldAdvanceCandidate('[E-CONN-0x00020006]', 1, false)).assertTrue();
+      expect(rdpLiveDnsFallbackShouldAdvanceCandidate('[E-CONN-0x00020005]', 2, false)).assertTrue();
+      expect(rdpLiveDnsFallbackShouldAdvanceCandidate('[E-RDP-TIMEOUT]', 9, false)).assertTrue();
+      expect(rdpLiveDnsFallbackShouldAdvanceCandidate('[E-RDP-TRANSPORT-LOST]', 15, false)).assertTrue();
+      expect(rdpLiveDnsFallbackShouldAdvanceCandidate('[E-RDP-TARGET-CERT]', 6, false)).assertFalse();
+      expect(rdpLiveDnsFallbackShouldAdvanceCandidate('[E-RDP-ERRINFO-0x00000005]', 8, false)).assertFalse();
+      expect(rdpLiveDnsFallbackShouldAdvanceCandidate('[E-CONN-0x00020009]', 4, false)).assertFalse();
+      expect(rdpLiveDnsFallbackShouldAdvanceCandidate('[E-RDP-GATEWAY-TCP]', 7, true)).assertTrue();
+      expect(rdpLiveDnsFallbackShouldAdvanceCandidate('[E-RDP-GATEWAY-CERT]', 6, true)).assertFalse();
+      expect(rdpGatewayDnsFallbackRetryableProbeError('E-RDP-GATEWAY-DNS')).assertTrue();
+      expect(rdpGatewayDnsFallbackRetryableProbeError('E-RDP-GATEWAY-TCP')).assertTrue();
+      expect(rdpGatewayDnsFallbackRetryableProbeError('E-RDP-GATEWAY-CERT')).assertFalse();
     });
   });
 }

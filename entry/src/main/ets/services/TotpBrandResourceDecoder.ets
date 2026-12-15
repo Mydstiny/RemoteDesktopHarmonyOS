@@ -1,3 +1,5 @@
+import { util } from '@kit.ArkTS';
+import { ensureTotpBrandIndex } from './TotpBrandResolver';
 import { common } from '@kit.AbilityKit';
 import { image } from '@kit.ImageKit';
 import { TotpDecodedAsset } from './TotpBrandCache';
@@ -113,4 +115,11 @@ export function setTotpBrandResourceDecoderForTest(
 export function decodeTotpBrandAsset(localAsset: string): Promise<TotpDecodedAsset | null> {
   if (configuredDecoder === null) { return Promise.resolve(null); }
   return configuredDecoder.decode(localAsset);
+}
+
+export function loadTotpBrandIndex(context: common.UIAbilityContext): Promise<boolean> {
+  return ensureTotpBrandIndex(async (): Promise<string> => {
+    const bytes = await context.resourceManager.getRawFileContent('totp_brand_runtime.json');
+    return util.TextDecoder.create('utf-8', { ignoreBOM: true }).decodeToString(bytes);
+  });
 }

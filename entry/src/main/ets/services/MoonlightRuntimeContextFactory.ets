@@ -51,6 +51,28 @@ export function moonlightNetworkSafeBitrateKbps(requestedBitrateKbps: number,
   return Math.min(requested, Math.max(1000, roundedBudget));
 }
 
+const MOONLIGHT_DEFAULT_BITRATE_KBPS: number = 20000;
+const MOONLIGHT_MAX_AUTO_BITRATE_KBPS: number = 60000;
+
+/**
+ * The untouched 20 Mbps default was sized for 1080p60. When the user never
+ * changed it, scale it with the pixel rate actually requested (capped), so a
+ * large or high-refresh PC stream is not starved. An explicit value is kept.
+ */
+export function moonlightScaledDefaultBitrateKbps(requestedBitrateKbps: number,
+  width: number, height: number, fps: number): number {
+  if (requestedBitrateKbps !== MOONLIGHT_DEFAULT_BITRATE_KBPS ||
+      !Number.isFinite(width) || !Number.isFinite(height) || !Number.isFinite(fps) ||
+      width < 2 || height < 2 || fps < 1) {
+    return requestedBitrateKbps;
+  }
+  const ratio: number = (width * height * fps) / (1920 * 1080 * 60);
+  if (ratio <= 1) { return requestedBitrateKbps; }
+  const scaled: number = Math.round(MOONLIGHT_DEFAULT_BITRATE_KBPS * Math.sqrt(ratio) /
+    MOONLIGHT_BITRATE_STEP_KBPS) * MOONLIGHT_BITRATE_STEP_KBPS;
+  return Math.min(MOONLIGHT_MAX_AUTO_BITRATE_KBPS, Math.max(requestedBitrateKbps, scaled));
+}
+
 export function moonlightSelectedAddress(host: MoonlightHost,
   settings: MoonlightSettings): MoonlightAddress | null {
   if (!moonlightHostIsValid(host) || !moonlightSettingsAreValid(settings) ||
@@ -59,8 +81,9 @@ export function moonlightSelectedAddress(host: MoonlightHost,
   }
   const family: string = settings.network.preferredAddressFamily;
   if (family === 'ipv4' || family === 'ipv6') {
+    // The public (`wan`) address is the fallback behind every LAN address, never the first choice.
     for (let index: number = 0; index < host.addresses.length; index++) {
-      if (host.addresses[index].family === family) {
+      if (host.addresses[index].family === family && host.addresses[index].source !== 'wan') {
         return canonicalMoonlightAddress(host.addresses[index]);
       }
     }
@@ -149,10 +172,17 @@ export function moonlightLaunchConfiguration(
     // to 1920 for the device-adaptive policy. This keeps a 16:10 Pad at
     // 1920x1200 instead of forcing 4.1 million pixels through the decoder and
     // network for every frame.
+    // The shipped default customWidth/customHeight (1920x1080) is a placeholder,
+    // not a user choice: choosing "follow host" in settings rewrites it from the
+    // decoder capability. Treating the untouched placeholder as a ceiling capped
+    // every PC (e.g. a 3120x2080 panel) at about 1620x1080. Use the decoder
+    // limit for it; an explicit lower cap is expressed by a fixed preset.
+    const placeholderCeiling: boolean = video.customWidth === 1920 && video.customHeight === 1080;
     const hostWidthCeiling: number = adaptive === 'host' ?
-      Math.max(320, video.customWidth) : MOONLIGHT_STABLE_DEVICE_WIDTH;
+      (placeholderCeiling ? boundedDecoderWidth : Math.max(320, video.customWidth)) :
+      MOONLIGHT_STABLE_DEVICE_WIDTH;
     const hostHeightCeiling: number = adaptive === 'host' ?
-      Math.max(240, video.customHeight) : 4320;
+      (placeholderCeiling ? boundedDecoderHeight : Math.max(240, video.customHeight)) : 4320;
     const scale: number = Math.min(1,
       boundedDecoderWidth / landscapeWidth,
       boundedDecoderHeight / landscapeHeight,

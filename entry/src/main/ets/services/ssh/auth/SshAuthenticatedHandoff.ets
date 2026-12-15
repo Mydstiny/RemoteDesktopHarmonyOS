@@ -5,6 +5,7 @@ import { ExtensionLoader } from '../../ExtensionLoader';
 import { RemoteHost } from '../../../model/RemoteHost';
 import { SshProxyRuntimePlan } from '../../SshProxyRuntimePolicy';
 import { sshHostKeyRouteBinding } from '../../SshHostKeyTrustPolicy';
+import { t } from '../../i18n/I18nService';
 
 interface AuthenticatedSshReceipt {
   hostId: string;
@@ -72,16 +73,17 @@ export class SshAuthenticatedHandoff {
       record.username !== host.username || record.hostOwnerId !== host.userId ||
       record.scope.ownerScopeId !== scope.ownerScopeId || record.scope.storeIdentity !== scope.storeIdentity ||
       record.scope.generation !== scope.generation) {
-      throw new Error('此主机仍有其他配置的保留会话，请先关闭原会话后重试');
+      throw new Error(t('ssh.sshauthenticatedhandoff.293d74', undefined, '此主机仍有其他配置的保留会话，请先关闭原会话后重试'));
     }
     const token: string = this.stage(host, plan, scope, sessionId, record.generation);
-    if (token.length === 0) { throw new Error('保留的 SSH 会话暂时无法恢复，请稍后重试'); }
+    if (token.length === 0) { throw new Error(t('ssh.sshauthenticatedhandoff.b9f09a', undefined, '保留的 SSH 会话暂时无法恢复，请稍后重试')); }
     const receipt: AuthenticatedSshReceipt | undefined = this.receipts.get(token);
     if (receipt !== undefined) { receipt.ownsSession = false; }
     return token;
   }
 
-  consume(token: string, host: RemoteHost, plan: SshProxyRuntimePlan): number {
+  consume(token: string, host: RemoteHost, plan: SshProxyRuntimePlan,
+    target: ExtensionLoader | null = null): number {
     const receipt: AuthenticatedSshReceipt | undefined = this.receipts.get(token);
     if (receipt === undefined) { return -1; }
     const scope = AccountSessionCoordinator.getInstance().currentScope();
@@ -93,12 +95,14 @@ export class SshAuthenticatedHandoff {
       this.discard(token);
       return -1;
     }
-    const adopted: number = ExtensionLoader.getInstance().adoptDetachedSshSession(
-      host.id, receipt.sessionId, receipt.generation);
-    if (adopted !== receipt.sessionId) { this.discard(token); return -1; }
+    const loader: ExtensionLoader = ExtensionLoader.getInstance();
+    const adopted: boolean = target === null ?
+      loader.adoptDetachedSshSession(host.id, receipt.sessionId, receipt.generation) === receipt.sessionId :
+      loader.transferDetachedSshSessionTo(target, host.id, receipt.sessionId, receipt.generation);
+    if (!adopted) { this.discard(token); return -1; }
     clearTimeout(receipt.timer);
     this.receipts.delete(token);
-    return adopted;
+    return receipt.sessionId;
   }
 
   discard(token: string): void {

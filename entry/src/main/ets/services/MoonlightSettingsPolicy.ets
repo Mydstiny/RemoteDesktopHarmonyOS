@@ -1,9 +1,12 @@
 import {
   defaultMoonlightSettings,
   MoonlightEffectiveSettings,
+  moonlightInputOverridesAreValid,
+  MoonlightProfile,
   MoonlightSettings,
   MoonlightSettingsAdjustment,
-  moonlightSettingsAreValid
+  moonlightSettingsAreValid,
+  moonlightStreamOverridesAreValid
 } from '../model/MoonlightModels';
 import { MoonlightEffectiveCapabilities } from './MoonlightCapabilityPolicy';
 import { moonlightMutableFieldPaths } from './MoonlightRecordPolicy';
@@ -100,6 +103,83 @@ function applyLayer(
   }
 }
 
+function layeredRequestedSettings(globalSettings: MoonlightSettings,
+  hostLayer: MoonlightSettingsLayer | null, profileLayer: MoonlightSettingsLayer | null): MoonlightSettings {
+  const ignored: MoonlightSettingsAdjustment[] = [];
+  const requested: MoonlightSettings = moonlightSettingsAreValid(globalSettings) ?
+    cloneSettings(globalSettings) : defaultMoonlightSettings();
+  if (hostLayer !== null) { applyLayer(requested, hostLayer, ignored); }
+  if (profileLayer !== null) { applyLayer(requested, profileLayer, ignored); }
+  return moonlightSettingsAreValid(requested) ? requested : defaultMoonlightSettings();
+}
+
+/** One field of the settings by its record path; undefined when there is none (host-follow items, M6). */
+export function moonlightLayerSettingsValue(settings: MoonlightSettings, path: string): Object | undefined {
+  return valueAtPath(settings as Object, path);
+}
+
+/** Puts one mutable field into `target` by its record path; false for a path that is not a setting. */
+export function moonlightLayerSettingsWithValue(target: MoonlightSettings, path: string, value: Object): boolean {
+  return moonlightMutableFieldPaths('settings').indexOf(path) >= 0 && setValueAtPath(target as Object, path, value);
+}
+
+/** The account settings with a host's own values on top, before any device or host capability limit. */
+export function moonlightSettingsWithHostLayer(globalSettings: MoonlightSettings,
+  hostLayer: MoonlightSettingsLayer | null): MoonlightSettings {
+  return hostLayer === null ? globalSettings : layeredRequestedSettings(globalSettings, hostLayer, null);
+}
+
+/**
+ * The saved per-app profile (one host's game) as a `profile` settings layer over the account-wide settings. Only
+ * stream and input overrides that are present become overridden paths, so a field left unset keeps inheriting the
+ * global value. A profile that does not validate is ignored as a whole rather than partially applied.
+ * `scalingMode` is a legacy field: display scale belongs to the app's common display settings and is not layered.
+ */
+export function moonlightProfileSettingsLayer(base: MoonlightSettings,
+  profile: MoonlightProfile | null): MoonlightSettingsLayer | null {
+  if (profile === null || profile === undefined || typeof profile !== 'object' ||
+      !moonlightStreamOverridesAreValid(profile.streamOverrides) ||
+      !moonlightInputOverridesAreValid(profile.inputOverrides)) {
+    return null;
+  }
+  const values: MoonlightSettings = moonlightSettingsAreValid(base) ? cloneSettings(base) :
+    defaultMoonlightSettings();
+  const paths: string[] = [];
+  const stream = profile.streamOverrides;
+  const input = profile.inputOverrides;
+  if (stream.codecPreference !== undefined) {
+    values.video.codecPreference = stream.codecPreference; paths.push('video.codecPreference');
+  }
+  if (stream.resolutionMode !== undefined) {
+    values.video.resolutionMode = stream.resolutionMode; paths.push('video.resolutionMode');
+  }
+  if (stream.adaptiveResolution !== undefined) {
+    values.video.adaptiveResolution = stream.adaptiveResolution; paths.push('video.adaptiveResolution');
+  }
+  if (stream.customWidth !== undefined) {
+    values.video.customWidth = stream.customWidth; paths.push('video.customWidth');
+  }
+  if (stream.customHeight !== undefined) {
+    values.video.customHeight = stream.customHeight; paths.push('video.customHeight');
+  }
+  if (stream.fps !== undefined) { values.video.fps = stream.fps; paths.push('video.fps'); }
+  if (stream.bitrateKbps !== undefined) {
+    values.video.bitrateKbps = stream.bitrateKbps; paths.push('video.bitrateKbps');
+  }
+  if (stream.hdr !== undefined) { values.video.hdr = stream.hdr; paths.push('video.hdr'); }
+  if (stream.latencyMode !== undefined) {
+    values.video.latencyMode = stream.latencyMode; paths.push('video.latencyMode');
+  }
+  if (input.touchMode !== undefined) { values.input.touchMode = input.touchMode; paths.push('input.touchMode'); }
+  if (input.captureKeyboard !== undefined) {
+    values.input.captureKeyboard = input.captureKeyboard; paths.push('input.captureKeyboard');
+  }
+  if (input.controllerSlot !== undefined) {
+    values.input.controllerSlot = input.controllerSlot; paths.push('input.controllerSlot');
+  }
+  return paths.length === 0 ? null : { scope: 'profile', values: values, overriddenPaths: paths };
+}
+
 function valueText(value: Object): string {
   if (typeof value === 'string') { return value as string; }
   return JSON.stringify(value);
@@ -117,8 +197,15 @@ function addAdjustment(
   });
 }
 
+/** Automatic codec order: the most efficient codec first. Callers only list codecs this device decodes. */
+export const MOONLIGHT_AUTO_CODEC_ORDER: string[] = ['av1', 'hevc', 'h264'];
+
 function bestCodec(capabilities: MoonlightEffectiveCapabilities): string {
-  if (capabilities.codecs.indexOf('h264') >= 0) { return 'h264'; }
+  for (let i = 0; i < MOONLIGHT_AUTO_CODEC_ORDER.length; i++) {
+    if (capabilities.codecs.indexOf(MOONLIGHT_AUTO_CODEC_ORDER[i] as 'h264') >= 0) {
+      return MOONLIGHT_AUTO_CODEC_ORDER[i];
+    }
+  }
   return capabilities.codecs.length > 0 ? capabilities.codecs[0] : 'h264';
 }
 
@@ -249,18 +336,80 @@ function productCodecCapability(capabilities: MoonlightProductDecoderCapabilitie
   return capabilities.h264;
 }
 
+function requestedPixels(settings: MoonlightSettings): number[] {
+  const mode: string = settings.video.resolutionMode;
+  if (mode === '720p') { return [1280, 720]; }
+  if (mode === '1080p') { return [1920, 1080]; }
+  if (mode === '1440p') { return [2560, 1440]; }
+  if (mode === '2160p') { return [3840, 2160]; }
+  if (mode === 'custom') { return [settings.video.customWidth, settings.video.customHeight]; }
+  return [0, 0];
+}
+
+/**
+ * The automatic codec: AV1, then HEVC, then H.264, among the codecs this device decodes in hardware. A codec whose
+ * hardware decoder cannot reach the requested resolution or frame rate is passed over while a later one can; when
+ * none can, the first decodable one in that order is used and the resolution is clipped as before.
+ */
+export function moonlightAutoProductCodec(capabilities: MoonlightProductDecoderCapabilities,
+  settings: MoonlightSettings): string {
+  const pixels: number[] = requestedPixels(settings);
+  let first: string = '';
+  for (let i = 0; i < MOONLIGHT_AUTO_CODEC_ORDER.length; i++) {
+    const codec: string = MOONLIGHT_AUTO_CODEC_ORDER[i];
+    const capability: MoonlightProductDecoderCapability = productCodecCapability(capabilities, codec);
+    if (!capability.available) { continue; }
+    if (first === '') { first = codec; }
+    const fits: boolean = capability.maxWidth >= pixels[0] && capability.maxHeight >= pixels[1] &&
+      (capability.maxFps <= 0 || capability.maxFps >= settings.video.fps);
+    if (fits) { return codec; }
+  }
+  return first === '' ? 'h264' : first;
+}
+
+function decoderAvailableOnHost(capability: MoonlightProductDecoderCapability, supported: boolean):
+  MoonlightProductDecoderCapability {
+  return {
+    available: capability.available && supported, maxWidth: capability.maxWidth,
+    maxHeight: capability.maxHeight, maxFps: capability.maxFps
+  };
+}
+
+export function resolveMoonlightHostProductSettings(settings: MoonlightSettings,
+  decoderCapabilities: MoonlightProductDecoderCapabilities, supportedVideoCodecMask: number):
+  MoonlightEffectiveSettings | null {
+  if (!Number.isSafeInteger(supportedVideoCodecMask) || supportedVideoCodecMask < 0 ||
+    supportedVideoCodecMask > 0x10101 || (supportedVideoCodecMask & ~0x10101) !== 0) { return null; }
+  const common: MoonlightProductDecoderCapabilities = {
+    h264: decoderAvailableOnHost(decoderCapabilities.h264, (supportedVideoCodecMask & 0x1) !== 0),
+    hevc: decoderAvailableOnHost(decoderCapabilities.hevc, (supportedVideoCodecMask & 0x100) !== 0),
+    av1: decoderAvailableOnHost(decoderCapabilities.av1, (supportedVideoCodecMask & 0x10000) !== 0)
+  };
+  if (!common.h264.available && !common.hevc.available && !common.av1.available) { return null; }
+  const requested: string = settings.video.codecPreference;
+  if (requested !== 'auto' && !productCodecCapability(common, requested).available) { return null; }
+  return resolveMoonlightProductSettings(settings, common);
+}
+
 export function resolveMoonlightProductSettings(
   settings: MoonlightSettings,
-  decoderCapabilities: MoonlightProductDecoderCapabilities = safeProductDecoderCapabilities()
+  decoderCapabilities: MoonlightProductDecoderCapabilities = safeProductDecoderCapabilities(),
+  hostLayer: MoonlightSettingsLayer | null = null,
+  profileLayer: MoonlightSettingsLayer | null = null
 ): MoonlightEffectiveSettings {
+  // The codec, and so the decoder ceiling, follows the layered request: a game's saved profile can ask for another
+  // codec or resolution than the account-wide settings.
+  const layered: MoonlightSettings = layeredRequestedSettings(settings, hostLayer, profileLayer);
   const codecs: ('h264' | 'hevc' | 'av1')[] = [];
   if (decoderCapabilities.h264.available) { codecs.push('h264'); }
   if (decoderCapabilities.hevc.available) { codecs.push('hevc'); }
   if (decoderCapabilities.av1.available) { codecs.push('av1'); }
   if (codecs.length === 0) { codecs.push('h264'); }
-  const selectedCodec: string = settings.video.codecPreference !== 'auto' &&
-    codecs.indexOf(settings.video.codecPreference as 'h264') >= 0 ?
-    settings.video.codecPreference : codecs.indexOf('h264') >= 0 ? 'h264' : codecs[0];
+  const autoCodec: string = moonlightAutoProductCodec(decoderCapabilities, layered);
+  const explicitCodec: boolean = layered.video.codecPreference !== 'auto' &&
+    codecs.indexOf(layered.video.codecPreference as 'h264') >= 0;
+  const selectedCodec: string = explicitCodec ? layered.video.codecPreference :
+    (codecs.indexOf(autoCodec as 'h264') >= 0 ? autoCodec : codecs[0]);
   const selectedCapability: MoonlightProductDecoderCapability =
     productCodecCapability(decoderCapabilities, selectedCodec);
   const maxWidth: number = selectedCapability.maxWidth >= 320 ?
@@ -293,12 +442,19 @@ export function resolveMoonlightProductSettings(
     reasons: []
   };
   const resolved: MoonlightEffectiveSettings = resolveEffectiveMoonlightSettings(
-    settings, null, null, null, capabilities);
-  if (resolved.effective.network.streamEncryption === 'required') {
-    addAdjustment(resolved.adjustments, 'network.streamEncryption', 'required', 'auto',
-      'required_encryption_proof_unavailable');
-    resolved.effective.network.streamEncryption = 'auto';
+    settings, hostLayer, profileLayer, null, capabilities);
+  // The ceiling above belongs to selectedCodec; an automatic or unavailable codec request resolves to exactly it.
+  if (!explicitCodec && resolved.effective.video.codecPreference !== selectedCodec) {
+    resolved.effective.video.codecPreference = selectedCodec as 'h264';
+    for (let i = 0; i < resolved.adjustments.length; i++) {
+      if (resolved.adjustments[i].path === 'video.codecPreference') {
+        resolved.adjustments[i].effective = selectedCodec;
+      }
+    }
   }
+  // `required` stream encryption reaches the native runtime unchanged. It offers encrypted audio and video and,
+  // once the RTSP handshake has run, stops the connection when the host did not enable both (fail closed); it is
+  // never silently weakened to `auto` here.
   if (resolved.effective.video.latencyMode !== 'lowLatency') {
     addAdjustment(resolved.adjustments, 'video.latencyMode',
       resolved.requested.video.latencyMode, 'lowLatency', 'product_low_latency_only');
@@ -335,6 +491,37 @@ export function resolveMoonlightProductSettings(
     resolved.effective.diagnostics.logLevel = 'error';
   }
   return resolved;
+}
+
+/**
+ * The single automatic step down after the decoder failed on an automatically chosen codec before the first frame:
+ * the failed codec and every codec ranked above it are taken out and the automatic choice runs again over what this
+ * device still decodes (AV1 -> HEVC -> H.264). null when the codec was the user's explicit choice or nothing is left.
+ */
+export function moonlightCodecFallbackSettings(snapshot: MoonlightEffectiveSettings,
+  decoderCapabilities: MoonlightProductDecoderCapabilities): MoonlightEffectiveSettings | null {
+  if (!moonlightEffectiveSettingsAreValid(snapshot) || snapshot.requested.video.codecPreference !== 'auto') {
+    return null;
+  }
+  const failed: string = snapshot.effective.video.codecPreference;
+  const failedRank: number = MOONLIGHT_AUTO_CODEC_ORDER.indexOf(failed);
+  if (failedRank < 0) { return null; }
+  const unavailable: MoonlightProductDecoderCapability = { available: false, maxWidth: 0, maxHeight: 0, maxFps: 0 };
+  const below = (codec: string, capability: MoonlightProductDecoderCapability): MoonlightProductDecoderCapability =>
+    MOONLIGHT_AUTO_CODEC_ORDER.indexOf(codec) > failedRank ? capability : unavailable;
+  const reduced: MoonlightProductDecoderCapabilities = {
+    h264: below('h264', decoderCapabilities.h264),
+    hevc: below('hevc', decoderCapabilities.hevc),
+    av1: below('av1', decoderCapabilities.av1)
+  };
+  if (!reduced.h264.available && !reduced.hevc.available && !reduced.av1.available) { return null; }
+  const next: MoonlightEffectiveSettings = resolveMoonlightProductSettings(snapshot.requested, reduced);
+  const nextCodec: string = next.effective.video.codecPreference;
+  if (nextCodec === failed || MOONLIGHT_AUTO_CODEC_ORDER.indexOf(nextCodec) <= failedRank) { return null; }
+  if (next.adjustments.length < 64) {
+    addAdjustment(next.adjustments, 'video.codecPreference', failed, nextCodec, 'decoder_failed_codec_fallback');
+  }
+  return moonlightEffectiveSettingsAreValid(next) ? next : null;
 }
 
 function adjustmentIsValid(value: MoonlightSettingsAdjustment): boolean {

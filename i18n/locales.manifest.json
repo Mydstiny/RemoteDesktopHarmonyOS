@@ -1,0 +1,36 @@
+{
+  "schemaVersion": 1,
+  "sourceLocale": "zh-CN",
+  "defaultFallbackLocale": "en-US",
+  "osBaseLocale": "en-US",
+  "locales": [
+    {
+      "code": "zh-CN",
+      "ohosQualifier": "zh_CN",
+      "preferredLangTag": "zh-Hans",
+      "nativeName": "简体中文",
+      "englishName": "Simplified Chinese",
+      "direction": "ltr",
+      "fallbackChain": ["en-US"],
+      "pluralRuleId": "none",
+      "intlLocale": "zh-Hans-CN",
+      "speechLocale": "zh-CN",
+      "ttsLanguageName": "Chinese",
+      "matchPrefixes": ["zh-Hans", "zh-CN", "zh-SG", "zh-Hant", "zh-TW", "zh-HK", "zh"]
+    },
+    {
+      "code": "en-US",
+      "ohosQualifier": "en_US",
+      "preferredLangTag": "en-Latn-US",
+      "nativeName": "English",
+      "englishName": "English",
+      "direction": "ltr",
+      "fallbackChain": ["zh-CN"],
+      "pluralRuleId": "en_like",
+      "intlLocale": "en-US",
+      "speechLocale": "en-US",
+      "ttsLanguageName": "English",
+      "matchPrefixes": ["en"]
+    }
+  ]
+}

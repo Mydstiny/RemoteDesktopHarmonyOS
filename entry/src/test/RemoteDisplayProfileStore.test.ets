@@ -9,7 +9,10 @@ import {
   RemoteDisplayProfileMigrationScope,
   RemoteDisplayProfileScope,
   RemoteDisplayProfileStore,
+  adoptRdpDisplayDefaults,
   deserializeRemoteDisplayProfileEnvelope,
+  RDP_DISPLAY_DEFAULTS_HOST_ID,
+  rdpDisplayDefaultsStorageKey,
   remoteDisplayProfileLegacyMigrationKey,
   remoteDisplayProfileStorageKey,
   serializeRemoteDisplayProfileEnvelope,
@@ -41,6 +44,34 @@ class MemoryRemoteDisplayProfileAdapter implements RemoteDisplayProfilePreferenc
 
 export default function remoteDisplayProfileStoreTest(): void {
   describe('RemoteDisplayProfileStore', (): void => {
+    it('explicit_defaults_replace_old_choices_once_and_remain_owner_device_local', 0, (): void => {
+      const adapter = new MemoryRemoteDisplayProfileAdapter();
+      setRemoteDisplayProfilePreferenceAdapterForTest(adapter);
+      const store = new RemoteDisplayProfileStore();
+      store.init({} as common.Context);
+      const scope: RemoteDisplayProfileMigrationScope = { ownerScopeId: 'a', deviceScope: 'pc' };
+      const defaults = defaultRemoteDisplayProfile(RDP_DISPLAY_DEFAULTS_HOST_ID, 'rdp', 'settings-default', 10);
+      defaults.deviceScope = 'pc';
+      defaults.resolution = { mode: 'custom', presetId: 'custom', width: 2560, height: 1600 };
+      expect(store.saveRdpDefaults(scope, defaults)).assertTrue();
+      const saved = store.loadRdpDefaults(scope);
+      expect(saved !== null).assertTrue();
+      const old = defaultRemoteDisplayProfile('host-a', 'rdp');
+      const next = adoptRdpDisplayDefaults(old, saved);
+      expect(next.hostId).assertEqual('host-a');
+      expect(next.resolution.width).assertEqual(2560);
+      next.resolution.width = 3000;
+      expect(adoptRdpDisplayDefaults(next, saved).resolution.width).assertEqual(3000);
+      expect(saved?.resolution.width).assertEqual(2560);
+      expect(store.loadRdpDefaults({ ownerScopeId: 'b', deviceScope: 'pc' })).assertNull();
+      expect(store.loadRdpDefaults({ ownerScopeId: 'a', deviceScope: 'phone' })).assertNull();
+      expect(store.saveRdpDefaults(scope, defaults)).assertTrue();
+      expect((store.loadRdpDefaults(scope)?.updatedAt ?? 0) > (saved?.updatedAt ?? 0)).assertTrue();
+      adapter.failWrites.add(rdpDisplayDefaultsStorageKey(scope));
+      expect(store.saveRdpDefaults(scope, defaults)).assertFalse();
+      setRemoteDisplayProfilePreferenceAdapterForTest(null);
+    });
+
     it('separates_profiles_by_owner_host_and_device_scope', 0, (): void => {
       const adapter = new MemoryRemoteDisplayProfileAdapter();
       setRemoteDisplayProfilePreferenceAdapterForTest(adapter);

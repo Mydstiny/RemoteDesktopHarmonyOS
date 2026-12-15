@@ -1,6 +1,7 @@
 import { common } from '@kit.AbilityKit';
 import { preferences } from '@kit.ArkData';
 import { hilog } from '@kit.PerformanceAnalysisKit';
+import { t } from './i18n/I18nService';
 
 const DOMAIN: number = 0x0029;
 const TAG: string = 'AppClone';
@@ -39,10 +40,10 @@ export function appClonePolicyForIndex(value: number): AppClonePolicySnapshot {
     cloudSyncAllowed: detected && !isClone,
     accountKitAllowed: detected && !isClone,
     statusText: !detected
-      ? '实例状态未确认 · 云同步已暂停'
+      ? t('common.appclonecontext.6308a8', undefined, '实例状态未确认 · 云同步已暂停')
       : (isClone
-        ? '应用分身 #' + cloneIndex.toString() + ' · 数据仅保存在本机'
-        : '主应用 · 云同步策略保持不变')
+        ? t('common.appclonecontext.97f544', undefined, '应用分身 #') + cloneIndex.toString() + t('common.appclonecontext.8b8fe2', undefined, ' · 数据仅保存在本机')
+        : t('common.appclonecontext.6f669d', undefined, '主应用 · 云同步策略保持不变'))
   };
 }
 
@@ -115,6 +116,7 @@ export class AppCloneContext {
   }
 
   snapshot(): AppClonePolicySnapshot {
+    const dynamicStatusText: string = appClonePolicyForIndex(this.policy.cloneIndex).statusText;
     return {
       cloneIndex: this.policy.cloneIndex,
       detected: this.policy.detected,
@@ -122,7 +124,7 @@ export class AppCloneContext {
       localOnly: this.policy.localOnly,
       cloudSyncAllowed: this.policy.cloudSyncAllowed,
       accountKitAllowed: this.policy.accountKitAllowed,
-      statusText: this.policy.statusText
+      statusText: dynamicStatusText
     };
   }
 

@@ -25,7 +25,6 @@ import {
   moonlightVerificationMatchesFence,
   parseMoonlightServerInfo
 } from '../main/ets/services/MoonlightLanProbeService';
-
 class FakeMoonlightMdnsDiscovery implements MoonlightMdnsDiscovery {
   private discoveryStartCallback: MoonlightMdnsDiscoveryStartCallback | null = null;
   private serviceFoundCallback: MoonlightMdnsServiceCallback | null = null;
@@ -396,6 +395,22 @@ export default function moonlightLanDiscoveryServiceTest(): void {
       }
       expect(resolveMoonlightLanCandidate(firstFence, discovered,
         resolvedInfo('Gaming PC', 'fe80::20', 47989)) === null).assertTrue();
+    });
+
+    it('keeps_a_public_external_ip_as_a_wan_candidate', 0, (): void => {
+      const address: MoonlightAddress = {
+        host: '192.168.1.20', family: 'ipv4', port: 47989
+      };
+      const withWan: string = '<root status_code="200"><uniqueid>sunshine-1</uniqueid>' +
+        '<ExternalIP>203.0.114.7</ExternalIP><ExternalPort>47989</ExternalPort></root>';
+      const parsed = parseMoonlightServerInfo(withWan, address, 'sunshine-1');
+      expect(parsed === null).assertFalse();
+      expect(parsed?.externalAddress?.host).assertEqual('203.0.114.7');
+      expect(parsed?.externalAddress?.source).assertEqual('wan');
+      const privateOnly: string = '<root status_code="200"><uniqueid>sunshine-1</uniqueid>' +
+        '<ExternalIP>10.0.0.5</ExternalIP></root>';
+      expect(parseMoonlightServerInfo(privateOnly, address, 'sunshine-1')?.externalAddress === undefined)
+        .assertTrue();
     });
 
     it('requires_mdns_and_serverinfo_uuid_to_match_without_truncation', 0, (): void => {

@@ -2,11 +2,14 @@ export enum StartupMode { FIRST_INSTALL_GUIDE, RELEASE_NOTES, LOGIN }
 
 function parseVersion(value: string): number[] | null {
   const parts: string[] = value.split('.');
-  if (parts.length !== 3) { return null; }
+  // 1.1.5.1 was a published hotfix; users may upgrade directly from it.
+  if (parts.length !== 3 && parts.length !== 4) { return null; }
   const values: number[] = [];
   for (let i: number = 0; i < parts.length; i++) {
     if (!/^\d+$/.test(parts[i])) { return null; }
-    values.push(Number(parts[i]));
+    const part: number = Number(parts[i]);
+    if (!Number.isSafeInteger(part)) { return null; }
+    values.push(part);
   }
   return values;
 }
@@ -15,9 +18,11 @@ export function compareReleaseVersion(left: string, right: string): number {
   const a: number[] | null = parseVersion(left);
   const b: number[] | null = parseVersion(right);
   if (a === null || b === null) { return 0; }
-  for (let i: number = 0; i < 3; i++) {
-    if (a[i] < b[i]) { return -1; }
-    if (a[i] > b[i]) { return 1; }
+  for (let i: number = 0; i < Math.max(a.length, b.length); i++) {
+    const leftPart: number = a[i] ?? 0;
+    const rightPart: number = b[i] ?? 0;
+    if (leftPart < rightPart) { return -1; }
+    if (leftPart > rightPart) { return 1; }
   }
   return 0;
 }

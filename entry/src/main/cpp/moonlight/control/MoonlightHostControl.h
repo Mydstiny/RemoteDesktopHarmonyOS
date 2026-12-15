@@ -61,6 +61,7 @@ enum class MoonlightHostControlCode : std::uint8_t {
     TransportFailure,
     ProtocolFailure,
     ShuttingDown,
+    CodecUnavailable,
 };
 
 enum class MoonlightHostControlTruth : std::uint8_t {
@@ -148,6 +149,24 @@ struct REMOTEDESK_MOONLIGHT_CONTROL_HIDDEN MoonlightCatalogRequest final {
     MoonlightHostControlContext context {};
 };
 
+// App artwork (/appasset) limits: one image is at most 2 MiB and must be a PNG
+// or JPEG by its magic bytes; at most three artwork reads run at once per
+// process, a fourth is refused as Busy before any host request.
+inline constexpr std::size_t kMoonlightAppAssetMaxBytes = 2U * 1024U * 1024U;
+inline constexpr std::size_t kMoonlightAppAssetMaxConcurrent = 3U;
+
+REMOTEDESK_MOONLIGHT_CONTROL_HIDDEN constexpr bool moonlightAppAssetImageAccepted(
+    const std::uint8_t* bytes, std::size_t size) noexcept {
+    if (bytes == nullptr || size < 8U || size > kMoonlightAppAssetMaxBytes) {
+        return false;
+    }
+    const bool png = bytes[0] == 0x89U && bytes[1] == 0x50U && bytes[2] == 0x4EU &&
+        bytes[3] == 0x47U && bytes[4] == 0x0DU && bytes[5] == 0x0AU &&
+        bytes[6] == 0x1AU && bytes[7] == 0x0AU;
+    const bool jpeg = bytes[0] == 0xFFU && bytes[1] == 0xD8U && bytes[2] == 0xFFU;
+    return png || jpeg;
+}
+
 struct REMOTEDESK_MOONLIGHT_CONTROL_HIDDEN MoonlightAssetRequest final {
     MoonlightHostControlContext context {};
     std::uint32_t appId = 0;
@@ -207,6 +226,8 @@ struct REMOTEDESK_MOONLIGHT_CONTROL_HIDDEN MoonlightHostControlResult final {
     std::uint64_t observedAtMs = 0;
     bool idempotent = false;
     bool mutationMayHaveBeenSent = false;
+    // Only the publicly advertised decoder-format bits from a pinned preflight.
+    std::uint32_t supportedVideoCodecMask = 0;
     std::vector<MoonlightAppEntry> apps;
     std::vector<std::uint8_t> asset;
     std::optional<std::string> rtspSessionUrl;

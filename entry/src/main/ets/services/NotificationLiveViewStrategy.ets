@@ -11,6 +11,7 @@ import { notificationManager } from '@kit.NotificationKit';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { LiveViewConnectionInfo, LiveViewStrategy } from './LiveViewTypes';
+import { t } from './i18n/I18nService';
 
 const TAG = 'NotifyLiveView';
 const DOMAIN = 0x0015;
@@ -83,11 +84,11 @@ export class NotificationLiveViewStrategy implements LiveViewStrategy {
     }
 
     try {
-      const title: string = info.protocolLabel + ' 远程连接运行中';
+      const title: string = info.protocolLabel + t('common.notificationliveviewstrategy.5a8fbb', undefined, ' 远程连接运行中');
       const durationText: string = this.getDurationText();
-      const text: string = '已连接 ' + info.hostAddress +
+      const text: string = t('common.notificationliveviewstrategy.794a39', undefined, '已连接 ') + info.hostAddress +
         (durationText.length > 0 ? ' · ' + durationText : '') +
-        (info.hasAudio ? ' · 含音频' : '');
+        (info.hasAudio ? t('common.notificationliveviewstrategy.f33be5', undefined, ' · 含音频') : '');
 
       const request: notificationManager.NotificationRequest = {
         content: {
@@ -95,7 +96,7 @@ export class NotificationLiveViewStrategy implements LiveViewStrategy {
           normal: {
             title: title,
             text: text,
-            additionalText: durationText.length > 0 ? '已持续 ' + durationText : ''
+            additionalText: durationText.length > 0 ? t('common.notificationliveviewstrategy.d70472', undefined, '已持续 ') + durationText : ''
           }
         },
         id: this.notificationId,

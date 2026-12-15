@@ -1,0 +1,144 @@
+diff --git a/include/freerdp/crypto/tls_diagnostics.h b/include/freerdp/crypto/tls_diagnostics.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..11f040eb2ae56495ea3f5c2a023152cc3cf71e1d
+--- /dev/null
++++ b/include/freerdp/crypto/tls_diagnostics.h
+@@ -0,0 +1,44 @@
++/**
++ * FreeRDP: A Remote Desktop Protocol Implementation
++ * TLS handshake failure evidence for embedders
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *     http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++#ifndef FREERDP_CRYPTO_TLS_DIAGNOSTICS_H
++#define FREERDP_CRYPTO_TLS_DIAGNOSTICS_H
++
++#include <freerdp/api.h>
++#include <freerdp/types.h>
++
++#ifdef __cplusplus
++extern "C"
++{
++#endif
++
++	/**
++	 * The last client TLS handshake failure on the calling thread: the first
++	 * OpenSSL error code (0 when the peer closed or reset the connection
++	 * without an OpenSSL error) and errno at that moment. Returns FALSE when
++	 * no handshake failed on this thread since the last reset.
++	 */
++	FREERDP_API BOOL freerdp_tls_last_handshake_failure(UINT32* opensslError, INT32* sysErrno);
++
++	/** Forget the recorded failure before a new connection attempt on this thread. */
++	FREERDP_API void freerdp_tls_reset_handshake_failure(void);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif /* FREERDP_CRYPTO_TLS_DIAGNOSTICS_H */
+diff --git a/libfreerdp/crypto/tls.c b/libfreerdp/crypto/tls.c
+index 4ee5e8e4625a84ef25e3b52072e4ccbde0965d47..4ef9032a5569e8dd742b11100f187428b01182e0 100644
+--- a/libfreerdp/crypto/tls.c
++++ b/libfreerdp/crypto/tls.c
+@@ -42,6 +42,7 @@
+ 
+ #include <freerdp/log.h>
+ #include "../crypto/tls.h"
++#include <freerdp/crypto/tls_diagnostics.h>
+ #include "../core/tcp.h"
+ 
+ #include "opensslcompat.h"
+@@ -928,6 +929,30 @@ static BOOL tls_prepare(rdpTls* tls, BIO* underlying, SSL_METHOD* method, int op
+ 
+ 	SSL_CTX_set_mode(tls->ctx, SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER | SSL_MODE_ENABLE_PARTIAL_WRITE);
+ 	SSL_CTX_set_options(tls->ctx, WINPR_ASSERTING_INT_CAST(uint64_t, options));
++	/* RemoteDesk: security level 0 is only chosen when the user agreed to legacy
++	 * TLS for this host. Talk to old servers the way older clients (mstsc) do:
++	 * accept servers without secure renegotiation (RFC 5746) and leave out the
++	 * extensions some old stacks reject. Never applied at the default level. */
++	if (clientMode && (settings->TlsSecLevel == 0))
++	{
++		uint64_t compat = 0;
++#ifdef SSL_OP_LEGACY_SERVER_CONNECT
++		compat |= SSL_OP_LEGACY_SERVER_CONNECT;
++#endif
++#ifdef SSL_OP_NO_TICKET
++		compat |= SSL_OP_NO_TICKET;
++#endif
++#ifdef SSL_OP_NO_ENCRYPT_THEN_MAC
++		compat |= SSL_OP_NO_ENCRYPT_THEN_MAC;
++#endif
++#ifdef SSL_OP_NO_EXTENDED_MASTER_SECRET
++		compat |= SSL_OP_NO_EXTENDED_MASTER_SECRET;
++#endif
++#ifdef SSL_OP_TLSEXT_PADDING
++		compat |= SSL_OP_TLSEXT_PADDING;
++#endif
++		SSL_CTX_set_options(tls->ctx, compat);
++	}
+ 	SSL_CTX_set_read_ahead(tls->ctx, 1);
+ #if OPENSSL_VERSION_NUMBER >= 0x10100000L || defined(LIBRESSL_VERSION_NUMBER)
+ 	UINT16 version = freerdp_settings_get_uint16(settings, FreeRDP_TLSMinVersion);
+@@ -1080,17 +1105,50 @@ static int bio_err_print(const char* str, size_t len, void* u)
+ 	return 0;
+ }
+ 
++/* RemoteDesk: the last client handshake failure on this thread, read by the
++ * embedder after freerdp_connect() failed (the error queue is printed and
++ * drained below). */
++static WINPR_TLS BOOL tls_last_failure_set = FALSE;
++static WINPR_TLS UINT32 tls_last_failure_error = 0;
++static WINPR_TLS INT32 tls_last_failure_errno = 0;
++
++BOOL freerdp_tls_last_handshake_failure(UINT32* opensslError, INT32* sysErrno)
++{
++	if (opensslError)
++		*opensslError = tls_last_failure_error;
++	if (sysErrno)
++		*sysErrno = tls_last_failure_errno;
++	return tls_last_failure_set;
++}
++
++void freerdp_tls_reset_handshake_failure(void)
++{
++	tls_last_failure_set = FALSE;
++	tls_last_failure_error = 0;
++	tls_last_failure_errno = 0;
++}
++
+ TlsHandshakeResult freerdp_tls_handshake(rdpTls* tls)
+ {
+ 	TlsHandshakeResult ret = TLS_HANDSHAKE_ERROR;
+ 
+ 	WINPR_ASSERT(tls);
++	/* Only this handshake step's errors, so the recorded failure is not a stale one. */
++	if (tls->isClientMode)
++		ERR_clear_error();
++	errno = 0;
+ 	const long status = BIO_do_handshake(tls->bio);
+ 	if (status != 1)
+ 	{
+ 		if (!BIO_should_retry(tls->bio))
+ 		{
+ 			wLog* log = WLog_Get(TAG);
++			if (tls->isClientMode)
++			{
++				tls_last_failure_set = TRUE;
++				tls_last_failure_error = (UINT32)ERR_peek_error();
++				tls_last_failure_errno = (INT32)errno;
++			}
+ 			WLog_Print(log, WLOG_ERROR, "BIO_do_handshake failed");
+ 			ERR_print_errors_cb(bio_err_print, log);
+ 			return TLS_HANDSHAKE_ERROR;

@@ -1,0 +1,38 @@
+{
+  "schema": 1,
+  "abi": "arm64-v8a",
+  "target": "aarch64-linux-ohos",
+  "compiler": "OHOS (dev) clang version 15.0.4 (llvm-project 329916b990b43824d4b7e67de911fee7a966b1c8)",
+  "nativeSdkDeclaredApi": "26",
+  "nativeSdkVersion": "26.0.0.105",
+  "source": {
+    "schema": 1,
+    "version": "8.1.2",
+    "sourceFlavor": "official-git",
+    "archiveSha256": "2ae7e42343cfffb811d15cfe98b6d005f082595fcdf034d30a4ff90cfed9f9c6",
+    "gitCommit": "38b88335f99e76ed89ff3c93f877fdefce736c13",
+    "sourceTreeSha256": "3b13c9d57d321614aec9aa305c66f0737d70f70caa3b5ca22e061e174a11c8e0",
+    "sourceFiles": 10136,
+    "generatedVersionFile": true,
+    "licenseSha256": {
+      "LICENSE.md": "2e1d16c72fd74e12063776371da757322f8b77589386532f4fd8634bde7de1af",
+      "COPYING.LGPLv2.1": "246041b6ecf9bc32d718a62c57877c78b5eb397b6467e74ed7ae2626ab189c30"
+    }
+  },
+  "gplEnabled": false,
+  "nonfreeEnabled": false,
+  "diagnosticConfiguration": "#define FFMPEG_CONFIGURATION \"--prefix=PROJECT_ROOT/libs/ffmpeg-ohos/arm64-v8a --target-os=linux --arch=aarch64 --enable-cross-compile --cc=OHOS_NATIVE/llvm/bin/clang --ar=OHOS_NATIVE/llvm/bin/llvm-ar --ranlib=OHOS_NATIVE/llvm/bin/llvm-ranlib --strip=OHOS_NATIVE/llvm/bin/llvm-strip --extra-cflags='--target=aarch64-linux-ohos --sysroot=OHOS_NATIVE/sysroot -fPIC -O3 -D__MUSL__ -ffile-prefix-map=PROJECT_ROOT=PROJECT_ROOT -ffile-prefix-map=OHOS_NATIVE=OHOS_NATIVE -ffile-prefix-map=FFMPEG_SOURCE=FFMPEG_SOURCE' --extra-ldflags='--target=aarch64-linux-ohos --sysroot=OHOS_NATIVE/sysroot' --enable-static --disable-shared --enable-pic --disable-gpl --disable-nonfree --enable-asm --enable-inline-asm --enable-neon --disable-autodetect --disable-programs --disable-doc --disable-debug --disable-network --disable-avdevice --disable-avfilter --disable-avformat --disable-swresample --enable-avcodec --enable-avutil --enable-swscale --disable-everything --enable-decoder=vp8 --enable-decoder=vp9 --enable-decoder=av1 --enable-parser=vp8 --enable-parser=vp9 --enable-parser=av1 --enable-decoder=h264 --enable-decoder=hevc --enable-parser=h264 --enable-parser=hevc --disable-iconv --disable-zlib --disable-bzlib --disable-lzma\"",
+  "decoders": {
+    "h264": true,
+    "hevc": true,
+    "vp8": true,
+    "vp9": true,
+    "av1": true
+  },
+  "libraries": {
+    "libavcodec.a": "d32448dd7e69f78a8e8d5f1ca37b6c79950f31942ef2d639fa64d5bca51624e5",
+    "libavutil.a": "2bc771296ee774e6cd1bb316947e93f707e2c6c527bdf64b0e0cc56a9242b4d0",
+    "libswscale.a": "9d5f81b309c03de3371e24c6826e863b309d594e21eab979147da508c3831471"
+  },
+  "runtimeCodecAcceptance": false
+}

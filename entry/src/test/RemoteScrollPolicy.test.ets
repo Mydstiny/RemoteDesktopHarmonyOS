@@ -6,6 +6,9 @@ import { describe, it, expect } from '@ohos/hypium';
 import {
   accumulateRemoteScroll,
   axisEventCarriesWheelDetent,
+  filterTouchpadAxes,
+  REMOTE_SCROLL_MAX_TOUCHPAD_SAMPLE_VP,
+  TouchpadAxes,
   isTouchScrollDiscontinuity,
   MAC_TRACKPAD_UNITS_PER_PIXEL,
   mouseWheelUnits,
@@ -70,11 +73,12 @@ export default function remoteScrollPolicyTest(): void {
 
     it('keeps_slow_motion_as_a_carried_fraction', 0, (): void => {
       const slow: number[] = [];
-      for (let i = 0; i < 30; i++) { slow.push(touchpadWheelUnits(0.5, 1, 100)); }
-      // 15 vp = 120 units = one notch, reached without losing the sub-notch samples.
-      expect(sendAll(slow, 'notches', true)).assertEqual(1);
-      expect(sendAll(slow, 'clicks', true)).assertEqual(120 / VNC_WHEEL_UNITS_PER_CLICK);
-      expect(sendAll(slow, 'pixels', true)).assertEqual(120 / MAC_TRACKPAD_UNITS_PER_PIXEL);
+      for (let i = 0; i < 48; i++) { slow.push(touchpadWheelUnits(0.5, 1, 100)); }
+      // 24 vp of tiny samples still adds up, without losing the sub-notch travel.
+      const total: number = 24 * TOUCHPAD_WHEEL_UNITS_PER_VP;
+      expect(sendAll(slow, 'notches', true)).assertEqual(Math.trunc(total / WHEEL_UNITS_PER_NOTCH));
+      expect(sendAll(slow, 'clicks', true)).assertEqual(Math.trunc(total / VNC_WHEEL_UNITS_PER_CLICK));
+      expect(sendAll(slow, 'pixels', true)).assertEqual(Math.trunc(total / MAC_TRACKPAD_UNITS_PER_PIXEL));
     });
 
     it('drops_the_fraction_on_reversal_and_after_an_idle_gap', 0, (): void => {
@@ -105,6 +109,21 @@ export default function remoteScrollPolicyTest(): void {
       expect(isTouchScrollDiscontinuity(4)).assertFalse();
       expect(isTouchScrollDiscontinuity(-200)).assertTrue();
       expect(isTouchScrollDiscontinuity(NaN)).assertTrue();
+    });
+
+    it('keeps_a_two_axis_swipe_on_its_dominant_axis', 0, (): void => {
+      const vertical: TouchpadAxes = filterTouchpadAxes(1, 6);
+      expect(vertical.x).assertEqual(0);
+      expect(vertical.y).assertEqual(6);
+      const horizontal: TouchpadAxes = filterTouchpadAxes(-5, 1);
+      expect(horizontal.x).assertEqual(-5);
+      expect(horizontal.y).assertEqual(0);
+      const diagonal: TouchpadAxes = filterTouchpadAxes(3, 3);
+      expect(diagonal.x).assertEqual(3);
+      const noise: TouchpadAxes = filterTouchpadAxes(0.1, -0.1);
+      expect(noise.y).assertEqual(0);
+      // One sample's travel is bounded even when a device reports large raw units.
+      expect(touchpadWheelUnits(500, 1, 100)).assertEqual(REMOTE_SCROLL_MAX_TOUCHPAD_SAMPLE_VP * TOUCHPAD_WHEEL_UNITS_PER_VP);
     });
   });
 }

@@ -1,7 +1,7 @@
-prefix=C:/Users/14288/DevEcoStudioProjects/RemoteDesktop/libs/ffmpeg-ohos/arm64-v8a
+prefix=${pcfiledir}/../..
 exec_prefix=${prefix}
-libdir=C:/Users/14288/DevEcoStudioProjects/RemoteDesktop/libs/ffmpeg-ohos/arm64-v8a/lib
-includedir=C:/Users/14288/DevEcoStudioProjects/RemoteDesktop/libs/ffmpeg-ohos/arm64-v8a/include
+libdir=${prefix}/lib
+includedir=${prefix}/include
 
 Name: libavcodec
 Description: FFmpeg codec library

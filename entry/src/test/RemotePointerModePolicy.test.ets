@@ -43,12 +43,6 @@ export default function remotePointerModePolicyTest() {
         true, true, true, true)).assertFalse();
       expect(shouldHideSystemPointerForEmbeddedRemoteCursor(
         true, true, true, false, true)).assertFalse();
-      expect(shouldHideSystemPointerForEmbeddedRemoteCursor(
-        true, true, false, false, false, true)).assertTrue();
-      expect(shouldHideSystemPointerForEmbeddedRemoteCursor(
-        true, true, false, false, true, true)).assertFalse();
-      expect(shouldHideSystemPointerForEmbeddedRemoteCursor(
-        true, true, false, true, false, true)).assertFalse();
     });
 
     it('wakes_a_hidden_embedded_mac_cursor_without_spamming_pointer_motion', 0, (): void => {

@@ -1,5 +1,7 @@
 #include "test_runner.h"
 #include "audio/audio_activity_state.h"
+#include <cmath>
+#include <limits>
 
 RDP_TEST_CASE(audio_activity_starts_inactive_until_pcm_arrives) {
     AudioActivityState state;
@@ -48,4 +50,29 @@ RDP_TEST_CASE(audio_activity_clock_rollback_does_not_suspend_early) {
     RDP_ASSERT(!state.pollInactivity(4999));
     RDP_ASSERT(!state.pollInactivity(6000));
     RDP_ASSERT(state.pollInactivity(6500));
+}
+
+RDP_TEST_CASE(audio_activity_volume_defaults_clamps_and_resets) {
+    AudioActivityState state;
+    RDP_ASSERT(std::fabs(state.volume() - 1.0f) < 1e-6f);
+    state.setVolume(0.45f);
+    RDP_ASSERT(std::fabs(state.volume() - 0.45f) < 1e-6f);
+    state.setVolume(-0.25f);
+    RDP_ASSERT(std::fabs(state.volume() - 0.0f) < 1e-6f);
+    state.setVolume(1.8f);
+    RDP_ASSERT(std::fabs(state.volume() - 1.0f) < 1e-6f);
+    state.setVolume(std::numeric_limits<float>::quiet_NaN());
+    RDP_ASSERT(std::fabs(state.volume() - 0.0f) < 1e-6f);
+    state.setVolume(0.3f);
+    state.reset();
+    RDP_ASSERT(std::fabs(state.volume() - 1.0f) < 1e-6f);
+}
+
+RDP_TEST_CASE(audio_workspace_focus_rejects_pcm_until_selected) {
+    RDP_ASSERT(!AudioFocusAllowsPlayback(false, true, false));
+    RDP_ASSERT(!AudioFocusAllowsPlayback(false, true, true));
+    RDP_ASSERT(AudioFocusAllowsPlayback(true, true, false));
+    RDP_ASSERT(AudioFocusAllowsPlayback(true, true, true));
+    RDP_ASSERT(AudioFocusAllowsPlayback(false, false, false));
+    RDP_ASSERT(!AudioFocusAllowsPlayback(false, false, true));
 }

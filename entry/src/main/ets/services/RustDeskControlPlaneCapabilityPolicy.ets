@@ -1,3 +1,4 @@
+import { parseRustDeskTransportEndpoint, rustDeskTransportAuthority } from './RustDeskTransportEndpointPolicy';
 import { cryptoFramework } from '@kit.CryptoArchitectureKit';
 import { util } from '@kit.ArkTS';
 import { RustDeskRelayConfig } from '../model/RustDeskRelayConfig';
@@ -12,11 +13,7 @@ import {
   RustDeskControlPlaneCapabilitySource
 } from './RustDeskControlPlanePolicy';
 import { normalizeRustDeskProServerUrl } from './RustDeskProApiPolicy';
-import {
-  EndpointAddressResult,
-  formatEndpointHostPort,
-  parseEndpointFields
-} from './EndpointAddressPolicy';
+import { t } from './i18n/I18nService';
 
 const CAPABILITY_SCHEMA_VERSION: number = 2;
 const CAPABILITY_HASH_DOMAIN: string =
@@ -46,7 +43,8 @@ export interface RustDeskControlPlaneCapabilityBinding {
  * No issuer is registered in this release because RustDesk Server Pro does
  * not publish a capability response/signature contract that this independent
  * client can safely verify. Keeping the registry empty is intentional:
- * address-book sync works, while rendezvous token projection fails closed.
+ * a proof cannot be minted locally. Same-deployment binding without a proof
+ * is evaluated separately by RustDeskConnectionContextPolicy.
  */
 export interface RustDeskControlPlaneCapabilityAttestation {
   source: RustDeskControlPlaneCapabilitySource
@@ -104,26 +102,26 @@ function sha256Fingerprint(kind: string, value: string): string {
 
 function canonicalApiOrigin(value: string): string {
   try {
-    return normalizeRustDeskProServerUrl(value).toLowerCase();
+    return normalizeRustDeskProServerUrl(value);
   } catch (_err) {
     return '';
   }
 }
 
 function endpointFingerprint(kind: string, host: string, port: number): string {
-  const parsed: EndpointAddressResult = parseEndpointFields(host, port);
+  const parsed = parseRustDeskTransportEndpoint(host, port);
   if (!parsed.ok || parsed.endpoint.scope !== '') {
     return '';
   }
-  return sha256Fingerprint(kind, formatEndpointHostPort(parsed.endpoint));
+  return sha256Fingerprint(kind, rustDeskTransportAuthority(parsed));
 }
 
 function endpointComparisonKey(host: string, port: number): string {
-  const parsed: EndpointAddressResult = parseEndpointFields(host, port);
+  const parsed = parseRustDeskTransportEndpoint(host, port);
   if (!parsed.ok || parsed.endpoint.scope !== '') {
     return 'invalid\u001f' + host + '\u001f' + port.toString();
   }
-  return formatEndpointHostPort(parsed.endpoint);
+  return rustDeskTransportAuthority(parsed);
 }
 
 export function rustDeskControlPlaneBindingIdentity(
@@ -137,8 +135,10 @@ export function rustDeskControlPlaneBindingIdentity(
   }
   const accountApiOrigin: string =
     canonicalApiOrigin(binding.accountApiServer);
-  const configuredApiOrigin: string =
-    canonicalApiOrigin(binding.configuredApiServer);
+  // A relay whose API field is still blank (the post-login backfill can be deferred by a cloud restore) uses the
+  // API its own logged-in account came from: the account is already bound to this relay by relayId.
+  const configuredApiOrigin: string = binding.configuredApiServer.trim() === ''
+    ? accountApiOrigin : canonicalApiOrigin(binding.configuredApiServer);
   if (accountApiOrigin === '' ||
     accountApiOrigin !== configuredApiOrigin) {
     result.code = 'identity_invalid';
@@ -149,15 +149,17 @@ export function rustDeskControlPlaneBindingIdentity(
     result.code = 'token_binding_missing';
     return result;
   }
-  if (binding.serverKey.trim() === '' ||
-    binding.serverKeyMode.trim() === '') {
-    result.code = 'server_identity_missing';
-    return result;
-  }
+  // A relay without a Key still carries its account, as the official client does: Server Pro deployments that
+  // do not enforce a Key accept the token on its own.
+
   const rendezvousFingerprint: string = endpointFingerprint(
     'rendezvous', binding.idServer, binding.idServerPort);
-  const relayFingerprint: string = endpointFingerprint(
-    'relay', binding.relayServer, binding.relayPort);
+  // A blank Relay means hbbs assigns it (the add form's default): bind to
+  // that choice and the ID server it comes from instead of failing the
+  // whole identity, which used to block every such Server Pro relay.
+  const relayFingerprint: string = binding.relayServer.trim() === ''
+    ? endpointFingerprint('relay-advertised-by', binding.idServer, binding.idServerPort)
+    : endpointFingerprint('relay', binding.relayServer, binding.relayPort);
   if (rendezvousFingerprint === '' || relayFingerprint === '') {
     result.code = 'endpoint_invalid';
     return result;
@@ -249,13 +251,13 @@ export function issueRustDeskControlPlaneCapabilityProof(
   const result = new RustDeskControlPlaneCapabilityIssueResult();
   if (attestation.source === 'none') {
     result.code = 'unsupported_source';
-    result.message = '该地址簿来源没有已验证的控制面协议能力。';
+    result.message = t('rustdesk.rustdeskcontrolplanecapabili.0ccfe3', undefined, '还没有确认这个地址簿服务支持连接时携带账号。');
     return result;
   }
   if (!attestationIsTrusted(attestation)) {
     result.code = 'untrusted_attestation';
     result.message =
-      '地址簿已同步；当前没有可验证的控制面能力提供方，连接按 API-only 处理。';
+      t('rustdesk.rustdeskcontrolplanecapabili.17b033', undefined, '地址簿已同步；未能确认服务器支持连接时携带账号，连接时不会附带账号令牌。');
     return result;
   }
   const identity: RustDeskControlPlaneBindingIdentityResult =
@@ -264,21 +266,21 @@ export function issueRustDeskControlPlaneCapabilityProof(
     result.code = identity.code;
     switch (identity.code) {
       case 'owner_binding_missing':
-        result.message = '账号数据域尚未就绪，无法绑定控制面能力。';
+        result.message = t('rustdesk.rustdeskcontrolplanecapabili.9fa1bd', undefined, '账号数据还没准备好，暂时无法确认服务器是否支持连接时携带账号。');
         break;
       case 'token_binding_missing':
-        result.message = '登录令牌身份不完整，控制面令牌保持禁用。';
+        result.message = t('rustdesk.rustdeskcontrolplanecapabili.85d29b', undefined, '登录信息不完整，连接时不会附带账号令牌。');
         break;
       case 'server_identity_missing':
         result.message =
-          '服务器公钥／共享 Key 尚未确认，控制面令牌保持禁用。';
+          t('rustdesk.rustdeskcontrolplanecapabili.b6b6f9', undefined, '服务器公钥或共享密钥尚未确认，连接时不会附带账号令牌。');
         break;
       case 'endpoint_invalid':
-        result.message = 'ID 或 Relay 端点无效，控制面令牌保持禁用。';
+        result.message = t('rustdesk.rustdeskcontrolplanecapabili.e5f522', undefined, 'ID 服务器或中继地址无效，连接时不会附带账号令牌。');
         break;
       default:
         result.message =
-          '登录 API 与当前中继 API 配置不一致，控制面令牌保持禁用。';
+          t('rustdesk.rustdeskcontrolplanecapabili.de310c', undefined, '登录 API 与当前中继的 API 配置不一致，连接时不会附带账号令牌。');
         break;
     }
     return result;

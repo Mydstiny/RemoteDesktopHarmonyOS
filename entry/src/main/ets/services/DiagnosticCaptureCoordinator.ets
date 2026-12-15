@@ -19,7 +19,7 @@ export interface DiagnosticCaptureCoordinatorStatus extends DiagnosticCaptureSta
  *
  * Runtime samplers intentionally keep using DiagnosticCaptureRuntime directly;
  * only user-facing lifecycle actions go through this coordinator. This keeps a
- * manual log capture from being stopped or discarded by another owner (and
+ * manual log capture from being stopped or discarded by the AI workbench (and
  * vice versa) while preserving the existing sampling hot path.
  */
 export class DiagnosticCaptureCoordinator {

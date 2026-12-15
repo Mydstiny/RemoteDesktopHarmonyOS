@@ -570,6 +570,11 @@ impl Write for KcpPeerStream {
 pub enum PeerStream {
     Tcp(TcpPeerStream),
     Kcp(KcpPeerStream),
+    WebSocket(crate::websocket_stream::WsPeerStream),
+}
+
+impl From<crate::websocket_stream::WsPeerStream> for PeerStream {
+    fn from(stream: crate::websocket_stream::WsPeerStream) -> Self { Self::WebSocket(stream) }
 }
 
 impl From<TcpStream> for PeerStream {
@@ -585,10 +590,38 @@ impl From<KcpPeerStream> for PeerStream {
 }
 
 impl PeerStream {
+    /// Whether a read can consume transport data or report a terminal state now.
+    pub(crate) fn read_ready(&self) -> io::Result<bool> {
+        match self {
+            Self::Tcp(tcp) => {
+                #[cfg(unix)]
+                {
+                    use std::os::fd::AsRawFd;
+                    let mut fd = libc::pollfd { fd: tcp.stream.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+                    loop {
+                        let ready = unsafe { libc::poll(&mut fd, 1, 0) };
+                        if ready >= 0 { return Ok(ready != 0); }
+                        let error = io::Error::last_os_error();
+                        if error.kind() != io::ErrorKind::Interrupted { return Err(error); }
+                    }
+                }
+                #[cfg(not(unix))]
+                { let _ = tcp; Ok(true) }
+            }
+            Self::Kcp(kcp) => {
+                let state = kcp.owner.shared.inbound.lock().map_err(|_| io::Error::other("KCP inbound state poisoned"))?;
+                Ok(state.byte_len != 0 || state.closed || state.error.is_some())
+            }
+            Self::WebSocket(ws) => ws.read_ready(),
+        }
+    }
+
     pub fn traffic_snapshot(&self) -> (u64, u64, u32) {
+        if let Self::WebSocket(stream) = self { return stream.traffic_snapshot(); }
         let (traffic, scope) = match self {
             Self::Tcp(stream) => (&stream.traffic, 1),
             Self::Kcp(stream) => (&stream.owner.shared.traffic, 2),
+            Self::WebSocket(_) => unreachable!(),
         };
         (traffic.received.load(Ordering::Relaxed), traffic.sent.load(Ordering::Relaxed), scope)
     }
@@ -597,6 +630,7 @@ impl PeerStream {
         match self {
             Self::Tcp(stream) => stream.stream.try_clone().map(|socket| Self::Tcp(TcpPeerStream { stream: socket, traffic: Arc::clone(&stream.traffic) })),
             Self::Kcp(stream) => stream.try_clone().map(Self::Kcp),
+            Self::WebSocket(stream) => stream.try_clone().map(Self::WebSocket),
         }
     }
 
@@ -604,6 +638,7 @@ impl PeerStream {
         match self {
             Self::Tcp(stream) => stream.stream.local_addr(),
             Self::Kcp(stream) => stream.local_addr(),
+            Self::WebSocket(stream) => stream.local_addr(),
         }
     }
 
@@ -611,6 +646,7 @@ impl PeerStream {
         match self {
             Self::Tcp(stream) => stream.stream.peer_addr(),
             Self::Kcp(stream) => stream.peer_addr(),
+            Self::WebSocket(stream) => stream.peer_addr(),
         }
     }
 
@@ -618,6 +654,7 @@ impl PeerStream {
         match self {
             Self::Tcp(stream) => stream.stream.set_read_timeout(timeout),
             Self::Kcp(stream) => stream.set_read_timeout(timeout),
+            Self::WebSocket(stream) => stream.set_read_timeout(timeout),
         }
     }
 
@@ -625,6 +662,7 @@ impl PeerStream {
         match self {
             Self::Tcp(stream) => stream.stream.read_timeout(),
             Self::Kcp(stream) => stream.read_timeout(),
+            Self::WebSocket(stream) => stream.read_timeout(),
         }
     }
 
@@ -632,6 +670,7 @@ impl PeerStream {
         match self {
             Self::Tcp(stream) => stream.stream.set_write_timeout(timeout),
             Self::Kcp(stream) => stream.set_write_timeout(timeout),
+            Self::WebSocket(stream) => stream.set_write_timeout(timeout),
         }
     }
 
@@ -639,6 +678,7 @@ impl PeerStream {
         match self {
             Self::Tcp(stream) => stream.stream.write_timeout(),
             Self::Kcp(stream) => stream.write_timeout(),
+            Self::WebSocket(stream) => stream.write_timeout(),
         }
     }
 
@@ -646,6 +686,7 @@ impl PeerStream {
         match self {
             Self::Tcp(stream) => stream.stream.shutdown(how),
             Self::Kcp(stream) => stream.shutdown(how),
+            Self::WebSocket(stream) => stream.shutdown(how),
         }
     }
 }
@@ -659,6 +700,7 @@ impl Read for PeerStream {
                 Ok(count)
             },
             Self::Kcp(stream) => stream.read(buffer),
+            Self::WebSocket(stream) => stream.read(buffer),
         }
     }
 }
@@ -672,6 +714,7 @@ impl Write for PeerStream {
                 Ok(count)
             },
             Self::Kcp(stream) => stream.write(buffer),
+            Self::WebSocket(stream) => stream.write(buffer),
         }
     }
 
@@ -679,6 +722,7 @@ impl Write for PeerStream {
         match self {
             Self::Tcp(stream) => stream.stream.flush(),
             Self::Kcp(stream) => stream.flush(),
+            Self::WebSocket(stream) => stream.flush(),
         }
     }
 }
@@ -1212,10 +1256,17 @@ mod tests {
         let mut reader =
             KcpPeerStream::connect(socket, server_address, Duration::from_secs(3), None)
                 .expect("connect official KCP endpoint");
+        let readiness = PeerStream::Kcp(reader.try_clone().expect("clone KCP readiness handle"));
+        assert!(!readiness.read_ready().unwrap());
         let mut writer = reader.try_clone().expect("clone KCP stream");
         writer
             .write_all(&payload)
             .expect("write through cloned KCP stream");
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !readiness.read_ready().unwrap() {
+            assert!(Instant::now() < deadline, "KCP data was never reported readable");
+            thread::sleep(Duration::from_millis(1));
+        }
         let mut echoed = vec![0u8; payload.len()];
         reader
             .read_exact(&mut echoed)

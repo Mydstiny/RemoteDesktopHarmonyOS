@@ -16,7 +16,7 @@ public:
         std::int64_t rendererHandle, std::int32_t width,
         std::int32_t height, MoonlightStreamCodec codec,
         bool audioPlaybackEnabled = true,
-        bool desktopSurfaceCompatibility = false) noexcept;
+        bool desktopSurfaceCompatibility = false, bool workspaceWithoutSurface = false) noexcept;
     ~MoonlightProductSessionMediaPort() override;
 
     bool bindSession(const MoonlightSessionKey& key) noexcept override;
@@ -24,7 +24,10 @@ public:
     bool firstFrameReady() const noexcept override;
     bool videoLive() const noexcept override;
     bool audioLive() const noexcept override;
+    bool presentationAttached() const noexcept;
     bool suspendSurface() noexcept;
+    bool updatePresentationClaim(const MoonlightSessionKey& key, std::uint64_t generation, bool claimed) noexcept;
+    bool reclaimDetachedPresentation(const MoonlightSessionKey& key) noexcept;
     bool rebindSurface(std::int64_t rendererHandle) noexcept;
     bool pauseAudio() noexcept;
     bool resumeAudio() noexcept;

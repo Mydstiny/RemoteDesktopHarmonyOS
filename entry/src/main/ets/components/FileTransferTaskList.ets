@@ -3,13 +3,15 @@ import { common } from '@kit.AbilityKit';
 import { ManagedTransferTaskService } from '../services/ManagedTransferTaskService';
 import { ManagedTransferRecord, managedTransferSettled, managedTransferTerminal } from '../services/ManagedTransferTaskPolicy';
 import { transferTaskDescription } from '../services/TransferUserTextPolicy';
-import { Palette, buildDark, buildLight } from '../common/Theme';
-import { appUiTint } from '../common/AppUiColorPolicy';
+import { Palette, themePalette } from '../common/Theme';
+import { appUiAccentInk, appUiTint } from '../common/AppUiColorPolicy';
 import { TransferProgressBar, transferSymbol } from './transfer/TransferUi';
 import { curves } from '@kit.ArkUI';
+import { t, I18N_STORAGE_REVISION_KEY } from '../services/i18n/I18nService';
 
 @Component
 export struct FileTransferTaskList {
+  @StorageProp(I18N_STORAGE_REVISION_KEY) i18nRevision: number = 0;
   @Prop accountScopeId: string = '';
   @Prop hostId: string = '';
   @StorageLink('currentTheme') theme: string = 'light';
@@ -19,7 +21,7 @@ export struct FileTransferTaskList {
   private accountUnsubscribe: (() => void) | null = null;
 
   private pal(): Palette {
-    return this.theme === 'light' ? buildLight(this.accentColor) : buildDark(this.accentColor);
+    return themePalette(this.theme, this.accentColor);
   }
 
   aboutToAppear(): void {
@@ -135,7 +137,7 @@ export struct FileTransferTaskList {
           }
           .width(30).height(30).padding(0).type(ButtonType.Circle)
           .backgroundColor(this.theme === 'light' ? 'rgba(0,0,0,0.06)' : 'rgba(255,255,255,0.12)')
-          .accessibilityText('取消 ' + this.live(key).fileName)
+          .accessibilityText(t('common.filetransfertasklist.37be25', undefined, '取消 ', this.i18nRevision) + this.live(key).fileName)
           .onClick((): void => {
             ManagedTransferTaskService.getInstance().cancel(this.accountScopeId, this.live(key).taskId,
               this.live(key).attemptId);
@@ -155,15 +157,15 @@ export struct FileTransferTaskList {
   build() {
     Column({ space: 10 }) {
       Row({ space: 8 }) {
-        Text('任务记录').fontSize(15).fontWeight(FontWeight.Medium).fontColor(this.pal().text)
+        Text(t('common.filetransfertasklist.c9109f', undefined, '任务记录', this.i18nRevision)).fontSize(15).fontWeight(FontWeight.Medium).fontColor(this.pal().text)
         if (this.runningCount() > 0) {
-          Text(this.runningCount().toString() + ' 个进行中').fontSize(11).fontColor(this.accentColor)
+          Text(this.runningCount().toString() + t('common.filetransfertasklist.ab4997', undefined, ' 个进行中', this.i18nRevision)).fontSize(11).fontColor(appUiAccentInk(this.accentColor, this.pal().text))
             .padding({ left: 8, right: 8, top: 2, bottom: 2 }).borderRadius(10)
             .backgroundColor(appUiTint(this.accentColor, '1F'))
         }
         Blank()
         if (this.hasFinished()) {
-          Text('清除已完成').fontSize(13).fontColor(this.accentColor)
+          Text(t('common.filetransfertasklist.de4ca1', undefined, '清除已完成', this.i18nRevision)).fontSize(13).fontColor(appUiAccentInk(this.accentColor, this.pal().text))
             .padding({ left: 8, right: 4, top: 6, bottom: 6 })
             .onClick((): void => {
               this.getUIContext().animateTo({ curve: curves.springMotion(0.4, 0.86) }, (): void => {
@@ -175,7 +177,7 @@ export struct FileTransferTaskList {
       if (this.records.length === 0) {
         Row({ space: 10 }) {
           SymbolGlyph(transferSymbol('clock')).fontSize(16).fontColor([this.pal().text3])
-          Text('还没有文件任务').fontSize(13).fontColor(this.pal().text2)
+          Text(t('common.filetransfertasklist.17ef22', undefined, '还没有文件任务', this.i18nRevision)).fontSize(13).fontColor(this.pal().text2)
         }.width('100%').padding({ left: 14, right: 14, top: 14, bottom: 14 })
         .borderRadius(16).backgroundColor(this.pal().surface)
       } else {

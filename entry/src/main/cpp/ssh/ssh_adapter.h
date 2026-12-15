@@ -9,8 +9,10 @@
 
 #include "protocol_adapter.h"
 #include "ssh_error.h"
+#include "ssh_file_fallback.h"
 #include "ssh_forward_target_connector.h"
 #include "ssh_terminal_diagnostics.h"
+#include "ssh_sftp_operation_policy.h"
 #include <libssh2.h>
 #include <libssh2_sftp.h>
 #include <string>
@@ -32,6 +34,7 @@
 #include "ssh_terminal_keepalive_policy.h"
 #include "ssh_pty_recovery_policy.h"
 #include "ssh_forwarding_manager.h"
+#include "ssh_agent_forwarding.h"
 #include "ssh_route_policy.h"
 #include "ssh_auth_prompt_broker.h"
 #include "ssh_keyboard_interactive_route_admission.h"
@@ -145,8 +148,8 @@ public:
     // are serialized through the same session-owner reactor as libssh2.
     SshForwardingResult configureForwarding(const SshForwardingConfig& config);
     SshForwardingResult removeForwarding(const std::string& id);
-    SshForwardingResult startForwarding(const std::string& id,
-                                        uint64_t expectedGeneration);
+    SshForwardingResult startForwarding(const std::string& id, uint64_t expectedGeneration,
+                                        uint64_t transferredBeforeReconnect = 0);
     SshForwardingResult markForwardingListening(const std::string& id,
                                                 uint64_t expectedGeneration);
     SshForwardingResult failForwarding(const std::string& id,
@@ -185,6 +188,12 @@ public:
     /** SSH keepalive 往返检测, 返回耗时 ms; 负数表示失败 */
     int measureLatencyMs();
 
+    /** BGW-13: a CLOEXEC duplicate of the connected session socket, taken under the session lock. */
+    int duplicateLivenessSocket() override;
+
+    /** BGW-13: send one keepalive@openssh request now, regardless of the regular keepalive schedule. */
+    bool sendLivenessNudge() override;
+
     /** 获取 socket fd (用于 select/poll 轮询) */
     int getSocketFd() const;
 
@@ -193,6 +202,11 @@ public:
     /** TSFN producer reports the result of the bounded callback enqueue. */
     void recordTerminalCallbackAccepted(size_t byteCount);
     void recordTerminalCallbackQueueFull();
+    /** The page's own output backlog is too long: stop reading the shell until it catches up. */
+    void setTerminalOutputPaused(bool paused) noexcept;
+    /** Bytes handed to the JS side and not yet consumed by it; the reactor stops reading the shell while it is long. */
+    void setTerminalCallbackBacklog(std::shared_ptr<std::atomic<int64_t>> backlog);
+    void terminalCallbackBacklogDrained() noexcept;
     void recordTerminalCallbackDeliveryError(bool closing);
     void markTerminalCallbackInstrumentation();
     /** Fail closed when the JS output consumer cannot preserve terminal bytes. */
@@ -223,11 +237,13 @@ public:
         std::vector<std::string>* explicitResponses,
         const std::string* password, bool allowPasswordFallback,
         const std::string& targetHost, const std::string& hop,
-        size_t& presetIndex, bool& passwordFallbackUsed);
+        size_t& presetIndex, bool& passwordFallbackUsed, bool allowInteractivePrompt = true);
     void recordAuthPromptFailure(int error) noexcept;
 
     /** Explicit SSH session identity used by background/UI facades. */
     SshSessionSnapshot sessionSnapshot() const;
+    /** SSH over RustDesk: how the device connection was secured (SshSessionSnapshot::rustdeskChannelSecurity). */
+    int rustdeskChannelSecurity() const noexcept { return rustdeskChannelSecurity_.load(std::memory_order_acquire); }
     SshSessionLifecycleState sessionLifecycleState() const noexcept {
         return sshLifecycleState_.load(std::memory_order_acquire);
     }
@@ -272,6 +288,8 @@ public:
     int writeRemoteFileChunk(const std::string& remotePath, const uint8_t* data,
                              uint32_t len, uint64_t offset, bool truncate) override;
     int listRemoteDir(const std::string& remotePath, std::vector<SftpFileEntry>& entries) override;
+    int listRemoteDirBounded(const std::string& remotePath, std::vector<SftpFileEntry>& entries,
+                             std::size_t maxEntries);
     int readRemoteFile(const std::string& remotePath, std::vector<uint8_t>& out) override;
     int readRemoteFileChunk(const std::string& remotePath, uint64_t offset,
                             uint32_t maxLen, std::vector<uint8_t>& out) override;
@@ -279,12 +297,38 @@ public:
     int removeRemoteDir(const std::string& remotePath) override;
     int makeRemoteDir(const std::string& remotePath) override;
     int renameRemotePath(const std::string& oldPath, const std::string& newPath) override;
+    int statRemotePath(const std::string& remotePath, SftpFileEntry& entry, bool& found);
+    int setRemotePermissions(const std::string& remotePath, uint32_t mode);
+    int readRemoteSymlink(const std::string& remotePath, std::string& target);
+    int openSftpTransferStream(const std::string& remotePath, bool upload, int64_t size,
+                               uint64_t offset, uint32_t& streamId, int64_t& remoteSize,
+                               uint64_t verifiedTransport = 0, int64_t verifiedPartialMtime = -1);
+    void cancelRemoteStream(uint32_t streamId);
     /** OpenSSH POSIX rename used only for an integrity-checked commit. */
     int renameRemotePathAtomic(const std::string& oldPath, const std::string& newPath);
+    uint64_t transportGeneration() const noexcept { return ioGeneration_.load(std::memory_order_acquire); }
     /** Run and classify one complete SFTP operation in a single owner command. */
     SftpOperationResult executeSftpOperation(const std::function<int()>& operation);
     /** Classify a failed SFTP operation on the owner reactor before N-API resolves it. */
     bool classifySftpTransportFailure(int operationError);
+
+    // ---- 无 SFTP 时的文件通道（SCP / shell cat 后备） ----
+    /** 0=自动（SFTP→SCP→shell）1=仅 SFTP 2=SCP 优先。下次解析通道时生效。 */
+    void setFileChannelPreference(int preference);
+    int fileChannelPreference() const;
+    /** Resolve (and cache per connection) the file channel; 0 or a negative error. */
+    int resolveFileChannel(remotedesk::ssh::SshFileChannel& channel);
+    remotedesk::ssh::SshFileChannel currentFileChannel() const;
+    /**
+     * Whole-file streams for the SCP/shell channels (no resume, no seek).
+     * Upload requires `size` (SCP header); download reports the remote size
+     * when the channel knows it (SCP) or -1 (shell).
+     */
+    int openRemoteStream(const std::string& remotePath, bool upload, int64_t size,
+                         uint32_t& streamId, int64_t& remoteSize);
+    int writeRemoteStream(uint32_t streamId, const uint8_t* data, uint32_t len);
+    int readRemoteStream(uint32_t streamId, uint32_t maxLen, std::vector<uint8_t>& out);
+    int closeRemoteStream(uint32_t streamId, bool commit, bool* fsyncDegraded = nullptr);
 
 private:
 #ifdef RDP_NATIVE_CALLBACK_TESTING
@@ -401,6 +445,19 @@ private:
     // non-blocking free are retained here and retried by the reactor. A raw
     // pointer must never be dropped on EAGAIN because libssh2 still owns it.
     std::vector<LIBSSH2_CHANNEL*> deferredForwardChannelCloses_;
+    // SSH-09 built-in agent forwarding (only when the host turned it on and signs in with a key). The key is decoded
+    // for the session; agent channels are opened by the server and serviced by the reactor under sessionMutex_.
+    struct AgentForwardChannel {
+        LIBSSH2_CHANNEL* channel = nullptr;
+        remotedesk::ssh::SshAgentConnection connection;
+        bool closing = false;
+    };
+    std::unique_ptr<remotedesk::ssh::SshAgentKey> agentKey_;
+    std::vector<AgentForwardChannel> agentChannels_;
+    // Channels the libssh2 callback delivered during a libssh2 call; merged by the reactor before it iterates.
+    std::vector<LIBSSH2_CHANNEL*> agentPendingChannels_;
+    remotedesk::ssh::SshAgentCounters agentCounters_;
+    LIBSSH2_SESSION* agentRegisteredSession_ = nullptr;
     int lastPtyLibssh2Error_ = 0;
     SshPtyFailureClass lastPtyFailureClass_ = SshPtyFailureClass::NONE;
 
@@ -418,6 +475,35 @@ private:
     int connectThroughSshJump(ConnectionConfig& cfg);
     void sshJumpRelayLoop();
     void stopSshJumpRelay();
+    // SSH over RustDesk (route "rustdesk_port_forward"; rules in ssh_rustdesk_tunnel_policy.h). The tunnel is an
+    // internal resource of this adapter: the socketpair end lands in sockFd_ and the Rust handle is closed with
+    // the transport (disconnect, recovery, failure).
+    int connectThroughRustDesk(ConnectionConfig& cfg);
+    int waitForRustDeskBanner();
+    void stopRustDeskTunnel();
+    void cancelRustDeskOpenIfInFlight();
+    void handleRustDeskChallenge(uint64_t connectionId, uint64_t challengeId, uint32_t kind,
+                                 uint32_t attemptsRemaining, uint32_t expiresInMs);
+    static void rustdeskChallengeTrampoline(void* userData, uint64_t connectionId, uint64_t challengeId,
+                                            uint32_t kind, uint32_t attemptsRemaining, uint32_t expiresInMs);
+    static void rustdeskSecurityTrampoline(void* userData, uint64_t connectionId, uint32_t flags,
+                                           const uint8_t* identityPk, uint32_t len);
+    static void rustdeskProgressTrampoline(void* userData, uint64_t connectionId, uint32_t stage);
+    std::mutex rustdeskTunnelMutex_;
+    uint64_t rustdeskTunnelHandle_ = 0;
+    uint64_t rustdeskOpenConnectionId_ = 0;
+    bool rustdeskOpenInFlight_ = false;
+    // 0 not a tunnel / unknown, 1 unencrypted, 2 encrypted, 3 encrypted and the device identity verified.
+    std::atomic<int> rustdeskChannelSecurity_ {0};
+    // A person can answer questions only during the first attempt of a user-started connect. Recovery and helper
+    // operations leave this false, so a question ends them with ERR_SSH_RD_NEEDS_INTERACTION.
+    std::atomic<bool> interactiveAttemptAllowed_ {false};
+    // A helper operation (probe, key test, SFTP worker) has nobody to answer the target's questions.
+    std::atomic<bool> helperOperation_ {false};
+    // The list was just read: the next method must not spend another "none" try on it (MaxAuthTries).
+    bool advertisedAuthMethodsFresh_ = false;
+    /** Re-read the methods the server still accepts into advertisedAuthMethods_. */
+    int refreshAdvertisedAuthMethods();
     int waitSocketOnFd(int fd, int direction, int timeoutSec);
     int sendSocketBytes(const uint8_t* data, size_t len, int timeoutSec);
     int receiveSocketBytes(uint8_t* data, size_t len, int timeoutSec);
@@ -439,6 +525,18 @@ private:
     bool pumpLocalForwardConnectionLocked(LocalForwardConnection& connection,
                                            const SshForwardingConfig& config);
     void serviceForwardingOnReactor();
+    /** Request agent forwarding on the shell channel; failure only disables forwarding for this session. */
+    int requestAgentForwarding();
+    void serviceAgentForwardingOnReactor();
+    /** libssh2 LIBSSH2_CALLBACK_AUTHAGENT: the server opened an auth-agent@openssh.com channel. */
+    static void onAgentChannelOpened(LIBSSH2_SESSION* session, LIBSSH2_CHANNEL* channel, void** abstract);
+public:
+    /** Test/diagnostic view of the built-in agent: identities listed, signatures made, requests refused. */
+    remotedesk::ssh::SshAgentCounters agentForwardingCounters() const;
+    bool agentForwardingActive() const;
+    /** The negotiated method of a LIBSSH2_METHOD_* type for the live session, or "" (diagnostics and tests). */
+    std::string negotiatedSshMethod(int methodType) const;
+private:
     bool tryFreeConnectedForwardChannelLocked(LIBSSH2_CHANNEL*& channel);
     void deferForwardChannelCloseLocked(LIBSSH2_CHANNEL* channel);
     bool closeLocalForwardConnectionLocked(LocalForwardConnection& connection);
@@ -456,6 +554,7 @@ private:
     void teardownAllForwardingRuntimeLocked(
         TransportTeardownContext& context);
     void teardownSessionHandlesLocked(const char* description);
+    void teardownAgentForwardingLocked(TransportTeardownContext& context);
 
     // ---- SSH 协议方法 (libssh2 集成) ----
 
@@ -577,7 +676,14 @@ private:
     /** session owner loop: short poll → input/commands → channel read/callback */
     void readerLoop();
     void drainReactorCommands();
-    void drainInputQueueOnReactor();
+    /**
+     * Writes queued terminal input in admission order, at most kInputDrainMaxItems per call. `nested` callers sit
+     * inside another libssh2 operation: they leave the queue alone while that operation owns a half-sent packet.
+     */
+    void drainInputQueueOnReactor(bool nested = false);
+    bool drainOneInputItemOnReactor();
+    /** Ends the reactor's current select() so queued input does not wait for its timeout. */
+    void wakeReactor() noexcept;
     /** Read interactive-shell output while an owner command (SFTP/latency) yields. */
     void drainShellOutputOnReactor();
     /** Deliver to the visible consumer or retain bytes for a detached tab. */
@@ -652,6 +758,7 @@ private:
             return fn();
         }
         reactorCommandCondition_.notify_one();
+        wakeReactor();
         while (future.wait_for(std::chrono::milliseconds(5)) !=
                std::future_status::ready) {
             if (!readerRunning_.load(std::memory_order_acquire)) {
@@ -693,6 +800,7 @@ private:
             reactorCommands_.emplace_back(std::forward<Fn>(fn));
         }
         reactorCommandCondition_.notify_one();
+        wakeReactor();
         return true;
     }
 
@@ -738,12 +846,25 @@ private:
     int writeTerminalData(const uint8_t* data, size_t len, uint64_t sequence,
                           bool fromTerminalInput = false);
     std::atomic<bool> terminalInputAccepting_{false};
-    // Set only by the session owner reactor while a paste transaction is
-    // being drained; atomic teardown makes clearing the queue race-safe.
-    std::atomic<bool> orderedInputActive_{false};
+    // Written by any producer, drained by the reactor's select(). Both ends are non-blocking.
+    int reactorWakeFds_[2] = {-1, -1};
+    // Reactor-thread only: another libssh2 call may have moved shell bytes off the socket into libssh2's own queue,
+    // where select() cannot see them, so the next turn reads the channel even when the socket is quiet.
+    bool shellReadPending_ = false;
+    // Reactor-thread only: shell output was left unread because the consumer is behind.
+    bool shellHeld_ = false;
+    std::atomic<bool> terminalOutputPaused_{false};
+    std::shared_ptr<std::atomic<int64_t>> terminalCallbackBacklog_;
+    bool terminalOutputHeld();
+    /** Keeps the transport alive (keepalive replies, rekeying) without consuming held shell output. */
+    ssize_t pumpHeldTransportLocked();
 
     static constexpr size_t kMaxReactorCommands = 256;
     static constexpr int kReactorWaitSliceMs = 5;
+    static constexpr size_t kInputDrainMaxItems = 32;
+    static constexpr int64_t kTerminalBacklogHoldBytes = 1024 * 1024;
+    static constexpr size_t kDetachedTerminalHoldBytes = 2 * 1024 * 1024;
+    static constexpr size_t kDetachedTerminalMergeBytes = 64 * 1024;
     static constexpr size_t kForwardBufferLimit = 512 * 1024;
     static constexpr size_t kForwardAcceptBatch = 8;
     static constexpr size_t kMaxForwardTargetConnectWorkers = 8;
@@ -759,6 +880,7 @@ private:
     /** 确保 SFTP 子系统已初始化。调用方必须持有 sessionMutex_。 */
     int ensureSftpLocked(std::unique_lock<std::mutex>& sessionLock);
     /** Cooperative wait/yield for an SFTP slice while retaining handle ownership. */
+    int runSftpMetadataOperation(const std::function<int(LIBSSH2_SFTP*)>& operation, int failureCode);
     bool yieldSftpSlice(std::unique_lock<std::mutex>& sessionLock,
                         int direction, int timeoutSec);
     /** Close a remote SFTP handle without emitting on a retired route. */
@@ -776,7 +898,71 @@ private:
         const std::string& request, bool subsystem,
         SshCommandResult& result, int timeoutMs,
         const remotedesk::net::NetworkGenerationSnapshot*
-            requiredNetworkSnapshot = nullptr);
+            requiredNetworkSnapshot = nullptr,
+        const std::vector<uint8_t>* stdinBytes = nullptr);
+
+    // ---- 文件后备通道（实现见 ssh_adapter_file_fallback.cpp） ----
+    struct FileStream {
+        uint32_t id = 0;
+        bool upload = false;
+        bool scp = false;
+        bool dead = false;
+        LIBSSH2_CHANNEL* channel = nullptr;
+        LIBSSH2_SFTP_HANDLE* sftpHandle = nullptr;
+        bool sftpStream = false;
+        bool fsyncPending = false;
+        bool fstatPending = false;
+        std::chrono::steady_clock::time_point nextCloseAttempt{};
+        std::atomic<bool> cancelled{false};
+        uint64_t transportGeneration = 0;
+        int64_t size = -1;
+        int64_t transferred = 0;
+        std::string pathId;
+        std::string remotePath;
+    };
+    int resolveFileChannelOnOwner(remotedesk::ssh::SshFileChannel& channel);
+    int runFileFallbackCommand(const std::string& command, SshCommandResult& result,
+                               int timeoutMs,
+                               const std::vector<uint8_t>* stdinBytes = nullptr);
+    int fallbackListRemoteDir(const std::string& remotePath, std::vector<SftpFileEntry>& entries);
+    int fallbackReadRemoteFileChunk(const std::string& remotePath, uint64_t offset,
+                                    uint32_t maxLen, std::vector<uint8_t>& out);
+    int fallbackWriteRemoteFileChunk(const std::string& remotePath, const uint8_t* data,
+                                     uint32_t len, uint64_t offset, bool truncate);
+    int fallbackMutation(const std::string& command, const char* operation);
+    std::shared_ptr<FileStream> findFileStream(uint32_t streamId);
+    int statSftpPathLocked(const std::string& remotePath, LIBSSH2_SFTP_ATTRIBUTES& attrs, bool& found,
+                           std::unique_lock<std::mutex>& sessionLock);
+    int writeSftpStreamLocked(FileStream& stream, const uint8_t* data, uint32_t len,
+                              std::unique_lock<std::mutex>& sessionLock);
+    int readSftpStreamLocked(FileStream& stream, uint32_t maxLen, std::vector<uint8_t>& out,
+                             std::unique_lock<std::mutex>& sessionLock);
+    int closeSftpStreamLocked(FileStream& stream, bool commit, bool* fsyncDegraded,
+                              std::unique_lock<std::mutex>& sessionLock);
+    FileStream shortSftpWrite_;  // Retains a short upload's handle across EAGAIN until the reactor drains it.
+    // Protected by sftpOperationMutex_. The pointed-to stream is retained until its handle closes.
+    SshSftpWriteRetryGate<FileStream> sftpWriteRetry_;
+    void noteSftpRetryDirectionLocked(FileStream& stream, int result);
+    bool hasDeferredSftpRequestLocked();
+    int syncSftpStreamLocked(FileStream& stream, std::unique_lock<std::mutex>& sessionLock,
+                             std::chrono::steady_clock::time_point deadline);
+    int finishShortSftpWriteLocked(LIBSSH2_SFTP_HANDLE* handle, std::unique_lock<std::mutex>& sessionLock);
+    int advanceClosingSftpStreamLocked(FileStream& stream);
+    void serviceClosingSftpStreamOnReactor();
+    void closeRetiringSftpStreamsLocked(TransportTeardownContext& context);
+    void closeFileStreamChannelLocked(FileStream& stream,
+                                      std::unique_lock<std::mutex>& sessionLock);
+    void retireFileStreamsLocked();
+    std::atomic<int> fileChannelPreference_{0};
+    std::atomic<int> fileChannel_{0};
+    remotedesk::ssh::SshFallbackProbe fileFallbackProbe_;
+    // Set by ensureSftpLocked(): the last libssh2_sftp_init failure was the
+    // server refusing (or immediately closing) the sftp subsystem, as opposed
+    // to a transient channel-open failure such as MaxSessions.
+    bool sftpSubsystemRefused_ = false;
+    std::mutex fileStreamsMutex_;
+    std::map<uint32_t, std::shared_ptr<FileStream>> fileStreams_;
+    uint32_t nextFileStreamId_ = 1;
 };
 
 /** 注册到 ExtensionSystem */

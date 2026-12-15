@@ -1,9 +1,8 @@
-import { LengthMetrics, promptAction } from '@kit.ArkUI';
+import { liteProtocolFollows, liteProtocolShown } from '../services/lite/LiteProtocols';
 import { AppSheetHeader } from './AppSheetHeader';
-import { AppSettingsChoiceButton } from './AppSettingsChoiceButton';
-import { settingsVisualIsModern } from '../services/SettingsVisualStylePolicy';
-import { AppTheme, Palette, buildDark, buildLight } from '../common/Theme';
-import { appUiOnAccentText } from '../common/AppUiColorPolicy';
+import { AppSettingsSwitchRow } from './AppSettingsSwitchRow';
+import { AppConfig, Palette, themePalette } from '../common/Theme';
+import { AppRadius, AppSize, AppSpace, AppStroke, AppType, AppWeight } from '../common/AppTokens';
 import { protocolIcon } from '../services/ProtocolIconPolicy';
 import {
   defaultRemotePortraitDisplayPreferences,
@@ -16,12 +15,32 @@ import {
   RemotePortraitDisplayMode
 } from '../services/RemotePortraitDisplayPreferencePolicy';
 import {
+  defaultRdpPortraitOptions,
+  normalizeRdpPortraitOptions,
+  RdpPortraitFit,
+  RdpPortraitOptions,
+  RdpPortraitOrientationChoice,
+  rdpPortraitOrientationChoice
+} from '../services/RdpPortraitDisplayPolicy';
+import {
   RemotePortraitSidebarHeightMode,
   remotePortraitSidebarHeightLabel,
   remotePortraitSidebarHeightModes,
   normalizeRemotePortraitSidebarHeightMode
 } from '../services/RemotePortraitSidebarPolicy';
-import { SettingsSavedBadge } from './SettingsSavedBadge';
+import { SlidingSegment, SlidingSegmentTone } from './SlidingSegment';
+import { appToast, AppToastKind } from './ui/AppFeedback';
+import { AppGroup, AppGroupDivider, AppNote } from './ui/AppGroup';
+import { t, I18N_STORAGE_REVISION_KEY } from '../services/i18n/I18nService';
+
+/** The orientation slider's options, in order. */
+const PORTRAIT_MODES: RemotePortraitDisplayMode[] = ['default', 'portrait'];
+/** Room for the two-option orientation slider under a protocol row. */
+const MODE_SEGMENT_WIDTH: number = 200;
+/** RDP adds 跟随旋转 as a third choice. */
+const RDP_MODE_SEGMENT_WIDTH: number = 300;
+const RDP_ORIENTATION_CHOICES: RdpPortraitOrientationChoice[] = ['default', 'portrait', 'follow'];
+const RDP_FITS: RdpPortraitFit[] = ['fill', 'fit'];
 
 function preferenceOf(values: RemotePortraitDisplayPreferences,
   protocol: RemotePortraitProtocol): RemotePortraitProtocolPreference {
@@ -47,13 +66,13 @@ function touchedFor(protocol: RemotePortraitProtocol | ''): RemotePortraitDispla
 
 @Component
 export struct RemotePortraitDisplaySettingsSheet {
+  @StorageProp(I18N_STORAGE_REVISION_KEY) i18nRevision: number = 0;
   @StorageProp('currentTheme') theme: string = 'light';
   @StorageProp('accentColor') accentColor: string = '#007DFF';
-  /** 设置 → 个性化 → 全新视觉: the shared sheet header, larger rows and full-size switches. */
-  @StorageProp('settingsVisualStyle') visualStyle: string = 'modern';
   @Prop initialPreferences: RemotePortraitDisplayPreferences =
     defaultRemotePortraitDisplayPreferences();
   @Prop initialSidebarHeightMode: RemotePortraitSidebarHeightMode = 'auto';
+  @Prop initialRdpOptions: RdpPortraitOptions = defaultRdpPortraitOptions();
   onClose: () => void = (): void => {};
   onSave: (update: RemotePortraitDisplayPreferenceUpdate,
     heightMode: RemotePortraitSidebarHeightMode) => boolean =
@@ -62,19 +81,21 @@ export struct RemotePortraitDisplaySettingsSheet {
 
   @State draft: RemotePortraitDisplayPreferences =
     defaultRemotePortraitDisplayPreferences();
+  @State private draftRdpOptions: RdpPortraitOptions = defaultRdpPortraitOptions();
   @State private draftSidebarHeightMode: RemotePortraitSidebarHeightMode = 'auto';
   @State savedTick: number = 0;
+  /** Bumped when a save fails, so every switch goes back to the draft even where the draft did not change. */
+  @State saveRevision: number = 0;
 
   aboutToAppear(): void {
     this.draft = JSON.parse(JSON.stringify(this.initialPreferences)) as RemotePortraitDisplayPreferences;
     this.draftSidebarHeightMode = normalizeRemotePortraitSidebarHeightMode(
       this.initialSidebarHeightMode);
+    this.draftRdpOptions = { fit: this.initialRdpOptions.fit, followRotation: this.initialRdpOptions.followRotation };
   }
 
-  private modern(): boolean { return settingsVisualIsModern(this.visualStyle); }
-
   private pal(): Palette {
-    return this.theme === 'light' ? buildLight(this.accentColor) : buildDark(this.accentColor);
+    return themePalette(this.theme, this.accentColor);
   }
 
   private preference(protocol: RemotePortraitProtocol): RemotePortraitProtocolPreference {
@@ -87,11 +108,16 @@ export struct RemotePortraitDisplaySettingsSheet {
 
   /** Every change saves at once; if saving fails the controls go back to the saved values. */
   private commit(previous: RemotePortraitDisplayPreferences,
-    previousHeightMode: RemotePortraitSidebarHeightMode, protocol: RemotePortraitProtocol | ''): void {
-    if (!this.onSave({ values: this.draft, touched: touchedFor(protocol) }, this.draftSidebarHeightMode)) {
+    previousHeightMode: RemotePortraitSidebarHeightMode, protocol: RemotePortraitProtocol | '',
+    previousRdpOptions: RdpPortraitOptions = this.draftRdpOptions): void {
+    const update: RemotePortraitDisplayPreferenceUpdate = { values: this.draft, touched: touchedFor(protocol) };
+    if (protocol === 'rdp') { update.rdpOptions = this.draftRdpOptions; }
+    if (!this.onSave(update, this.draftSidebarHeightMode)) {
       this.draft = previous;
+      this.draftRdpOptions = previousRdpOptions;
       this.draftSidebarHeightMode = previousHeightMode;
-      promptAction.showToast({ message: '竖屏显示没有保存，请重试', duration: 2200 });
+      this.saveRevision++;
+      appToast(t('settings.remoteportraitdisplaysetting.dbb3a6', undefined, '竖屏显示没有保存，请重试', this.i18nRevision), AppToastKind.ERROR);
       return;
     }
     this.savedTick++;
@@ -103,8 +129,33 @@ export struct RemotePortraitDisplaySettingsSheet {
     const value: RemotePortraitProtocolPreference = preferenceOf(next, protocol);
     value.enabled = enabled;
     if (!enabled) { value.mode = 'default'; }
+    const previousRdpOptions: RdpPortraitOptions = this.draftRdpOptions;
+    if (protocol === 'rdp') { this.draftRdpOptions = normalizeRdpPortraitOptions(previousRdpOptions, enabled); }
     this.draft = next;
-    this.commit(previous, this.draftSidebarHeightMode, protocol);
+    this.commit(previous, this.draftSidebarHeightMode, protocol, previousRdpOptions);
+  }
+
+  private rdpOrientationChoice(): RdpPortraitOrientationChoice {
+    return rdpPortraitOrientationChoice(this.preference('rdp').mode, this.draftRdpOptions.followRotation);
+  }
+
+  /** 跟随旋转 leaves the stored mode at the default direction; the window's own shape decides. */
+  private setRdpOrientation(choice: RdpPortraitOrientationChoice): void {
+    if (!this.preference('rdp').enabled || this.rdpOrientationChoice() === choice) { return; }
+    const previous: RemotePortraitDisplayPreferences = this.copy();
+    const previousRdpOptions: RdpPortraitOptions = this.draftRdpOptions;
+    const next: RemotePortraitDisplayPreferences = this.copy();
+    next.rdp.mode = choice === 'portrait' ? 'portrait' : 'default';
+    this.draft = next;
+    this.draftRdpOptions = { fit: previousRdpOptions.fit, followRotation: choice === 'follow' };
+    this.commit(previous, this.draftSidebarHeightMode, 'rdp', previousRdpOptions);
+  }
+
+  private setRdpFit(fit: RdpPortraitFit): void {
+    if (!this.preference('rdp').enabled || this.draftRdpOptions.fit === fit) { return; }
+    const previousRdpOptions: RdpPortraitOptions = this.draftRdpOptions;
+    this.draftRdpOptions = { fit, followRotation: previousRdpOptions.followRotation };
+    this.commit(this.copy(), this.draftSidebarHeightMode, 'rdp', previousRdpOptions);
   }
 
   private setMode(protocol: RemotePortraitProtocol, mode: RemotePortraitDisplayMode): void {
@@ -124,150 +175,123 @@ export struct RemotePortraitDisplaySettingsSheet {
     this.commit(this.copy(), previousHeightMode, '');
   }
 
-  @Builder private sidebarHeightButton(mode: RemotePortraitSidebarHeightMode) {
-    if (this.modern()) {
-      AppSettingsChoiceButton({ label: remotePortraitSidebarHeightLabel(mode),
-        isSelected: this.draftSidebarHeightMode === mode, whiteOnAccent: true,
-        onSelect: (): void => { this.setSidebarHeightMode(mode); } })
-    } else {
-      this.classicSidebarHeightButton(mode)
-    }
+  private sidebarHeightLabels(): string[] {
+    return remotePortraitSidebarHeightModes().map((mode: RemotePortraitSidebarHeightMode): string =>
+      remotePortraitSidebarHeightLabel(mode));
   }
 
-  @Builder private classicSidebarHeightButton(mode: RemotePortraitSidebarHeightMode) {
-    Button(remotePortraitSidebarHeightLabel(mode)).height(32).fontSize(11)
-      .padding({ left: 14, right: 14 })
-      .backgroundColor(this.draftSidebarHeightMode === mode ? this.accentColor : this.pal().surface)
-      .fontColor(this.draftSidebarHeightMode === mode ? appUiOnAccentText(this.accentColor) : this.pal().text2)
-      .borderRadius(8)
-      .onClick((): void => { this.setSidebarHeightMode(mode); });
+  private sidebarHeightIndex(): number {
+    return Math.max(0, remotePortraitSidebarHeightModes().indexOf(this.draftSidebarHeightMode));
   }
 
-  @Builder private header() {
-    Row() {
+  /** A failed save restores the draft and bumps `saveRevision`, so the pill slides back. */
+  @Builder private modeChooser(protocol: RemotePortraitProtocol, title: string) {
+    Column() {
+      SlidingSegment({ labels: [t('settings.remoteportraitdisplaysetting.340213', undefined, '默认方向', this.i18nRevision), t('settings.remoteportraitdisplaysetting.d5cf29', undefined, '竖屏', this.i18nRevision)], selected: this.preference(protocol).mode === 'portrait' ? 1 : 0,
+        tone: SlidingSegmentTone.ACCENT, revision: this.saveRevision, a11yPrefix: title,
+        onSelect: (index: number): void => { this.setMode(protocol, PORTRAIT_MODES[index]); } })
+    }.width(MODE_SEGMENT_WIDTH)
+  }
+
+  @Builder private rdpChooser() {
+    Column({ space: AppSpace.sm }) {
       Column() {
-        Text('竖屏显示').fontSize(20).fontWeight(FontWeight.Bold)
-          .fontColor(this.pal().text).fontFamily(AppTheme.fontFamily)
-        Text('选择允许手机竖屏显示的远程协议')
-          .fontSize(11).fontColor(this.pal().text3).fontFamily(AppTheme.fontFamily)
-          .margin({ top: 3 })
-      }.alignItems(HorizontalAlign.Start).layoutWeight(1)
-      SettingsSavedBadge({ savedTick: this.savedTick }).margin({ right: 6 })
-      SymbolGlyph($r('sys.symbol.xmark')).fontSize(18).fontColor([this.pal().text2])
-        .width(36).height(36).accessibilityText('关闭')
-        .onClick((): void => { this.onClose(); })
-    }.width('100%').padding({ left: 22, right: 16, top: 18, bottom: 12 })
-  }
-
-  @Builder private modeChooser(protocol: RemotePortraitProtocol) {
-    if (this.preference(protocol).enabled && this.modern()) {
-      Row({ space: 8 }) {
-        AppSettingsChoiceButton({ label: '默认方向', isSelected: this.preference(protocol).mode === 'default',
-          whiteOnAccent: true, onSelect: (): void => { this.setMode(protocol, 'default'); } })
-        AppSettingsChoiceButton({ label: '竖屏', isSelected: this.preference(protocol).mode === 'portrait',
-          whiteOnAccent: true, onSelect: (): void => { this.setMode(protocol, 'portrait'); } })
-      }.margin({ top: 8 })
-    } else if (this.preference(protocol).enabled) {
-      Row({ space: 6 }) {
-        Button('默认方向').height(28).fontSize(11).padding({ left: 8, right: 8 })
-          .backgroundColor(this.preference(protocol).mode === 'default' ? this.accentColor : this.pal().surface)
-          .fontColor(this.preference(protocol).mode === 'default' ?
-            appUiOnAccentText(this.accentColor) : this.pal().text2)
-          .borderRadius(7).onClick((): void => { this.setMode(protocol, 'default'); })
-        Button('竖屏').height(28).fontSize(11).padding({ left: 8, right: 8 })
-          .backgroundColor(this.preference(protocol).mode === 'portrait' ? this.accentColor : this.pal().surface)
-          .fontColor(this.preference(protocol).mode === 'portrait' ?
-            appUiOnAccentText(this.accentColor) : this.pal().text2)
-          .borderRadius(7).onClick((): void => { this.setMode(protocol, 'portrait'); })
-      }.margin({ top: 7 })
-    }
+        SlidingSegment({ labels: [t('settings.remoteportraitdisplaysetting.340213', undefined, '默认方向', this.i18nRevision), t('settings.remoteportraitdisplaysetting.d5cf29', undefined, '竖屏', this.i18nRevision), t('settings.remoteportraitdisplaysetting.rdp_follow', undefined, '跟随旋转', this.i18nRevision)],
+          selected: Math.max(0, RDP_ORIENTATION_CHOICES.indexOf(this.rdpOrientationChoice())),
+          tone: SlidingSegmentTone.ACCENT, revision: this.saveRevision, a11yPrefix: 'RDP',
+          onSelect: (index: number): void => { this.setRdpOrientation(RDP_ORIENTATION_CHOICES[index]); } })
+      }.width('100%').constraintSize({ maxWidth: RDP_MODE_SEGMENT_WIDTH })
+      if (this.rdpOrientationChoice() === 'follow') {
+        Text(t('settings.remoteportraitdisplaysetting.rdp_follow_note', undefined, '转动手机即可切换；系统旋转锁定打开时，用侧栏的「竖屏显示」切换。', this.i18nRevision))
+          .fontSize(AppType.caption.size).lineHeight(AppType.caption.lineHeight).fontColor(this.pal().text2)
+          .fontFamily(AppConfig.fontFamily)
+      }
+      Text(t('settings.remoteportraitdisplaysetting.rdp_fit', undefined, '竖屏画面', this.i18nRevision))
+        .fontSize(AppType.callout.size).lineHeight(AppType.callout.lineHeight).fontWeight(AppWeight.medium)
+        .fontColor(this.pal().text).fontFamily(AppConfig.fontFamily).margin({ top: AppSpace.xs })
+      Column() {
+        SlidingSegment({ labels: [t('settings.remoteportraitdisplaysetting.rdp_fit_fill', undefined, '适应竖屏', this.i18nRevision), t('settings.remoteportraitdisplaysetting.rdp_fit_contain', undefined, '完整缩小', this.i18nRevision)],
+          selected: Math.max(0, RDP_FITS.indexOf(this.draftRdpOptions.fit)),
+          tone: SlidingSegmentTone.ACCENT, revision: this.saveRevision,
+          a11yPrefix: t('settings.remoteportraitdisplaysetting.rdp_fit', undefined, '竖屏画面', this.i18nRevision),
+          onSelect: (index: number): void => { this.setRdpFit(RDP_FITS[index]); } })
+      }.width(MODE_SEGMENT_WIDTH)
+      Text(this.draftRdpOptions.fit === 'fill' ?
+        t('settings.remoteportraitdisplaysetting.rdp_fit_fill_note', undefined, 'Windows 改用竖向桌面，画面撑满手机；切换方向时远端窗口会重新排列。', this.i18nRevision) :
+        t('settings.remoteportraitdisplaysetting.rdp_fit_contain_note', undefined, '远端桌面保持横向，按比例缩小后完整显示。', this.i18nRevision))
+        .fontSize(AppType.caption.size).lineHeight(AppType.caption.lineHeight).fontColor(this.pal().text2)
+        .fontFamily(AppConfig.fontFamily)
+    }.width('100%').alignItems(HorizontalAlign.Start)
   }
 
   @Builder private protocolRow(protocol: RemotePortraitProtocol, title: string, detail: string) {
-    Row() {
-      SymbolGlyph(protocolIcon(protocol)).fontSize(this.modern() ? 22 : 21)
-        .fontColor([this.modern() ? this.pal().text2 : this.pal().text3]).margin({ right: 12 })
-      Column() {
-        Row() {
-          Text(title).fontSize(this.modern() ? 15 : 14).fontWeight(FontWeight.Medium)
-            .fontColor(this.pal().text).fontFamily(AppTheme.fontFamily).layoutWeight(1)
-          Toggle({ type: ToggleType.Switch, isOn: this.preference(protocol).enabled })
-            .selectedColor(this.accentColor).scale({ x: this.modern() ? 1 : 0.82, y: this.modern() ? 1 : 0.82 })
-            .accessibilityText(title + ' 竖屏显示')
-            .onChange((value: boolean): void => { this.setEnabled(protocol, value); })
-        }.width('100%')
-        Text(detail).fontSize(this.modern() ? 12 : 11).fontColor(this.modern() ? this.pal().text2 : this.pal().text3)
-          .fontFamily(AppTheme.fontFamily).lineHeight(16).margin({ top: 3 })
-        this.modeChooser(protocol)
-        if (this.preference(protocol).enabled) {
-          Text('当前：' + remotePortraitDisplayModeLabel(this.preference(protocol).mode))
-            .fontSize(this.modern() ? 12 : 10).fontColor(this.modern() ? this.pal().text2 : this.pal().text3).margin({ top: 3 })
-        }
-      }.alignItems(HorizontalAlign.Start).layoutWeight(1)
-    }.width('100%').constraintSize({ minHeight: this.modern() ? 56 : 0 })
-      .padding({ left: 15, right: 12, top: 12, bottom: 12 })
-  }
-
-  @Builder private divider() {
-    Divider().strokeWidth(0.5).color(this.pal().divider).margin({ left: 15, right: 15 })
+    Column() {
+      AppSettingsSwitchRow({ icon: protocolIcon(protocol), title: title, detail: detail,
+        isOn: this.preference(protocol).enabled, revision: this.saveRevision, accessibilityLabel: title + t('settings.remoteportraitdisplaysetting.9c7504', undefined, ' 竖屏显示', this.i18nRevision),
+        onChange: (value: boolean): void => { this.setEnabled(protocol, value); } })
+      if (this.preference(protocol).enabled) {
+        // Lined up under the row title (icon width + gap).
+        Column({ space: AppSpace.sm }) {
+          if (protocol === 'rdp') {
+            this.rdpChooser()
+          } else {
+            this.modeChooser(protocol, title)
+            Text(t('settings.remoteportraitdisplaysetting.23ef9f', undefined, '当前：', this.i18nRevision) + remotePortraitDisplayModeLabel(this.preference(protocol).mode))
+              .fontSize(AppType.caption.size).lineHeight(AppType.caption.lineHeight).fontColor(this.pal().text2)
+              .fontFamily(AppConfig.fontFamily)
+          }
+        }.width('100%').alignItems(HorizontalAlign.Start)
+        .padding({ left: AppSpace.xl + AppSize.iconLg + AppSpace.lg, right: AppSpace.lg, bottom: AppSpace.lg })
+      }
+    }.width('100%')
   }
 
   build() {
     Column() {
-      if (this.modern()) {
-        AppSheetHeader({ title: '竖屏显示', subtitle: '选择允许手机竖屏显示的远程协议，改动会立即保存', savedTick: this.savedTick, whiteOnAccent: true,
-          onClose: (): void => { this.onClose(); } })
-      } else {
-        this.header()
-      }
+      AppSheetHeader({ title: t('settings.search.r20.title', undefined, '竖屏显示', this.i18nRevision), subtitle: t('settings.remoteportraitdisplaysetting.6a3816', undefined, '选择允许手机竖屏显示的远程协议，改动会立即保存', this.i18nRevision), savedTick: this.savedTick,
+        horizontalPadding: AppSpace.sheetPadding, onClose: (): void => { this.onClose(); } })
       Scroll() {
-        Column() {
-          Text('竖屏时会把远端横向画面按比例缩小并完整放入手机屏幕。建议同时打开“双指缩放”，方便查看细节和移动画面。改动会立即保存。')
-            .fontSize(12).fontColor(this.pal().text2).fontFamily(AppTheme.fontFamily)
-            .lineHeight(18).width('100%').padding(13)
-            .borderRadius(12).backgroundColor(this.pal().surface).margin({ bottom: 14 })
-          Column() {
-            this.protocolRow('rdp', 'RDP', '远端桌面竖屏 fit 与侧栏翻转')
-            this.divider()
-            this.protocolRow('rustdesk', 'RustDesk', '本机窗口竖屏；不改变被控手机方向')
-            this.divider()
-            this.protocolRow('vnc', 'VNC', 'VNC 画面竖屏 fit 与侧栏翻转')
-            this.divider()
-            this.protocolRow('moonlight', 'Moonlight', '串流画面竖屏 fit 与侧栏翻转')
-          }.width('100%').borderRadius(14).backgroundColor(this.pal().card)
-            .border({ width: 0.5, color: this.pal().cardBorder })
-          Column() {
-            Text('竖屏侧栏高度').fontSize(13).fontWeight(FontWeight.Medium)
-              .fontColor(this.pal().text).fontFamily(AppTheme.fontFamily)
-            Text('仅在竖屏显示启用时生效；自动保持内容所需高度，其他选项限制侧栏占用的安全区域。')
-              .fontSize(this.modern() ? 12 : 11).fontColor(this.modern() ? this.pal().text2 : this.pal().text3)
-              .fontFamily(AppTheme.fontFamily)
-              .lineHeight(16).margin({ top: 4, bottom: 8 })
-            if (this.modern()) {
-              // Four 44vp choices wrap on a narrow phone instead of running off the card.
-              Flex({ wrap: FlexWrap.Wrap, space: { main: LengthMetrics.vp(8), cross: LengthMetrics.vp(8) } }) {
-                this.sidebarHeightButton(remotePortraitSidebarHeightModes()[0])
-                this.sidebarHeightButton(remotePortraitSidebarHeightModes()[1])
-                this.sidebarHeightButton(remotePortraitSidebarHeightModes()[2])
-                this.sidebarHeightButton(remotePortraitSidebarHeightModes()[3])
-              }.width('100%')
-            } else {
-              Row({ space: 7 }) {
-                this.sidebarHeightButton(remotePortraitSidebarHeightModes()[0])
-                this.sidebarHeightButton(remotePortraitSidebarHeightModes()[1])
-                this.sidebarHeightButton(remotePortraitSidebarHeightModes()[2])
-                this.sidebarHeightButton(remotePortraitSidebarHeightModes()[3])
-              }.width('100%')
+        Column({ space: AppSpace.sectionGap }) {
+          AppNote({ pal: this.pal(), text: t('settings.remoteportraitdisplaysetting.b5e3b2', undefined, '竖屏时会把远端横向画面按比例缩小并完整放入手机屏幕；RDP 可改为竖向桌面撑满屏幕。建议同时打开「双指缩放」，方便查看细节和移动画面。改动会立即保存。', this.i18nRevision) })
+          AppGroup() {
+            if (liteProtocolShown('rdp')) {
+              this.protocolRow('rdp', 'RDP', t('settings.remoteportraitdisplaysetting.662c0c', undefined, '远端桌面竖屏适配与侧栏翻转', this.i18nRevision))
             }
-          }.width('100%').padding(14).margin({ top: 14 })
-            .borderRadius(14).backgroundColor(this.pal().card)
-            .border({ width: 0.5, color: this.pal().cardBorder })
-          Text('SSH 使用终端内的“切换横竖屏”，不会出现在这里，也不会新增本侧栏入口。')
-            .fontSize(this.modern() ? 12 : 11).fontColor(this.modern() ? this.pal().text2 : this.pal().text3)
-            .fontFamily(AppTheme.fontFamily)
-            .lineHeight(17).width('100%').margin({ top: 12, bottom: 24 })
-        }.width('100%').padding({ left: 22, right: 22 })
-      }.layoutWeight(1).scrollBar(BarState.Auto).edgeEffect(EdgeEffect.Spring)
-    }.width('100%').height('100%').backgroundColor(this.pal().sheetBg).borderRadius(20)
+            if (liteProtocolShown('rustdesk')) {
+              if (liteProtocolFollows(['rdp', 'rustdesk', 'vnc', 'moonlight'], 'rustdesk')) { AppGroupDivider({ pal: this.pal() }) }
+              this.protocolRow('rustdesk', 'RustDesk', t('settings.remoteportraitdisplaysetting.813784', undefined, '本机窗口竖屏；不改变被控手机方向', this.i18nRevision))
+            }
+            if (liteProtocolShown('vnc')) {
+              if (liteProtocolFollows(['rdp', 'rustdesk', 'vnc', 'moonlight'], 'vnc')) { AppGroupDivider({ pal: this.pal() }) }
+              this.protocolRow('vnc', 'VNC', t('settings.remoteportraitdisplaysetting.8bfa30', undefined, 'VNC 画面竖屏适配与侧栏翻转', this.i18nRevision))
+            }
+            if (liteProtocolShown('moonlight')) {
+              if (liteProtocolFollows(['rdp', 'rustdesk', 'vnc', 'moonlight'], 'moonlight')) { AppGroupDivider({ pal: this.pal() }) }
+              this.protocolRow('moonlight', 'Moonlight', t('settings.remoteportraitdisplaysetting.1566d6', undefined, '串流画面竖屏适配与侧栏翻转', this.i18nRevision))
+            }
+          }
+          Column({ space: AppSpace.md }) {
+            Text(t('settings.remoteportraitdisplaysetting.aa1123', undefined, '竖屏侧栏高度', this.i18nRevision)).fontSize(AppType.callout.size).lineHeight(AppType.callout.lineHeight)
+              .fontWeight(AppWeight.medium).fontColor(this.pal().text).fontFamily(AppConfig.fontFamily).width('100%')
+            Text(t('settings.remoteportraitdisplaysetting.4e396b', undefined, '仅在竖屏显示启用时生效；自动保持内容所需高度，其他选项限制侧栏占用的安全区域。', this.i18nRevision))
+              .fontSize(AppType.caption.size).lineHeight(AppType.caption.lineHeight).fontColor(this.pal().text2)
+              .fontFamily(AppConfig.fontFamily).width('100%')
+            // Four short labels (自动/紧凑/标准/高) fit one capsule slider even on a narrow phone.
+            Column() {
+              SlidingSegment({ labels: this.sidebarHeightLabels(), selected: this.sidebarHeightIndex(),
+                tone: SlidingSegmentTone.ACCENT, revision: this.saveRevision, a11yPrefix: t('settings.remoteportraitdisplaysetting.aa1123', undefined, '竖屏侧栏高度', this.i18nRevision),
+                onSelect: (index: number): void => {
+                  this.setSidebarHeightMode(remotePortraitSidebarHeightModes()[index]);
+                } })
+            }.width('100%').margin({ top: AppSpace.xs })
+          }.width('100%').padding(AppSpace.cardPadding)
+            .borderRadius(AppRadius.xl).backgroundColor(this.pal().card)
+            .border({ width: AppStroke.hairline, color: this.pal().cardBorder })
+          Text(t('settings.remoteportraitdisplaysetting.520c1d', undefined, 'SSH 使用终端内的「切换横竖屏」，不会出现在这里，也不会新增本侧栏入口。', this.i18nRevision))
+            .fontSize(AppType.caption.size).lineHeight(AppType.caption.lineHeight).fontColor(this.pal().text2)
+            .fontFamily(AppConfig.fontFamily).width('100%').padding({ left: AppSpace.xs, right: AppSpace.xs })
+        }.width('100%').padding({ left: AppSpace.sheetPadding, right: AppSpace.sheetPadding, bottom: AppSpace.xxxl })
+      }.layoutWeight(1).scrollBar(BarState.Auto).edgeEffect(EdgeEffect.Spring).align(Alignment.Top)
+    }.width('100%').height('100%').backgroundColor(this.pal().sheetBg).borderRadius(AppRadius.xxl)
   }
 }

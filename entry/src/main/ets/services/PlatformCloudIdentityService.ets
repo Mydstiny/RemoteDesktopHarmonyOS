@@ -1,26 +1,33 @@
 import {
   abilityAccessCtrl,
   common,
-  PermissionRequestResult,
   Permissions
 } from '@kit.AbilityKit';
 import { distributedAccount } from '@kit.BasicServicesKit';
 import {
   PlatformCloudIdentityProof,
-  PlatformCloudPermissionRequestDecision,
   platformCloudIdentityProofFromApi23,
-  platformCloudPermissionRequestDecision,
   unavailablePlatformCloudIdentityProof
 } from './PlatformCloudIdentityPolicy';
-import { hilog } from '@kit.PerformanceAnalysisKit';
 
 const DISTRIBUTED_DATA_PERMISSION: Permissions =
   'ohos.permission.DISTRIBUTED_DATASYNC' as Permissions;
 
 /**
  * Reads an identity from the platform account service independently from
- * Account Kit. Failure to obtain the user-granted permission, a logged-in
- * distributed account, or a stable platform id always fails closed.
+ * Account Kit. Failure to obtain a logged-in distributed account or a stable
+ * platform id always fails closed.
+ *
+ * This service is deliberately read-only. It must never raise a permission
+ * dialog: cloud sync is enabled by default and is bound to the verified
+ * Account Kit identity, so a login, silent login or foreground resume has no
+ * user action that corresponds to the distributed-data permission. That
+ * permission is requested only by the explicit cross-device continuation and
+ * sharing entries when the user turns them on.
+ *
+ * When the optional permission was granted, the stronger platform proof is
+ * still returned and upgrades the cloud binding; otherwise the caller keeps
+ * the verified Account Kit binding and must not ask again.
  */
 export class PlatformCloudIdentityService {
   private static instance: PlatformCloudIdentityService;
@@ -53,42 +60,11 @@ export class PlatformCloudIdentityService {
           tokenId, DISTRIBUTED_DATA_PERMISSION);
       if (current !==
         abilityAccessCtrl.GrantStatus.PERMISSION_GRANTED) {
-        const requested: PermissionRequestResult =
-          await manager.requestPermissionsFromUser(
-            uiContext, [DISTRIBUTED_DATA_PERMISSION]);
-        const authResult: number =
-          requested.authResults &&
-          requested.authResults.length === 1
-            ? requested.authResults[0] : -1;
-        const dialogShown: boolean | null =
-          requested.dialogShownResults &&
-          requested.dialogShownResults.length === 1
-            ? requested.dialogShownResults[0] : null;
-        const errorReason: number | null =
-          requested.errorReasons &&
-          requested.errorReasons.length === 1
-            ? requested.errorReasons[0] : null;
-        const decision: PlatformCloudPermissionRequestDecision =
-          platformCloudPermissionRequestDecision(
-          authResult, dialogShown, errorReason);
-        if (decision === 'retryable' ||
-            decision === 'retryable_dialog') {
-          hilog.warn(0x0001, 'PlatformCloudIdentity',
-            '分布式数据权限暂不可请求，将在前台稳定后重试' +
-            ' auth=' + authResult.toString() +
-            ' dialog=' + (dialogShown === null
-              ? 'unknown' : dialogShown.toString()) +
-            ' reason=' + (errorReason === null
-              ? 'unknown' : errorReason.toString()));
-          return unavailablePlatformCloudIdentityProof(
-            decision === 'retryable_dialog'
-              ? 'permission_dialog_blocked'
-              : 'permission_unavailable');
-        }
-        if (decision !== 'granted') {
-          return unavailablePlatformCloudIdentityProof(
-            'permission_denied');
-        }
+        // No dialog here: the caller falls back to the verified Account Kit
+        // binding instead of turning an automatic cloud sync into a
+        // just-in-time permission request.
+        return unavailablePlatformCloudIdentityProof(
+          'permission_not_requested');
       }
       const info: distributedAccount.DistributedInfo =
         await distributedAccount.getDistributedAccountAbility()

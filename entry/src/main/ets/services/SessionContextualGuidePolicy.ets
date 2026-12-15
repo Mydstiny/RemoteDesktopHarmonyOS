@@ -4,6 +4,7 @@ import {
   shouldPresentAutomaticGuide,
   SSH_CONTEXTUAL_GUIDE_STORAGE_KEY
 } from './GuideVisibilityPolicy';
+import { t } from './i18n/I18nService';
 
 export type SessionContextualGuideSurface = 'ssh' | 'moonlight';
 
@@ -33,26 +34,26 @@ export function sessionContextualGuide(surface: SessionContextualGuideSurface,
     if (device === 'phone') {
       return {
         storageKey: SSH_CONTEXTUAL_GUIDE_STORAGE_KEY,
-        message: '已连接：点终端输入区唤起键盘；从“会话工具”打开 SFTP、隧道和更多功能。',
+        message: t('guide_release.sessioncontextualguidepolicy.e95c50', undefined, '已连接：点终端输入区唤起键盘；从「会话工具」打开 SFTP、隧道和更多功能。'),
         durationMs: 3200
       };
     }
     return {
       storageKey: SSH_CONTEXTUAL_GUIDE_STORAGE_KEY,
-      message: '已连接：顶部工具可打开分屏、SFTP、搜索、命令与日志；主机可从标签切换。',
+      message: t('guide_release.sessioncontextualguidepolicy.6eeeb3', undefined, '已连接：顶部工具可打开分屏、SFTP、搜索、命令与日志；主机可从标签切换。'),
       durationMs: 3200
     };
   }
   if (device === 'desktop') {
     return {
       storageKey: MOONLIGHT_CONTEXTUAL_GUIDE_STORAGE_KEY,
-      message: '串流已就绪：从顶部工具栏打开键盘、手柄、画面与断开；先在会话内安全退出。',
+      message: t('guide_release.sessioncontextualguidepolicy.7aac88', undefined, '串流已就绪：从顶部工具栏打开键盘、手柄、画面与断开；先在会话内安全退出。'),
       durationMs: 3400
     };
   }
   return {
     storageKey: MOONLIGHT_CONTEXTUAL_GUIDE_STORAGE_KEY,
-    message: '串流已就绪：点顶部或贴边工具栏打开控制中心、键盘、虚拟手柄与画中画。',
+    message: t('guide_release.sessioncontextualguidepolicy.3bce44', undefined, '串流已就绪：点顶部或贴边工具栏打开控制中心、键盘、虚拟手柄与画中画。'),
     durationMs: 3400
   };
 }

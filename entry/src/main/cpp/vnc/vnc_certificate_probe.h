@@ -55,7 +55,7 @@ struct VncCertificateInfo {
     std::string errorMessage;
 };
 
-/** Performs TCP + immediate TLS only; it never sends RFB or Repeater bytes. */
+/** Observes the leaf certificate over immediate TLS or VeNCrypt without sending credentials. */
 VncCertificateInfo probeVncCertificate(const VncCertificateProbeConfig& config);
 
 /** Normalizes accepted SHA-256 display forms to exactly 64 lowercase hex chars. */

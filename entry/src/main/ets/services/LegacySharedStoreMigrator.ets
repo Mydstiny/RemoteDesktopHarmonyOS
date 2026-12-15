@@ -25,12 +25,23 @@ import {
   vncRecordIsValid
 } from './VncRecordPolicy';
 import {
+  MOONLIGHT_APP_CACHE_TABLE,
   MOONLIGHT_CLOUD_TABLE,
   MOONLIGHT_LOCAL_RECORD_COLUMNS,
   MOONLIGHT_LOCAL_TABLE,
   MOONLIGHT_RECORD_COLUMNS,
   moonlightRecordFromCloudRow
 } from '../model/MoonlightRecord';
+import { DYNAMIC_LAN_HOST_EXTENSION_TABLE } from './LanHostAddressPolicy';
+import {
+  RUSTDESK_TUNNEL_HOSTS_TABLE,
+  RUSTDESK_TUNNEL_SECRETS_TABLE
+} from './rustdesktunnel/RustDeskTunnelHostPolicy';
+import { RUSTDESK_TERMINAL_PEERS_TABLE } from './rustdeskterminal/RustDeskTerminalPinPolicy';
+import {
+  CLOUD_DOWNLOAD_TRANSACTION_KEY,
+  VNC_SELECTION_REENABLE_TRANSACTION_KEY
+} from './CloudStoreVncLifecycleWiring';
 import { moonlightValidateRecord } from './MoonlightRecordPolicy';
 import { moonlightRecordTypeIsPublicCloudData } from './MoonlightCloudDeletionPolicy';
 import { cloudSyncTableNames } from './CloudSyncPolicy';
@@ -93,7 +104,11 @@ const CARRYOVER_METADATA_EXCLUDE_KEYS: string[] = [
   'store_identity',
   'store_schema_revision',
   'store_platform_cloud_identity_fingerprint',
-  ACCOUNT_SCOPED_RECOVERY_BASELINE_KEY
+  ACCOUNT_SCOPED_RECOVERY_BASELINE_KEY,
+  // P1-19: Download & VNC checkpoints are bound to the old physical storeIdentity;
+  // carrying them into remotedesktop.db would poison canonical startup recovery.
+  CLOUD_DOWNLOAD_TRANSACTION_KEY,
+  VNC_SELECTION_REENABLE_TRANSACTION_KEY
 ];
 const OWNER_TABLES: string[] = [
   'remotehosts',
@@ -107,7 +122,21 @@ const OWNER_TABLES: string[] = [
   'vncrecordv2',
   MOONLIGHT_CLOUD_TABLE,
   VNC_LOCAL_TABLE,
-  MOONLIGHT_LOCAL_TABLE
+  MOONLIGHT_LOCAL_TABLE,
+  // P1-19: Include all 8 additional owner-scoped device-local tables.
+  MOONLIGHT_APP_CACHE_TABLE,
+  RUSTDESK_TUNNEL_HOSTS_TABLE,
+  RUSTDESK_TUNNEL_SECRETS_TABLE,
+  RUSTDESK_TERMINAL_PEERS_TABLE
+];
+/** P1-19: Owner-scoped local tables copied verbatim by owner column on account-scope migration. */
+const ACCOUNT_SCOPED_OWNER_ID_TABLES: string[] = [
+  RUSTDESK_TUNNEL_HOSTS_TABLE,
+  RUSTDESK_TUNNEL_SECRETS_TABLE,
+  RUSTDESK_TERMINAL_PEERS_TABLE
+];
+const ACCOUNT_SCOPED_USER_ID_LOCAL_TABLES: string[] = [
+  MOONLIGHT_APP_CACHE_TABLE
 ];
 const EXPLICIT_OWNER_TABLES: string[] = [
   'remotehosts',
@@ -179,7 +208,10 @@ export class LegacySharedStoreMigrator {
   }
 
   captureAccountScopedRecoveryBaseline(
-    source: relationalStore.RdbStore
+    source: relationalStore.RdbStore,
+    context: common.Context | null = null,
+    ownerScopeId: string = '',
+    storeIdentity: string = ''
   ): AccountScopedRecoveryBaselineCapture {
     let fingerprint: string = '';
     try {
@@ -188,14 +220,19 @@ export class LegacySharedStoreMigrator {
           source,
           ACCOUNT_SCOPED_RECOVERY_BASELINE_KEY);
       if (existing !== null) {
+        // P1-19: Accept both journal-v1 and journal-v2 fingerprints consistently.
         const validExisting: boolean =
-          /^journal-v1:[0-9a-f]{64}$/.test(existing);
+          /^journal-v[12]:[0-9a-f]{64}$/.test(existing);
         return {
           fingerprint: validExisting ? existing : '',
           storedInSource: validExisting
         };
       }
-      fingerprint = this.sourceMutationFingerprint(source);
+      const compatibilityRevisions: Record<string, number> =
+        context !== null && ownerScopeId.trim().length > 0 && storeIdentity.trim().length > 0
+          ? this.compatibilityMutationRevisions(context, source, ownerScopeId, storeIdentity)
+          : {};
+      fingerprint = this.sourceMutationFingerprint(source, compatibilityRevisions);
     } catch (error) {
       hilog.warn(0x0001, 'CloudSync',
         'account-scoped recovery baseline capture failed: ' +
@@ -268,6 +305,18 @@ export class LegacySharedStoreMigrator {
       });
     let result: LegacySharedStoreMigrationResult = empty;
     try {
+      // P0-1 / D1 defense-in-depth: never treat a canonical-store handoff archive
+      // as a 1.0.9/1.0.10 legacy account-scoped migration source.
+      if (sourceKind === 'account_scope') {
+        const handoffMark: string | null =
+          this.localMetadataValue(source, 'canonical_handoff_archive_v1');
+        if (handoffMark === '1' || handoffMark === 'restored') {
+          return {
+            found: false, migrated: false, copiedRows: 0,
+            quarantinedRows: 0, skippedRows: 0
+          };
+        }
+      }
       if (sourceKind === 'account_scope' &&
           source.version > target.version) {
         throw new Error(
@@ -325,10 +374,12 @@ export class LegacySharedStoreMigrator {
           quarantinedRows: 0, skippedRows: 0
         };
       }
+      const hasSavedHuaweiAccount: boolean = sourceKind === 'legacy' && scope.kind === 'device_local'
+        ? this.hasPersistedHuaweiAccountCredential(context) : false;
       result = this.copySource(
         source, target, scope, verifiedUnionId, receiptId, path,
         migrationId, sourceName, sourceKind,
-        compatibilityRevisions);
+        compatibilityRevisions, hasSavedHuaweiAccount);
     } finally {
       // The target receipt and copied rows are already one committed
       // transaction. A source-handle close error must not turn that durable
@@ -486,18 +537,41 @@ export class LegacySharedStoreMigrator {
     }
   }
 
+  private hasPersistedHuaweiAccountCredential(context: common.Context): boolean {
+    try {
+      const accountPrefs: preferences.Preferences = preferences.getPreferencesSync(
+        context, { name: 'AccountKitCreds' });
+      const raw: preferences.ValueType = accountPrefs.getSync('credential_json', '');
+      return typeof raw === 'string' && raw.trim().length > 0;
+    } catch (_err) {
+      // Fail closed on read error so blank-userid rows are not misattributed on uncertain state.
+      return true;
+    }
+  }
+
   private copySource(source: relationalStore.RdbStore,
     target: relationalStore.RdbStore, scope: AccountScopeToken,
     verifiedUnionId: string, receiptId: string, sourcePath: string,
     migrationId: string, sourceName: string,
     sourceKind: LegacySharedStoreSourceKind,
-    compatibilityRevisions: Record<string, number> = {}):
+    compatibilityRevisions: Record<string, number> = {},
+    hasSavedHuaweiAccount: boolean = false):
     LegacySharedStoreMigrationResult {
     let copiedRows: number = 0;
     let quarantinedRows: number = 0;
     let skippedRows: number = 0;
     const selected: Map<string, Set<string>> = new Map<string, Set<string>>();
     const distinctOwners: string[] = this.distinctOwners(source);
+    // D1 P2-1: Offline-only 1.0.7/1.0.8 installs wrote blank userid rows without signing in.
+    // Admit them into device-local when zero non-local account owners exist in the legacy DB
+    // and no Huawei Account Kit credential is persisted on the device.
+    const nonLocalDistinctOwners: string[] = distinctOwners.filter((owner: string): boolean => {
+      const trimmed: string = owner.trim();
+      return trimmed.length > 0 && trimmed !== 'local' && trimmed !== 'device-local';
+    });
+    const allowOfflineBlankOwner: boolean =
+      sourceKind === 'legacy' && scope.kind === 'device_local' &&
+      nonLocalDistinctOwners.length === 0 && !hasSavedHuaweiAccount;
     const cryptoOwnershipProven: boolean =
       sourceKind === 'account_scope'
         ? accountScopedCryptoParamsMayMigrate(
@@ -537,7 +611,7 @@ export class LegacySharedStoreMigrator {
         const counts: number[] = this.copyOwnedRows(
           source, target, sourceTable, targetTable, scope,
           verifiedUnionId, receiptId, selected,
-          legacyVncResetEpoch, migrationId, sourceKind);
+          legacyVncResetEpoch, migrationId, sourceKind, allowOfflineBlankOwner);
         copiedRows += counts[0];
         quarantinedRows += counts[1];
         skippedRows += counts[2];
@@ -589,7 +663,26 @@ export class LegacySharedStoreMigrator {
         skippedRows += rdpCounts[2];
       }
       if (this.tableExists(source, 'localextensions')) {
-        copiedRows += this.copyLocalExtensions(source, target, selected);
+        copiedRows += this.copyLocalExtensions(
+          source, target, selected, scope, verifiedUnionId, sourceKind, allowOfflineBlankOwner);
+      }
+      if (sourceKind === 'account_scope') {
+        // P1-19: Copy the owner-scoped device-local tables (RustDesk Tunnel,
+        // RustDesk Terminal pins, Moonlight app cache) filtered strictly by ownerScopeId.
+        for (let i = 0; i < ACCOUNT_SCOPED_OWNER_ID_TABLES.length; i++) {
+          const table: string = ACCOUNT_SCOPED_OWNER_ID_TABLES[i];
+          if (this.tableExists(source, table) && this.tableExists(target, table)) {
+            copiedRows += this.copyOwnerScopedDeviceLocalTable(
+              source, target, table, 'ownerid', scope.ownerScopeId);
+          }
+        }
+        for (let i = 0; i < ACCOUNT_SCOPED_USER_ID_LOCAL_TABLES.length; i++) {
+          const table: string = ACCOUNT_SCOPED_USER_ID_LOCAL_TABLES[i];
+          if (this.tableExists(source, table) && this.tableExists(target, table)) {
+            copiedRows += this.copyOwnerScopedDeviceLocalTable(
+              source, target, table, 'userid', scope.ownerScopeId);
+          }
+        }
       }
       if (this.tableExists(source, 'cryptoparams')) {
         if (cryptoOwnershipProven) {
@@ -843,97 +936,101 @@ export class LegacySharedStoreMigrator {
     scope: AccountScopeToken, verifiedUnionId: string, receiptId: string,
     selected: Map<string, Set<string>>,
     legacyVncResetEpoch: number, migrationId: string,
-    sourceKind: LegacySharedStoreSourceKind): number[] {
+    sourceKind: LegacySharedStoreSourceKind,
+    allowOfflineBlankOwner: boolean = false): number[] {
     const targetColumns: string[] = this.tableColumns(target, targetTable);
     const rows: relationalStore.ResultSet =
       source.querySync(new relationalStore.RdbPredicates(sourceTable));
-    const deletedIndex: number =
-      rows.getColumnIndex(relationalStore.Field.DELETED_FLAG_FIELD);
     let copied: number = 0;
     let quarantined: number = 0;
     let skipped: number = 0;
-    while (rows.goToNextRow()) {
-      const sourceRow: relationalStore.ValuesBucket = rows.getRow();
-      const recordId: string = this.stringValue(sourceRow['id']);
-      if (deletedIndex >= 0 && rows.getLong(deletedIndex) === 1 &&
-        sourceKind === 'account_scope') {
-        // Apply tombstone deletions from the account-scoped store so hosts
-        // deleted after 1.0.8 cannot be resurrected by stale canonical rows.
-        if (recordId.length > 0) {
-          const deletePredicates =
-            new relationalStore.RdbPredicates(targetTable);
-          deletePredicates.equalTo('id', recordId);
-          target.deleteSync(deletePredicates);
-        }
-        copied++;
-        continue;
-      }
-      if (deletedIndex >= 0 && rows.getLong(deletedIndex) === 1) {
-        skipped++;
-        continue;
-      }
-      const userId: string = this.stringValue(sourceRow['userid']);
-      const decision: LegacyRowOwnershipDecision =
-        sourceKind === 'account_scope'
-          ? accountScopedRowOwnershipDecision(
-              userId, scope.ownerScopeId)
-          : legacyRowOwnershipDecision(
-              userId, scope.kind, verifiedUnionId,
-              scope.ownerScopeId);
-      if (decision === 'quarantine_missing_owner') {
-        quarantined++;
-        this.writeQuarantine(target, receiptId, sourceTable, recordId,
-          'missing_owner', '', migrationId);
-        continue;
-      }
-      if (decision !== 'target') {
-        skipped++;
-        continue;
-      }
-      const bucket: relationalStore.ValuesBucket =
-        this.projectBucket(sourceRow, targetColumns);
-      if (targetColumns.indexOf('userid') >= 0) {
-        bucket['userid'] = scope.ownerScopeId;
-      }
-      if (targetTable === 'vnclocalrecords') {
-        bucket['localonly'] = 1;
-        const row: Record<string, string> =
-          this.vncStringRow(bucket);
-        const record = vncRecordFromCloudRow(row);
-        const vncDecision: LegacyVncRowMigrationDecision =
-          legacyVncRowMigrationDecision(
-            record.userId,
-            scope.ownerScopeId,
-            record.resetEpoch,
-            legacyVncResetEpoch,
-            vncRecordIsValid(record));
-        if (vncDecision !== 'migrate') {
-          quarantined++;
-          this.writeQuarantine(
-            target,
-            receiptId,
-            sourceTable,
-            recordId,
-            vncDecision,
-            this.stringValue(bucket['payload']) + ':' +
-              this.stringValue(bucket['ciphertext']),
-            migrationId);
+    try {
+      const deletedIndex: number =
+        rows.getColumnIndex(relationalStore.Field.DELETED_FLAG_FIELD);
+      while (rows.goToNextRow()) {
+        const sourceRow: relationalStore.ValuesBucket = rows.getRow();
+        const recordId: string = this.stringValue(sourceRow['id']);
+        if (deletedIndex >= 0 && rows.getLong(deletedIndex) === 1 &&
+          sourceKind === 'account_scope') {
+          // Apply tombstone deletions from the account-scoped store so hosts
+          // deleted after 1.0.8 cannot be resurrected by stale canonical rows.
+          if (recordId.length > 0) {
+            const deletePredicates =
+              new relationalStore.RdbPredicates(targetTable);
+            deletePredicates.equalTo('id', recordId);
+            target.deleteSync(deletePredicates);
+          }
+          copied++;
           continue;
         }
-      }
-      this.insertRow(target, targetTable, bucket);
-      copied++;
-      this.recordSelection(selected,
-        sourceTable === 'vncrecords' ? 'vncrecordv2' : sourceTable, recordId);
-      if (sourceTable === 'remotehosts') {
-        const credentialId: string =
-          this.stringValue(sourceRow['rdpcredentialid']);
-        if (credentialId.length > 0) {
-          this.recordSelection(selected, 'rdpcredentials', credentialId);
+        if (deletedIndex >= 0 && rows.getLong(deletedIndex) === 1) {
+          skipped++;
+          continue;
+        }
+        const userId: string = this.stringValue(sourceRow['userid']);
+        const decision: LegacyRowOwnershipDecision =
+          sourceKind === 'account_scope'
+            ? accountScopedRowOwnershipDecision(
+                userId, scope.ownerScopeId)
+            : legacyRowOwnershipDecision(
+                userId, scope.kind, verifiedUnionId,
+                scope.ownerScopeId, allowOfflineBlankOwner);
+        if (decision === 'quarantine_missing_owner') {
+          quarantined++;
+          this.writeQuarantine(target, receiptId, sourceTable, recordId,
+            'missing_owner', '', migrationId);
+          continue;
+        }
+        if (decision !== 'target') {
+          skipped++;
+          continue;
+        }
+        const bucket: relationalStore.ValuesBucket =
+          this.projectBucket(sourceRow, targetColumns);
+        if (targetColumns.indexOf('userid') >= 0) {
+          bucket['userid'] = scope.ownerScopeId;
+        }
+        if (targetTable === 'vnclocalrecords') {
+          bucket['localonly'] = 1;
+          const row: Record<string, string> =
+            this.vncStringRow(bucket);
+          const record = vncRecordFromCloudRow(row);
+          const vncDecision: LegacyVncRowMigrationDecision =
+            legacyVncRowMigrationDecision(
+              record.userId,
+              scope.ownerScopeId,
+              record.resetEpoch,
+              legacyVncResetEpoch,
+              vncRecordIsValid(record));
+          if (vncDecision !== 'migrate') {
+            quarantined++;
+            this.writeQuarantine(
+              target,
+              receiptId,
+              sourceTable,
+              recordId,
+              vncDecision,
+              this.stringValue(bucket['payload']) + ':' +
+                this.stringValue(bucket['ciphertext']),
+              migrationId);
+            continue;
+          }
+        }
+        this.insertRow(target, targetTable, bucket);
+        copied++;
+        this.recordSelection(selected,
+          sourceTable === 'vncrecords' ? 'vncrecordv2' : sourceTable, recordId);
+        if (sourceTable === 'remotehosts') {
+          const credentialId: string =
+            this.stringValue(sourceRow['rdpcredentialid']);
+          if (credentialId.length > 0) {
+            this.recordSelection(selected, 'rdpcredentials', credentialId);
+          }
         }
       }
+    } finally {
+      rows.close();
     }
-    rows.close();
     return [copied, quarantined, skipped];
   }
 
@@ -967,66 +1064,68 @@ export class LegacySharedStoreMigrator {
     let quarantined: number = 0;
     let skipped: number = 0;
     let targetSchemaVerified: boolean = false;
-    while (rows.goToNextRow()) {
-      const sourceRow: relationalStore.ValuesBucket =
-        rows.getRow();
-      const bucket: relationalStore.ValuesBucket =
-        this.projectBucket(sourceRow, expectedColumns);
-      const recordId: string =
-        this.stringValue(bucket['id']);
-      const owner: string =
-        this.stringValue(bucket['userid']);
-      const localOnly: number = Number(
-        this.stringValue(bucket['localonly']));
-      let payloadValid: boolean = false;
-      if (table === VNC_LOCAL_TABLE) {
-        const record = vncRecordFromCloudRow(
-          this.stringRow(bucket, VNC_RECORD_COLUMNS));
-        payloadValid = legacyVncRowMigrationDecision(
-          record.userId, scope.ownerScopeId,
-          record.resetEpoch, vncResetEpoch,
-          vncRecordIsValid(record)) === 'migrate';
-      } else {
-        payloadValid = moonlightValidateRecord(
-          moonlightRecordFromCloudRow(
-            this.stringRow(
-              bucket,
-              MOONLIGHT_RECORD_COLUMNS))).valid;
-      }
-      const decision: AccountScopedLocalOverlayRowDecision =
-        accountScopedLocalOverlayRowDecision(
-          owner, scope.ownerScopeId,
-          localOnly, payloadValid);
-      if (decision === 'other_owner') {
-        skipped++;
-        continue;
-      }
-      if (decision !== 'migrate' || recordId.length === 0) {
-        quarantined++;
-        this.writeQuarantine(
-          target, receiptId, table, recordId,
-          recordId.length === 0
-            ? 'invalid_local_overlay_id' : decision,
-          this.stringValue(bucket['payload']) + ':' +
-            this.stringValue(bucket['ciphertext']),
-          migrationId);
-        continue;
-      }
-      if (!targetSchemaVerified) {
-        if (!this.tableExists(target, table) ||
-            !this.tableColumnsAreExact(
-              target, table, expectedColumns)) {
-          rows.close();
-          throw new Error(
-            'account-scoped local overlay target schema mismatch table=' +
-            table);
+    try {
+      while (rows.goToNextRow()) {
+        const sourceRow: relationalStore.ValuesBucket =
+          rows.getRow();
+        const bucket: relationalStore.ValuesBucket =
+          this.projectBucket(sourceRow, expectedColumns);
+        const recordId: string =
+          this.stringValue(bucket['id']);
+        const owner: string =
+          this.stringValue(bucket['userid']);
+        const localOnly: number = Number(
+          this.stringValue(bucket['localonly']));
+        let payloadValid: boolean = false;
+        if (table === VNC_LOCAL_TABLE) {
+          const record = vncRecordFromCloudRow(
+            this.stringRow(bucket, VNC_RECORD_COLUMNS));
+          payloadValid = legacyVncRowMigrationDecision(
+            record.userId, scope.ownerScopeId,
+            record.resetEpoch, vncResetEpoch,
+            vncRecordIsValid(record)) === 'migrate';
+        } else {
+          payloadValid = moonlightValidateRecord(
+            moonlightRecordFromCloudRow(
+              this.stringRow(
+                bucket,
+                MOONLIGHT_RECORD_COLUMNS))).valid;
         }
-        targetSchemaVerified = true;
+        const decision: AccountScopedLocalOverlayRowDecision =
+          accountScopedLocalOverlayRowDecision(
+            owner, scope.ownerScopeId,
+            localOnly, payloadValid);
+        if (decision === 'other_owner') {
+          skipped++;
+          continue;
+        }
+        if (decision !== 'migrate' || recordId.length === 0) {
+          quarantined++;
+          this.writeQuarantine(
+            target, receiptId, table, recordId,
+            recordId.length === 0
+              ? 'invalid_local_overlay_id' : decision,
+            this.stringValue(bucket['payload']) + ':' +
+              this.stringValue(bucket['ciphertext']),
+            migrationId);
+          continue;
+        }
+        if (!targetSchemaVerified) {
+          if (!this.tableExists(target, table) ||
+              !this.tableColumnsAreExact(
+                target, table, expectedColumns)) {
+            throw new Error(
+              'account-scoped local overlay target schema mismatch table=' +
+              table);
+          }
+          targetSchemaVerified = true;
+        }
+        this.insertRow(target, table, bucket);
+        copied++;
       }
-      this.insertRow(target, table, bucket);
-      copied++;
+    } finally {
+      rows.close();
     }
-    rows.close();
     return [copied, quarantined, skipped];
   }
 
@@ -1037,56 +1136,155 @@ export class LegacySharedStoreMigrator {
     const targetColumns: string[] = this.tableColumns(target, table);
     const rows: relationalStore.ResultSet =
       source.querySync(new relationalStore.RdbPredicates(table));
-    const deletedIndex: number =
-      rows.getColumnIndex(relationalStore.Field.DELETED_FLAG_FIELD);
     let copied: number = 0;
     let quarantined: number = 0;
     let skipped: number = 0;
-    while (rows.goToNextRow()) {
-      if (deletedIndex >= 0 && rows.getLong(deletedIndex) === 1) {
-        skipped++;
-        continue;
+    try {
+      const deletedIndex: number =
+        rows.getColumnIndex(relationalStore.Field.DELETED_FLAG_FIELD);
+      while (rows.goToNextRow()) {
+        if (deletedIndex >= 0 && rows.getLong(deletedIndex) === 1) {
+          skipped++;
+          continue;
+        }
+        const sourceRow: relationalStore.ValuesBucket = rows.getRow();
+        const id: string = this.stringValue(sourceRow['id']);
+        if (!selectedIds.has(id)) {
+          quarantined++;
+          this.writeQuarantine(target, receiptId, table, id,
+            'unreferenced_credential_owner_unknown', '', migrationId);
+          continue;
+        }
+        const bucket: relationalStore.ValuesBucket =
+          this.projectBucket(sourceRow, targetColumns);
+        if (targetColumns.indexOf('userid') >= 0) {
+          bucket['userid'] = targetOwner;
+        }
+        this.insertRow(target, table, bucket);
+        copied++;
       }
-      const sourceRow: relationalStore.ValuesBucket = rows.getRow();
-      const id: string = this.stringValue(sourceRow['id']);
-      if (!selectedIds.has(id)) {
-        quarantined++;
-        this.writeQuarantine(target, receiptId, table, id,
-          'unreferenced_credential_owner_unknown', '', migrationId);
-        continue;
-      }
-      const bucket: relationalStore.ValuesBucket =
-        this.projectBucket(sourceRow, targetColumns);
-      if (targetColumns.indexOf('userid') >= 0) {
-        bucket['userid'] = targetOwner;
-      }
-      this.insertRow(target, table, bucket);
-      copied++;
+    } finally {
+      rows.close();
     }
-    rows.close();
     return [copied, quarantined, skipped];
   }
 
   private copyLocalExtensions(source: relationalStore.RdbStore,
     target: relationalStore.RdbStore,
-    selected: Map<string, Set<string>>): number {
+    selected: Map<string, Set<string>>,
+    scope: AccountScopeToken,
+    verifiedUnionId: string,
+    sourceKind: LegacySharedStoreSourceKind,
+    allowOfflineBlankOwner: boolean = false): number {
     const targetColumns: string[] = this.tableColumns(target, 'localextensions');
+    const allRows: relationalStore.ValuesBucket[] = [];
     const rows: relationalStore.ResultSet =
       source.querySync(new relationalStore.RdbPredicates('localextensions'));
+    try {
+      while (rows.goToNextRow()) {
+        allRows.push(rows.getRow());
+      }
+    } finally {
+      rows.close();
+    }
     let copied: number = 0;
-    while (rows.goToNextRow()) {
-      const sourceRow: relationalStore.ValuesBucket = rows.getRow();
+    // Pass 1 (P1-19 / D1 P3-3): Admit dynamiclanhosts belonging to the target scope first so
+    // any companion rdprestrictedadminsecrets rows can match them in Pass 2, and normalize
+    // ownerid / hostjson.userId for legacy rows as well.
+    for (let i = 0; i < allRows.length; i++) {
+      const sourceRow: relationalStore.ValuesBucket = allRows[i];
       const table: string = this.stringValue(sourceRow['tablename']);
+      if (table !== DYNAMIC_LAN_HOST_EXTENSION_TABLE) { continue; }
       const recordId: string = this.stringValue(sourceRow['recordid']);
-      const ownerTable: string = table === 'rdprestrictedadminsecrets'
-        ? 'remotehosts' : table;
-      const ids: Set<string> | undefined = selected.get(ownerTable);
-      if (ids === undefined || !ids.has(recordId)) { continue; }
+      if (recordId.length === 0) { continue; }
+      const payloadRaw: string = this.stringValue(sourceRow['payload']);
+      let payloadOwner: string = '';
+      let parsedPayload: Record<string, Object> | null = null;
+      try {
+        const parsed: Object = JSON.parse(payloadRaw || '{}') as Object;
+        if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          parsedPayload = parsed as Record<string, Object>;
+          // CloudStore stores dynamiclanhosts owner under `ownerid` (fallback to legacy userId/userid).
+          if (typeof parsedPayload['ownerid'] === 'string') { payloadOwner = parsedPayload['ownerid'] as string; }
+          else if (typeof parsedPayload['userId'] === 'string') { payloadOwner = parsedPayload['userId'] as string; }
+          else if (typeof parsedPayload['userid'] === 'string') { payloadOwner = parsedPayload['userid'] as string; }
+        } else {
+          continue;
+        }
+      } catch (_err) {
+        continue;
+      }
+      const decision: LegacyRowOwnershipDecision = sourceKind === 'account_scope'
+        ? accountScopedRowOwnershipDecision(payloadOwner, scope.ownerScopeId)
+        : legacyRowOwnershipDecision(payloadOwner, scope.kind, verifiedUnionId, scope.ownerScopeId,
+            allowOfflineBlankOwner);
+      if (decision !== 'target') { continue; }
+      const bucket: relationalStore.ValuesBucket = this.projectBucket(sourceRow, targetColumns);
+      if (sourceKind === 'legacy' && parsedPayload !== null && payloadOwner !== scope.ownerScopeId) {
+        parsedPayload['ownerid'] = scope.ownerScopeId;
+        if (typeof parsedPayload['hostjson'] === 'string' && (parsedPayload['hostjson'] as string).trim() !== '') {
+          try {
+            const hj: Object = JSON.parse(parsedPayload['hostjson'] as string) as Object;
+            if (hj !== null && typeof hj === 'object' && !Array.isArray(hj)) {
+              (hj as Record<string, Object>)['userId'] = scope.ownerScopeId;
+              parsedPayload['hostjson'] = JSON.stringify(hj);
+            }
+          } catch (_hjErr) { /* keep original hostjson */ }
+        }
+        bucket['payload'] = JSON.stringify(parsedPayload);
+      }
+      this.insertRow(target, 'localextensions', bucket);
+      this.recordSelection(selected, DYNAMIC_LAN_HOST_EXTENSION_TABLE, recordId);
+      copied++;
+    }
+    // Pass 2: Copy ordinary table extensions and rdprestrictedadminsecrets for migrated hosts.
+    for (let i = 0; i < allRows.length; i++) {
+      const sourceRow: relationalStore.ValuesBucket = allRows[i];
+      const table: string = this.stringValue(sourceRow['tablename']);
+      if (table === DYNAMIC_LAN_HOST_EXTENSION_TABLE) { continue; }
+      const recordId: string = this.stringValue(sourceRow['recordid']);
+      if (table === 'rdprestrictedadminsecrets') {
+        const hostIds: Set<string> | undefined = selected.get('remotehosts');
+        const lanIds: Set<string> | undefined = selected.get(DYNAMIC_LAN_HOST_EXTENSION_TABLE);
+        if ((hostIds === undefined || !hostIds.has(recordId)) &&
+            (lanIds === undefined || !lanIds.has(recordId))) {
+          continue;
+        }
+      } else {
+        const ids: Set<string> | undefined = selected.get(table);
+        if (ids === undefined || !ids.has(recordId)) { continue; }
+      }
       this.insertRow(target, 'localextensions',
         this.projectBucket(sourceRow, targetColumns));
       copied++;
     }
-    rows.close();
+    return copied;
+  }
+
+  private copyOwnerScopedDeviceLocalTable(
+    source: relationalStore.RdbStore,
+    target: relationalStore.RdbStore,
+    table: string,
+    ownerColumn: string,
+    targetOwnerScopeId: string
+  ): number {
+    const sourceCols: string[] = this.tableColumns(source, table);
+    const targetCols: string[] = this.tableColumns(target, table);
+    if (sourceCols.indexOf(ownerColumn) < 0 || targetCols.indexOf(ownerColumn) < 0) {
+      return 0;
+    }
+    const predicates = new relationalStore.RdbPredicates(table);
+    predicates.equalTo(ownerColumn, targetOwnerScopeId);
+    const rows: relationalStore.ResultSet = source.querySync(predicates);
+    let copied: number = 0;
+    try {
+      while (rows.goToNextRow()) {
+        this.insertRow(target, table, this.projectBucket(rows.getRow(), targetCols));
+        copied++;
+      }
+    } finally {
+      rows.close();
+    }
     return copied;
   }
 
@@ -1114,18 +1312,21 @@ export class LegacySharedStoreMigrator {
         new relationalStore.RdbPredicates(
           LOCAL_METADATA_TABLE));
     let copied: number = 0;
-    while (rows.goToNextRow()) {
-      const sourceRow: relationalStore.ValuesBucket = rows.getRow();
-      const key: string = this.stringValue(sourceRow['key']);
-      if (key === '' ||
-        CARRYOVER_METADATA_EXCLUDE_KEYS.indexOf(key) >= 0) {
-        continue;
+    try {
+      while (rows.goToNextRow()) {
+        const sourceRow: relationalStore.ValuesBucket = rows.getRow();
+        const key: string = this.stringValue(sourceRow['key']);
+        if (key === '' ||
+          CARRYOVER_METADATA_EXCLUDE_KEYS.indexOf(key) >= 0) {
+          continue;
+        }
+        this.insertRow(target, LOCAL_METADATA_TABLE,
+          this.projectBucket(sourceRow, targetColumns));
+        copied++;
       }
-      this.insertRow(target, LOCAL_METADATA_TABLE,
-        this.projectBucket(sourceRow, targetColumns));
-      copied++;
+    } finally {
+      rows.close();
     }
-    rows.close();
     return copied;
   }
 
@@ -1212,12 +1413,15 @@ export class LegacySharedStoreMigrator {
     const rows: relationalStore.ResultSet =
       source.querySync(new relationalStore.RdbPredicates(sourceTable));
     let copied: number = 0;
-    while (rows.goToNextRow()) {
-      this.insertRow(target, targetTable,
-        this.projectBucket(rows.getRow(), targetColumns));
-      copied++;
+    try {
+      while (rows.goToNextRow()) {
+        this.insertRow(target, targetTable,
+          this.projectBucket(rows.getRow(), targetColumns));
+        copied++;
+      }
+    } finally {
+      rows.close();
     }
-    rows.close();
     return copied;
   }
 
@@ -1225,21 +1429,26 @@ export class LegacySharedStoreMigrator {
     const owners: string[] = [];
     for (let i = 0; i < OWNER_TABLES.length; i++) {
       const table: string = OWNER_TABLES[i];
-      if (table === 'rdpcredentials' || !this.tableExists(source, table) ||
-        this.tableColumns(source, table).indexOf('userid') < 0) {
-        continue;
-      }
+      if (!this.tableExists(source, table)) { continue; }
+      const cols: string[] = this.tableColumns(source, table);
+      // P1-19: Include rdpcredentials (userid) and ownerid-scoped device-local tables.
+      const ownerCol: string = cols.indexOf('userid') >= 0
+        ? 'userid' : (cols.indexOf('ownerid') >= 0 ? 'ownerid' : '');
+      if (ownerCol === '') { continue; }
       const rows: relationalStore.ResultSet =
-        source.querySync(new relationalStore.RdbPredicates(table), ['userid']);
-      while (rows.goToNextRow()) {
-        const owner: string =
-          rows.getString(rows.getColumnIndex('userid')).trim();
-        if (owner.length > 0 && owner !== 'local' &&
-          owner !== 'device-local' && owners.indexOf(owner) < 0) {
-          owners.push(owner);
+        source.querySync(new relationalStore.RdbPredicates(table), [ownerCol]);
+      try {
+        const colIdx: number = rows.getColumnIndex(ownerCol);
+        while (rows.goToNextRow()) {
+          const owner: string = colIdx >= 0 ? rows.getString(colIdx).trim() : '';
+          if (owner.length > 0 && owner !== 'local' &&
+            owner !== 'device-local' && owners.indexOf(owner) < 0) {
+            owners.push(owner);
+          }
         }
+      } finally {
+        rows.close();
       }
-      rows.close();
     }
     owners.sort();
     return owners;
@@ -1323,16 +1532,19 @@ export class LegacySharedStoreMigrator {
     const rows: relationalStore.ResultSet =
       source.querySync(predicates);
     let epoch: number = 0;
-    while (rows.goToNextRow()) {
-      const candidate: number =
-        Number(rows.getString(rows.getColumnIndex('value')));
-      if (Number.isFinite(candidate) &&
-        Number.isInteger(candidate) &&
-        candidate >= epoch) {
-        epoch = candidate;
+    try {
+      while (rows.goToNextRow()) {
+        const candidate: number =
+          Number(rows.getString(rows.getColumnIndex('value')));
+        if (Number.isFinite(candidate) &&
+          Number.isInteger(candidate) &&
+          candidate >= epoch) {
+          epoch = candidate;
+        }
       }
+    } finally {
+      rows.close();
     }
-    rows.close();
     return epoch;
   }
 
@@ -1362,14 +1574,17 @@ export class LegacySharedStoreMigrator {
     predicates.equalTo('id', receiptId);
     const rows: relationalStore.ResultSet = target.querySync(predicates);
     let receipt: CommittedMigrationReceipt | null = null;
-    if (rows.goToFirstRow() &&
-        rows.getString(rows.getColumnIndex('status')) === 'committed') {
-      receipt = {
-        sourceFingerprint: rows.getString(
-          rows.getColumnIndex('sourcefingerprint'))
-      };
+    try {
+      if (rows.goToFirstRow() &&
+          rows.getString(rows.getColumnIndex('status')) === 'committed') {
+        receipt = {
+          sourceFingerprint: rows.getString(
+            rows.getColumnIndex('sourcefingerprint'))
+        };
+      }
+    } finally {
+      rows.close();
     }
-    rows.close();
     return receipt;
   }
 
@@ -1403,13 +1618,17 @@ export class LegacySharedStoreMigrator {
     // a failed read-back must never attempt to roll that commit back.
     const rows: relationalStore.ResultSet =
       target.querySync(predicates);
-    const valid: boolean = rows.goToFirstRow() &&
-      rows.getString(rows.getColumnIndex('status')) ===
-        'committed' &&
-      rows.getString(
-        rows.getColumnIndex('sourcefingerprint')) ===
-        sourceFingerprint;
-    rows.close();
+    let valid: boolean = false;
+    try {
+      valid = rows.goToFirstRow() &&
+        rows.getString(rows.getColumnIndex('status')) ===
+          'committed' &&
+        rows.getString(
+          rows.getColumnIndex('sourcefingerprint')) ===
+          sourceFingerprint;
+    } finally {
+      rows.close();
+    }
     if (!valid) {
       throw new Error(
         'account-scoped receipt fingerprint upgrade verification failed');
@@ -1451,18 +1670,23 @@ export class LegacySharedStoreMigrator {
   private tableExists(store: relationalStore.RdbStore, table: string): boolean {
     const rows: relationalStore.ResultSet = store.querySqlSync(
       "SELECT name FROM sqlite_master WHERE type='table' AND name='" + table + "'");
-    const exists: boolean = rows.goToFirstRow();
-    rows.close();
-    return exists;
+    try {
+      return rows.goToFirstRow();
+    } finally {
+      rows.close();
+    }
   }
 
   private tableColumns(store: relationalStore.RdbStore, table: string): string[] {
     const rows: relationalStore.ResultSet =
       store.querySqlSync('PRAGMA table_info(' + table + ')');
     const columns: string[] = [];
-    const nameIndex: number = rows.getColumnIndex('name');
-    while (rows.goToNextRow()) { columns.push(rows.getString(nameIndex)); }
-    rows.close();
+    try {
+      const nameIndex: number = rows.getColumnIndex('name');
+      while (rows.goToNextRow()) { columns.push(rows.getString(nameIndex)); }
+    } finally {
+      rows.close();
+    }
     return columns;
   }
 
@@ -1490,22 +1714,25 @@ export class LegacySharedStoreMigrator {
     if (this.tableExists(source, LOCAL_METADATA_TABLE)) {
       const rows: relationalStore.ResultSet = source.querySync(
         new relationalStore.RdbPredicates(LOCAL_METADATA_TABLE));
-      while (rows.goToNextRow()) {
-        const metadataKey: string =
-          rows.getString(rows.getColumnIndex('key'));
-        if (metadataKey.indexOf(
-          COMPATIBILITY_MUTATION_METADATA_PREFIX) !== 0) {
-          continue;
+      try {
+        while (rows.goToNextRow()) {
+          const metadataKey: string =
+            rows.getString(rows.getColumnIndex('key'));
+          if (metadataKey.indexOf(
+            COMPATIBILITY_MUTATION_METADATA_PREFIX) !== 0) {
+            continue;
+          }
+          const table: string = metadataKey.slice(
+            COMPATIBILITY_MUTATION_METADATA_PREFIX.length);
+          const revision: number = Number(
+            rows.getString(rows.getColumnIndex('value')));
+          if (table !== '' && Number.isFinite(revision) && revision > 0) {
+            result[table] = Math.floor(revision);
+          }
         }
-        const table: string = metadataKey.slice(
-          COMPATIBILITY_MUTATION_METADATA_PREFIX.length);
-        const revision: number = Number(
-          rows.getString(rows.getColumnIndex('value')));
-        if (table !== '' && Number.isFinite(revision) && revision > 0) {
-          result[table] = Math.floor(revision);
-        }
+      } finally {
+        rows.close();
       }
-      rows.close();
     }
     const key: string = compatibilityMutationPreferenceKey(
       ownerScopeId, storeIdentity);
@@ -1570,34 +1797,40 @@ export class LegacySharedStoreMigrator {
         source.querySync(
           new relationalStore.RdbPredicates(
             JOURNAL_TABLE));
-      while (rows.goToNextRow()) {
-        values.push([
-          rows.getString(rows.getColumnIndex('id')),
-          rows.getString(rows.getColumnIndex('tablename')),
-          rows.getString(rows.getColumnIndex('recordid')),
-          rows.getString(rows.getColumnIndex('operation')),
-          rows.getLong(rows.getColumnIndex('revision')).toString(),
-          rows.getLong(rows.getColumnIndex('createdat')).toString(),
-          rows.getLong(rows.getColumnIndex('updatedat')).toString()
-        ].join(':'));
+      try {
+        while (rows.goToNextRow()) {
+          values.push([
+            rows.getString(rows.getColumnIndex('id')),
+            rows.getString(rows.getColumnIndex('tablename')),
+            rows.getString(rows.getColumnIndex('recordid')),
+            rows.getString(rows.getColumnIndex('operation')),
+            rows.getLong(rows.getColumnIndex('revision')).toString(),
+            rows.getLong(rows.getColumnIndex('createdat')).toString(),
+            rows.getLong(rows.getColumnIndex('updatedat')).toString()
+          ].join(':'));
+        }
+      } finally {
+        rows.close();
       }
-      rows.close();
     }
     if (this.tableExists(source, LOCAL_METADATA_TABLE)) {
       const rows: relationalStore.ResultSet =
         source.querySync(
           new relationalStore.RdbPredicates(
             LOCAL_METADATA_TABLE));
-      while (rows.goToNextRow()) {
-        const key: string =
-          rows.getString(rows.getColumnIndex('key'));
-        if (key.indexOf(
-          COMPATIBILITY_MUTATION_METADATA_PREFIX) === 0) {
-          values.push('metadata:' + key + ':' +
-            rows.getString(rows.getColumnIndex('value')));
+      try {
+        while (rows.goToNextRow()) {
+          const key: string =
+            rows.getString(rows.getColumnIndex('key'));
+          if (key.indexOf(
+            COMPATIBILITY_MUTATION_METADATA_PREFIX) === 0) {
+            values.push('metadata:' + key + ':' +
+              rows.getString(rows.getColumnIndex('value')));
+          }
         }
+      } finally {
+        rows.close();
       }
-      rows.close();
     }
     values.sort();
     const compatibilityTables: string[] =
@@ -1631,11 +1864,13 @@ export class LegacySharedStoreMigrator {
     predicates.equalTo('key', key);
     const rows: relationalStore.ResultSet =
       store.querySync(predicates);
-    const value: string | null = rows.goToFirstRow()
-      ? rows.getString(rows.getColumnIndex('value'))
-      : null;
-    rows.close();
-    return value;
+    try {
+      return rows.goToFirstRow()
+        ? rows.getString(rows.getColumnIndex('value'))
+        : null;
+    } finally {
+      rows.close();
+    }
   }
 
   private sourceFingerprint(path: string, version: number,

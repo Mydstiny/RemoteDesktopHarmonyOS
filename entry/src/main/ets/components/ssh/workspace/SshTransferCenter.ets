@@ -1,33 +1,42 @@
+import { appUiButtonFill } from '../../../common/AppUiColorPolicy';
+import { AppRadius, AppSize, AppSpace, AppStroke, AppType, AppWeight } from '../../../common/AppTokens';
+import { AppMotion, Palette, themePalette } from '../../../common/Theme';
+import { SlidingSegment } from '../../SlidingSegment';
+import { AppButton, AppButtonKind, AppButtonSize } from '../../ui/AppButton';
+import { SshSheetEmpty, SshSheetHeader } from '../SshSheetParts';
 import {
   SshTransferCenterAction,
   SshTransferCenterFilter,
   SshTransferCenterSummary,
   SshTransferCenterTaskView
 } from '../../../services/ssh/sftp/SshTransferCenterPolicy';
+import { t, I18N_STORAGE_REVISION_KEY } from '../../../services/i18n/I18nService';
+
+const FILTERS: SshTransferCenterFilter[] = ['all', 'active', 'attention', 'completed'];
 
 /** Path-free task projection for the process-wide SSH transfer store. */
 @Component
 export struct SshTransferCenter {
+  @StorageProp('currentTheme') theme: string = 'light';
+  @StorageProp(I18N_STORAGE_REVISION_KEY) i18nRevision: number = 0;
   @StorageProp('accentColor') accentColor: string = '#007DFF';
-  @Prop sheetBackgroundColor: string = '#111820';
-  // > 0: the sheet sizes to its content and only the body scrolls past this height.
-  @Prop maxBodyHeightVp: number = 0;
-  private fitContent(): boolean { return this.maxBodyHeightVp > 0; }
-  private bodyMaxHeight(): number { return this.fitContent() ? this.maxBodyHeightVp : 100000; }
+  /** The sheet sizes to its content and only the list scrolls past this height. */
+  @Prop maxBodyHeightVp: number = 600;
   @Prop tasks: Array<SshTransferCenterTaskView> = [];
   @Prop summary: SshTransferCenterSummary = { total: 0, active: 0, attention: 0, completed: 0 };
-  @Prop compact: boolean = false;
   onClose: () => void = (): void => {};
   onAction: (taskId: string, action: SshTransferCenterAction) => void =
     (_taskId: string, _action: SshTransferCenterAction): void => {};
 
   @State filter: SshTransferCenterFilter = 'all';
 
+  private pal(): Palette { return themePalette(this.theme, this.accentColor); }
+
   private filterLabel(filter: SshTransferCenterFilter): string {
-    if (filter === 'active') { return '进行中'; }
-    if (filter === 'attention') { return '需处理'; }
-    if (filter === 'completed') { return '已结束'; }
-    return '全部';
+    if (filter === 'active') { return t('ssh.sshtransfercenter.6f1972', undefined, '进行中', this.i18nRevision); }
+    if (filter === 'attention') { return t('ssh.sshtransfercenter.ed5909', undefined, '需处理', this.i18nRevision); }
+    if (filter === 'completed') { return t('ssh.sshtransfercenter.203913', undefined, '已结束', this.i18nRevision); }
+    return t('ssh.sshtransfercenter.778fc8', undefined, '全部', this.i18nRevision);
   }
 
   private filteredTasks(): Array<SshTransferCenterTaskView> {
@@ -43,105 +52,108 @@ export struct SshTransferCenter {
     });
   }
 
-  @Builder
-  private FilterChip(filter: SshTransferCenterFilter, count: number) {
-    Button(this.filterLabel(filter) + ' ' + count.toString())
-      .height(32).padding({ left: 10, right: 10 }).fontSize(11)
-      .fontColor(this.filter === filter ? '#FFFFFF' : 'rgba(242,244,247,0.72)')
-      .backgroundColor(this.filter === filter ? this.accentColor : 'rgba(255,255,255,0.07)')
-      .borderRadius(16)
-      .onClick((): void => { this.filter = filter; })
+  private filterCounts(): number[] {
+    return [this.summary.total, this.summary.active, this.summary.attention, this.summary.completed];
   }
 
-  @Builder
-  private TaskAction(label: string, task: SshTransferCenterTaskView,
-    action: SshTransferCenterAction, enabled: boolean, danger: boolean = false) {
-    Button(label)
-      .height(30).padding({ left: 9, right: 9 }).fontSize(10)
-      .enabled(enabled)
-      .fontColor(danger ? '#FFFFFF' : 'rgba(242,244,247,0.86)')
-      .backgroundColor(danger ? '#B4232C' : 'rgba(255,255,255,0.08)')
-      .borderRadius(8)
-      .onClick((): void => { this.onAction(task.taskId, action); })
+  private filterLabels(): string[] {
+    return FILTERS.map((filter: SshTransferCenterFilter, index: number): string => {
+      const count: number = this.filterCounts()[index];
+      return this.filterLabel(filter) + (count > 0 ? ' ' + count.toString() : '');
+    });
+  }
+
+  private stageColor(task: SshTransferCenterTaskView): string {
+    if (task.canRetry) { return this.pal().danger; }
+    return task.stage === 'paused' ? this.pal().warning : this.pal().text2;
+  }
+
+  private progressColor(task: SshTransferCenterTaskView): string {
+    if (task.canRetry) { return this.pal().danger; }
+    if (task.stage === 'paused') { return this.pal().warning; }
+    return task.canClear ? this.pal().success : appUiButtonFill(this.accentColor);
+  }
+
+  private act(task: SshTransferCenterTaskView, action: SshTransferCenterAction): void {
+    this.onAction(task.taskId, action);
   }
 
   @Builder
   private TaskRow(task: SshTransferCenterTaskView) {
-    Column({ space: 8 }) {
-      Row({ space: 8 }) {
-        Column({ space: 2 }) {
-          Text(task.title).fontSize(13).fontColor('#F4F7FA')
-            .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
-          Text(task.hostAlias + ' · ' + task.directionLabel + ' · ' + task.stageLabel)
-            .fontSize(10).fontColor('rgba(242,244,247,0.55)')
-            .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+    Column({ space: AppSpace.md }) {
+      Row({ space: AppSpace.md }) {
+        Column({ space: AppSpace.xxs }) {
+          Text(task.title).fontSize(AppType.body.size).fontWeight(AppWeight.medium).fontColor(this.pal().text)
+            .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).ellipsisMode(EllipsisMode.CENTER)
+          Row() {
+            Text(task.hostAlias + ' · ' + task.directionLabel + ' · ').fontSize(AppType.caption.size)
+              .fontColor(this.pal().text2).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+            Text(task.stageLabel).fontSize(AppType.caption.size).fontColor(this.stageColor(task)).maxLines(1)
+          }
         }.alignItems(HorizontalAlign.Start).layoutWeight(1)
-        Text(task.progressLabel).fontSize(11).fontColor('rgba(242,244,247,0.72)')
+        Text(task.progressLabel).fontSize(AppType.caption.size).fontColor(this.pal().text2).fontFeature('"tnum" on')
       }.width('100%')
       Progress({ value: Math.floor(task.progress * 100), total: 100, type: ProgressType.Linear })
-        .width('100%').height(4).color(this.accentColor)
-        .backgroundColor('rgba(255,255,255,0.10)')
-      Row({ space: 6 }) {
-        if (task.canPause) { this.TaskAction('暂停', task, 'pause', true) }
-        if (task.canResume) { this.TaskAction('继续', task, 'resume', true) }
-        if (task.canRetry) { this.TaskAction('重试', task, 'retry', true) }
-        if (task.canCancel) { this.TaskAction('取消', task, 'cancel', true, true) }
-        if (task.canClear) { this.TaskAction('清除记录', task, 'clear', true) }
-      }.width('100%').justifyContent(FlexAlign.End)
+        .width('100%').style({ strokeWidth: 4 }).color(this.progressColor(task)).backgroundColor(this.pal().surface)
+        .animation(AppMotion.ease(AppMotion.quick))
+      if (task.canPause || task.canResume || task.canRetry || task.canCancel || task.canClear) {
+        Row({ space: AppSpace.md }) {
+          if (task.canPause) {
+            AppButton({ label: t('ssh.sshtransfercenter.130448', undefined, '暂停', this.i18nRevision),
+              kind: AppButtonKind.SECONDARY, buttonSize: AppButtonSize.SM, onTap: (): void => { this.act(task, 'pause'); } })
+          }
+          if (task.canResume) {
+            AppButton({ label: t('ssh.sshconnectionpreflightsheet.1fc1af', undefined, '继续', this.i18nRevision),
+              kind: AppButtonKind.TONAL, buttonSize: AppButtonSize.SM, onTap: (): void => { this.act(task, 'resume'); } })
+          }
+          if (task.canRetry) {
+            AppButton({ label: t('ssh.sshkeyinstallsheet.e2d53a', undefined, '重试', this.i18nRevision),
+              kind: AppButtonKind.TONAL, buttonSize: AppButtonSize.SM, onTap: (): void => { this.act(task, 'retry'); } })
+          }
+          if (task.canCancel) {
+            AppButton({ label: t('ssh.sshconnectionpreflightsheet.4d0b46', undefined, '取消', this.i18nRevision),
+              kind: AppButtonKind.DANGER, buttonSize: AppButtonSize.SM, onTap: (): void => { this.act(task, 'cancel'); } })
+          }
+          if (task.canClear) {
+            AppButton({ label: t('ssh.sshtransfercenter.1e31cf', undefined, '清除记录', this.i18nRevision),
+              kind: AppButtonKind.TEXT, buttonSize: AppButtonSize.SM, onTap: (): void => { this.act(task, 'clear'); } })
+          }
+        }.width('100%').justifyContent(FlexAlign.End)
+      }
     }
-    .width('100%')
-    .padding({ left: 12, right: 12, top: 11, bottom: 11 })
-    .borderRadius(10)
-    .backgroundColor('rgba(255,255,255,0.055)')
-    .border({ width: 0.5, color: 'rgba(255,255,255,0.09)' })
+    .width('100%').padding(AppSpace.lg)
+    .borderRadius(AppRadius.xl).backgroundColor(this.pal().card)
+    .border({ width: AppStroke.hairline, color: this.pal().cardBorder })
   }
 
   build() {
-    Column() {
-      Row() {
-        Column({ space: 2 }) {
-          Text('SSH 传输中心').fontSize(18).fontWeight(FontWeight.Medium).fontColor('#F4F7FA')
-          Text('任务由现有 SFTP 引擎继续执行，关闭终端标签不会取消传输')
-            .fontSize(10).fontColor('rgba(242,244,247,0.52)').maxLines(2)
-        }.alignItems(HorizontalAlign.Start).layoutWeight(1)
-        Button('×').width(34).height(34).padding(0).fontSize(20)
-          .fontColor('rgba(242,244,247,0.76)')
-          .borderRadius(17).backgroundColor('rgba(255,255,255,0.07)')
-          .onClick((): void => { this.onClose(); })
-          .accessibilityText('关闭 SSH 传输中心')
-      }.width('100%')
-
-      Scroll() {
-        Row({ space: 6 }) {
-          this.FilterChip('all', this.summary.total)
-          this.FilterChip('active', this.summary.active)
-          this.FilterChip('attention', this.summary.attention)
-          this.FilterChip('completed', this.summary.completed)
-        }
-      }
-      .scrollable(ScrollDirection.Horizontal).scrollBar(BarState.Off)
-      .width('100%').height(38).margin({ top: 14, bottom: 10 })
-
+    Column({ space: AppSpace.lg }) {
+      SshSheetHeader({
+        title: t('ssh.sshtransfercenter.ba12ec', undefined, '传输中心', this.i18nRevision),
+        subtitle: t('ssh.sshtransfercenter.3f8f87', undefined, '关闭终端标签不会取消传输', this.i18nRevision),
+        onClose: (): void => { this.onClose(); }
+      })
+      SlidingSegment({
+        labels: this.filterLabels(),
+        selected: FILTERS.indexOf(this.filter),
+        itemHeight: 36, radius: 18,
+        onSelect: (index: number): void => { this.filter = FILTERS[index]; }
+      })
       if (this.filteredTasks().length === 0) {
-        Column({ space: 8 }) {
-          SymbolGlyph($r('sys.symbol.folder'))
-            .fontSize(28).fontColor(['rgba(242,244,247,0.32)'])
-          Text('当前筛选下没有传输任务').fontSize(12).fontColor('rgba(242,244,247,0.52)')
-        }.width('100%').height(180).justifyContent(FlexAlign.Center)
+        SshSheetEmpty({ symbol: $r('sys.symbol.folder'),
+          message: t('ssh.sshtransfercenter.14ac3e', undefined, '没有传输任务', this.i18nRevision) })
       } else {
-        List({ space: 8 }) {
+        List({ space: AppSpace.md }) {
           ForEach(this.filteredTasks(), (task: SshTransferCenterTaskView): void => {
             ListItem() { this.TaskRow(task) }
           }, (task: SshTransferCenterTaskView): string => task.taskId)
         }
-        .width('100%').height(this.fitContent() ? 'auto' : 0).layoutWeight(this.fitContent() ? 0 : 1)
-        .constraintSize({ maxHeight: this.bodyMaxHeight() })
-        .scrollBar(BarState.Auto).edgeEffect(EdgeEffect.None)
+        .width('100%').height('auto').constraintSize({ maxHeight: Math.max(160, this.maxBodyHeightVp) })
+        .scrollBar(BarState.Auto).edgeEffect(EdgeEffect.Spring, { alwaysEnabled: false })
+        .contentEndOffset(AppSpace.xxl)
       }
     }
-    .width('100%').height(this.fitContent() ? 'auto' : '100%')
-    .padding({ left: this.compact ? 14 : 20, right: this.compact ? 14 : 20,
-      top: 18, bottom: 16 })
-    .backgroundColor(this.sheetBackgroundColor)
+    .width('100%')
+    .padding({ left: AppSpace.sheetPadding, right: AppSpace.sheetPadding, top: AppSpace.md })
   }
 }

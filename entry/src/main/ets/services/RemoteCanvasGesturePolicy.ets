@@ -40,6 +40,8 @@ export interface CanvasTwoFingerMoveResult {
 /** ArkUI's PinchGesture uses the same five-vp recognition distance. */
 export const CANVAS_TWO_FINGER_PINCH_SLOP_VP: number = 5;
 export const CANVAS_TWO_FINGER_TRANSLATION_SLOP_VP: number = 5;
+/** A two-finger scroll that has travelled this far is committed: fingers drifting apart no longer turn it into a zoom. */
+export const CANVAS_TWO_FINGER_SCROLL_LOCK_VP: number = 24;
 
 function finite(value: number, fallback: number): number {
   return Number.isFinite(value) ? value : fallback;
@@ -112,8 +114,12 @@ export function claimCanvasTwoFingerPinch(state: CanvasTwoFingerState,
   if (!remote && !next.zoomEnabled) {
     return next;
   }
-  // Scroll is provisional until the real span threshold is crossed. This is
-  // what lets a slow pinch win even when its centroid moved first.
+  if (next.owner === 'touchpad-scroll' &&
+    distanceFromStart(next, next.lastX, next.lastY) >= CANVAS_TWO_FINGER_SCROLL_LOCK_VP) {
+    return next;
+  }
+  // Scroll is provisional for its first few vp. This is what lets a slow
+  // pinch win even when its centroid moved first.
   next.owner = remote ? 'remote-touch-scale' : 'canvas-pinch';
   return next;
 }
@@ -130,9 +136,9 @@ export function claimCanvasTwoFingerPan(state: CanvasTwoFingerState,
 }
 
 /**
- * Span wins before translation. An overflowing canvas pans immediately. With zoom off a centroid translation
- * scrolls the remote; with zoom on two fingers only zoom and pan the picture (a scroll whose fingers drift apart
- * used to turn into a zoom halfway), and scrolling is three fingers up or down.
+ * Span wins before translation. An overflowing (zoomed-in) canvas pans immediately; otherwise a centroid
+ * translation scrolls the remote, with zoom on or off. A scroll locks after CANVAS_TWO_FINGER_SCROLL_LOCK_VP so
+ * fingers drifting apart do not turn it into a zoom halfway. Three fingers always scroll.
  */
 export function advanceCanvasTwoFingerMove(state: CanvasTwoFingerState,
   x: number, y: number, _nowMs: number, remote: boolean = false,
@@ -158,10 +164,6 @@ export function advanceCanvasTwoFingerMove(state: CanvasTwoFingerState,
     }
     if (distanceFromStart(next, currentX, currentY) >= CANVAS_TWO_FINGER_TRANSLATION_SLOP_VP) {
       next.moved = true;
-      if (!next.canPan && next.zoomEnabled) {
-        // Still a zoom candidate: the span may yet open or close, but it never scrolls and is no tap.
-        return { state: next, action: 'none', deltaX, deltaY };
-      }
       next.owner = next.canPan ?
         (remote ? 'remote-touch-pan' : 'canvas-pan') : 'touchpad-scroll';
       return {

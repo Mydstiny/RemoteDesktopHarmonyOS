@@ -60,7 +60,7 @@ add_library(libssh2::libssh2_static STATIC IMPORTED)
 
 set_target_properties(libssh2::libssh2_static PROPERTIES
   INTERFACE_INCLUDE_DIRECTORIES "${_IMPORT_PREFIX}/include"
-  INTERFACE_LINK_LIBRARIES "C:/Users/14288/DevEcoStudioProjects/RemoteDesktop/libs/mbedtls/install/lib/libmbedcrypto.a"
+  INTERFACE_LINK_LIBRARIES "${_IMPORT_PREFIX}/../../mbedtls/install/lib/libmbedcrypto.a"
 )
 
 if(CMAKE_VERSION VERSION_LESS 2.8.12)

@@ -15,7 +15,7 @@ export const MOONLIGHT_CONTEXTUAL_GUIDE_STORAGE_KEY: string =
  * RDP, RustDesk or VNC session in a touch mode after the update (merged into the first-run touchpad guide instead
  * when that one is due).
  */
-export const REMOTE_TOUCH_GESTURE_NOTICE_STORAGE_KEY: string = 'remoteTouchThreeFingerScrollNoticeV1';
+export const REMOTE_TOUCH_GESTURE_NOTICE_STORAGE_KEY: string = 'remoteTouchGestureNoticeV2';
 
 export type RemoteTouchpadGuideProtocol = 'rdp' | 'rustdesk' | 'vnc';
 

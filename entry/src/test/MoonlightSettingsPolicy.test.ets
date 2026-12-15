@@ -11,6 +11,8 @@ import {
   decodeMoonlightEffectiveSettings,
   encodeMoonlightEffectiveSettings,
   MoonlightSettingsLayer,
+  moonlightCodecFallbackSettings,
+  moonlightProfileSettingsLayer,
   resolveEffectiveMoonlightSettings,
   resolveMoonlightProductSettings
 } from '../main/ets/services/MoonlightSettingsPolicy';
@@ -133,7 +135,8 @@ export default function moonlightSettingsPolicyTest(): void {
       expect(resolved.effective.video.fps).assertEqual(60);
       expect(resolved.requested.video.latencyMode).assertEqual('smooth');
       expect(resolved.effective.video.latencyMode).assertEqual('lowLatency');
-      expect(resolved.effective.network.streamEncryption).assertEqual('auto');
+      // Required encryption is carried to the native runtime, which fails closed without host proof.
+      expect(resolved.effective.network.streamEncryption).assertEqual('required');
       expect(resolved.requested.input.forwardSystemShortcuts).assertTrue();
       expect(resolved.effective.input.forwardSystemShortcuts).assertFalse();
       expect(resolved.requested.input.controlMode).assertEqual('keyboardMouse');
@@ -166,5 +169,47 @@ export default function moonlightSettingsPolicyTest(): void {
         expect(resolved.effective.video.resolutionMode).assertEqual('2160p');
         expect(resolved.effective.video.fps).assertEqual(117);
       });
+
+    it('auto_codec_prefers_av1_then_hevc_then_h264_among_decodable_codecs', 0, (): void => {
+      const settings = defaultMoonlightSettings();
+      settings.video.codecPreference = 'auto';
+      const all = resolveMoonlightProductSettings(settings, {
+        h264: { available: true, maxWidth: 3840, maxHeight: 2160, maxFps: 120 },
+        hevc: { available: true, maxWidth: 3840, maxHeight: 2160, maxFps: 120 },
+        av1: { available: true, maxWidth: 3840, maxHeight: 2160, maxFps: 120 }
+      });
+      expect(all.effective.video.codecPreference).assertEqual('av1');
+      const noAv1 = resolveMoonlightProductSettings(settings, {
+        h264: { available: true, maxWidth: 3840, maxHeight: 2160, maxFps: 120 },
+        hevc: { available: true, maxWidth: 3840, maxHeight: 2160, maxFps: 120 },
+        av1: { available: false, maxWidth: 3840, maxHeight: 2160, maxFps: 120 }
+      });
+      expect(noAv1.effective.video.codecPreference).assertEqual('hevc');
+      const fallback = moonlightCodecFallbackSettings(all, {
+        h264: { available: true, maxWidth: 3840, maxHeight: 2160, maxFps: 120 },
+        hevc: { available: true, maxWidth: 3840, maxHeight: 2160, maxFps: 120 },
+        av1: { available: true, maxWidth: 3840, maxHeight: 2160, maxFps: 120 }
+      });
+      expect(fallback?.effective.video.codecPreference).assertEqual('hevc');
+    });
+
+    it('layers_a_saved_game_profile_over_account_settings_at_launch', 0, (): void => {
+      const settings = defaultMoonlightSettings();
+      settings.video.codecPreference = 'h264';
+      const profileLayer: MoonlightSettingsLayer | null = moonlightProfileSettingsLayer(settings, {
+        id: 'p1', hostId: 'h1', appId: '41', titleSnapshot: 'Synthetic Game',
+        streamOverrides: { bitrateKbps: 45000, fps: 90 }, inputOverrides: {},
+        favorite: false, userOrder: 0, lastUsedAt: 0
+      });
+      expect(profileLayer === null).assertFalse();
+      const resolved = resolveMoonlightProductSettings(settings, {
+        h264: { available: true, maxWidth: 3840, maxHeight: 2160, maxFps: 120 },
+        hevc: { available: false, maxWidth: 0, maxHeight: 0, maxFps: 0 },
+        av1: { available: false, maxWidth: 0, maxHeight: 0, maxFps: 0 }
+      }, null, profileLayer);
+      expect(resolved.effective.video.bitrateKbps).assertEqual(45000);
+      expect(resolved.effective.video.fps).assertEqual(90);
+      expect(settings.video.bitrateKbps).assertEqual(20000);
+    });
   });
 }

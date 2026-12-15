@@ -1,4 +1,7 @@
+import { appUiTint } from '../common/AppUiColorPolicy';
 import { RustDeskDiagnosticsSnapshot } from '../types/rdpnapi';
+import { t, i18nRead, I18N_STORAGE_REVISION_KEY } from '../services/i18n/I18nService';
+import { localizeVncEncoding } from '../services/i18n/NativeMessageLocalizer';
 
 const VNC_EMPTY_DIAGNOSTICS: RustDeskDiagnosticsSnapshot = {
   supported: false,
@@ -92,14 +95,18 @@ function formatBytes(bytes: number): string {
 
 @Component
 export struct VncDiagnosticsHud {
+  @StorageProp(I18N_STORAGE_REVISION_KEY) i18nRevision: number = 0;
   @Prop diagnostics: RustDeskDiagnosticsSnapshot = VNC_EMPTY_DIAGNOSTICS;
   @Prop geometryEpoch: number = 0;
   @Prop surfaceWidth: number = 0;
   @Prop surfaceHeight: number = 0;
   @Prop refreshMs: number = 500;
   @Prop requestedEncoding: string = 'auto';
+  @Prop requestedQuality: string = 'balanced';
   @Prop requestedColorDepth: string = 'auto';
   @Prop requestedFrameRate: number = 30;
+  @Prop requestedJpegQuality: number = 6;
+  @Prop requestedJpegEnabled: boolean = false;
   @Prop metricMask: number = 63;
   @Prop expanded: boolean = false;
   @Prop attachSide: string = 'left';
@@ -122,34 +129,45 @@ export struct VncDiagnosticsHud {
   @State private dragMoved: boolean = false;
 
   private presentationState(): string {
-    if (!this.diagnostics.sessionActive) { return '会话未激活'; }
-    if (!this.diagnostics.videoSeen) { return '等待服务器首帧'; }
+    if (!this.diagnostics.sessionActive) { return t('vnc.vncdiagnosticshud.2d7e7f', undefined, '会话未激活', this.i18nRevision); }
+    if (!this.diagnostics.videoSeen) { return t('vnc.vncdiagnosticshud.678d8a', undefined, '等待服务器首帧', this.i18nRevision); }
     const staleMs: number = Math.max(3000, this.refreshMs * 6);
-    if (this.diagnostics.lastFrameAgeMs >= staleMs) { return '服务器更新停滞'; }
+    if (this.diagnostics.lastFrameAgeMs >= staleMs) { return t('vnc.vncdiagnosticshud.d97e27', undefined, '服务器更新停滞', this.i18nRevision); }
     if (this.diagnostics.presentedFrames === 0) {
-      return this.diagnostics.presentationRejected > 0 ? '画布拒绝首帧' : '等待首帧送显';
+      return this.diagnostics.presentationRejected > 0 ? t('vnc.vncdiagnosticshud.7c0ebd', undefined, '画布拒绝首帧', this.i18nRevision) : t('vnc.vncdiagnosticshud.e1808d', undefined, '等待首帧送显', this.i18nRevision);
     }
     if (this.diagnostics.lastPresentedFrameAgeMs >= staleMs) {
-      return this.diagnostics.presentationRejected > 0 ? '画布送显受阻' : '送显链路停滞';
+      return this.diagnostics.presentationRejected > 0 ? t('vnc.vncdiagnosticshud.597572', undefined, '画布送显受阻', this.i18nRevision) : t('vnc.vncdiagnosticshud.87866f', undefined, '送显链路停滞', this.i18nRevision);
     }
-    return '画面持续更新';
+    return t('vnc.vncdiagnosticshud.5b2b7c', undefined, '画面持续更新', this.i18nRevision);
   }
 
   private connectionPath(): string {
-    if (this.diagnostics.connectionPath === 'direct') { return 'TCP 直连'; }
+    if (this.diagnostics.connectionPath === 'direct') { return t('vnc.vncdiagnosticshud.a1f653', undefined, 'TCP 直连', this.i18nRevision); }
     if (this.diagnostics.connectionPath === 'repeater') { return 'UltraVNC Repeater'; }
-    return '未知';
+    return t('vnc.vnccertificatetrustmanagersh.d9c32a', undefined, '未知', this.i18nRevision);
   }
 
   private requestedDepth(): string {
     const value: string = this.diagnostics.requestedColorDepth !== '' ?
       this.diagnostics.requestedColorDepth : this.requestedColorDepth;
-    return value === '' || value === 'auto' ? '自动' : value + ' bit';
+    return value === '' || value === 'auto' ? t('vnc.vncdiagnosticshud.4afad8', undefined, '自动', this.i18nRevision) : value + ' bit';
   }
 
   private effectiveEncoding(): string {
     const value: string = this.diagnostics.decoderBackend.trim();
-    return value === '' || value === 'raw-frame' ? 'RAW' : value;
+    return value === '' || value === 'raw-frame' ? 'RAW' :
+      i18nRead(this.i18nRevision, localizeVncEncoding(value));
+  }
+
+  private flowMode(): string {
+    if (this.diagnostics.vncFlowAdvertised !== true) return t('vnc.vncdiagnosticshud.431d7e', undefined, '待协商', this.i18nRevision);
+    switch (this.diagnostics.vncFlowMode) {
+      case 1: return t('vnc.vncdiagnosticshud.cd02bc', undefined, '连续更新', this.i18nRevision);
+      case 2: return t('vnc.vncdiagnosticshud.a76c43', undefined, '暂停，处理积压', this.i18nRevision);
+      case 3: return t('vnc.vncdiagnosticshud.d250f5', undefined, '流控失败', this.i18nRevision);
+      default: return t('vnc.vncdiagnosticshud.434485', undefined, '按需请求', this.i18nRevision);
+    }
   }
 
   private effectiveHandleX(): number {
@@ -169,7 +187,7 @@ export struct VncDiagnosticsHud {
   }
 
   private dockBorder(): string {
-    return this.expanded ? this.accentColor + '80' : 'rgba(255,255,255,0.18)';
+    return this.expanded ? appUiTint(this.accentColor, '80') : 'rgba(255,255,255,0.18)';
   }
 
   private finishDrag(fromPanel: boolean): void {
@@ -218,7 +236,7 @@ export struct VncDiagnosticsHud {
   private panel() {
     Column() {
       Row() {
-        Text('VNC 性能监视').fontSize(11).fontWeight(FontWeight.Medium).fontColor('#FFFFFF')
+        Text(t('vnc.vncdiagnosticshud.b1086e', undefined, 'VNC 性能监视', this.i18nRevision)).fontSize(11).fontWeight(FontWeight.Medium).fontColor('#FFFFFF')
         Blank().layoutWeight(1)
         Text(this.effectiveEncoding()).fontSize(9).fontColor(this.accentColor)
           .fontWeight(FontWeight.Bold)
@@ -249,73 +267,90 @@ export struct VncDiagnosticsHud {
         )
       )
 
-      this.metric({ label: '状态', value: this.presentationState() })
+      this.metric({ label: t('vnc.vncdiagnosticshud.62e951', undefined, '状态', this.i18nRevision), value: this.presentationState() })
       this.metric({
-        label: '接收 / 送显',
+        label: t('vnc.vncdiagnosticshud.8b15bd', undefined, '帧消费 / 送显', this.i18nRevision),
         value: formatRate(this.diagnostics.receivedFps, this.diagnostics.receivedRateAvailable) +
           ' / ' + formatRate(this.diagnostics.displayFps, this.diagnostics.presentedRateAvailable) + ' FPS'
       })
       this.metric({
-        label: '帧缓冲',
+        label: t('vnc.vncdiagnosticshud.f83ada', undefined, '帧缓冲', this.i18nRevision),
         value: (this.diagnostics.width > 0 ? this.diagnostics.width.toString() : '—') + ' × ' +
           (this.diagnostics.height > 0 ? this.diagnostics.height.toString() : '—')
       })
-      this.metric({ label: '连接路径', value: this.connectionPath() })
+      this.metric({ label: t('vnc.vncdiagnosticshud.8fcc18', undefined, '连接路径', this.i18nRevision), value: this.connectionPath() })
+      this.metric({ label: t('vnc.vncdiagnosticshud.bff975', undefined, '画质请求', this.i18nRevision), value: this.requestedQuality })
+      this.metric({ label: t('vnc.vncdiagnosticshud.3a739b', undefined, 'JPEG 请求', this.i18nRevision), value: this.requestedEncoding !== 'tight' || !this.requestedJpegEnabled ?
+        t('vnc.vncdiagnosticshud.88ee50', undefined, '关闭（无损）', this.i18nRevision) : (this.diagnostics.effectiveColorDepth === 8 ? t('vnc.vncdiagnosticshud.ba365d', undefined, '8 位色不适用', this.i18nRevision) :
+          this.requestedJpegQuality.toString() + t('vnc.vncdiagnosticshud.ba098f', undefined, ' / 9（服务器建议值）', this.i18nRevision)) })
       this.metric({
-        label: '请求 / 当前编码',
+        label: t('vnc.vncdiagnosticshud.36c266', undefined, '请求 / 当前编码', this.i18nRevision),
         value: this.requestedEncoding.toUpperCase() + ' / ' + this.effectiveEncoding()
       })
       this.metric({
-        label: '请求 / 实际色深',
+        label: t('vnc.vncdiagnosticshud.82d5d2', undefined, '请求 / 实际色深', this.i18nRevision),
         value: this.requestedDepth() + ' / ' +
           (this.diagnostics.effectiveColorDepth > 0 ?
-            this.diagnostics.effectiveColorDepth.toString() + ' bit' : '待协商')
+            this.diagnostics.effectiveColorDepth.toString() + ' bit' : t('vnc.vncdiagnosticshud.431d7e', undefined, '待协商', this.i18nRevision))
       })
       this.metric({
-        label: '帧率上限',
+        label: t('vnc.vncdiagnosticshud.dc812f', undefined, '帧率上限', this.i18nRevision),
         value: this.requestedFrameRate > 0 ?
-          this.requestedFrameRate.toString() + ' FPS' : '无限制'
+          this.requestedFrameRate.toString() + ' FPS' : t('vnc.vncdiagnosticshud.725811', undefined, '无限制', this.i18nRevision)
       })
       this.metric({
-        label: '接收 / 送显总帧',
+        label: t('vnc.vncdiagnosticshud.aa7627', undefined, '帧消费 / 送显总帧', this.i18nRevision),
         value: this.diagnostics.receivedFrames.toString() + ' / ' +
           this.diagnostics.presentedFrames.toString()
       })
-      this.metric({ label: '帧缓冲处理量', value: formatBytes(this.diagnostics.receivedBytes) })
+      this.metric({ label: t('vnc.vncdiagnosticshud.04172e', undefined, '帧缓冲处理量', this.i18nRevision), value: formatBytes(this.diagnostics.receivedBytes) })
       this.metric({
-        label: '服务器帧距今',
+        label: t('vnc.vncdiagnosticshud.8ab24c', undefined, '服务器帧距今', this.i18nRevision),
         value: this.diagnostics.lastFrameAgeMs >= 0 ?
-          this.diagnostics.lastFrameAgeMs.toString() + ' ms' : '尚无画面'
+          this.diagnostics.lastFrameAgeMs.toString() + ' ms' : t('vnc.vncdiagnosticshud.95d537', undefined, '尚无画面', this.i18nRevision)
       })
       this.metric({
-        label: '成功送显距今',
+        label: t('vnc.vncdiagnosticshud.147ef4', undefined, '成功送显距今', this.i18nRevision),
         value: this.diagnostics.lastPresentedFrameAgeMs >= 0 ?
-          this.diagnostics.lastPresentedFrameAgeMs.toString() + ' ms' : '尚未送显'
+          this.diagnostics.lastPresentedFrameAgeMs.toString() + ' ms' : t('vnc.vncdiagnosticshud.481971', undefined, '尚未送显', this.i18nRevision)
       })
       this.metric({
-        label: '送显拒绝',
+        label: t('vnc.vncdiagnosticshud.11db93', undefined, '送显拒绝', this.i18nRevision),
         value: this.diagnostics.presentationRejected.toString()
       })
       if ((this.metricMask & 32) !== 0) {
         Divider().color('rgba(255,255,255,0.18)').margin({ top: 3, bottom: 3 })
+        this.metric({ label: t('vnc.vncdiagnosticshud.ed8a81', undefined, '更新方式', this.i18nRevision), value: this.flowMode() })
+        if (this.diagnostics.vncRawQueueAvailable === true) {
+          this.metric({ label: t('vnc.vncdiagnosticshud.adb78c', undefined, '解码快照 / 合帧', this.i18nRevision), value:
+            (this.diagnostics.vncRawQueueSubmitted ?? 0).toString() + ' / ' +
+              (this.diagnostics.vncRawQueueSuperseded ?? 0).toString() })
+          this.metric({ label: t('vnc.vncdiagnosticshud.c226bc', undefined, '快照内存 / 峰值', this.i18nRevision), value:
+            formatBytes((this.diagnostics.vncRawQueuePendingBytes ?? 0) +
+              (this.diagnostics.vncRawQueueInFlightBytes ?? 0)) + ' / ' +
+                formatBytes(this.diagnostics.vncRawQueuePeakOwnedBytes ?? 0) })
+          this.metric({ label: t('vnc.vncdiagnosticshud.175d06', undefined, '快照复制总量', this.i18nRevision), value: formatBytes(this.diagnostics.vncRawQueueCopiedBytes ?? 0) })
+        } else {
+          this.metric({ label: t('vnc.vncdiagnosticshud.aeeeb9', undefined, '帧队列', this.i18nRevision), value: '—' })
+        }
         this.metric({
-          label: '本地画布 / 几何代',
+          label: t('vnc.vncdiagnosticshud.f7a251', undefined, '本地画布 / 布局版本', this.i18nRevision),
           value: Math.round(this.surfaceWidth).toString() + '×' +
             Math.round(this.surfaceHeight).toString() + ' / ' + this.geometryEpoch.toString()
         })
         this.metric({
-          label: '最后脏矩形',
+          label: t('vnc.vncdiagnosticshud.f262ae', undefined, '最近更新区域', this.i18nRevision),
           value: this.diagnostics.lastDirtyWidth > 0 && this.diagnostics.lastDirtyHeight > 0 ?
             this.diagnostics.lastDirtyX.toString() + ',' + this.diagnostics.lastDirtyY.toString() +
               ' ' + this.diagnostics.lastDirtyWidth.toString() + '×' +
-              this.diagnostics.lastDirtyHeight.toString() : '完整帧'
+              this.diagnostics.lastDirtyHeight.toString() : t('vnc.vncdiagnosticshud.3fbe12', undefined, '完整帧', this.i18nRevision)
         })
         this.metric({
-          label: '输入提交 / 丢弃',
+          label: t('vnc.vncdiagnosticshud.334b35', undefined, '输入提交 / 丢弃', this.i18nRevision),
           value: this.diagnostics.inputEventsSent.toString() + ' / ' +
             this.diagnostics.inputEventsDropped.toString()
         })
-        this.metric({ label: '采样间隔', value: this.refreshMs.toString() + ' ms' })
+        this.metric({ label: t('vnc.vncdiagnosticshud.01f122', undefined, '采样间隔', this.i18nRevision), value: this.refreshMs.toString() + ' ms' })
       }
     }
     .width(270)

@@ -21,7 +21,7 @@ export default function hostAddSheetLayoutPolicyTest(): void {
 
     it('keeps_pad_long_flows_usable', 0, (): void => {
       expect(resolveHostAddSheetHeightMode('vnc', 'md')).assertEqual('fit');
-      expect(resolveHostAddSheetHeightMode('ssh', 'md')).assertEqual('large');
+      expect(resolveHostAddSheetHeightMode('ssh', 'md')).assertEqual('fit');
       expect(resolveHostAddSheetKeyboardAvoidMode('vnc', 'md'))
         .assertEqual('translateAndScroll');
       expect(resolveHostAddSheetKeyboardAvoidMode('ssh', 'md'))
@@ -31,7 +31,7 @@ export default function hostAddSheetLayoutPolicyTest(): void {
 
     it('keeps_pc_long_flows_usable', 0, (): void => {
       expect(resolveHostAddSheetHeightMode('vnc', 'xl')).assertEqual('fit');
-      expect(resolveHostAddSheetHeightMode('ssh', 'xl')).assertEqual('large');
+      expect(resolveHostAddSheetHeightMode('ssh', 'xl')).assertEqual('fit');
       expect(resolveHostAddSheetKeyboardAvoidMode('vnc', 'xl'))
         .assertEqual('translateAndScroll');
       expect(resolveHostAddSheetKeyboardAvoidMode('ssh', 'xl'))
@@ -50,7 +50,7 @@ export default function hostAddSheetLayoutPolicyTest(): void {
       expect(resolveHostAddSheetContentMode(classicPhoneVnc, 'sm')).assertEqual('fitContent');
       expect(resolveHostAddSheetContentMode(classicPhoneVnc, 'md')).assertEqual('fitContent');
       expect(resolveHostAddSheetContentMode(classicPhoneVnc, 'xl')).assertEqual('fitContent');
-      expect(resolveHostAddSheetHeightMode(classicPadSsh, 'md')).assertEqual('large');
+      expect(resolveHostAddSheetHeightMode(classicPadSsh, 'md')).assertEqual('fit');
     });
 
     it('keeps_other_host_add_flows_intrinsic', 0, (): void => {

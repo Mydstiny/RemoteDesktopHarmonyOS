@@ -45,6 +45,15 @@ export interface VncCertificateTrustView {
   cloudCandidate: boolean;
 }
 
+/**
+ * Whether a VNC endpoint without TLS needs the plaintext confirmation. 仅加密 (secure_only) never runs in plaintext:
+ * the RFB engine then accepts only RSA-AES with a trusted server key, shows its own key-trust dialog, and stops before
+ * the password is sent when the server offers no encryption [E-VNC-ENCRYPTION-REQUIRED].
+ */
+export function vncPreflightNeedsPlaintextConfirmation(tlsRequired: boolean, securityPolicy: string): boolean {
+  return !tlsRequired && securityPolicy !== 'secure_only';
+}
+
 function normalizedFingerprint(value: string): string {
   return value.trim().toLowerCase();
 }
@@ -124,6 +133,25 @@ export function shouldUseVncCertificateOnce(
   decision: VncCertificatePreflightDecision
 ): boolean {
   return decision === VncCertificatePreflightDecision.CONTINUE_ONCE;
+}
+
+/** Whether the saved pin was confirmed on this device (a synced candidate alone does not count). */
+export function vncCertificatePinConfirmed(trust: VncCertificateTrustView | null): boolean {
+  return trust !== null && hasLocalConfirmation(trust);
+}
+
+/**
+ * Mirrors RDP's quiet-probe optimization when the user opted out of the
+ * pre-connection sheet for this VNC host and this device already holds a
+ * locally confirmed trust pin. Any unconfirmed/changed/error result still opens
+ * the certificate sheet.
+ */
+export function shouldShowVncCertificateProbeSheetBeforeProbe(
+  trust: VncCertificateTrustView | null,
+  suppressTrustedProbeSheet: boolean
+): boolean {
+  if (!suppressTrustedProbeSheet) { return true; }
+  return !vncCertificatePinConfirmed(trust);
 }
 
 export function vncCertificateDecisionAllowed(

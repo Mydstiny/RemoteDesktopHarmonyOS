@@ -8,6 +8,7 @@ import {
   SshWorkspaceTabV1,
   sshWorkspaceVisiblePaneCount
 } from './SshWorkspacePolicy';
+import { t } from '../../i18n/I18nService';
 
 export interface SshWorkspaceRuntimeTabProjection {
   tabId: string;
@@ -77,7 +78,7 @@ export function reconcileSshWorkspaceRuntimeTabs(
   workspaceId: string = 'ssh-default'
 ): SshWorkspaceSnapshotV1 {
   let snapshot: SshWorkspaceSnapshotV1 = restored === null ?
-    createEmptySshWorkspace(workspaceId, 'SSH 工作区', nowMs) : restored;
+    createEmptySshWorkspace(workspaceId, t('ssh.sshworkspacesidebar.84d0bd', undefined, 'SSH 工作区'), nowMs) : restored;
   for (let index: number = 0; index < runtimeTabs.length; index++) {
     const runtime: SshWorkspaceRuntimeTabProjection = runtimeTabs[index];
     const existingIndex: number = tabIndex(snapshot, runtime.tabId);

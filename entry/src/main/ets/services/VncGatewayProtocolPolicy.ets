@@ -1,3 +1,4 @@
+import { t } from './i18n/I18nService';
 /**
  * Runtime gate for VNC gateway transports.
  *
@@ -21,7 +22,7 @@ export function vncGatewayAvailability(transport: string, tls: boolean,
       return {
         enabled: false,
         code: 'E-VNC-REPEATER-MODE2-ROLE',
-        message: 'UltraVNC Repeater mode2 是中继服务端监听角色，当前 HarmonyOS 客户端仅支持 Viewer mode12'
+        message: t('vnc.vncgatewayprotocolpolicy.b8376b', undefined, 'UltraVNC Repeater mode2 由服务端监听，本应用目前只支持 mode12')
       };
     }
     return {
@@ -31,12 +32,12 @@ export function vncGatewayAvailability(transport: string, tls: boolean,
     };
   }
   if (transport === 'websocket_gateway') {
-    const security: string = tls ? '' : '；当前草案只允许 wss 或可信局域网 ws';
-    const token: string = tokenConfigured ? '' : '；如服务端启用认证，还需配置网关令牌';
+    const security: string = tls ? '' : t('vnc.vncgatewayprotocolpolicy.2fa417', undefined, '；只允许 wss 或可信局域网 ws');
+    const token: string = tokenConfigured ? '' : t('vnc.vncgatewayprotocolpolicy.c531d7', undefined, '；如服务端启用认证，还需配置网关令牌');
     return {
       enabled: false,
       code: 'E-VNC-GATEWAY-CONTRACT-DRAFT',
-      message: 'VNC WebSocket 网关协议尚未部署或确认（' + VNC_GATEWAY_PROTOCOL_VERSION + '）' +
+      message: t('vnc.vncgatewayprotocolpolicy.fabc41', undefined, 'VNC WebSocket 网关暂不可用（') + VNC_GATEWAY_PROTOCOL_VERSION + t('common.punct.close_paren', undefined, '）') +
         security + token
     };
   }
@@ -44,19 +45,19 @@ export function vncGatewayAvailability(transport: string, tls: boolean,
     return {
       enabled: false,
       code: 'E-VNC-PUBLIC-RELAY-CONTRACT',
-      message: 'VNC 公网中继需要版本化 endpoint、目标分配和认证契约，当前不可用'
+      message: t('vnc.vncgatewayprotocolpolicy.5f8f64', undefined, 'VNC 公网中继需要服务端支持，暂不可用')
     };
   }
   if (transport === 'ssh_tunnel') {
     return {
       enabled: false,
       code: 'E-VNC-SSH-TUNNEL-CONTRACT',
-      message: 'VNC SSH 隧道需要独立的 SSH tunnel owner、host-key trust 和服务端契约，当前不可用'
+      message: t('vnc.vncgatewayprotocolpolicy.9ff5ee', undefined, 'VNC SSH 隧道需要服务端支持和主机密钥信任，暂不可用')
     };
   }
   return {
     enabled: transport === 'direct_tcp',
     code: transport === 'direct_tcp' ? '' : 'E-VNC-TRANSPORT-UNSUPPORTED',
-    message: transport === 'direct_tcp' ? '' : 'VNC 传输类型未实现'
+    message: transport === 'direct_tcp' ? '' : t('vnc.vncgatewayprotocolpolicy.98fe99', undefined, '暂不支持这种 VNC 连接方式')
   };
 }

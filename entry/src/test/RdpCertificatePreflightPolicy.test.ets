@@ -29,7 +29,13 @@ import {
   shouldEnableStandardRdpSecurityOnce,
   rdpProbeRequiresStandardSecurity,
   rdpRememberedStandardSecurityApplies,
+  rdpSecurityCheckVerdict,
   rdpStandardSecurityCheckAllowed,
+  RDP_SECURITY_CHECK_LEGACY_TLS,
+  RDP_SECURITY_CHECK_NOTHING_TO_OFFER,
+  RDP_SECURITY_CHECK_PINNED_HOST_REFUSES_TLS,
+  RDP_SECURITY_CHECK_STANDARD_SECURITY,
+  RDP_SECURITY_CHECK_UNSUPPORTED_CIPHERS,
   shouldUseRdpTlsWithoutNla,
   shouldPersistRdpCertificateTrust,
   shouldRequireRdpCertificateConfirmation,
@@ -38,6 +44,7 @@ import {
   shouldAllowRdpLegacyTls,
   rdpLegacyTlsNeedsDecision
 } from '../main/ets/services/RdpCertificatePreflightPolicy';
+import { rdpRouteIdentityForValues } from '../main/ets/model/RemoteHost';
 
 export default function rdpCertificatePreflightPolicyTest() {
   describe('RdpCertificatePreflightPolicy', (): void => {
@@ -389,6 +396,27 @@ export default function rdpCertificatePreflightPolicyTest() {
       expect(rdpProbeRequiresStandardSecurity(0)).assertFalse();
     });
 
+    it('the_check_after_a_failure_offers_only_what_the_failed_attempt_did_not_use', 0, (): void => {
+      // ok, errorCode, riskFlags, tlsEvidenceFlags, standardAllowed, legacyAllowed, pinned
+      expect(rdpSecurityCheckVerdict(false, -18, ['STANDARD_RDP_SECURITY'], 0, false, false, false))
+        .assertEqual(RDP_SECURITY_CHECK_STANDARD_SECURITY);
+      expect(rdpSecurityCheckVerdict(false, -18, ['STANDARD_RDP_SECURITY'], 0, false, false, true))
+        .assertEqual(RDP_SECURITY_CHECK_PINNED_HOST_REFUSES_TLS);
+      expect(rdpSecurityCheckVerdict(false, -18, ['STANDARD_RDP_SECURITY'], 0, true, false, false))
+        .assertEqual(RDP_SECURITY_CHECK_NOTHING_TO_OFFER);
+      expect(rdpSecurityCheckVerdict(true, 0, ['LEGACY_TLS'], 4 + 8, false, false, false))
+        .assertEqual(RDP_SECURITY_CHECK_LEGACY_TLS);
+      expect(rdpSecurityCheckVerdict(true, 0, ['LEGACY_TLS'], 4 + 8, false, true, false))
+        .assertEqual(RDP_SECURITY_CHECK_NOTHING_TO_OFFER);
+      expect(rdpSecurityCheckVerdict(false, -22, ['TLS_PROBE_RESET'], 4 + 16, false, false, false))
+        .assertEqual(RDP_SECURITY_CHECK_UNSUPPORTED_CIPHERS);
+      // A host whose TLS completes normally, or a TLS failure without that evidence: nothing to offer.
+      expect(rdpSecurityCheckVerdict(true, 0, [], 0, false, false, false))
+        .assertEqual(RDP_SECURITY_CHECK_NOTHING_TO_OFFER);
+      expect(rdpSecurityCheckVerdict(false, -22, ['TLS_PROBE_RESET'], 1 + 4, false, false, false))
+        .assertEqual(RDP_SECURITY_CHECK_NOTHING_TO_OFFER);
+    });
+
     it('a_remembered_old_security_layer_never_overrides_a_pinned_certificate', 0, (): void => {
       expect(rdpRememberedStandardSecurityApplies(true, '')).assertTrue();
       expect(rdpRememberedStandardSecurityApplies(true, '  ')).assertTrue();
@@ -406,16 +434,16 @@ export default function rdpCertificatePreflightPolicyTest() {
 
     it('gateway_transport_summary_should_not_infer_negotiated_mode', 0, (): void => {
       expect(rdpGatewayTransportSummary('auto', 'unknown'))
-        .assertEqual('Gateway 传输策略: 请求 auto · 实际 未观测');
+        .assertEqual('网关传输策略：请求 auto · 实际 未观测');
       expect(rdpGatewayTransportSummary('no-websockets', 'http'))
-        .assertEqual('Gateway 传输策略: 请求 no-websockets · 实际 http');
+        .assertEqual('网关传输策略：请求 no-websockets · 实际 http');
       expect(rdpGatewayTransportSummary('rpc', 'invalid'))
-        .assertEqual('Gateway 传输策略: 请求 rpc · 实际 未观测');
+        .assertEqual('网关传输策略：请求 rpc · 实际 未观测');
     });
 
     it('warning_copy_should_match_requested_root_certificate_text', 0, (): void => {
       const msg = rdpCertificateWarningMessage('47.116.203.64', false, false);
-      expect(msg).assertEqual('你正在连接到 RDP 主机 “47.116.203.64”。无法将证书反向验证到根证书。你的连接可能不安全。是否要继续？');
+      expect(msg).assertEqual('你正在连接到 RDP 主机「47.116.203.64」。无法将证书反向验证到根证书。你的连接可能不安全。是否要继续？');
     });
 
     it('warning_copy_should_append_hostname_mismatch', 0, (): void => {

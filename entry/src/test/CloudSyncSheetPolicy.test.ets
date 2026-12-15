@@ -11,9 +11,9 @@ import {
   cloudSyncManageTablesHint,
   cloudSyncSheetSpec,
   cloudSyncTableDescription,
-  cloudSyncTableProtectionLabel,
-  masterPasswordStatusText
+  cloudSyncTableProtectionLabel
 } from '../main/ets/services/CloudSyncSheetPolicy';
+import { CryptoStatusFacts, cryptoStatusView } from '../main/ets/services/CryptoStatusPolicy';
 
 export default function cloudSyncSheetPolicyTest() {
   describe('CloudSyncSheetPolicy', (): void => {
@@ -69,9 +69,9 @@ export default function cloudSyncSheetPolicyTest() {
       const spec = cloudSyncSheetSpec(
         CLOUD_SYNC_SHEET_BACKUP_CONFIRM);
       expect(spec.title).assertEqual('导出本地备份？');
-      expect(spec.message.indexOf('v3') >= 0).assertTrue();
-      expect(spec.message.indexOf('本地数据作用域') >= 0).assertTrue();
-      expect(spec.message.indexOf('本机离线作用域') >= 0).assertTrue();
+      expect(spec.message.indexOf('完整性校验') >= 0).assertTrue();
+      expect(spec.message.indexOf('数据范围') >= 0).assertTrue();
+      expect(spec.message.indexOf('本机离线数据') >= 0).assertTrue();
       expect(spec.message.indexOf('密码') >= 0).assertTrue();
       expect(spec.message.indexOf('设备信任') >= 0).assertTrue();
       expect(spec.primaryDestructive).assertFalse();
@@ -82,7 +82,7 @@ export default function cloudSyncSheetPolicyTest() {
       const spec = cloudSyncSheetSpec(
         CLOUD_SYNC_SHEET_RESTORE_CONFIRM);
       expect(spec.title).assertEqual('合并本地配置？');
-      expect(spec.message.indexOf('缺表') >= 0).assertTrue();
+      expect(spec.message.indexOf('缺少或为空') >= 0).assertTrue();
       expect(spec.message.indexOf('不会清空') >= 0).assertTrue();
       expect(spec.message.indexOf('不会自动上传') >= 0)
         .assertTrue();
@@ -107,9 +107,12 @@ export default function cloudSyncSheetPolicyTest() {
       expect(cloudSyncManageTablesHint(false).indexOf('自动保护') < 0).assertTrue();
       expect(cloudSyncManageTablesHint(true).indexOf('端到端加密') >= 0).assertTrue();
       expect(cloudSyncCryptoParamsDescription(false).indexOf('未设置主密码') >= 0).assertTrue();
-      expect(masterPasswordStatusText(false, false).indexOf('设置后') >= 0).assertTrue();
-      expect(masterPasswordStatusText(true, true).indexOf('数据已端到端加密') < 0).assertTrue();
-      expect(masterPasswordStatusText(true, false).indexOf('已锁定') >= 0).assertTrue();
+      const facts = (configured: boolean, unlocked: boolean): CryptoStatusFacts => ({
+        configured, unlocked, busy: false, conflict: false, damagedFields: 0, waitingSync: false
+      });
+      expect(cryptoStatusView(facts(false, false)).detail.indexOf('设置后') >= 0).assertTrue();
+      expect(cryptoStatusView(facts(true, true)).detail.indexOf('数据已端到端加密') < 0).assertTrue();
+      expect(cryptoStatusView(facts(true, false)).detail.indexOf('已锁定') >= 0).assertTrue();
     });
 
     it('keeps_unencrypted_vnc_passwords_described_as_device_only', 0, (): void => {

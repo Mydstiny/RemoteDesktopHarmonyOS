@@ -2,8 +2,12 @@
 #include "rdp/rdp_damage_accumulator.h"
 #include "rdp/rdp_visual_commit_policy.h"
 
-#include <cstdint>
+#include <algorithm>
+#include <array>
 #include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <future>
 #include <limits>
 #include <thread>
 #include <utility>
@@ -24,6 +28,19 @@ std::vector<uint8_t> MakeFrame(int width, int height, int stride, uint8_t seed) 
         }
     }
     return frame;
+}
+
+void PaintRect(std::vector<uint8_t>& frame, int stride, const RdpDamageRect& rect, uint8_t color) {
+    for (int y = rect.y; y < rect.y + rect.height; ++y) {
+        for (int x = rect.x; x < rect.x + rect.width; ++x) {
+            const size_t offset = static_cast<size_t>(y) * static_cast<size_t>(stride) +
+                static_cast<size_t>(x) * 4U;
+            frame[offset] = color;
+            frame[offset + 1] = color;
+            frame[offset + 2] = color;
+            frame[offset + 3] = 0xFF;
+        }
+    }
 }
 
 RdpDamageSnapshot TakeCommittedSnapshot(RdpDamageAccumulator& accumulator) {
@@ -85,6 +102,339 @@ RDP_TEST_CASE(rdp_damage_accumulator_unions_replacements_from_latest_staging) {
     RDP_ASSERT_EQ(snapshot.pixels[8], static_cast<uint8_t>(46));
     RDP_ASSERT_EQ(snapshot.pixels[12], static_cast<uint8_t>(48));
     accumulator.recycleSnapshot(std::move(snapshot));
+}
+
+RDP_TEST_CASE(rdp_damage_accumulator_stages_two_4k_corners_with_exact_source_copies) {
+    constexpr int width = 3840;
+    constexpr int height = 2160;
+    constexpr int stride = width * 4;
+    constexpr std::array<RdpDamageRect, 2> corners{{
+        {0, 0, 16, 16, true},
+        {width - 16, height - 16, 16, 16, true},
+    }};
+    constexpr std::array<uint64_t, 2> expectedStagingBytes{{33'177'600, 2048}};
+    for (size_t i = 0; i < expectedStagingBytes.size(); ++i) {
+        RdpDamageAccumulator accumulator;
+        auto frame = MakeFrame(width, height, stride, 10);
+        RDP_ASSERT(accumulator.update(frame.data(), frame.size(), width, height, stride,
+                                      0, 0, width, height, 1, false).accepted);
+        RDP_ASSERT(TakeFullAndRecycle(accumulator));
+        PaintRect(frame, stride, corners[0], 120);
+        PaintRect(frame, stride, corners[1], 200);
+
+        const RdpDamageUpdateResult update = accumulator.update(
+            frame.data(), frame.size(), width, height, stride, 0, 0, width, height, 1, false,
+            corners.data(), i == 0 ? 0 : corners.size());
+        RDP_ASSERT(update.accepted);
+        RDP_ASSERT_EQ(update.copiedBytes, expectedStagingBytes[i]);
+
+        const auto snapshot = accumulator.takeSnapshot();
+        RDP_ASSERT(snapshot.valid);
+        RDP_ASSERT(snapshot.fullFrame);
+        RDP_ASSERT_EQ(snapshot.snapshotCopiedBytes, 0U);
+        RDP_ASSERT(snapshot.pixels == frame);
+        std::printf("[%s staging=%llu B, worker snapshot=%llu B] ",
+                    i == 0 ? "bounds" : "exact",
+                    static_cast<unsigned long long>(update.copiedBytes),
+                    static_cast<unsigned long long>(snapshot.snapshotCopiedBytes));
+    }
+}
+
+RDP_TEST_CASE(rdp_damage_accumulator_exact_regions_bootstrap_and_recover_during_worker_delay) {
+    constexpr int width = 12;
+    constexpr int height = 8;
+    constexpr int stride = width * 4;
+    constexpr std::array<RdpDamageRect, 2> corners{{
+        {0, 0, 1, 1, true},
+        {width - 1, height - 1, 1, 1, true},
+    }};
+    RdpDamageAccumulator accumulator;
+    auto frame = MakeFrame(width, height, stride, 10);
+    const auto first = accumulator.update(frame.data(), frame.size(), width, height, stride,
+        0, 0, width, height, 1, false, corners.data(), corners.size());
+    RDP_ASSERT(first.accepted && first.fullResync);
+    RDP_ASSERT_EQ(first.copiedBytes, frame.size());
+    auto initial = accumulator.takeSnapshot();
+    RDP_ASSERT(initial.valid && initial.fullFrame);
+    RDP_ASSERT(initial.pixels == frame);
+    accumulator.recycleSnapshot(std::move(initial));
+
+    PaintRect(frame, stride, corners[0], 175);
+    PaintRect(frame, stride, corners[1], 230);
+    const auto sparse = accumulator.update(frame.data(), frame.size(), width, height, stride,
+        0, 0, width, height, 1, false, corners.data(), corners.size());
+    RDP_ASSERT(sparse.accepted);
+    RDP_ASSERT_EQ(sparse.copiedBytes, 8U);
+    auto inFlight = accumulator.takeSnapshot();
+    RDP_ASSERT(inFlight.valid && inFlight.fullFrame);
+    const auto oldFrame = frame;
+
+    // The worker still owns the previous complete frame when the next paint arrives.
+    PaintRect(frame, stride, {5, 4, 1, 1, true}, 199);
+    const auto later = accumulator.update(frame.data(), frame.size(), width, height, stride,
+                                           5, 4, 1, 1, 1, false);
+    RDP_ASSERT(later.accepted && later.fullResync);
+    RDP_ASSERT_EQ(later.copiedBytes, frame.size());
+    RDP_ASSERT(inFlight.pixels == oldFrame);
+    accumulator.recycleSnapshot(std::move(inFlight));
+    auto latest = accumulator.takeSnapshot();
+    RDP_ASSERT(latest.valid && latest.fullFrame);
+    RDP_ASSERT(latest.pixels == frame);
+    accumulator.recycleSnapshot(std::move(latest));
+
+    const auto resizedFrame = MakeFrame(width + 1, height, stride + 4, 78);
+    const auto resized = accumulator.update(resizedFrame.data(), resizedFrame.size(),
+        width + 1, height, stride + 4, 0, 0, width, height, 2, false, corners.data(), corners.size());
+    RDP_ASSERT(resized.accepted && resized.fullResync);
+    RDP_ASSERT_EQ(resized.copiedBytes, resizedFrame.size());
+    const auto resizedSnapshot = accumulator.takeSnapshot();
+    RDP_ASSERT(resizedSnapshot.valid && resizedSnapshot.fullFrame);
+    RDP_ASSERT_EQ(resizedSnapshot.rendererGeneration, 2U);
+    RDP_ASSERT(resizedSnapshot.pixels == resizedFrame);
+}
+
+RDP_TEST_CASE(rdp_damage_accumulator_stages_exact_regions_after_retained_refresh) {
+    constexpr int width = 12;
+    constexpr int height = 8;
+    constexpr int stride = width * 4;
+    constexpr std::array<RdpDamageRect, 2> regions{{
+        {-2, 1, 3, 1, true},
+        {4, 3, 2, 1, true},
+    }};
+    RdpDamageAccumulator accumulator;
+    auto frame = MakeFrame(width, height, stride, 10);
+    RDP_ASSERT(accumulator.update(frame.data(), frame.size(), width, height, stride,
+                                  0, 0, width, height, 1, false).accepted);
+    RDP_ASSERT(TakeFullAndRecycle(accumulator));
+    RDP_ASSERT(accumulator.requestFullSnapshot(1));
+    RDP_ASSERT(TakeFullAndRecycle(accumulator));
+    RDP_ASSERT(accumulator.requestFullSnapshot(2));
+    auto retained = accumulator.takeSnapshot();
+    RDP_ASSERT(retained.valid && retained.fullFrame && retained.fromRetainedFrame);
+    RDP_ASSERT(retained.pixels == frame);
+    accumulator.recycleSnapshot(std::move(retained));
+
+    PaintRect(frame, stride, {0, 1, 1, 1, true}, 120);
+    PaintRect(frame, stride, regions[1], 200);
+    const auto sparse = accumulator.update(frame.data(), frame.size(), width, height, stride,
+                                           0, 1, 6, 3, 2, false, regions.data(), regions.size());
+    RDP_ASSERT(sparse.accepted && !sparse.fullResync);
+    RDP_ASSERT_EQ(sparse.copiedBytes, 12U);
+
+    PaintRect(frame, stride, {3, 2, 1, 1, true}, 154);
+    RDP_ASSERT(accumulator.update(frame.data(), frame.size(), width, height, stride,
+                                  3, 2, 1, 1, 2, false).accepted);
+    auto partial = accumulator.takeSnapshot();
+    RDP_ASSERT(partial.valid && !partial.fullFrame);
+    RDP_ASSERT_EQ(partial.damage.x, 0);
+    RDP_ASSERT_EQ(partial.damage.y, 1);
+    RDP_ASSERT_EQ(partial.damage.width, 6);
+    RDP_ASSERT_EQ(partial.damage.height, 3);
+    RDP_ASSERT_EQ(partial.snapshotCopiedBytes, 72U);
+    for (int row = 0; row < partial.damage.height; ++row) {
+        const auto from = frame.begin() + (partial.damage.y + row) * stride;
+        RDP_ASSERT(std::equal(from, from + partial.stride,
+                              partial.pixels.begin() + row * partial.stride));
+    }
+    accumulator.recycleSnapshot(std::move(partial));
+
+    // Rebuild the complete image from staging after the FreeRDP source is gone.
+    const auto expected = frame;
+    frame.assign(frame.size(), 0xEE);
+    RDP_ASSERT(accumulator.requestFullSnapshot(2));
+    const auto complete = accumulator.takeSnapshot();
+    RDP_ASSERT(complete.valid && complete.fullFrame);
+    RDP_ASSERT_EQ(complete.snapshotCopiedBytes, 0U);
+    RDP_ASSERT(complete.pixels == expected);
+}
+
+RDP_TEST_CASE(rdp_damage_accumulator_uses_bounds_for_unmatched_or_oversized_exact_list) {
+    constexpr int width = 40;
+    constexpr int height = 8;
+    constexpr int stride = width * 4;
+    constexpr RdpDamageRect bounds{0, 1, 36, 3, true};
+    RdpDamageAccumulator accumulator;
+    auto frame = MakeFrame(width, height, stride, 10);
+    RDP_ASSERT(accumulator.update(frame.data(), frame.size(), width, height, stride,
+                                  0, 0, width, height, 1, false).accepted);
+    RDP_ASSERT(TakeFullAndRecycle(accumulator));
+
+    std::array<RdpDamageRect, RdpDamageAccumulator::kMaxExactDamageRects + 1> regions{};
+    for (size_t i = 0; i + 1 < regions.size(); ++i) {
+        regions[i] = {static_cast<int>(i), 1, 1, 1, true};
+    }
+    regions.back() = {35, 3, 1, 1, true};
+    for (const size_t count : {size_t{2}, regions.size()}) {
+        PaintRect(frame, stride, bounds, static_cast<uint8_t>(100 + count));
+        const auto update = accumulator.update(frame.data(), frame.size(), width, height, stride,
+            bounds.x, bounds.y, bounds.width, bounds.height, 1, false, regions.data(), count);
+        RDP_ASSERT(update.accepted && !update.fullResync);
+        RDP_ASSERT_EQ(update.copiedBytes, 432U);
+        auto snapshot = accumulator.takeSnapshot();
+        RDP_ASSERT(snapshot.valid && !snapshot.fullFrame);
+        RDP_ASSERT_EQ(snapshot.snapshotCopiedBytes, 432U);
+        RDP_ASSERT_EQ(snapshot.pixels.back(), 0xFFu);
+        accumulator.recycleSnapshot(std::move(snapshot));
+    }
+    RDP_ASSERT(accumulator.requestFullSnapshot(1));
+    const auto snapshot = accumulator.takeSnapshot();
+    RDP_ASSERT(snapshot.valid && snapshot.fullFrame);
+    RDP_ASSERT(snapshot.pixels == frame);
+}
+
+RDP_TEST_CASE(rdp_damage_accumulator_retire_releases_storage_and_rejects_late_recycling) {
+    constexpr int width = 8;
+    constexpr int height = 6;
+    constexpr int stride = width * 4;
+    RdpDamageAccumulator accumulator;
+    auto frame = MakeFrame(width, height, stride, 10);
+    const auto stage = [&]() {
+        return accumulator.update(frame.data(), frame.size(), width, height, stride,
+                                  0, 0, width, height, 1, false);
+    };
+    RDP_ASSERT(stage().accepted);
+    accumulator.clear();
+    RDP_ASSERT(!accumulator.hasPending());
+    RDP_ASSERT(stage().accepted);
+    RDP_ASSERT(TakeFullAndRecycle(accumulator));
+
+    RDP_ASSERT(accumulator.update(frame.data(), frame.size(), width, height, stride,
+                                  2, 3, 1, 1, 1, false).accepted);
+    auto inFlight = accumulator.takeSnapshot();
+    RDP_ASSERT(inFlight.valid && !inFlight.fullFrame);
+    // The worker releases this snapshot after a different thread stops the pump.
+    const auto oldPixels = inFlight.pixels;
+    RDP_ASSERT(accumulator.allocatedFrameBytesForTest() >= frame.size());
+    RDP_ASSERT(accumulator.requestFullSnapshot(1));
+    std::thread closer([&]() { accumulator.retire(); });
+    closer.join();
+
+    RDP_ASSERT(accumulator.allocatedFrameBytesForTest() == 0U);
+    RDP_ASSERT(inFlight.pixels == oldPixels);
+    accumulator.recycleSnapshot(std::move(inFlight));
+    RDP_ASSERT(!stage().accepted);
+    RDP_ASSERT(!accumulator.requestFullSnapshot(1));
+    RDP_ASSERT(!accumulator.hasPending());
+    RDP_ASSERT(!accumulator.takeSnapshot().valid);
+    RDP_ASSERT(accumulator.allocatedFrameBytesForTest() == 0U);
+}
+
+RDP_TEST_CASE(rdp_damage_accumulator_retire_does_not_wait_for_frame_storage_lock) {
+    constexpr int width = 8;
+    constexpr int height = 6;
+    constexpr int stride = width * 4;
+    RdpDamageAccumulator accumulator;
+    const auto frame = MakeFrame(width, height, stride, 10);
+    const auto stage = [&]() {
+        return accumulator.update(frame.data(), frame.size(), width, height, stride,
+                                  0, 0, width, height, 1, false);
+    };
+    RDP_ASSERT(stage().accepted);
+    auto inFlight = accumulator.takeSnapshot();
+    RDP_ASSERT(inFlight.valid && inFlight.fullFrame);
+    RDP_ASSERT(inFlight.pixels == frame);
+
+    std::promise<void> accessEntered;
+    auto entered = accessEntered.get_future();
+    std::promise<void> releaseAccess;
+    auto release = releaseAccess.get_future();
+    std::optional<size_t> borrowedBytes;
+    std::thread holder([&]() {
+        borrowedBytes = accumulator.allocatedFrameBytesForTest([&]() {
+            accessEntered.set_value();
+            release.wait();
+        });
+    });
+    const bool held = entered.wait_for(std::chrono::seconds(2)) == std::future_status::ready;
+
+    std::promise<bool> retirementFinished;
+    auto finished = retirementFinished.get_future();
+    std::thread disconnect([&]() {
+        accumulator.retire();
+        // These late calls must also finish while the admitted access is blocked.
+        const bool reclaimedByHolder = !accumulator.allocatedFrameBytesForTest().has_value();
+        const bool rejected = !stage().accepted && !accumulator.hasPending() &&
+            !accumulator.requestFullSnapshot(2) && !accumulator.takeSnapshot().valid;
+        accumulator.recycleSnapshot(std::move(inFlight));
+        retirementFinished.set_value(reclaimedByHolder && rejected);
+    });
+
+    const bool returnedWhileHeld =
+        finished.wait_for(std::chrono::milliseconds(500)) == std::future_status::ready;
+    releaseAccess.set_value();
+    holder.join();
+    disconnect.join();
+
+    RDP_ASSERT(held && returnedWhileHeld && finished.get());
+    RDP_ASSERT(borrowedBytes && *borrowedBytes >= frame.size());
+    RDP_ASSERT(inFlight.pixels == frame);
+    RDP_ASSERT(accumulator.allocatedFrameBytesForTest() == 0U);
+    RDP_ASSERT(!stage().accepted);
+}
+
+RDP_TEST_CASE(rdp_damage_accumulator_refresh_waits_for_current_complete_frame) {
+    constexpr int width = 8;
+    constexpr int height = 6;
+    constexpr int stride = width * 4;
+    for (const bool withOlderCompleteFrame : {false, true}) {
+        RdpDamageAccumulator accumulator;
+        auto frame = MakeFrame(width, height, stride, 10);
+        const auto stage = [&]() {
+            return accumulator.update(frame.data(), frame.size(), width, height, stride,
+                                      0, 0, width, height, 1, false);
+        };
+        RDP_ASSERT(stage().accepted);
+        auto inFlight = accumulator.takeSnapshot();
+        RDP_ASSERT(inFlight.valid && inFlight.fullFrame);
+
+        if (withOlderCompleteFrame) {
+            frame = MakeFrame(width, height, stride, 60);
+            RDP_ASSERT(stage().accepted);
+            accumulator.recycleSnapshot(std::move(inFlight));
+            inFlight = accumulator.takeSnapshot();
+            RDP_ASSERT(inFlight.valid && inFlight.fullFrame);
+        }
+        RDP_ASSERT(inFlight.pixels == frame);
+        RDP_ASSERT_EQ(inFlight.rendererGeneration, 1U);
+        RDP_ASSERT(!accumulator.requestFullSnapshot(2));
+        RDP_ASSERT(!accumulator.takeSnapshot().valid);
+        RDP_ASSERT(inFlight.pixels == frame);
+
+        accumulator.recycleSnapshot(std::move(inFlight));
+        RDP_ASSERT(accumulator.requestFullSnapshot(2));
+        const auto refreshed = accumulator.takeSnapshot();
+        RDP_ASSERT(refreshed.valid && refreshed.fullFrame);
+        RDP_ASSERT_EQ(refreshed.rendererGeneration, 2U);
+        RDP_ASSERT(refreshed.pixels == frame);
+    }
+}
+
+RDP_TEST_CASE(rdp_damage_accumulator_discards_full_frame_from_equal_byte_old_geometry) {
+    RdpDamageAccumulator accumulator;
+    const auto original = MakeFrame(4, 3, 16, 10);
+    RDP_ASSERT(accumulator.update(original.data(), original.size(), 4, 3, 16,
+                                  0, 0, 4, 3, 1, false).accepted);
+    auto old = accumulator.takeSnapshot();
+    RDP_ASSERT(old.valid && old.fullFrame);
+
+    const auto resized = MakeFrame(6, 2, 24, 50);
+    RDP_ASSERT_EQ(resized.size(), original.size());
+    RDP_ASSERT(accumulator.update(resized.data(), resized.size(), 6, 2, 24,
+                                  0, 0, 6, 2, 1, false).accepted);
+    accumulator.recycleSnapshot(std::move(old));
+    RDP_ASSERT(old.pixels == original);
+
+    auto current = accumulator.takeSnapshot();
+    RDP_ASSERT(current.valid && current.fullFrame);
+    RDP_ASSERT(current.pixels == resized);
+    RDP_ASSERT(!accumulator.requestFullSnapshot(2));
+    accumulator.recycleSnapshot(std::move(current));
+    RDP_ASSERT(accumulator.requestFullSnapshot(2));
+    const auto refreshed = accumulator.takeSnapshot();
+    RDP_ASSERT(refreshed.valid && refreshed.fullFrame);
+    RDP_ASSERT_EQ(refreshed.width, 6);
+    RDP_ASSERT_EQ(refreshed.height, 2);
+    RDP_ASSERT(refreshed.pixels == resized);
 }
 
 RDP_TEST_CASE(rdp_damage_accumulator_generation_change_forces_full_resync) {

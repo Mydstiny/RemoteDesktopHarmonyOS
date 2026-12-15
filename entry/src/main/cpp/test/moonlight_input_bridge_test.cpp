@@ -431,7 +431,7 @@ RDP_TEST_CASE(moonlight_input_bridge_process_gate_combines_session_and_protocol_
     Render::SessionSinkOwnerLease sharedOwner;
     const Render::DecoderSessionIdentity sharedIdentity{
         started.key.sessionId, started.key.generation, started.key.ownerToken};
-    RDP_ASSERT(sharedOwner.activate(sharedIdentity));
+    RDP_ASSERT(sharedOwner.activate(sharedIdentity, true));
     auto gate = createMoonlightInputOwnerGate(*owner, sharedOwner);
     auto port = std::make_shared<FakeInputPort>();
     const MoonlightInputIdentity identity{started.key, 1U};
@@ -443,12 +443,16 @@ RDP_TEST_CASE(moonlight_input_bridge_process_gate_combines_session_and_protocol_
                   MoonlightInputDispatchStatus::Accepted);
 
     const Render::DecoderSessionIdentity otherProtocol{990U, 1U, 990U};
+    // Moonlight's exclusive lease must be retired explicitly before admitting another protocol.
+    RDP_ASSERT(!sharedOwner.activate(otherProtocol));
+    RDP_ASSERT(sharedOwner.deactivateIfActive(sharedIdentity));
     RDP_ASSERT(sharedOwner.activate(otherProtocol));
     RDP_ASSERT_EQ(bridge->dispatch(inputEvent(identity, 2U, 101U)),
                   MoonlightInputDispatchStatus::StaleOwner);
     RDP_ASSERT_EQ(port->sendCalls_, static_cast<std::size_t>(1U));
 
-    RDP_ASSERT(sharedOwner.activate(sharedIdentity));
+    RDP_ASSERT(sharedOwner.deactivateIfActive(otherProtocol));
+    RDP_ASSERT(sharedOwner.activate(sharedIdentity, true));
     RDP_ASSERT_EQ(bridge->stop(identity, 2U, 200U).status,
                   MoonlightInputControlStatus::Applied);
     RDP_ASSERT_EQ(owner->stop(started.key, 1s), MoonlightStopStatus::Stopped);

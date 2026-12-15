@@ -10,6 +10,7 @@ import { common } from '@kit.AbilityKit';
 import { PiPWindow, typeNode, UIContext } from '@kit.ArkUI';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
+import { recordDiagnosticEvent } from './DiagnosticCaptureRuntime';
 import {
   RemoteSessionServiceLease,
   RemoteSessionServiceProtocol,
@@ -40,6 +41,7 @@ export interface RemoteSessionPipRestoreTarget {
 type PipSurfaceReadyHandler = (surface: RemoteSessionPipSurface,
   operationGeneration: number) => Promise<boolean>;
 type PipSurfaceChangedHandler = (surface: RemoteSessionPipSurface) => void;
+type PipSurfaceDestroyedHandler = (surfaceId: string) => void;
 type PipStateHandler = (state: PiPWindow.PiPState, reason: string) => void;
 
 /** The free-node owns a surface independent from the page XComponent. */
@@ -48,12 +50,17 @@ class RemoteSessionPipXComponentController extends XComponentController {
   private currentSurfaceWidth: number = 0;
   private currentSurfaceHeight: number = 0;
   private surfaceChangedHandler: PipSurfaceChangedHandler | null = null;
+  private surfaceDestroyedHandler: PipSurfaceDestroyedHandler | null = null;
   private publishedSurfaceId: string = '';
   private publishedSurfaceWidth: number = 0;
   private publishedSurfaceHeight: number = 0;
 
   setSurfaceChangedHandler(handler: PipSurfaceChangedHandler | null): void {
     this.surfaceChangedHandler = handler;
+  }
+
+  setSurfaceDestroyedHandler(handler: PipSurfaceDestroyedHandler | null): void {
+    this.surfaceDestroyedHandler = handler;
   }
 
   onSurfaceCreated(surfaceId: string): void {
@@ -110,12 +117,20 @@ class RemoteSessionPipXComponentController extends XComponentController {
       this.publishedSurfaceWidth = 0;
       this.publishedSurfaceHeight = 0;
     }
+    const handler: PipSurfaceDestroyedHandler | null = this.surfaceDestroyedHandler;
+    if (handler !== null && typeof handler === 'function') {
+      handler(surfaceId);
+    }
     hilog.info(DOMAIN, TAG, 'PIP XComponent surface destroyed id=' + surfaceId);
   }
 
-  async waitForSurface(timeoutMs: number): Promise<RemoteSessionPipSurface | null> {
+  async waitForSurface(timeoutMs: number,
+    cancelled: (() => boolean) | null = null): Promise<RemoteSessionPipSurface | null> {
     const startedAtMs: number = Date.now();
     while (Date.now() - startedAtMs < timeoutMs) {
+      if (cancelled !== null && cancelled()) {
+        return null;
+      }
       if (this.currentSurfaceId.length > 0) {
         this.refreshSurfaceRect();
         if (this.hasSurfaceRect()) {
@@ -213,6 +228,11 @@ class RemoteSessionPipXComponentController extends XComponentController {
   }
 }
 
+export interface RemoteSessionPipGuard {
+  current: () => boolean;
+  revoked: () => void;
+}
+
 export class RemoteSessionPipService {
   private static instance: RemoteSessionPipService | null = null;
   private controller: PiPWindow.PiPController | null = null;
@@ -234,6 +254,11 @@ export class RemoteSessionPipService {
   /** Includes a prepare queued behind another PIP operation. */
   private prepareRequestCount: number = 0;
   private currentLease: RemoteSessionServiceLease | null = null;
+  private guard: RemoteSessionPipGuard | null = null;
+  private guardRevoked: boolean = false;
+  private autoStartSetting: boolean | null = null;
+
+  getAutoStartSetting(): boolean | null { return this.autoStartSetting; }
 
   static getInstance(): RemoteSessionPipService {
     if (RemoteSessionPipService.instance === null) {
@@ -252,16 +277,25 @@ export class RemoteSessionPipService {
     lease: RemoteSessionServiceLease,
     onStopped: ((reason: string) => void) | null = null,
     onSurfaceChanged: PipSurfaceChangedHandler | null = null,
-    restoreTarget: RemoteSessionPipRestoreTarget | null = null): Promise<boolean> {
+    restoreTarget: RemoteSessionPipRestoreTarget | null = null,
+    guard: RemoteSessionPipGuard | null = null): Promise<boolean> {
+    if (guard !== null && !this.evaluateGuard(guard)) { return false; }
+    if (this.guard !== null && !this.guardAllowsPresentation()) {
+      await this.revokeInvalidGuardedPresentation();
+      if (guard !== null && !this.evaluateGuard(guard)) { return false; }
+    }
     if (!this.claimLease(lease)) {
       hilog.warn(DOMAIN, TAG, '[PIP-LEASE] prepare rejected for non-owner');
       return false;
     }
+    this.guard = guard;
+    this.guardRevoked = false;
     const captured: RemoteSessionServiceLease = cloneRemoteSessionServiceLease(lease);
     this.prepareRequestCount += 1;
     return this.enqueueOperation<boolean>(async (): Promise<boolean> => {
       try {
         if (!remoteSessionServiceLeaseEquals(this.currentLease, captured)) { return false; }
+        if (!this.guardAllowsPresentation()) { await this.stopInternal(); return false; }
         return await this.prepareInternal(
           context, uiContext, contentWidth, contentHeight, captured,
           onStopped, onSurfaceChanged, restoreTarget);
@@ -279,13 +313,14 @@ export class RemoteSessionPipService {
     restoreTarget: RemoteSessionPipRestoreTarget | null): Promise<boolean> {
     if (!remoteSessionServiceLeaseEquals(this.currentLease, lease)) { return false; }
     if (!PiPWindow.isPiPEnabled()) {
+      recordDiagnosticEvent('core.app', 'session_pip', 'failed', 0, this.operationGeneration, 801, 0, 1);
       hilog.info(DOMAIN, TAG, 'PIP unsupported or disabled by system');
       await this.stopInternal();
       return false;
     }
     this.stoppedHandler = onStopped;
     this.surfaceChangedHandler = onSurfaceChanged;
-    if (this.prepared && this.controller !== null) {
+    if (this.prepared && this.controller !== null && !this.active && this.lastState === null) {
       this.updateContentSize(contentWidth, contentHeight, lease);
       if (this.pipComponentController !== null) {
         this.pipComponentController.setSurfaceChangedHandler(onSurfaceChanged);
@@ -293,12 +328,15 @@ export class RemoteSessionPipService {
       return true;
     }
     if (this.controller !== null) {
+      const guard = this.guard;
       const stopped: boolean = await this.stopInternal();
       if (!stopped) {
         hilog.warn(DOMAIN, TAG, '[PIP-PREPARE] previous controller did not reach terminal state');
         return false;
       }
+      if (guard !== null && !this.evaluateGuard(guard)) { return false; }
       this.currentLease = cloneRemoteSessionServiceLease(lease);
+      this.guard = guard;
       this.stoppedHandler = onStopped;
     }
 
@@ -340,8 +378,10 @@ export class RemoteSessionPipService {
       });
       created = await PiPWindow.create(config, createdNode);
       if (generation !== this.operationGeneration ||
-          !remoteSessionServiceLeaseEquals(this.currentLease, lease)) {
+          !remoteSessionServiceLeaseEquals(this.currentLease, lease) || !this.guardAllowsPresentation()) {
         await this.disposeCreatedController(created, createdNode, null);
+        if (generation === this.operationGeneration &&
+          remoteSessionServiceLeaseEquals(this.currentLease, lease)) { this.clearState(); }
         return false;
       }
 
@@ -360,7 +400,24 @@ export class RemoteSessionPipService {
       // Arm this while the foreground main window is valid. The system will
       // create the PIP window on the next Home/background transition.
       created.setAutoStartEnabled(true);
-      if (generation !== this.operationGeneration ||
+      // Device support and the user's auto-start switch are independent.
+      // API23/24 also expose this API; querying it does not change the setting.
+      let settingsTimer: number = -1;
+      try {
+        this.autoStartSetting = await Promise.race<boolean>([
+          created.getPiPSettingSwitch(),
+          new Promise<boolean>((_resolve, reject): void => {
+            settingsTimer = setTimeout((): void => { reject(new Error('PIP setting query timed out')); }, 1000);
+          })
+        ]);
+        recordDiagnosticEvent('core.app', 'session_pip', this.autoStartSetting ? 'succeeded' : 'skipped',
+          0, generation, 0, 0, this.autoStartSetting ? 2 : 3);
+      } catch (error) {
+        this.autoStartSetting = null;
+        recordDiagnosticEvent('core.app', 'session_pip', 'failed', 0, generation,
+          Number((error as BusinessError)?.code) || -1, 0, 4);
+      } finally { if (settingsTimer >= 0) { clearTimeout(settingsTimer); } }
+      if (generation !== this.operationGeneration || !this.guardAllowsPresentation() ||
           !remoteSessionServiceLeaseEquals(this.currentLease, lease)) {
         if (this.controller === created) {
           await this.stopInternal();
@@ -376,6 +433,7 @@ export class RemoteSessionPipService {
       return true;
     } catch (err) {
       const be: BusinessError = err as BusinessError;
+      recordDiagnosticEvent('core.app', 'session_pip', 'failed', 0, generation, Number(be?.code) || -1, 0, 5);
       hilog.warn(DOMAIN, TAG, '[PIP-PREPARE] failed code=' + this.errorCode(be) +
         ' message=' + this.errorMessage(be));
       if (created !== null && this.controller === created) {
@@ -406,12 +464,13 @@ export class RemoteSessionPipService {
     lease: RemoteSessionServiceLease,
     onSurfaceReady: PipSurfaceReadyHandler | null = null,
     onStopped: ((reason: string) => void) | null = null,
-    onSurfaceChanged: PipSurfaceChangedHandler | null = null): Promise<boolean> {
+    onSurfaceChanged: PipSurfaceChangedHandler | null = null,
+    onSurfaceDestroyed: PipSurfaceDestroyedHandler | null = null): Promise<boolean> {
     if (!remoteSessionServiceLeaseIsValid(lease)) { return false; }
     const captured: RemoteSessionServiceLease = cloneRemoteSessionServiceLease(lease);
     return this.enqueueOperation<boolean>(() => this.startInternal(
       context, uiContext, contentWidth, contentHeight,
-      captured, onSurfaceReady, onStopped, onSurfaceChanged));
+      captured, onSurfaceReady, onStopped, onSurfaceChanged, onSurfaceDestroyed));
   }
 
   private async startInternal(context: common.UIAbilityContext, uiContext: UIContext,
@@ -419,11 +478,13 @@ export class RemoteSessionPipService {
     lease: RemoteSessionServiceLease,
     onSurfaceReady: PipSurfaceReadyHandler | null,
     onStopped: ((reason: string) => void) | null,
-    onSurfaceChanged: PipSurfaceChangedHandler | null): Promise<boolean> {
+    onSurfaceChanged: PipSurfaceChangedHandler | null,
+    onSurfaceDestroyed: PipSurfaceDestroyedHandler | null = null): Promise<boolean> {
     if (!remoteSessionServiceLeaseEquals(this.currentLease, lease)) {
       hilog.warn(DOMAIN, TAG, '[PIP-LEASE] start rejected for non-owner');
       return false;
     }
+    if (!this.guardAllowsPresentation()) { return false; }
     if (!PiPWindow.isPiPEnabled()) {
       hilog.info(DOMAIN, TAG, 'PIP unsupported or disabled by system');
       await this.stopInternal();
@@ -445,14 +506,16 @@ export class RemoteSessionPipService {
       return false;
     }
     pipController.setSurfaceChangedHandler(onSurfaceChanged);
-    this.updateContentSize(contentWidth, contentHeight, lease);
+    pipController.setSurfaceDestroyedHandler(onSurfaceDestroyed);
 
     try {
       hilog.info(DOMAIN, TAG, 'PIP waiting for system autoStart after background transition');
+      // A foreground return cancels the start (cancelPendingStart bumps the generation); without
+      // this check the background detach sat out the whole wait while the user looked at a frozen page.
       const surface: RemoteSessionPipSurface | null = await pipController.waitForSurface(
-        PIP_SURFACE_WAIT_TIMEOUT_MS);
-      if (generation !== this.operationGeneration || this.controller !== owner || !this.prepared ||
-          !remoteSessionServiceLeaseEquals(this.currentLease, lease)) {
+        PIP_SURFACE_WAIT_TIMEOUT_MS,
+        (): boolean => generation !== this.operationGeneration || !this.guardAllowsPresentation());
+      if (!this.isOperationCurrent(generation, lease) || this.controller !== owner) {
         return false;
       }
       if (surface === null || surface.surfaceId.length === 0 ||
@@ -462,16 +525,19 @@ export class RemoteSessionPipService {
       if (onSurfaceReady !== null && !(await onSurfaceReady(surface, generation))) {
         throw new Error('native renderer could not attach to PIP surface');
       }
-      if (generation !== this.operationGeneration || this.controller !== owner || !this.prepared ||
-          !remoteSessionServiceLeaseEquals(this.currentLease, lease)) {
+      if (!this.isOperationCurrent(generation, lease) || this.controller !== owner) {
         return false;
       }
+      // Update content size only after the renderer has attached and presented
+      // a frame, avoiding mid-ABOUT_TO_START WMS resize churn.
+      this.updateContentSize(contentWidth, contentHeight, lease);
       // The first SurfaceRect can be the full-display placeholder. Re-read
       // after renderer attach so the real PIP window size is not lost in the
       // handoff race.
       pipController.notifyCurrentSurface();
       this.active = true;
       this.windowStarted = true;
+      recordDiagnosticEvent('core.app', 'session_pip', 'succeeded', 0, generation, 0, 0, 6);
       hilog.info(DOMAIN, TAG, 'PIP VIDEO_PLAY autoStart attached size=' +
         Math.max(1, Math.round(contentWidth)).toString() + 'x' +
         Math.max(1, Math.round(contentHeight)).toString() +
@@ -482,6 +548,7 @@ export class RemoteSessionPipService {
       const be: BusinessError = err as BusinessError;
       hilog.warn(DOMAIN, TAG, '[PIP-AUTOSTART] failed code=' + this.errorCode(be) +
         ' message=' + this.errorMessage(be));
+      recordDiagnosticEvent('core.app', 'session_pip', 'failed', 0, generation, Number(be?.code) || -1, 0, 7);
       const stopped: boolean = await this.stopInternal();
       if (!stopped) {
         hilog.warn(DOMAIN, TAG, '[PIP-AUTOSTART] controller teardown is still pending');
@@ -512,6 +579,43 @@ export class RemoteSessionPipService {
     });
   }
 
+  /**
+   * Abandon a start that is still waiting for the system PiP surface, without queueing a teardown.
+   * The start returns false and its caller runs the normal fallback (which stops the controller).
+   */
+  cancelPendingStart(lease: RemoteSessionServiceLease): void {
+    if (!remoteSessionServiceLeaseEquals(this.currentLease, lease)) { return; }
+    this.operationGeneration += 1;
+  }
+
+  async revokeInvalidGuardedPresentation(): Promise<boolean> {
+    const lease = this.currentLease;
+    if (lease === null || this.guard === null || this.guardAllowsPresentation()) { return true; }
+    return this.releaseGuardedPresentation(lease);
+  }
+
+  releaseGuardedPresentation(lease: RemoteSessionServiceLease): Promise<boolean> {
+    const guard = this.guard;
+    if (guard === null || !remoteSessionServiceLeaseEquals(this.currentLease, lease)) {
+      return Promise.resolve(true);
+    }
+    if (this.guardRevoked) { return this.stop(lease); }
+    this.guardRevoked = true;
+    const stopped = this.stop(lease);
+    try { this.controller?.setAutoStartEnabled(false); } catch (_error) { /* Stop still owns WMS cleanup. */ }
+    try { guard.revoked(); } catch (_error) { /* The exact controller is already being revoked. */ }
+    return stopped;
+  }
+
+  private evaluateGuard(guard: RemoteSessionPipGuard): boolean {
+    try { return guard.current(); } catch (_error) { return false; }
+  }
+
+  private guardAllowsPresentation(): boolean {
+    const guard = this.guard;
+    return !this.guardRevoked && (guard === null || this.evaluateGuard(guard));
+  }
+
   /** Snapshot the exact predecessor owner for a registry restore CAS. */
   leaseForMatchingSession(protocol: RemoteSessionServiceProtocol,
     hostId: string, sessionId: number): RemoteSessionServiceLease | null {
@@ -526,8 +630,13 @@ export class RemoteSessionPipService {
   updateContentSize(width: number, height: number,
     lease: RemoteSessionServiceLease): void {
     if (!remoteSessionServiceLeaseEquals(this.currentLease, lease)) { return; }
-    this.contentWidth = Math.max(1, Math.round(width));
-    this.contentHeight = Math.max(1, Math.round(height));
+    const nextWidth: number = Math.max(1, Math.round(width));
+    const nextHeight: number = Math.max(1, Math.round(height));
+    if (nextWidth === this.contentWidth && nextHeight === this.contentHeight) {
+      return;
+    }
+    this.contentWidth = nextWidth;
+    this.contentHeight = nextHeight;
     if (this.controller === null) {
       return;
     }
@@ -564,7 +673,7 @@ export class RemoteSessionPipService {
    */
   isOperationCurrent(operationGeneration: number,
     lease: RemoteSessionServiceLease): boolean {
-    return operationGeneration === this.operationGeneration &&
+    return operationGeneration === this.operationGeneration && this.guardAllowsPresentation() &&
       this.prepared && this.controller !== null &&
       remoteSessionServiceLeaseEquals(this.currentLease, lease);
   }
@@ -581,6 +690,7 @@ export class RemoteSessionPipService {
     if (state === PiPWindow.PiPState.STARTED) {
       this.active = true;
       this.windowStarted = true;
+      if (!this.guardRevoked && !this.guardAllowsPresentation()) { void this.releaseGuardedPresentation(lease); }
       return;
     }
     if (state === PiPWindow.PiPState.ABOUT_TO_START) {
@@ -776,9 +886,13 @@ export class RemoteSessionPipService {
         // Node disposal is best effort.
       }
     }
+    if (currentComponent !== null) {
+      currentComponent.setSurfaceDestroyedHandler(null);
+    }
   }
 
   private clearState(): void {
+    this.autoStartSetting = null;
     this.stoppedHandler = null;
     this.surfaceChangedHandler = null;
     this.controller = null;
@@ -790,6 +904,8 @@ export class RemoteSessionPipService {
     this.lastState = null;
     this.stateCallback = null;
     this.currentLease = null;
+    this.guard = null;
+    this.guardRevoked = false;
   }
 
   private claimLease(lease: RemoteSessionServiceLease): boolean {

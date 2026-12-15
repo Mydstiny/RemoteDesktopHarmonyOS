@@ -93,6 +93,19 @@ export class VncCertificateDecisionHandoff {
     return '';
   }
 
+  /** Revoke the observed decision without consuming another probe's replacement. */
+  captureCleanup(userId: string, attemptId: string, generation: number): () => void {
+    const owner: string = userId.trim();
+    const key: string = attemptId.trim();
+    const pending: PendingVncCertificateDecision | undefined = this.pending.find((item: PendingVncCertificateDecision): boolean =>
+      item.userId === owner && item.attemptId === key && item.generation === generation);
+    return (): void => {
+      if (pending === undefined) { return; }
+      const index: number = this.pending.indexOf(pending);
+      if (index >= 0) { this.pending.splice(index, 1); }
+    };
+  }
+
   clear(userId: string, attemptId: string): void {
     const normalizedUserId: string = userId.trim();
     const normalizedAttemptId: string = attemptId.trim();

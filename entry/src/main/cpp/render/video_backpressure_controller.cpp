@@ -20,6 +20,7 @@ VideoFrameAdmission VideoBackpressureController::admitFrame(size_t queuedFrames,
         if (isKeyFrame) {
             waitingForKeyframe_ = false;
             keyframeRequestPending_ = false;
+            waitRefreshSent_ = false;
             return VideoFrameAdmission::AcceptRecoveryKeyframe;
         }
         // Waiting-for-keyframe is a mutually exclusive drop class. Keep it
@@ -45,6 +46,7 @@ VideoFrameAdmission VideoBackpressureController::admitFrame(size_t queuedFrames,
         ++droppedFrames_;
         if (!isKeyFrame) {
             waitingForKeyframe_ = true;
+            waitRefreshSent_ = false;
             if (!keyframeRequestPending_) {
                 keyframeRequestPending_ = true;
                 ++keyframeRequests_;
@@ -59,6 +61,9 @@ VideoFrameAdmission VideoBackpressureController::admitFrame(size_t queuedFrames,
 
 void VideoBackpressureController::enterHardWaitForKeyframe() {
     std::lock_guard<std::mutex> lock(mutex_);
+    if (!waitingForKeyframe_) {
+        waitRefreshSent_ = false;
+    }
     waitingForKeyframe_ = true;
     if (!keyframeRequestPending_) {
         keyframeRequestPending_ = true;
@@ -71,8 +76,24 @@ void VideoBackpressureController::onKeyframeRequested() {
     keyframeRequestPending_ = false;
 }
 
+bool VideoBackpressureController::takeWaitKeyframeRefresh(uint64_t nowMs) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!waitingForKeyframe_) {
+        return false;
+    }
+    if (waitRefreshSent_ && nowMs >= lastWaitRefreshAtMs_ &&
+        nowMs - lastWaitRefreshAtMs_ < kWaitKeyframeRefreshIntervalMs) {
+        return false;
+    }
+    waitRefreshSent_ = true;
+    lastWaitRefreshAtMs_ = nowMs;
+    return true;
+}
+
 void VideoBackpressureController::reset() {
     std::lock_guard<std::mutex> lock(mutex_);
+    waitRefreshSent_ = false;
+    lastWaitRefreshAtMs_ = 0;
     waitingForKeyframe_ = false;
     keyframeRequestPending_ = false;
     droppedFrames_ = 0;

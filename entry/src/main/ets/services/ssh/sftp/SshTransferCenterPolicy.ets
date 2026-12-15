@@ -1,4 +1,5 @@
 import { SshSftpTaskRecord, SshSftpTaskStage } from '../../SshSftpTaskPolicy';
+import { t } from '../../i18n/I18nService';
 
 export type SshTransferCenterFilter = 'all' | 'active' | 'attention' | 'completed';
 export type SshTransferCenterAction = 'pause' | 'resume' | 'retry' | 'cancel' | 'clear';
@@ -48,19 +49,19 @@ function needsAttention(stage: SshSftpTaskStage): boolean {
 }
 
 export function sshTransferStageLabel(stage: SshSftpTaskStage): string {
-  if (stage === 'queued') { return '排队中'; }
-  if (stage === 'inspecting') { return '正在检查'; }
-  if (stage === 'awaitingConflictDecision') { return '等待冲突处理'; }
-  if (stage === 'transferring') { return '传输中'; }
-  if (stage === 'paused') { return '已暂停'; }
-  if (stage === 'waitingForConnection') { return '等待网络/连接'; }
-  if (stage === 'verifying') { return '正在校验'; }
-  if (stage === 'committing') { return '正在提交'; }
-  if (stage === 'needsAuthorization') { return '需要文件授权'; }
-  if (stage === 'needsAuthentication') { return '需要 SSH 鉴权'; }
-  if (stage === 'failed') { return '失败'; }
-  if (stage === 'cancelled') { return '已取消'; }
-  return '已完成';
+  if (stage === 'queued') { return t('ssh.sshtransfercenterpolicy.4dcbbc', undefined, '排队中'); }
+  if (stage === 'inspecting') { return t('ssh.sshtransfercenterpolicy.8872ba', undefined, '正在检查'); }
+  if (stage === 'awaitingConflictDecision') { return t('ssh.sshtransfercenterpolicy.0e8e6a', undefined, '等待冲突处理'); }
+  if (stage === 'transferring') { return t('ssh.sshtransfercenterpolicy.cb2170', undefined, '传输中'); }
+  if (stage === 'paused') { return t('ssh.sshterminal.fcbae4', undefined, '已暂停'); }
+  if (stage === 'waitingForConnection') { return t('ssh.sshtransfercenterpolicy.76c5c3', undefined, '等待网络/连接'); }
+  if (stage === 'verifying') { return t('ssh.sshtransfercenterpolicy.a29b31', undefined, '正在校验'); }
+  if (stage === 'committing') { return t('ssh.sshtransfercenterpolicy.a936f0', undefined, '正在完成'); }
+  if (stage === 'needsAuthorization') { return t('ssh.sshtransfercenterpolicy.0dc568', undefined, '需要文件授权'); }
+  if (stage === 'needsAuthentication') { return t('ssh.sshtransfercenterpolicy.5fb52c', undefined, '需要 SSH 鉴权'); }
+  if (stage === 'failed') { return t('ssh.sshforwardingsheet.3e3c80', undefined, '失败'); }
+  if (stage === 'cancelled') { return t('ssh.sshterminal.a5ffdc', undefined, '已取消'); }
+  return t('ssh.sshtransfercenterpolicy.e99b48', undefined, '已完成');
 }
 
 function safeAlias(hostId: string, aliases: Array<SshTransferHostAlias>): string {
@@ -69,12 +70,12 @@ function safeAlias(hostId: string, aliases: Array<SshTransferHostAlias>): string
     const alias: string = aliases[index].alias.trim().substring(0, 96);
     if (alias.length > 0 && alias !== hostId) { return alias; }
   }
-  return 'SSH 主机';
+  return t('ssh.sshcommandpolicy.7e7230', undefined, 'SSH 主机');
 }
 
 function safeTitle(record: SshSftpTaskRecord): string {
   const name: string = record.fileName.trim().substring(0, 255);
-  return name.length > 0 ? name : (record.isDirectory ? '目录传输' : '文件传输');
+  return name.length > 0 ? name : (record.isDirectory ? t('ssh.sshtransfercenterpolicy.c43e7b', undefined, '目录传输') : t('ssh.sshterminal.c3111e', undefined, '文件传输'));
 }
 
 function progressFor(record: SshSftpTaskRecord): number {
@@ -85,8 +86,8 @@ function progressFor(record: SshSftpTaskRecord): number {
 }
 
 function progressLabel(record: SshSftpTaskRecord, progress: number): string {
-  if (record.isDirectory && record.totalBytes <= 0) { return '目录'; }
-  if (record.totalBytes < 0) { return '大小未知'; }
+  if (record.isDirectory && record.totalBytes <= 0) { return t('ssh.sshterminal.41e524', undefined, '目录'); }
+  if (record.totalBytes < 0) { return t('ssh.sshterminal.4f6367', undefined, '大小未知'); }
   return Math.floor(progress * 100).toString() + '%';
 }
 
@@ -124,7 +125,7 @@ export function buildSshTransferCenterViews(records: Array<SshSftpTaskRecord>,
       hostAlias: safeAlias(record.hostId, aliases),
       title: safeTitle(record),
       directionLabel: record.sourceEndpoint?.kind === 'ssh' && record.targetEndpoint?.kind === 'ssh'
-        ? 'SSH → SSH' : (record.direction === 'upload' ? '上传' : '下载'),
+        ? 'SSH → SSH' : (record.direction === 'upload' ? t('ssh.sshtransfercenterpolicy.a97765', undefined, '上传') : t('ssh.sshtransfercenterpolicy.2b9d01', undefined, '下载')),
       stage: record.stage,
       stageLabel: sshTransferStageLabel(record.stage),
       progress,

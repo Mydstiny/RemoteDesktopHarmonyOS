@@ -1,8 +1,13 @@
-import { appUiTint } from '../../../common/AppUiColorPolicy';
+import { AppRadius, AppSize, AppType } from '../../../common/AppTokens';
+import { defaultSshChrome, SshChromeTokens } from '../../../services/ssh/workspace/SshChromePolicy';
 import {
   sshTerminalTabChromeRenderKey,
   SshTerminalTabView
 } from '../../../services/SshTerminalTabStore';
+import { t, I18N_STORAGE_REVISION_KEY } from '../../../services/i18n/I18nService';
+import { sshShortcutPrimaryLabel } from '../../../services/ssh/shortcut/SshShortcutPolicy';
+import { SshShortcutStore } from '../../../services/ssh/shortcut/SshShortcutStore';
+import { SSH_TIP_TIMING } from '../SshSheetParts';
 
 /**
  * Wide-screen workspace navigation. Session ownership remains in the existing
@@ -10,12 +15,14 @@ import {
  */
 @Component
 export struct SshWorkspaceSideBar {
-  @StorageProp('accentColor') accentColor: string = '#007DFF';
-  @Prop workspaceName: string = 'SSH 工作区';
+  @Prop chrome: SshChromeTokens = defaultSshChrome();
+  @StorageProp(I18N_STORAGE_REVISION_KEY) i18nRevision: number = 0;
+  @Prop workspaceName: string = t('ssh.sshworkspacesidebar.84d0bd', undefined, 'SSH 工作区');
   @Prop tabs: Array<SshTerminalTabView> = [];
   @Prop compact: boolean = false;
   @Prop disconnectedCount: number = 0;
   @State hoveredTabId: string = '';
+  @State hoveredAction: string = '';
   onActivateTab: (tabId: string) => void = (_tabId: string): void => {};
   onNewSession: () => void = (): void => {};
   onOpenPalette: () => void = (): void => {};
@@ -26,7 +33,7 @@ export struct SshWorkspaceSideBar {
     const label: string = tab.label.trim();
     if (label.length > 0) { return label; }
     const address: string = tab.address.trim();
-    return address.length > 0 ? address : 'SSH 会话';
+    return address.length > 0 ? address : t('ssh.sshbroadcastsheet.01ce93', undefined, 'SSH 会话', this.i18nRevision);
   }
 
   private tabInitial(tab: SshTerminalTabView): string {
@@ -35,24 +42,30 @@ export struct SshWorkspaceSideBar {
   }
 
   private tabStateLabel(tab: SshTerminalTabView): string {
-    if (tab.state === 'disconnected') { return '未连接'; }
-    if (tab.state === 'connecting') { return '连接中'; }
-    if (tab.state === 'reconnecting') { return '恢复中'; }
-    if (tab.state === 'error') { return '错误'; }
-    return '已连接';
+    if (tab.state === 'disconnected') { return t('ssh.sshbrowsertabstrip.f2f3e9', undefined, '未连接', this.i18nRevision); }
+    if (tab.state === 'connecting') { return t('ssh.sshbrowsertabstrip.699ade', undefined, '连接中', this.i18nRevision); }
+    if (tab.state === 'reconnecting') { return t('ssh.sshbrowsertabstrip.d6426a', undefined, '恢复中', this.i18nRevision); }
+    if (tab.state === 'error') { return t('ssh.sshbrowsertabstrip.b859c7', undefined, '错误', this.i18nRevision); }
+    return t('ssh.sshbrowsertabstrip.65fe35', undefined, '已连接', this.i18nRevision);
   }
 
   private tabStateColor(tab: SshTerminalTabView): string {
-    if (tab.state === 'error') { return '#FF7777'; }
-    if (tab.state === 'connecting' || tab.state === 'reconnecting') { return '#F5B942'; }
-    if (tab.state === 'disconnected') { return 'rgba(242,244,247,0.30)'; }
-    return '#34C759';
+    if (tab.state === 'error') { return this.chrome.danger; }
+    if (tab.state === 'connecting' || tab.state === 'reconnecting') { return this.chrome.warning; }
+    if (tab.state === 'disconnected') { return this.chrome.text3; }
+    return this.chrome.success;
   }
 
   private tabBackground(tab: SshTerminalTabView): string {
-    if (tab.active) { return appUiTint(this.accentColor, '2E'); }
-    if (this.hoveredTabId === tab.tabId) { return 'rgba(255,255,255,0.09)'; }
+    if (tab.active) { return this.chrome.selected; }
+    if (this.hoveredTabId === tab.tabId) { return this.chrome.chip; }
     return 'rgba(0,0,0,0)';
+  }
+
+  /** A label and the key that does the same, for a pointer tip. */
+  private tip(label: string, actionId: string): string {
+    const hint: string = sshShortcutPrimaryLabel(SshShortcutStore.getInstance().bindings(), actionId);
+    return hint.length > 0 ? label + '  ' + hint : label;
   }
 
   @Builder
@@ -60,16 +73,16 @@ export struct SshWorkspaceSideBar {
     if (this.compact) {
       Stack({ alignContent: Alignment.BottomEnd }) {
         Text(this.tabInitial(tab))
-          .fontSize(14)
+          .fontSize(AppType.body.size)
           .fontWeight(tab.active ? FontWeight.Bold : FontWeight.Medium)
-          .fontColor(tab.active ? '#FFFFFF' : 'rgba(242,244,247,0.72)')
+          .fontColor(tab.active ? this.chrome.text : this.chrome.text2)
           .textAlign(TextAlign.Center)
           .width(42)
           .height(42)
-          .borderRadius(12)
+          .borderRadius(AppRadius.lg)
           .backgroundColor(this.tabBackground(tab))
           .border({ width: tab.active ? 1 : 0.5,
-            color: tab.active ? appUiTint(this.accentColor, '99') : 'rgba(255,255,255,0.08)' })
+            color: tab.active ? this.chrome.selected : this.chrome.chip })
         Column()
           .width(8).height(8).borderRadius(4)
           .backgroundColor(this.tabStateColor(tab))
@@ -78,65 +91,72 @@ export struct SshWorkspaceSideBar {
       .width(48).height(48)
       .onClick((): void => { this.onActivateTab(tab.tabId); })
       .onHover((hover: boolean): void => { this.hoveredTabId = hover ? tab.tabId : ''; })
-      .accessibilityText(this.tabTitle(tab) + '，' + this.tabStateLabel(tab) +
-        (tab.active ? '，当前会话' : ''))
+      // The rail shows only an initial: the tip names the session.
+      .bindTips(this.tabTitle(tab) + '\n' + this.tabStateLabel(tab), SSH_TIP_TIMING)
+      .accessibilityText(this.tabTitle(tab) + t('common.punct.comma_sep', undefined, '，', this.i18nRevision) + this.tabStateLabel(tab) +
+        (tab.active ? t('ssh.sshworkspacesidebar.a338e8', undefined, '，当前会话', this.i18nRevision) : ''))
     } else {
       Row({ space: 9 }) {
         Stack({ alignContent: Alignment.BottomEnd }) {
           Text(this.tabInitial(tab))
-            .fontSize(13)
+            .fontSize(AppType.footnote.size)
             .fontWeight(FontWeight.Medium)
-            .fontColor(tab.active ? '#FFFFFF' : 'rgba(242,244,247,0.72)')
+            .fontColor(tab.active ? this.chrome.text : this.chrome.text2)
             .textAlign(TextAlign.Center)
             .width(34).height(34)
-            .borderRadius(10)
-            .backgroundColor(tab.active ? appUiTint(this.accentColor, '38') : 'rgba(255,255,255,0.06)')
+            .borderRadius(AppRadius.md)
+            .backgroundColor(tab.active ? this.chrome.selected : this.chrome.chip)
           Column().width(7).height(7).borderRadius(4)
             .backgroundColor(this.tabStateColor(tab))
         }.width(36).height(36)
         Column({ space: 2 }) {
           Text(this.tabTitle(tab))
-            .fontSize(12)
+            .fontSize(AppType.caption.size)
             .fontWeight(tab.active ? FontWeight.Medium : FontWeight.Regular)
-            .fontColor(tab.active ? '#F4F7FA' : 'rgba(242,244,247,0.78)')
+            .fontColor(tab.active ? this.chrome.text : this.chrome.text)
             .maxLines(1)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
           Text(this.tabStateLabel(tab))
-            .fontSize(9)
-            .fontColor(tab.state === 'error' ? '#FF8989' : 'rgba(242,244,247,0.44)')
-            .maxLines(1)
+            .fontSize(AppType.caption.size)
+            .fontColor(tab.state === 'error' ? this.chrome.danger : this.chrome.text3)
+            .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
         }.alignItems(HorizontalAlign.Start).layoutWeight(1)
       }
       .width('100%').height(52)
       .padding({ left: 9, right: 9 })
-      .borderRadius(10)
+      .borderRadius(AppRadius.md)
       .backgroundColor(this.tabBackground(tab))
       .onClick((): void => { this.onActivateTab(tab.tabId); })
       .onHover((hover: boolean): void => { this.hoveredTabId = hover ? tab.tabId : ''; })
-      .accessibilityText(this.tabTitle(tab) + '，' + this.tabStateLabel(tab) +
-        (tab.active ? '，当前会话' : ''))
+      .accessibilityText(this.tabTitle(tab) + t('common.punct.comma_sep', undefined, '，', this.i18nRevision) + this.tabStateLabel(tab) +
+        (tab.active ? t('ssh.sshworkspacesidebar.a338e8', undefined, '，当前会话', this.i18nRevision) : ''))
     }
   }
 
   @Builder
-  private ActionRow(icon: Resource, label: string, action: () => void) {
+  private ActionRow(icon: Resource, label: string, actionId: string, action: () => void) {
     if (this.compact) {
       Button() {
-        SymbolGlyph(icon).fontSize(18).fontColor(['rgba(242,244,247,0.80)'])
+        SymbolGlyph(icon).fontSize(18).fontColor([this.chrome.text])
       }
       .width(48).height(48).padding(0)
-      .borderRadius(12).backgroundColor('rgba(255,255,255,0.045)')
+      .borderRadius(AppRadius.lg)
+      .backgroundColor(this.hoveredAction === actionId ? this.chrome.hover : this.chrome.chip)
+      .onHover((hover: boolean): void => { this.hoveredAction = hover ? actionId : ''; })
+      .bindTips(this.tip(label, actionId), SSH_TIP_TIMING)
       .onClick(action)
       .accessibilityText(label)
     } else {
       Row({ space: 10 }) {
-        SymbolGlyph(icon).fontSize(17).fontColor(['rgba(242,244,247,0.76)'])
-        Text(label).fontSize(12).fontColor('rgba(242,244,247,0.78)').maxLines(1)
+        SymbolGlyph(icon).fontSize(17).fontColor([this.chrome.text])
+        Text(label).fontSize(AppType.caption.size).fontColor(this.chrome.text).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
       }
-      .width('100%').height(44)
+      .width('100%').height(AppSize.minTouchTarget)
       .padding({ left: 12, right: 10 })
-      .borderRadius(9)
-      .backgroundColor('rgba(255,255,255,0.035)')
+      .borderRadius(AppRadius.md)
+      .backgroundColor(this.hoveredAction === actionId ? this.chrome.hover : this.chrome.chip)
+      .onHover((hover: boolean): void => { this.hoveredAction = hover ? actionId : ''; })
+      .bindTips(this.tip(label, actionId), SSH_TIP_TIMING)
       .onClick(action)
       .accessibilityText(label)
     }
@@ -147,37 +167,38 @@ export struct SshWorkspaceSideBar {
       Row({ space: 8 }) {
         if (!this.compact) {
           Column({ space: 2 }) {
-            Text('工作区').fontSize(10).fontColor('rgba(242,244,247,0.40)')
+            Text(t('ssh.sshsessioninspector.a1ff8d', undefined, '工作区', this.i18nRevision)).fontSize(AppType.caption.size).fontColor(this.chrome.text3)
             Text(this.workspaceName)
-              .fontSize(14).fontWeight(FontWeight.Medium).fontColor('#F2F4F7')
+              .fontSize(AppType.body.size).fontWeight(FontWeight.Medium).fontColor(this.chrome.text)
               .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
           }.alignItems(HorizontalAlign.Start).layoutWeight(1)
-        } else {
-          Text('SSH').fontSize(11).fontWeight(FontWeight.Bold).fontColor('#F2F4F7')
-            .layoutWeight(1).textAlign(TextAlign.Center)
         }
+        // The rail is too narrow for a title beside the button, which sits in the middle there.
         Button() {
           SymbolGlyph($r('sys.symbol.chevron_left'))
-            .fontSize(16).fontColor(['rgba(242,244,247,0.70)'])
+            .fontSize(16).fontColor([this.chrome.text2])
         }
         .width(40).height(40).padding(0)
-        .borderRadius(10).backgroundColor('rgba(255,255,255,0.045)')
+        .borderRadius(AppRadius.md).backgroundColor(this.chrome.chip)
         .onClick((): void => { this.onCollapse(); })
-        .accessibilityText('收起工作区侧栏')
+        .bindTips(this.tip(t('ssh.sshworkspacesidebar.17db4c', undefined, '收起工作区侧栏', this.i18nRevision), 'view.sidebar'),
+          SSH_TIP_TIMING)
+        .accessibilityText(t('ssh.sshworkspacesidebar.17db4c', undefined, '收起工作区侧栏', this.i18nRevision))
       }
       .width('100%').height(58)
       .padding({ left: this.compact ? 6 : 12, right: this.compact ? 6 : 8 })
+      .justifyContent(this.compact ? FlexAlign.Center : FlexAlign.Start)
 
-      Divider().strokeWidth(0.5).color('rgba(255,255,255,0.08)').width('100%')
+      Divider().strokeWidth(0.5).color(this.chrome.divider).width('100%')
 
       if (!this.compact) {
         Row() {
-          Text('会话').fontSize(10).fontColor('rgba(242,244,247,0.40)').layoutWeight(1)
+          Text(t('ssh.sshcommandpalette.836ffe', undefined, '会话', this.i18nRevision)).fontSize(AppType.caption.size).fontColor(this.chrome.text3).layoutWeight(1)
           Text(this.tabs.length.toString())
-            .fontSize(10).fontColor('rgba(242,244,247,0.42)')
+            .fontSize(AppType.caption.size).fontColor(this.chrome.text3)
           if (this.disconnectedCount > 0) {
-            Text(' · ' + this.disconnectedCount.toString() + ' 待恢复')
-              .fontSize(9).fontColor('#F5B942')
+            Text(' · ' + this.disconnectedCount.toString() + t('ssh.sshworkspacesidebar.62d55e', undefined, ' 待恢复', this.i18nRevision))
+              .fontSize(AppType.caption.size).fontColor(this.chrome.warning)
           }
         }.width('100%').height(34).padding({ left: 12, right: 12 })
       }
@@ -193,24 +214,26 @@ export struct SshWorkspaceSideBar {
           top: this.compact ? 8 : 2, bottom: 8 })
       }
       .width('100%').layoutWeight(1)
+      // Sessions list from the top, as in any sidebar; a Scroll would centre a short list.
+      .align(Alignment.Top)
       .scrollable(ScrollDirection.Vertical).scrollBar(BarState.Auto)
 
-      Divider().strokeWidth(0.5).color('rgba(255,255,255,0.08)').width('100%')
+      Divider().strokeWidth(0.5).color(this.chrome.divider).width('100%')
       Column({ space: 5 }) {
-        this.ActionRow($r('sys.symbol.plus'), '新建 SSH 会话',
-          (): void => { this.onNewSession(); })
-        this.ActionRow($r('sys.symbol.magnifyingglass'), '命令面板',
-          (): void => { this.onOpenPalette(); })
-        this.ActionRow($r('sys.symbol.folder'), '传输中心',
-          (): void => { this.onOpenTransfers(); })
+        this.ActionRow($r('sys.symbol.plus'), t('ssh.sshworkspacesidebar.4d48ff', undefined, '新建 SSH 会话', this.i18nRevision),
+          'tab.new', (): void => { this.onNewSession(); })
+        this.ActionRow($r('sys.symbol.magnifyingglass'), t('ssh.sshworkspacesidebar.5c28d8', undefined, '命令面板', this.i18nRevision),
+          'palette.open', (): void => { this.onOpenPalette(); })
+        this.ActionRow($r('sys.symbol.folder'), t('ssh.sshworkspacesidebar.e6d13d', undefined, '传输中心', this.i18nRevision),
+          'tools.transfers', (): void => { this.onOpenTransfers(); })
       }
       .width('100%')
       .padding({ left: this.compact ? 6 : 8, right: this.compact ? 6 : 8,
         top: 8, bottom: 10 })
     }
     .width('100%').height('100%')
-    .backgroundColor('#10161D')
-    .border({ width: { right: 0.5 }, color: 'rgba(255,255,255,0.09)' })
+    .backgroundColor(this.chrome.bar)
+    .border({ width: { right: 0.5 }, color: this.chrome.divider })
     .id('ssh-workspace-focus-sidebar')
     .focusable(true)
     .focusOnTouch(false)

@@ -14,7 +14,7 @@ from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parents[1]
-MANIFEST_PATH = ROOT / "entry/src/main/resources/rawfile/totp_brand_manifest.json"
+MANIFEST_PATH = ROOT / "docs/compliance/totp_brand_manifest.json"
 NOTICE_PATH = ROOT / "THIRD_PARTY_NOTICES.md"
 SBOM_PATH = ROOT / "docs/compliance/SBOM.spdx.json"
 HASH_PATH = ROOT / "docs/compliance/THIRD_PARTY_ARTIFACTS.sha256"
@@ -49,7 +49,7 @@ def update_notice(manifest: dict) -> None:
         f"{len(manifest['entries'])} local community glyphs under "
         "`entry/src/main/resources/rawfile/totp-brands/`; per-asset source, "
         "revision, SHA-256 and trademark guidance are authoritative in "
-        "`entry/src/main/resources/rawfile/totp_brand_manifest.json`; these community "
+        "`docs/compliance/totp_brand_manifest.json`; these community "
         f"glyphs are not asserted to be official logos. {domain_count} exact login domains "
         f"and {alias_count} reviewed issuer aliases are recorded separately; "
         "unproven domains remain empty. |\n"
@@ -202,13 +202,14 @@ def update_sbom(manifest: dict) -> None:
 
 
 def update_hashes(manifest: dict) -> None:
-    manifest_path = ASSET_PREFIX + "totp_brand_manifest.json"
+    manifest_path = MANIFEST_PATH.relative_to(ROOT).as_posix()
+    runtime_path = ASSET_PREFIX + "totp_brand_runtime.json"
     lines = HASH_PATH.read_text(encoding="utf-8").splitlines()
     remove_prefix = ASSET_PREFIX + "totp-brands/"
     kept = [
         line for line in lines
         if line and not line.split(" *", 1)[-1].startswith(remove_prefix)
-        and not line.split(" *", 1)[-1] == manifest_path
+        and line.split(" *", 1)[-1] not in {manifest_path, runtime_path}
     ]
     generated = []
     all_entries = manifest["entries"] + manifest.get("officialOverrides", [])
@@ -219,6 +220,7 @@ def update_hashes(manifest: dict) -> None:
     generated.append(
         f"{hashlib.sha256(MANIFEST_PATH.read_bytes()).hexdigest()} *{manifest_path}"
     )
+    generated.append(f"{hashlib.sha256((ROOT / runtime_path).read_bytes()).hexdigest()} *{runtime_path}")
     HASH_PATH.write_text("\n".join(kept + generated) + "\n", encoding="utf-8")
 
 

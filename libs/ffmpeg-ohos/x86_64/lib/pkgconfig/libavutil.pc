@@ -1,7 +1,7 @@
-prefix=C:/Users/14288/DevEcoStudioProjects/RemoteDesktop/libs/ffmpeg-ohos/x86_64
+prefix=${pcfiledir}/../..
 exec_prefix=${prefix}
-libdir=C:/Users/14288/DevEcoStudioProjects/RemoteDesktop/libs/ffmpeg-ohos/x86_64/lib
-includedir=C:/Users/14288/DevEcoStudioProjects/RemoteDesktop/libs/ffmpeg-ohos/x86_64/include
+libdir=${prefix}/lib
+includedir=${prefix}/include
 
 Name: libavutil
 Description: FFmpeg utility library

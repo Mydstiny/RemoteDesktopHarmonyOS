@@ -9,6 +9,18 @@ import {
 
 export default function rustDeskHostConfigPolicyTest(): void {
   describe('RustDeskHostConfigPolicy', (): void => {
+    it('resolves_websocket_ID_and_relay_independently', 0, (): void => {
+      const relay = new RustDeskRelayConfig();
+      relay.idServer = 'wss://RELAY.example/Ws/ID';
+      relay.relayServer = 'wss://relay.example/Ws/Relay';
+      const endpoint = resolveRustDeskHostEndpoint(relay, '', false, '', 0);
+      expect(endpoint.host).assertEqual('wss://relay.example:443/Ws/ID');
+      expect(endpoint.port).assertEqual(443);
+      expect(rustDeskRelayOverrideHost(relay)).assertEqual('wss://relay.example:443/Ws/Relay');
+      expect(rustDeskCardEndpoint(false, '', 0, '', 0, relay)).assertEqual(endpoint.host);
+      relay.relayServer = '';
+      expect(rustDeskRelayOverrideHost(relay)).assertEqual('');
+    });
     it('card_follows_current_relay_instead_of_the_host_snapshot', 0, (): void => {
       const relay: RustDeskRelayConfig = new RustDeskRelayConfig();
       relay.idServer = '192.0.2.2';

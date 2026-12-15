@@ -57,6 +57,7 @@ pub struct Session {
     connection_id: u64,
     auth_callback: Option<(AuthEventCallback, usize)>,
     file_auth: Option<Arc<crate::file_auth::FileAuthExchange>>,
+    decoder_mask: u32,
     pub(crate) codec_evidence: Arc<Mutex<RustDeskCodecEvidence>>,
     /// PermissionInfo the server sends right after the hash (keyboard, clipboard,
     /// file … disabled on the controlled side) arrives before login completes; it is
@@ -78,14 +79,46 @@ impl Session {
             connection_id,
             auth_callback: None,
             file_auth: None,
+            decoder_mask: crate::RUSTDESK_DECODER_MASK_ALL,
             codec_evidence: Arc::new(Mutex::new(RustDeskCodecEvidence::default())),
             login_permissions: Vec::new(),
         }
     }
 
+    pub(crate) fn set_decoder_mask(&mut self, mask: u32) {
+        self.decoder_mask = mask;
+    }
+
+    pub(crate) fn remove_av1_decoder(&mut self) -> bool {
+        let remaining = self.decoder_mask & !crate::RUSTDESK_DECODER_MASK_AV1;
+        if remaining == 0 || remaining == self.decoder_mask {
+            return false;
+        }
+        self.decoder_mask = remaining;
+        true
+    }
+
     /// Permission changes received while logging in, oldest first.
     pub(crate) fn take_login_permissions(&mut self) -> Vec<super::message_proto::PermissionInfo> {
         std::mem::take(&mut self.login_permissions)
+    }
+
+    /// Login needs only the latest value of each of the eight known permissions.
+    /// Never retain peer-controlled protobuf unknown fields or duplicate history.
+    fn remember_login_permission(&mut self, permission: &super::message_proto::PermissionInfo) {
+        if permission.get_unknown_fields().get(1).is_some() {
+            // An unknown enum value must not be interpreted as the default Keyboard permission.
+            return;
+        }
+        let mut snapshot = super::message_proto::PermissionInfo::new();
+        snapshot.set_permission(permission.get_permission());
+        snapshot.set_enabled(permission.get_enabled());
+        if let Some(previous) = self.login_permissions.iter_mut()
+            .find(|entry| entry.get_permission() == snapshot.get_permission()) {
+            *previous = snapshot;
+        } else if self.login_permissions.len() < 8 {
+            self.login_permissions.push(snapshot);
+        }
     }
 
     pub(crate) fn set_file_auth(&mut self, auth: Arc<crate::file_auth::FileAuthExchange>) { self.file_auth = Some(auth); }
@@ -172,6 +205,7 @@ impl Session {
             request_approval,
             Some(remote_dir),
         )?;
+        self.confirm_windows_session_on_file_connection(channel)?;
         eprintln!(
             "[RustDesk-FFI] login_file_transfer_encrypted response ok dir_id={}",
             crate::safe_diagnostics::sensitive_id(remote_dir)
@@ -302,21 +336,13 @@ impl Session {
             login.set_file_transfer(ft);
         }
 
-        let mut opt = OptionMessage::new();
-        opt.set_image_quality(Self::image_quality_from_pref(image_quality));
-        let decoding = Self::supported_decoding(preferred_codec);
-        opt.set_supported_decoding(decoding.clone());
-        opt.set_custom_fps(fps as i32);
-        opt.set_disable_audio(if audio_enabled {
-            OptionMessage_BoolOption::No
-        } else {
-            OptionMessage_BoolOption::Yes
-        });
-        opt.set_privacy_mode(if privacy_mode {
-            OptionMessage_BoolOption::Yes
-        } else {
-            OptionMessage_BoolOption::NotSet
-        });
+        let (opt, decoding) = self.build_login_option(
+            preferred_codec,
+            image_quality,
+            privacy_mode,
+            audio_enabled,
+            fps,
+        );
         login.option = protobuf::SingularPtrField::some(opt);
 
         let mut msg = Message::new();
@@ -331,6 +357,44 @@ impl Session {
         result
     }
 
+    /// The `OptionMessage` every LoginRequest carries (stream quality, codec
+    /// abilities, frame rate, audio and privacy switches).
+    fn build_login_option(
+        &self,
+        preferred_codec: i32,
+        image_quality: i32,
+        privacy_mode: bool,
+        audio_enabled: bool,
+        fps: u32,
+    ) -> (OptionMessage, SupportedDecoding) {
+        let mut opt = OptionMessage::new();
+        Self::apply_image_quality(&mut opt, image_quality);
+        let decoding = Self::supported_decoding(preferred_codec, self.decoder_mask);
+        opt.set_supported_decoding(decoding.clone());
+        opt.set_custom_fps(fps as i32);
+        opt.set_disable_audio(if audio_enabled {
+            OptionMessage_BoolOption::No
+        } else {
+            OptionMessage_BoolOption::Yes
+        });
+        opt.set_privacy_mode(if privacy_mode {
+            OptionMessage_BoolOption::Yes
+        } else {
+            OptionMessage_BoolOption::NotSet
+        });
+        (opt, decoding)
+    }
+
+    /// Tier preferences (0..=2) set `image_quality`; a custom preference (`percent << 8`, as official clients
+    /// send it) sets `custom_image_quality` instead and leaves the tier unset.
+    fn apply_image_quality(opt: &mut OptionMessage, image_quality: i32) {
+        if crate::custom_image_quality_percent(image_quality).is_some() {
+            opt.set_custom_image_quality(image_quality);
+        } else {
+            opt.set_image_quality(Self::image_quality_from_pref(image_quality));
+        }
+    }
+
     fn image_quality_from_pref(image_quality: i32) -> ImageQuality {
         match image_quality {
             0 => ImageQuality::Low,
@@ -339,55 +403,46 @@ impl Session {
         }
     }
 
-    fn image_quality_name(image_quality: i32) -> &'static str {
+    fn image_quality_name(image_quality: i32) -> String {
+        if let Some(percent) = crate::custom_image_quality_percent(image_quality) {
+            return format!("Custom{}%", percent);
+        }
         match image_quality {
             0 => "Low",
             2 => "Best",
             _ => "Balanced",
         }
+        .to_string()
     }
 
-    fn supported_decoding(preferred_codec: i32) -> SupportedDecoding {
+    fn supported_decoding(preferred_codec: i32, decoder_mask: u32) -> SupportedDecoding {
+        // Preferences use UI IDs; the mask uses actual frame codec IDs.
+        let supports = |codec: u32| decoder_mask & (1u32 << codec) != 0u32;
+        let prefer = match preferred_codec {
+            1 if supports(2) => SupportedDecoding_PreferCodec::VP8,
+            2 if supports(3) => SupportedDecoding_PreferCodec::VP9,
+            3 if supports(4) => SupportedDecoding_PreferCodec::AV1,
+            4 if supports(0) => SupportedDecoding_PreferCodec::H264,
+            5 if supports(1) => SupportedDecoding_PreferCodec::H265,
+            _ if supports(0) => SupportedDecoding_PreferCodec::H264,
+            _ if supports(3) => SupportedDecoding_PreferCodec::VP9,
+            _ if supports(2) => SupportedDecoding_PreferCodec::VP8,
+            _ if supports(1) => SupportedDecoding_PreferCodec::H265,
+            _ => SupportedDecoding_PreferCodec::AV1,
+        };
+
+        // Keep the explicit hardware profiles' existing peer-compatibility
+        // limits. Selecting a software codec keeps every available fallback.
+        let avc_profile = preferred_codec == 4 && supports(0);
+        let hevc_profile = preferred_codec == 5 && supports(1);
+
         let mut decoding = SupportedDecoding::new();
-        match preferred_codec {
-            1 => {
-                decoding.set_ability_vp8(1);
-                decoding.set_prefer(SupportedDecoding_PreferCodec::VP8);
-            }
-            2 => {
-                decoding.set_ability_vp9(1);
-                decoding.set_prefer(SupportedDecoding_PreferCodec::VP9);
-            }
-            3 => {
-                decoding.set_ability_av1(1);
-                decoding.set_prefer(SupportedDecoding_PreferCodec::AV1);
-            }
-            5 => {
-                decoding.set_ability_vp8(1);
-                decoding.set_ability_vp9(1);
-                // Preference is not an exclusive capability. Preserve the
-                // working AVC hardware fallback when the peer cannot encode HEVC.
-                decoding.set_ability_h264(1);
-                decoding.set_ability_h265(1);
-                decoding.set_prefer(SupportedDecoding_PreferCodec::H265);
-            }
-            4 => {
-                // H264 优先，同时公告 VP8/VP9 回退 — 对齐 upstream 行为。
-                // 仅公告 H264 时若对端编码器异常则无退路，会停止发送。
-                decoding.set_ability_vp8(1);
-                decoding.set_ability_vp9(1);
-                decoding.set_ability_h264(1);
-                decoding.set_prefer(SupportedDecoding_PreferCodec::H264);
-            }
-            _ => {
-                decoding.set_ability_vp8(1);
-                decoding.set_ability_vp9(1);
-                decoding.set_ability_av1(1);
-                decoding.set_ability_h264(1);
-                decoding.set_ability_h265(1);
-                decoding.set_prefer(SupportedDecoding_PreferCodec::H264);
-            }
-        }
+        decoding.set_ability_h264(i32::from(supports(0)));
+        decoding.set_ability_h265(i32::from(supports(1) && !avc_profile));
+        decoding.set_ability_vp8(i32::from(supports(2)));
+        decoding.set_ability_vp9(i32::from(supports(3)));
+        decoding.set_ability_av1(i32::from(supports(4) && !avc_profile && !hevc_profile));
+        decoding.set_prefer(prefer);
         decoding
     }
 
@@ -464,8 +519,8 @@ impl Session {
     ) -> io::Result<()> {
         let custom_fps = fps.unwrap_or_else(|| Self::default_fps_for_codec(preferred_codec));
         let mut opt = OptionMessage::new();
-        opt.set_image_quality(Self::image_quality_from_pref(image_quality));
-        let decoding = Self::supported_decoding(preferred_codec);
+        Self::apply_image_quality(&mut opt, image_quality);
+        let decoding = Self::supported_decoding(preferred_codec, self.decoder_mask);
         opt.set_supported_decoding(decoding.clone());
         opt.set_custom_fps(custom_fps as i32);
         opt.set_disable_audio(if audio_enabled {
@@ -532,6 +587,32 @@ impl Session {
         channel.send(&payload)
     }
 
+    /// A service that shares RDP sessions delays the directory listing until a session is selected. A file
+    /// connection has no chooser: it stays in the session the service already runs in.
+    pub(crate) fn confirm_windows_session_on_file_connection(
+        &self,
+        channel: &mut crate::crypto_channel::CryptoChannel,
+    ) -> io::Result<()> {
+        let Some(sessions) = self.peer_info.as_ref().map(|info| info.get_windows_sessions()) else {
+            return Ok(());
+        };
+        if sessions.get_sessions().is_empty() {
+            return Ok(());
+        }
+        let payload = Self::build_selected_sid_message(sessions.get_current_sid())
+            .write_to_bytes()
+            .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
+        channel.send(&payload)
+    }
+
+    pub(crate) fn build_selected_sid_message(sid: u32) -> Message {
+        let mut misc = Misc::new();
+        misc.union = Some(Misc_oneof_union::selected_sid(sid));
+        let mut message = Message::new();
+        message.union = Some(Message_oneof_union::misc(misc));
+        message
+    }
+
     fn build_custom_fps_message(fps: u32) -> Message {
         let mut opt = OptionMessage::new();
         opt.set_custom_fps(fps as i32);
@@ -544,7 +625,7 @@ impl Session {
 
     fn build_image_quality_message(image_quality: i32) -> Message {
         let mut opt = OptionMessage::new();
-        opt.set_image_quality(Self::image_quality_from_pref(image_quality));
+        Self::apply_image_quality(&mut opt, image_quality);
         let mut misc = Misc::new();
         misc.union = Some(Misc_oneof_union::option(opt));
         let mut message = Message::new();
@@ -1036,7 +1117,7 @@ impl Session {
                             permission.get_permission(),
                             permission.get_enabled()
                         );
-                        self.login_permissions.push(permission);
+                        self.remember_login_permission(&permission);
                     }
                 }
                 other => {
@@ -1128,7 +1209,7 @@ impl Session {
         Ok(())
     }
 
-    fn local_client_id(peer_id: &str) -> String {
+    pub(crate) fn local_client_id(peer_id: &str) -> String {
         let mut hasher = Sha256::new();
         hasher.update(b"harmonyos-remotedesktop:");
         hasher.update(peer_id.as_bytes());
@@ -1325,7 +1406,51 @@ impl Drop for PendingTwoFactorGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn custom_image_quality_message_sets_only_the_custom_field() {
+        let custom = Session::build_image_quality_message(2000 << 8);
+        let Some(Message_oneof_union::misc(misc)) = custom.union else { panic!("misc expected") };
+        let Some(Misc_oneof_union::option(opt)) = misc.union else { panic!("option expected") };
+        assert_eq!(opt.custom_image_quality, 2000 << 8);
+        assert_eq!(opt.image_quality, ImageQuality::NotSet);
+        let best = Session::build_image_quality_message(2);
+        let Some(Message_oneof_union::misc(misc)) = best.union else { panic!("misc expected") };
+        let Some(Misc_oneof_union::option(opt)) = misc.union else { panic!("option expected") };
+        assert_eq!(opt.image_quality, ImageQuality::Best);
+        assert_eq!(opt.custom_image_quality, 0);
+    }
     use protobuf::Message as ProtoMessage;
+
+    #[test]
+    fn login_permission_replay_is_bounded_and_discards_unknown_fields() {
+        use super::super::message_proto::{PermissionInfo, PermissionInfo_Permission};
+        let kinds = [PermissionInfo_Permission::Keyboard, PermissionInfo_Permission::Clipboard,
+            PermissionInfo_Permission::Audio, PermissionInfo_Permission::File,
+            PermissionInfo_Permission::Restart, PermissionInfo_Permission::Recording,
+            PermissionInfo_Permission::BlockInput, PermissionInfo_Permission::PrivacyMode];
+        let mut session = Session::new();
+        for enabled in [false, true, false, true] {
+            for kind in kinds {
+                let mut permission = PermissionInfo::new();
+                permission.set_permission(kind);
+                permission.set_enabled(enabled);
+                permission.mut_unknown_fields().add_length_delimited(127, vec![42; 65536]);
+                // Exercise actual protobuf retention, not only a hand-built small snapshot.
+                let decoded: PermissionInfo = protobuf::parse_from_bytes(&permission.write_to_bytes().unwrap()).unwrap();
+                session.remember_login_permission(&decoded);
+                assert!(session.login_permissions.len() <= kinds.len());
+            }
+        }
+        let replay = session.take_login_permissions();
+        assert_eq!(replay.len(), kinds.len());
+        assert!(replay.iter().all(|entry| entry.get_enabled() && entry.get_unknown_fields().iter().next().is_none()));
+        assert!(session.take_login_permissions().is_empty());
+        let mut unknown_kind = PermissionInfo::new();
+        unknown_kind.mut_unknown_fields().add_varint(1, 999);
+        session.remember_login_permission(&unknown_kind);
+        assert!(session.take_login_permissions().is_empty());
+    }
 
     #[test]
     fn file_auth_wire_interleaves_password_totp_and_explicit_approval_on_same_desktop_id() {
@@ -1541,6 +1666,8 @@ mod tests {
     fn codec_evidence_matches_serialized_login_and_runtime_messages() {
         use std::net::{TcpListener, TcpStream};
         use std::time::Duration;
+        // HM740-like device: AVC and bundled VP8/VP9, without HEVC or AV1.
+        const MASK: u32 = 0x0d;
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         let peer = std::thread::spawn(move || {
@@ -1555,21 +1682,28 @@ mod tests {
                     } else {
                         message.get_misc().get_option().get_supported_decoding()
                     };
-                    assert_eq!(decoding, &Session::supported_decoding(preference));
+                    assert_eq!(decoding, &Session::supported_decoding(preference, MASK));
                 }
             }
         });
         let stream = TcpStream::connect(address).unwrap();
         stream.set_write_timeout(Some(Duration::from_secs(3))).unwrap();
         let mut channel = crate::crypto_channel::CryptoChannel::new_plain(stream);
-        let session = Session::new_with_connection_id(0, 0);
+        let mut session = Session::new_with_connection_id(0, 0);
+        session.set_decoder_mask(MASK);
         for preference in 0..=5 {
             session.send_login_request(&mut channel, "test-peer", "", &super::super::message_proto::Hash::new(),
                 preference, 1, false, false, 30, None, false).unwrap();
             session.send_runtime_options(&mut channel, preference, 1, false, false, Some(30)).unwrap();
             let evidence = *session.codec_evidence.lock().unwrap();
             assert_eq!(evidence.requested_preference, preference);
-            assert_eq!(evidence.sent_preference, if preference == 0 { 4 } else { preference });
+            let expected_preference = match preference {
+                1 => 1,
+                2 => 2,
+                _ => 4,
+            };
+            assert_eq!(evidence.sent_preference, expected_preference);
+            assert_eq!(evidence.advertised_mask, MASK);
             assert_eq!(evidence.login_sends, preference as u64 + 1);
             assert_eq!(evidence.option_sends, preference as u64 + 1);
         }
@@ -1577,8 +1711,92 @@ mod tests {
     }
 
     #[test]
+    fn auto_uses_only_available_decoders_and_keeps_av1_when_supported() {
+        let vp9_only = Session::supported_decoding(0, 0x08);
+        assert_eq!(vp9_only.get_prefer(), SupportedDecoding_PreferCodec::VP9);
+        assert_eq!(vp9_only.get_ability_h264(), 0);
+        assert_eq!(vp9_only.get_ability_vp9(), 1);
+
+        let with_av1 = Session::supported_decoding(0, 0x11);
+        assert_eq!(with_av1.get_prefer(), SupportedDecoding_PreferCodec::H264);
+        assert_eq!(with_av1.get_ability_av1(), 1);
+        assert_eq!(with_av1.get_ability_vp9(), 0);
+
+        let explicit_av1 = Session::supported_decoding(3, 0x11);
+        assert_eq!(explicit_av1.get_prefer(), SupportedDecoding_PreferCodec::AV1);
+        assert_eq!(explicit_av1.get_ability_av1(), 1);
+    }
+
+    #[test]
+    fn software_preferences_keep_every_probed_fallback() {
+        let choices = [
+            (1, 2, SupportedDecoding_PreferCodec::VP8),
+            (2, 3, SupportedDecoding_PreferCodec::VP9),
+            (3, 4, SupportedDecoding_PreferCodec::AV1),
+        ];
+        for mask in 1..=crate::RUSTDESK_DECODER_MASK_ALL {
+            for (preference, bit, codec) in choices {
+                let decoding = Session::supported_decoding(preference, mask);
+                let advertised = [
+                    decoding.get_ability_h264(),
+                    decoding.get_ability_h265(),
+                    decoding.get_ability_vp8(),
+                    decoding.get_ability_vp9(),
+                    decoding.get_ability_av1(),
+                ];
+                for (index, ability) in advertised.into_iter().enumerate() {
+                    assert_eq!(ability, i32::from(mask & (1 << index) != 0));
+                }
+                let expected = if mask & (1 << bit) != 0 {
+                    codec
+                } else {
+                    Session::supported_decoding(0, mask).get_prefer()
+                };
+                assert_eq!(decoding.get_prefer(), expected, "preference {preference}, mask {mask:#x}");
+            }
+        }
+    }
+
+    #[test]
+    fn av1_failure_updates_the_live_wire_capabilities_once() {
+        use std::net::{TcpListener, TcpStream};
+        use std::time::Duration;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut peer, _) = listener.accept().unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let mut channel = crate::crypto_channel::CryptoChannel::new_plain(stream);
+        let mut session = Session::new_with_connection_id(0, 0);
+        session.set_decoder_mask(crate::RUSTDESK_DECODER_MASK_ALL);
+        session.send_runtime_options(&mut channel, 3, 1, false, false, Some(25)).unwrap();
+
+        assert!(session.remove_av1_decoder());
+        assert!(!session.remove_av1_decoder());
+        session.send_runtime_options(&mut channel, 3, 1, false, false, Some(25)).unwrap();
+        for (av1, preference) in [(1, SupportedDecoding_PreferCodec::AV1),
+                                  (0, SupportedDecoding_PreferCodec::H264)] {
+            let bytes = wire::read_frame(&mut peer).unwrap();
+            let message: Message = protobuf::parse_from_bytes(&bytes).unwrap();
+            let option = message.get_misc().get_option();
+            let decoding = option.get_supported_decoding();
+            assert_eq!(decoding.get_prefer(), preference);
+            assert_eq!(decoding.get_ability_av1(), av1);
+            assert_eq!(decoding.get_ability_h264(), 1);
+            assert_eq!(decoding.get_ability_h265(), 1);
+            assert_eq!(decoding.get_ability_vp8(), 1);
+            assert_eq!(decoding.get_ability_vp9(), 1);
+            assert_eq!(option.get_custom_fps(), 25);
+            assert_eq!(option.get_disable_audio(), OptionMessage_BoolOption::Yes);
+        }
+
+        session.set_decoder_mask(crate::RUSTDESK_DECODER_MASK_AV1);
+        assert!(!session.remove_av1_decoder(), "a zero-capability option is invalid");
+    }
+
+    #[test]
     fn h265_connection_preference_is_sent_as_h265() {
-        let decoding = Session::supported_decoding(5);
+        let decoding = Session::supported_decoding(5, crate::RUSTDESK_DECODER_MASK_ALL);
 
         assert_eq!(decoding.get_prefer(), SupportedDecoding_PreferCodec::H265);
         assert_eq!(decoding.get_ability_h265(), 1);
@@ -1587,7 +1805,7 @@ mod tests {
 
     #[test]
     fn automatic_connection_preference_remains_the_compatibility_default() {
-        let decoding = Session::supported_decoding(0);
+        let decoding = Session::supported_decoding(0, crate::RUSTDESK_DECODER_MASK_ALL);
 
         assert_eq!(decoding.get_prefer(), SupportedDecoding_PreferCodec::H264);
         assert_eq!(decoding.get_ability_h264(), 1);

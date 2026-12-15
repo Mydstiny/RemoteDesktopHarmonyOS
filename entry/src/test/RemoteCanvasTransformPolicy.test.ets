@@ -5,12 +5,14 @@ import {
   CanvasViewport,
   canvasTransformCanPan,
   canvasTransformDiffersFromBaseline,
+  canvasTransformDiffersFromFit,
   clampCanvasTransform,
   CANVAS_TRANSFORM_MAX_SCALE,
   localCanvasPanInteractionEnabled,
   normalizeLocalViewScaleMode,
   panCanvasTransform,
   pinchCanvasTransform,
+  settleCanvasTransformAfterPinch,
   rebaseCanvasTransform,
   RDP_CANVAS_FREE_PAN_INSET_RATIO,
   REMOTE_DISPLAY_SCALE_PREFERENCE_VERSION,
@@ -129,6 +131,28 @@ export default function remoteCanvasTransformPolicyTest() {
         { scale: 1.01, panX: 0, panY: 0, rotation: 0 })).assertTrue();
     });
 
+    it('offers reset whenever a 100% default hides part of the desktop', 0, (): void => {
+      // 2560x1600 on a smaller tablet surface: the 100% default overflows and is not the fit view.
+      const tablet: CanvasViewport = { surfaceWidth: 2048, surfaceHeight: 1280, sourceWidth: 2560, sourceHeight: 1600 };
+      const oneToOne: CanvasTransform = baseCanvasTransform('100', 100, tablet);
+      expect(canvasTransformDiffersFromBaseline(oneToOne, baseCanvasTransform('100', 100, tablet))).assertFalse();
+      expect(canvasTransformDiffersFromFit(oneToOne)).assertTrue();
+      expect(canvasTransformDiffersFromFit(baseCanvasTransform('fit', 100, tablet))).assertFalse();
+      expect(canvasTransformDiffersFromFit(baseCanvasTransform('fit', 100, tablet, 1))).assertFalse();
+      expect(canvasTransformDiffersFromFit({ scale: 1, panX: 3, panY: 0, rotation: 0 })).assertTrue();
+    });
+
+    it('never opens a preset default smaller than fit on a small desktop', 0, (): void => {
+      // A Pad sized at 200% UI scale: a 1280x800 desktop in a 1657x1080 window used to sit at 2/3 of fit.
+      const pad: CanvasViewport = { surfaceWidth: 1657, surfaceHeight: 1080, sourceWidth: 1280, sourceHeight: 800 };
+      const preset: CanvasTransform = baseCanvasTransform('100', 100, pad);
+      expect(preset.scale).assertEqual(1);
+      expect(canvasTransformDiffersFromFit(preset)).assertFalse();
+      expect(baseCanvasTransform('125', 100, pad).scale).assertEqual(1);
+      expect(Math.round(baseCanvasTransform('200', 100, pad).scale * 1000)).assertEqual(1545);
+      expect(baseCanvasTransform('custom', 50, pad).scale < 1).assertTrue();
+    });
+
     it('fits a rotated canvas against the swapped display dimensions', 0, (): void => {
       const rotated = baseCanvasTransform('fit', 100, viewport, 1);
       expect(rotated.rotation).assertEqual(1);
@@ -143,6 +167,37 @@ export default function remoteCanvasTransformPolicyTest() {
       expect(Math.round(after.scale * 100)).assertEqual(200);
       expect(Math.round(after.panX)).assertEqual(0);
       expect(Math.round(after.panY)).assertEqual(0);
+    });
+
+    it('keeps the focal point when a pinch pushes past the zoom limit', 0, () => {
+      // 6x Fit is this viewport's limit; spreading further must not move the picture.
+      const atMax = pinchCanvasTransform({ scale: 6, panX: 0, panY: 0 }, viewport, 800, 300, 2, 0, 0);
+      expect(Math.round(atMax.scale * 100)).assertEqual(600);
+      expect(Math.round(atMax.panX)).assertEqual(0);
+      expect(Math.round(atMax.panY)).assertEqual(0);
+    });
+
+    it('ramps the RDP free-pan reserve in instead of switching it on above Fit', 0, () => {
+      const rdp: CanvasViewport = {
+        surfaceWidth: 1600, surfaceHeight: 1000, sourceWidth: 1280, sourceHeight: 1024,
+        freePanInsetRatio: RDP_CANVAS_FREE_PAN_INSET_RATIO
+      };
+      const slight = panCanvasTransform({ scale: 1.05, panX: 0, panY: 0 }, rdp, 9999, 0);
+      expect(Math.round(slight.panX)).assertEqual(240);
+      const tiny = panCanvasTransform({ scale: 1.001, panX: 0, panY: 0 }, rdp, 9999, 0);
+      expect(tiny.panX < 10).assertTrue();
+    });
+
+    it('settles a finished pinch inside the content', 0, () => {
+      const rdp: CanvasViewport = {
+        surfaceWidth: 1600, surfaceHeight: 1000, sourceWidth: 1280, sourceHeight: 1024,
+        freePanInsetRatio: RDP_CANVAS_FREE_PAN_INSET_RATIO
+      };
+      const settled = settleCanvasTransformAfterPinch({ scale: 1.2, panX: 720, panY: 450 }, rdp);
+      // 1500 px wide fits the 1600 px surface: centred. 1200 px tall overflows 1000 px by 200.
+      expect(Math.round(settled.panX)).assertEqual(0);
+      expect(Math.round(settled.panY)).assertEqual(100);
+      expect(settled.strictContentBounds === true).assertFalse();
     });
 
     it('clamps pan to content bounds', 0, () => {

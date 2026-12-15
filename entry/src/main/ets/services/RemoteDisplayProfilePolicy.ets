@@ -1,9 +1,10 @@
+import { t } from './i18n/I18nService';
 /**
  * Versioned contract for remote display choices.
  *
  * Remote geometry, RDP Windows DPI, and the local canvas transform are kept
  * in separate fields on purpose.  This module is pure so migration and
- * availability tests do not need a live session or Preferences instance.
+ * normalization tests do not need a live session or Preferences instance.
  */
 
 export const REMOTE_DISPLAY_PROFILE_SCHEMA_VERSION: number = 1;
@@ -48,8 +49,90 @@ export interface RemoteDisplayProfile {
   localViewCustomPercent: number;
   /** PC session window sizing for a manual resolution; absent in profiles saved before it existed. */
   windowSizing?: string;
+  /** Last explicitly saved settings default adopted by this host. */
+  rdpDefaultsRevision?: number;
+  /**
+   * Fields this host set on its own (Q1, plan 2026-12-09 §9.4): `resolution`, `rdpScale`, `windowSizing`,
+   * `localView`. Only the other fields follow the 设置 default. Absent in profiles saved before host-follow settings:
+   * those count as all explicit, so upgrading freezes what every host had.
+   */
+  explicitFields?: string[];
   createdAt: number;
   updatedAt: number;
+}
+
+/** The profile fields a host can set on its own; `localView` is the local 显示缩放 (localViewMode + percent). */
+export const RDP_DISPLAY_EXPLICIT_FIELDS: string[] = ['resolution', 'rdpScale', 'windowSizing', 'localView'];
+/** The fields the 远端显示方案 panel edits (and 设为所有主机默认 hands to the default). */
+export const RDP_DISPLAY_SCHEME_FIELDS: string[] = ['resolution', 'rdpScale', 'windowSizing'];
+/**
+ * RustDesk's 显示器与分辨率 scheme (M4): requested resolution and window sizing. The chosen remote display
+ * (targetDisplay) is a monitor index of that peer and always stays the host's own; it never comes from a default.
+ */
+export const RUSTDESK_DISPLAY_SCHEME_FIELDS: string[] = ['resolution', 'windowSizing'];
+
+/** The scheme fields of a protocol's display profile. */
+export function remoteDisplaySchemeFields(protocol: string): string[] {
+  return protocol === 'rustdesk' ? RUSTDESK_DISPLAY_SCHEME_FIELDS.slice() : RDP_DISPLAY_SCHEME_FIELDS.slice();
+}
+
+/** The explicit fields of a profile, with a missing list (saved before host-follow) meaning all of them. */
+export function remoteDisplayExplicitFields(profile: RemoteDisplayProfile): string[] {
+  if (profile.explicitFields === undefined || profile.explicitFields === null ||
+    !Array.isArray(profile.explicitFields)) {
+    return RDP_DISPLAY_EXPLICIT_FIELDS.slice();
+  }
+  return RDP_DISPLAY_EXPLICIT_FIELDS.filter((field: string): boolean =>
+    (profile.explicitFields as string[]).indexOf(field) >= 0);
+}
+
+/** The global 本地显示缩放 a host follows (设置 › 显示缩放). */
+export interface RemoteDisplayLocalViewDefault {
+  mode: string;
+  percent: number;
+}
+
+function windowSizingOf(value: string | undefined): string {
+  return value === 'fitScaled' || value === 'fitPixels' ? value : 'default';
+}
+
+/**
+ * Explicit fields of a profile saved before host-follow settings (no `explicitFields`), decided once at upgrade (Q1,
+ * lead decision 2026-12-10): a field the host never changed — its value equals the default it would follow now (the
+ * saved 设置 default, else the built-in default; local view: the global 显示缩放) — follows; only a field that differs
+ * becomes the host's own.
+ */
+export function legacyRemoteDisplayExplicitFields(profile: RemoteDisplayProfile, defaults: RemoteDisplayProfile | null,
+  local: RemoteDisplayLocalViewDefault | null): string[] {
+  const base: RemoteDisplayProfile = defaults !== null && defaults.protocol === profile.protocol ? defaults :
+    defaultRemoteDisplayProfile(profile.hostId, profile.protocol);
+  const explicit: string[] = [];
+  const r: RemoteDisplayResolutionProfile = profile.resolution;
+  const d: RemoteDisplayResolutionProfile = base.resolution;
+  const sameResolution: boolean = r.mode === d.mode && (r.mode === 'auto' ||
+    (r.presetId === d.presetId && r.width === d.width && r.height === d.height));
+  if (!sameResolution) { explicit.push('resolution'); }
+  const sc: RdpScaleProfile = profile.rdpScale;
+  const ds: RdpScaleProfile = base.rdpScale;
+  if (sc.desktopMode !== ds.desktopMode || sc.desktopPercent !== ds.desktopPercent ||
+    sc.deviceMode !== ds.deviceMode || sc.devicePercent !== ds.devicePercent) { explicit.push('rdpScale'); }
+  if (windowSizingOf(profile.windowSizing) !== windowSizingOf(base.windowSizing)) { explicit.push('windowSizing'); }
+  const localMode: string = local !== null ? local.mode : 'fit';
+  const localPercent: number = local !== null ? local.percent : 100;
+  if (profile.localViewMode !== localMode ||
+    (localMode === 'custom' && Math.round(profile.localViewCustomPercent) !== Math.round(localPercent))) {
+    explicit.push('localView');
+  }
+  return RDP_DISPLAY_EXPLICIT_FIELDS.filter((field: string): boolean => explicit.indexOf(field) >= 0);
+}
+
+/** A field list with `fields` added (true) or removed (false), in canonical order. */
+export function withRemoteDisplayExplicitFields(current: string[], fields: string[], explicit: boolean): string[] {
+  return RDP_DISPLAY_EXPLICIT_FIELDS.filter((field: string): boolean => {
+    const touched: boolean = fields.indexOf(field) >= 0;
+    if (touched) { return explicit; }
+    return current.indexOf(field) >= 0;
+  });
 }
 
 export interface RemoteDisplayGeometryValidation {
@@ -57,24 +140,7 @@ export interface RemoteDisplayGeometryValidation {
   width: number;
   height: number;
   reason: string;
-}
-
-export interface RustDeskCustomResolutionCapability {
-  peerVersion: string;
-  platform: string;
-  hasDisplayIndex: boolean;
-  hasPermission: boolean;
-  hasVirtualDisplay: boolean;
-}
-
-export type RustDeskCustomResolutionReason =
-  'allowed' | 'version_unknown' | 'version_unsupported' | 'platform_unsupported' |
-  'display_index_unavailable' | 'permission_required' | 'virtual_display_required';
-
-export interface RustDeskCustomResolutionDecision {
-  allowed: boolean;
-  reason: RustDeskCustomResolutionReason;
-  detail: string;
+  code?: 'accepted' | 'invalid_range' | 'odd_width';
 }
 
 function finite(value: number): boolean {
@@ -135,13 +201,13 @@ export function validateRemoteDisplayGeometry(width: number, height: number,
       height > REMOTE_DISPLAY_MAX_EDGE) {
     return { accepted: false, width: normalizeEvenEdge(fallbackWidth, 1920),
       height: clampInteger(fallbackHeight, REMOTE_DISPLAY_MIN_EDGE, REMOTE_DISPLAY_MAX_EDGE, 1080),
-      reason: '尺寸必须为 200–8192 的整数' };
+      reason: t('settings.remotedisplayprofilepolicy.c5ed39', undefined, '尺寸必须为 200–8192 的整数'), code: 'invalid_range' };
   }
   if (width % 2 !== 0) {
     return { accepted: false, width: width - 1, height,
-      reason: '宽度必须为偶数' };
+      reason: t('settings.remotedisplayprofilepolicy.dd1fa2', undefined, '宽度必须为偶数'), code: 'odd_width' };
   }
-  return { accepted: true, width, height, reason: 'accepted' };
+  return { accepted: true, width, height, reason: 'accepted', code: 'accepted' };
 }
 
 export function normalizeRemoteDisplayGeometry(width: number, height: number): RemoteDisplayGeometryValidation {
@@ -173,6 +239,8 @@ export function defaultRemoteDisplayProfile(hostId: string, protocol: string,
     localViewMode: 'fit',
     localViewCustomPercent: 100,
     windowSizing: 'default',
+    // A new profile follows the 设置 default in every field until the host sets one (Q1).
+    explicitFields: [],
     createdAt: now,
     updatedAt: now
   };
@@ -226,73 +294,17 @@ export function resolveRdpScaleProfile(desktopMode: string, desktopPercent: numb
   };
 }
 
-function versionParts(version: string): number[] | null {
-  const trimmed: string = version.trim();
-  if (trimmed.length === 0) { return null; }
-  const raw: string[] = trimmed.split('.');
-  if (raw.length < 2) { return null; }
-  const result: number[] = [];
-  for (let index = 0; index < 3; index++) {
-    const value: number = Number(raw[index] ?? '0');
-    if (!integer(value) || value < 0) { return null; }
-    result.push(value);
-  }
-  return result;
-}
-
-function atLeastVersion(version: number[], minimum: number[]): boolean {
-  for (let index = 0; index < minimum.length; index++) {
-    if (version[index] !== minimum[index]) { return version[index] > minimum[index]; }
-  }
-  return true;
-}
-
-/** Custom RustDesk requests are capability based and fail closed when peer
- * version/platform/permission evidence is incomplete. */
-export function rustDeskCustomResolutionDecision(
-  capability: RustDeskCustomResolutionCapability): RustDeskCustomResolutionDecision {
-  const parsed: number[] | null = versionParts(capability.peerVersion);
-  if (parsed === null) {
-    return { allowed: false, reason: 'version_unknown', detail: '远端版本未知，先使用候选分辨率' };
-  }
-  if (!atLeastVersion(parsed, [1, 2, 4])) {
-    return { allowed: false, reason: 'version_unsupported', detail: '远端版本不支持显示器索引请求' };
-  }
-  if (capability.platform !== 'windows' && capability.platform !== 'linux_x11') {
-    return { allowed: false, reason: 'platform_unsupported', detail: '当前远端平台只开放候选分辨率' };
-  }
-  if (!capability.hasDisplayIndex) {
-    return { allowed: false, reason: 'display_index_unavailable', detail: '远端未提供可操作的显示器索引' };
-  }
-  if (!capability.hasPermission) {
-    return { allowed: false, reason: 'permission_required', detail: '远端未授予显示设置权限' };
-  }
-  if (capability.platform === 'linux_x11' && !capability.hasVirtualDisplay) {
-    return { allowed: false, reason: 'virtual_display_required', detail: 'Linux X11 需要已验证的显示器/虚拟显示器' };
-  }
-  return { allowed: true, reason: 'allowed', detail: '允许提交自定义远端分辨率' };
-}
-
-export function remoteDisplayProfileRequiresPro(profile: RemoteDisplayProfile): boolean {
-  const customDesktopScale: boolean = profile.rdpScale.desktopMode === 'custom' ||
-    (profile.rdpScale.desktopMode === 'preset' &&
-      profile.rdpScale.desktopPercent !== 100 &&
-      profile.rdpScale.desktopPercent !== 140 &&
-      profile.rdpScale.desktopPercent !== 180);
-  return profile.resolution.mode === 'custom' || customDesktopScale;
-}
-
 export function remoteDisplayRequestStateLabel(state: string): string {
   switch (state) {
-    case 'accepted': return '已接受';
-    case 'queued': return '排队中';
-    case 'applied': return '已应用';
-    case 'server_adjusted': return '远端已调整';
-    case 'rejected': return '远端拒绝';
-    case 'not_ready': return '能力未就绪';
-    case 'unsupported': return '不支持';
-    case 'timeout': return '等待超时';
-    default: return '未应用';
+    case 'accepted': return t('settings.remotedisplayprofilepolicy.ca47a2', undefined, '已接受');
+    case 'queued': return t('settings.remotedisplayprofilepolicy.4dcbbc', undefined, '排队中');
+    case 'applied': return t('settings.remotedisplayprofilepolicy.c99c69', undefined, '已应用');
+    case 'server_adjusted': return t('settings.remotedisplayprofilepolicy.4c93ae', undefined, '远端已调整');
+    case 'rejected': return t('settings.remotedisplayprofilepolicy.16f6a3', undefined, '远端拒绝');
+    case 'not_ready': return t('settings.remotedisplayprofilepolicy.8aaad7', undefined, '尚未就绪');
+    case 'unsupported': return t('settings.remotedisplayprofilepolicy.ef8274', undefined, '不支持');
+    case 'timeout': return t('settings.remotedisplayprofilepolicy.f9c7f6', undefined, '等待超时');
+    default: return t('settings.remotedisplayprofilepolicy.6cad6a', undefined, '未应用');
   }
 }
 
@@ -302,19 +314,14 @@ export function isRdpFreeDesktopScale(percent: number): boolean {
   return RDP_FREE_DESKTOP_SCALES.indexOf(percent) >= 0;
 }
 
-/**
- * Which Windows scale chip is selected: exactly one of 'auto', '100', '140', '180' or 'custom'.
- * An advanced value that cannot be used falls back to 'auto', which is what the session will negotiate.
- */
-export function rdpDesktopScaleSelection(mode: string, percent: number, proUsable: boolean): string {
-  if (mode === 'preset' && isRdpFreeDesktopScale(percent)) { return percent.toString(); }
-  if (mode === 'custom' || mode === 'preset') { return proUsable ? 'custom' : 'auto'; }
-  return 'auto';
+// Preserve supported scales from legacy profiles, but never offer custom controls.
+export function rdpDesktopScaleSelection(mode: string, percent: number): string {
+  return (mode === 'preset' || mode === 'custom') && isRdpFreeDesktopScale(percent) ?
+    percent.toString() : 'auto';
 }
 
-/** Which desktop-size chip is selected; a custom size the account cannot use falls back to 自适应. */
-export function rdpResolutionSelection(id: string, proUsable: boolean): string {
-  return id === 'custom' && !proUsable ? 'auto' : id;
+export function rdpResolutionSelection(id: string): string {
+  return id === 'custom' ? 'auto' : id;
 }
 
 /** Label of the custom size, e.g. 2560 × 1600. */
@@ -339,15 +346,15 @@ export function remoteDisplayAspectLabel(width: number, height: number): string 
   return Math.round(width / a).toString() + ':' + Math.round(height / a).toString();
 }
 
-/** All Windows scale steps offered in one grid (basic and advanced values together, in order). */
-export const RDP_PRO_DESKTOP_SCALE_GRID: number[] = [100, 125, 140, 150, 175, 180, 200];
-
-/** One line for the 远端显示方案 entry: desktop size, then Windows scale. */
-export function rdpDisplayProfileSummary(resolutionId: string, width: number, height: number, presetLabel: string,
+/** Summarize only the choices this build can apply. */
+export function rdpDisplayProfileSummary(resolutionId: string, presetLabel: string,
   scaleMode: string, scalePercent: number): string {
-  const size: string = resolutionId === 'auto' ? '自适应' :
-    resolutionId === 'custom' ? remoteDisplaySizeLabel(width, height) : presetLabel;
-  const selection: string = rdpDesktopScaleSelection(scaleMode, scalePercent, true);
-  const scale: string = selection === 'auto' ? '自动' : (selection === 'custom' ? scalePercent : Number(selection)).toString() + '%';
-  return size + ' · Windows 缩放 ' + scale;
+  const size: string = rdpResolutionSelection(resolutionId) === 'auto' ?
+    t('settings.remotedisplayprofilepolicy.2484f5', undefined, '自适应') : presetLabel;
+  const selection: string = rdpDesktopScaleSelection(scaleMode, scalePercent);
+  const scale: string = selection === 'auto' ? t('settings.virtualkeyboardsettingssheet.4afad8', undefined, '自动') :
+    selection === '100' ? t('settings.remotedisplayprofilepolicy.8beedd', undefined, '标准') :
+    selection === '140' ? t('settings.remotedisplayprofilepolicy.0889c3', undefined, '大') :
+    t('settings.remotedisplayprofilepolicy.7a5c60', undefined, '特大');
+  return size + t('settings.remotedisplayprofilepolicy.1fd1b4', undefined, ' · Windows 缩放 ') + scale;
 }

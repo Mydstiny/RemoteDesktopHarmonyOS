@@ -9,6 +9,7 @@ import { ManagedTransferTaskStore } from './ManagedTransferTaskStore';
 import { ManagedTransferOutcome, ManagedTransferRecord, ManagedTransferProgress,
   applyManagedTransferProgress, managedTransferCode,
   managedTransferEvidenceValid, managedTransferIdentifier } from './ManagedTransferTaskPolicy';
+import { t } from './i18n/I18nService';
 
 /** A persisted progress tick at most this often; stage changes and results persist at once. */
 const PROGRESS_PERSIST_INTERVAL_MS: number = 5000;
@@ -420,7 +421,7 @@ export class ManagedTransferTaskService {
     const transferred: number = record.direction === 'upload' ? (record.sentBytes > 0 ? record.sentBytes :
       Math.max(record.readBytes, record.writtenBytes)) : record.writtenBytes;
     const text: string = record.evidence === 'senderCompleted' && record.stage === 'completed' ?
-      '发送结束，尚未验证远端保存结果' : '';
+      t('common.managedtransfertaskservice.4f111a', undefined, '发送结束，尚未验证远端保存结果') : '';
     const result: FileTransferProgressSnapshot = createTransferSnapshot(record.taskId, record.protocol,
       record.fileName, transferred, record.totalBytes, record.stage, text);
     result.attemptId = record.attemptId; result.accountScopeId = record.accountScopeId; return result;

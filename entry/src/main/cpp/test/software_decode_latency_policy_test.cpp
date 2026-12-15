@@ -54,3 +54,60 @@ RDP_TEST_CASE(software_decode_recovery_reset_allows_new_overflow_request) {
     RDP_ASSERT(recovery.classify(true, false) ==
                SoftwareDecodeQueueAction::DropAndRequestKeyframe);
 }
+
+RDP_TEST_CASE(software_decode_native_1080p_preserves_landscape_and_portrait) {
+    int width = 0, height = 0;
+    Render::computeSoftwareDecodeOutputSize(1920, 1080, true, width, height);
+    RDP_ASSERT_EQ(width, 1920);
+    RDP_ASSERT_EQ(height, 1080);
+    Render::computeSoftwareDecodeOutputSize(1080, 1920, true, width, height);
+    RDP_ASSERT_EQ(width, 1080);
+    RDP_ASSERT_EQ(height, 1920);
+    Render::computeSoftwareDecodeOutputSize(1919, 1079, true, width, height);
+    RDP_ASSERT_EQ(width, 1919);
+    RDP_ASSERT_EQ(height, 1079);
+}
+
+RDP_TEST_CASE(software_decode_output_keeps_existing_bounds_for_other_frames) {
+    int width = 0, height = 0;
+    Render::computeSoftwareDecodeOutputSize(1920, 1080, false, width, height);
+    RDP_ASSERT_EQ(width, 1600);
+    RDP_ASSERT_EQ(height, 900);
+    Render::computeSoftwareDecodeOutputSize(2560, 1440, true, width, height);
+    RDP_ASSERT_EQ(width, 1600);
+    RDP_ASSERT_EQ(height, 900);
+    Render::computeSoftwareDecodeOutputSize(1280, 720, false, width, height);
+    RDP_ASSERT_EQ(width, 1280);
+    RDP_ASSERT_EQ(height, 720);
+}
+
+RDP_TEST_CASE(software_decode_output_only_changes_after_sustained_pressure_or_recovery) {
+    using namespace std::chrono_literals;
+    Render::SoftwareDecodeOutputPolicy policy;
+    Render::SoftwareDecodeOutputPolicy::Clock::time_point now;
+    for (int burst = 0; burst < 10; ++burst) {
+        RDP_ASSERT(policy.allowNative1080p(true, 2, now));
+        now += 33ms;
+        RDP_ASSERT(policy.allowNative1080p(true, 0, now));
+        now += 33ms;
+    }
+    for (int sample = 0; sample < 5; ++sample) {
+        RDP_ASSERT(policy.allowNative1080p(true, 1, now));
+        now += 33ms;
+    }
+    RDP_ASSERT(!policy.allowNative1080p(true, 2, now));
+    now += 2999ms;
+    RDP_ASSERT(!policy.allowNative1080p(true, 0, now));
+    now += 1ms;
+    RDP_ASSERT(policy.allowNative1080p(true, 0, now)); // Quiet desktop, no intervening frames.
+    for (int sample = 0; sample < 6; ++sample) {
+        policy.allowNative1080p(true, 1, now);
+        now += 33ms;
+    }
+    RDP_ASSERT(!policy.allowNative1080p(true, 1, now));
+    now += 3s;
+    RDP_ASSERT(policy.allowNative1080p(true, 1, now)); // A new two-frame burst after idle.
+    RDP_ASSERT(policy.allowNative1080p(true, 0, now + 33ms));
+    RDP_ASSERT(!policy.allowNative1080p(false, 0, now + 66ms));
+    RDP_ASSERT(policy.allowNative1080p(true, 0, now + 99ms));
+}

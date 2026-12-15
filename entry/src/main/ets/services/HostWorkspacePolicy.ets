@@ -1,5 +1,6 @@
 import { ConnectionHealth, RemoteHost } from '../model/RemoteHost';
 import { hostCardDisplayLabel } from './HostCardPrivacyPolicy';
+import { t } from './i18n/I18nService';
 
 const HOST_LIST_FAB_CLEARANCE_GAP_VP: number = 20;
 
@@ -78,7 +79,7 @@ export function searchHosts(hosts: RemoteHost[], query: string): RemoteHost[] {
       host.groupId.toLowerCase().includes(normalized) ||
       normalizeGroupId(host.groupId).includes(normalized) ||
       // A RustDesk host's ID and its Pro peer ID: what users usually search a RustDesk host by.
-      // (`?? ''`: projected hosts may not carry the RustDesk fields.)
+      // (`?? ''`: projected hosts, such as 远程 AI, may not carry the RustDesk fields.)
       (host.customHostname ?? '').toLowerCase().includes(normalized) ||
       (host.rustdeskProPeerId ?? '').toLowerCase().includes(normalized);
   });
@@ -90,13 +91,14 @@ export function displayConnectionHealth(health: ConnectionHealth, latencyMs: num
   }
   let label = '';
   if (health === ConnectionHealth.EXCELLENT || health === ConnectionHealth.GOOD) {
-    label = '连接正常';
+    label = t('nav_hosts.hostworkspacepolicy.727709', undefined, '连接正常');
   } else if (health === ConnectionHealth.FAIR) {
-    label = '连接较慢';
+    label = t('nav_hosts.hostworkspacepolicy.5f7977', undefined, '连接较慢');
   } else if (health === ConnectionHealth.POOR) {
-    label = '连接不稳定';
+    label = t('nav_hosts.hostworkspacepolicy.9140ec', undefined, '连接不稳定');
   } else if (health === ConnectionHealth.BAD) {
-    label = '连接失败';
+    // BAD is a round-trip above 200 ms, never a failure (a failure is UNKNOWN): say so, not 「连接失败」.
+    label = t('nav_hosts.hostworkspacepolicy.high_latency', undefined, '延迟很高');
   }
   return latencyMs > 0 ? label + ' · ' + latencyMs.toString() + ' ms' : label;
 }

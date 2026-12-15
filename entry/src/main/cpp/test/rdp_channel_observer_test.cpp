@@ -1,4 +1,5 @@
 #include "rdp/rdp_channel_observer.h"
+#include "rdp/rdp_drive_mount_queue.h"
 #include "rdp/rdp_channel_forwarder.h"
 #include "rdp/rdp_clipboard_codec.h"
 #include "test_runner.h"
@@ -90,4 +91,215 @@ RDP_TEST_CASE(rdp_drive_explicit_disable_before_registration_cannot_revive) {
     RdpChannelObserver o; o.reset(1); o.unavailable("disabled");
     o.registered(7); auto p=announce(7); o.sent(p.data(),p.size()); reply(o,7,0);
     RDP_ASSERT(o.status().phase=="unavailable");
+}
+
+namespace {
+s_rdpdr_client_context* driveCarrier(int& storage) {
+    return reinterpret_cast<s_rdpdr_client_context*>(&storage);
+}
+}
+
+RDP_TEST_CASE(rdp_drive_pending_mount_survives_until_channel_ready_and_dispatches_once) {
+    RdpDriveMountQueue queue;
+    queue.beginSession(8);
+    RDP_ASSERT(queue.enqueue(8, queue.initialRequest(), "Shared", "/approved/folder"));
+    RDP_ASSERT(!queue.take());
+    int storage = 0;
+    const auto carrier = driveCarrier(storage);
+    RDP_ASSERT(queue.attach(carrier, 8));
+    RDP_ASSERT(!queue.attach(carrier, 8));
+    const auto work = queue.take();
+    RDP_ASSERT(work && queue.canRun(*work));
+    RDP_ASSERT(work->channel == carrier);
+    RDP_ASSERT(work->name == "Shared" && work->path == "/approved/folder");
+    RDP_ASSERT(!queue.take());
+    queue.finish(*work, 42, std::nullopt);
+    RDP_ASSERT(!queue.attach(carrier, 8));
+    RDP_ASSERT(!queue.take());
+}
+
+RDP_TEST_CASE(rdp_drive_superseded_and_cancelled_mounts_do_not_publish_old_ids) {
+    RdpDriveMountQueue queue;
+    int storage = 0;
+    queue.beginSession(8);
+    RDP_ASSERT(queue.attach(driveCarrier(storage), 8));
+    RDP_ASSERT(queue.enqueue(8, queue.initialRequest(), "Old", "/approved/old"));
+    const auto oldWork = queue.take();
+    RDP_ASSERT(oldWork && queue.canRun(*oldWork));
+    RDP_ASSERT(queue.enqueue(8, queue.request(), "New", "/approved/new"));
+    RDP_ASSERT(!queue.canRun(*oldWork));
+    RDP_ASSERT(!queue.take());
+    queue.finish(*oldWork, 91, std::nullopt);
+
+    const auto next = queue.take();
+    RDP_ASSERT(next && next->path == "/approved/new");
+    RDP_ASSERT(!queue.disable());
+    RDP_ASSERT(!queue.canRun(*next));
+    queue.finish(*next, 92, std::nullopt);
+    RDP_ASSERT(!queue.take());
+    RDP_ASSERT(!queue.enqueue(8, queue.initialRequest(), "Initial", "/approved/initial"));
+}
+
+RDP_TEST_CASE(rdp_drive_same_address_rebind_fences_old_work_and_removal_completion) {
+    RdpDriveMountQueue queue;
+    int storage = 0;
+    auto* carrier = driveCarrier(storage);
+    queue.beginSession(8);
+    RDP_ASSERT(queue.attach(carrier, 8));
+    RDP_ASSERT(queue.enqueue(8, queue.initialRequest(), "Old", "/approved/old"));
+    const auto oldWork = queue.take();
+    RDP_ASSERT(oldWork);
+    queue.finish(*oldWork, 42, std::nullopt);
+    const auto removal = queue.disable();
+    RDP_ASSERT(removal);
+    const auto removeWork = queue.take();
+    RDP_ASSERT(removeWork && removeWork->deviceId == 42);
+
+    RDP_ASSERT(!queue.detach(carrier, 7));
+    RDP_ASSERT(queue.detach(carrier, 8));
+    RDP_ASSERT(removal->waitFor(std::chrono::milliseconds(0)));
+    RDP_ASSERT(queue.attach(carrier, 8));
+    RDP_ASSERT(queue.enqueue(8, queue.request(), "New", "/approved/new"));
+    const auto current = queue.take();
+    RDP_ASSERT(current && current->epoch != oldWork->epoch);
+    RDP_ASSERT(!queue.canRun(*removeWork));
+    queue.finish(*removeWork, 0, false);
+    RDP_ASSERT(queue.canRun(*current));
+    RDP_ASSERT(!queue.endSession(7));
+    RDP_ASSERT(queue.endSession(8));
+    RDP_ASSERT(!queue.canRun(*current));
+}
+
+RDP_TEST_CASE(rdp_drive_replacement_waits_for_old_device_removal) {
+    RdpDriveMountQueue queue;
+    int storage = 0;
+    queue.beginSession(8);
+    RDP_ASSERT(queue.attach(driveCarrier(storage), 8));
+    RDP_ASSERT(queue.enqueue(8, queue.initialRequest(), "Old", "/approved/old"));
+    const auto mounted = queue.take();
+    RDP_ASSERT(mounted);
+    queue.finish(*mounted, 42, std::nullopt);
+    RDP_ASSERT(queue.enqueue(8, queue.request(), "Replacement", "/approved/new"));
+    const auto removal = queue.take();
+    RDP_ASSERT(removal && removal->deviceId == 42 &&
+               removal->operation == RdpDriveMountQueue::Operation::Remove);
+    queue.finish(*removal, 0, std::nullopt); // Native work was never executed.
+    RDP_ASSERT(!queue.take());
+
+    const auto completion = queue.disable();
+    RDP_ASSERT(completion);
+    const auto retry = queue.take();
+    RDP_ASSERT(retry && retry->deviceId == 42);
+    queue.finish(*retry, 0, false); // Local removal ran, but the announce failed.
+    RDP_ASSERT(!completion->waitFor(std::chrono::milliseconds(0)));
+    RDP_ASSERT(!queue.disable());
+}
+
+RDP_TEST_CASE(rdp_drive_retired_carrier_does_not_reuse_old_server_acceptance) {
+    RdpChannelObserver observer;
+    ready(observer);
+    observer.unavailable("rdpdr_disconnected", true);
+    observer.reenable();
+    observer.registered(7);
+    reply(observer, 7, 0);
+    RDP_ASSERT(observer.status().phase == "localRegistered");
+    auto offered = announce(7);
+    observer.sent(offered.data(), offered.size());
+    reply(observer, 7, 0);
+    RDP_ASSERT(observer.status().phase == "serverAccepted");
+}
+
+RDP_TEST_CASE(rdp_drive_pending_before_detach_follows_only_the_rebound_carrier) {
+    RdpDriveMountQueue queue;
+    int storage = 0;
+    auto* carrier = driveCarrier(storage);
+    queue.beginSession(8);
+    RDP_ASSERT(queue.attach(carrier, 8));
+    RDP_ASSERT(queue.enqueue(8, queue.initialRequest(), "Requested", "/approved/folder"));
+
+    RDP_ASSERT(queue.detach(carrier, 8));
+    RDP_ASSERT(queue.hasPendingMount());
+    RDP_ASSERT(!queue.take());
+    RDP_ASSERT(queue.attach(carrier, 8));
+    const auto rebound = queue.take();
+    RDP_ASSERT(rebound && queue.canRun(*rebound));
+    RDP_ASSERT(rebound->channel == carrier && rebound->generation == 8);
+    RDP_ASSERT(rebound->name == "Requested" && rebound->path == "/approved/folder");
+    RDP_ASSERT(!queue.hasPendingMount());
+    RDP_ASSERT(!queue.take());
+}
+
+RDP_TEST_CASE(rdp_drive_unbound_mount_clears_on_explicit_disable_or_new_session) {
+    for (bool disable : {true, false}) {
+        RdpDriveMountQueue queue;
+        int storage = 0;
+        auto* carrier = driveCarrier(storage);
+        queue.beginSession(8);
+        RDP_ASSERT(queue.attach(carrier, 8));
+        RDP_ASSERT(queue.enqueue(8, queue.initialRequest(), "Requested", "/approved/folder"));
+        RDP_ASSERT(queue.detach(carrier, 8));
+        RDP_ASSERT(queue.hasPendingMount());
+        if (disable) {
+            RDP_ASSERT(!queue.disable());
+            RDP_ASSERT(queue.attach(carrier, 8));
+        } else {
+            RDP_ASSERT(queue.endSession(8));
+            queue.beginSession(9);
+            RDP_ASSERT(queue.attach(carrier, 9));
+        }
+        RDP_ASSERT(!queue.hasPendingMount());
+        RDP_ASSERT(!queue.take());
+    }
+}
+
+RDP_TEST_CASE(rdp_drive_native_remove_retirement_keeps_pending_mount_for_reopen) {
+    RdpDriveMountQueue queue;
+    int storage = 0;
+    auto* carrier = driveCarrier(storage);
+    queue.beginSession(8);
+    RDP_ASSERT(queue.attach(carrier, 8));
+    RDP_ASSERT(queue.enqueue(8, queue.initialRequest(), "Old", "/approved/old"));
+    const auto oldMount = queue.take();
+    RDP_ASSERT(oldMount);
+    queue.finish(*oldMount, 42, std::nullopt);
+
+    RDP_ASSERT(queue.enqueue(8, queue.request(), "New", "/approved/new"));
+    const auto oldRemove = queue.take();
+    RDP_ASSERT(oldRemove && oldRemove->operation == RdpDriveMountQueue::Operation::Remove);
+    RDP_ASSERT_EQ(oldRemove->deviceId, 42U);
+    queue.retireWork(*oldRemove);
+    RDP_ASSERT(queue.hasPendingMount());
+    RDP_ASSERT(!queue.take());
+    RDP_ASSERT(!queue.attach(carrier, 8)); // Duplicate notification before detach.
+
+    RDP_ASSERT(queue.detach(carrier, 8));
+    RDP_ASSERT(queue.attach(carrier, 8));
+    const auto replacement = queue.take();
+    RDP_ASSERT(replacement && replacement->operation == RdpDriveMountQueue::Operation::Mount);
+    RDP_ASSERT(replacement->epoch != oldRemove->epoch && replacement->path == "/approved/new");
+    queue.retireWork(*oldRemove);
+    RDP_ASSERT(queue.canRun(*replacement));
+    queue.finish(*replacement, 43, std::nullopt);
+    RDP_ASSERT(!queue.take());
+}
+
+RDP_TEST_CASE(rdp_drive_retired_remove_reports_success_only_after_carrier_detach) {
+    RdpDriveMountQueue queue;
+    int storage = 0;
+    auto* carrier = driveCarrier(storage);
+    queue.beginSession(8);
+    RDP_ASSERT(queue.attach(carrier, 8));
+    RDP_ASSERT(queue.enqueue(8, queue.initialRequest(), "Old", "/approved/old"));
+    const auto mount = queue.take();
+    RDP_ASSERT(mount);
+    queue.finish(*mount, 42, std::nullopt);
+
+    const auto result = queue.disable();
+    const auto remove = queue.take();
+    RDP_ASSERT(result && remove);
+    queue.retireWork(*remove);
+    RDP_ASSERT(!result->waitFor(std::chrono::milliseconds(0)));
+    RDP_ASSERT(!queue.take());
+    RDP_ASSERT(queue.detach(carrier, 8));
+    RDP_ASSERT(result->waitFor(std::chrono::milliseconds(0)));
 }

@@ -92,6 +92,15 @@ SshAuthTestResult testSshKeyAuthForOperation(
         }, deadline);
 }
 
+SshWakeRelayResult sendWakeOnLanForOperation(
+    const ConnectionConfig& config, const std::string& mac, const std::string& customTemplate,
+    const std::shared_ptr<SshOperationControl>& control,
+    remotedesk::net::NetworkGenerationSnapshot networkSnapshot,
+    std::chrono::steady_clock::time_point deadline) {
+    return sendWakeOnLanWithTransportForOperation(
+        config, mac, customTemplate, control, networkSnapshot, makeOperationTransport, deadline);
+}
+
 SshPublicKeyInstallResult installSshPublicKeyForOperation(
     const ConnectionConfig& config, const std::string& publicKey,
     const std::shared_ptr<SshOperationControl>& control,

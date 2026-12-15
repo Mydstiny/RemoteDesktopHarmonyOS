@@ -47,13 +47,12 @@ export function sshSftpIdentityMatches(expected: SshSftpFileIdentity,
 
 /** A 0-byte file is a valid transfer; only negative or oversized values fail. */
 export function sshSftpOffsetIsValid(offset: number, totalSize: number): boolean {
-  return Number.isFinite(offset) && Number.isFinite(totalSize) &&
+  return Number.isSafeInteger(offset) && Number.isSafeInteger(totalSize) &&
     offset >= 0 && totalSize >= 0 && offset <= totalSize;
 }
 
 export function sshSftpCommitSizeMatches(actualSize: number, expectedSize: number): boolean {
-  return Number.isFinite(actualSize) && Number.isFinite(expectedSize) &&
-    actualSize >= 0 && expectedSize >= 0 && actualSize === expectedSize;
+  return sshSftpOffsetIsValid(actualSize, expectedSize) && actualSize === expectedSize;
 }
 
 /**

@@ -59,23 +59,9 @@ bool validInitialBinding(const MoonlightVideoSurfaceBinding& binding,
 
 bool validRebind(const MoonlightVideoSurfaceBinding& current,
                  const MoonlightVideoSurfaceBinding& next) noexcept {
-    const auto& oldDecoder = current.decoder;
-    const auto& newDecoder = next.decoder;
-    return validInitialBinding(next, oldDecoder.key, oldDecoder.profile) &&
+    return validInitialBinding(next, current.decoder.key, current.decoder.profile) &&
         next.surfaceGeneration > current.surfaceGeneration &&
-        newDecoder.key == oldDecoder.key &&
-        sameProfile(newDecoder.profile, oldDecoder.profile) &&
-        newDecoder.width == oldDecoder.width &&
-        newDecoder.height == oldDecoder.height &&
-        newDecoder.display == oldDecoder.display &&
-        newDecoder.decoderHandle == oldDecoder.decoderHandle &&
-        newDecoder.decoderGeneration == oldDecoder.decoderGeneration &&
-        newDecoder.displayGeneration == oldDecoder.displayGeneration &&
-        newDecoder.ownsDecoderHandle == oldDecoder.ownsDecoderHandle &&
-        newDecoder.rendererGeneration > oldDecoder.rendererGeneration &&
-        newDecoder.runtimeProof.generation >
-            oldDecoder.runtimeProof.generation &&
-        newDecoder.runtimeProof.valid();
+        moonlightValidSurfaceDecoderRebind(current.decoder, next.decoder);
 }
 
 MoonlightVideoSurfaceTransitionStatus mapStart(

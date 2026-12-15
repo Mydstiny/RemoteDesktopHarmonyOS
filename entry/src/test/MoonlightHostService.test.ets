@@ -18,18 +18,34 @@ import {
   MoonlightHostContext,
   MoonlightHostService,
   MoonlightHostServiceResult,
+  moonlightPairDiagnosticFacts,
   MoonlightNativeEvent,
   MoonlightNativePort,
   MoonlightNativeRequest,
+  MoonlightNativeDiagnostic,
   MoonlightNativeRequestKey,
   MoonlightNativeResult
 } from '../main/ets/services/MoonlightHostService';
+import {
+  DiagnosticMoonlightPairFacts,
+  moonlightPairFailureText,
+  diagnosticMoonlightPairFactsAreValid,
+  parseDiagnosticMoonlightPairFacts
+} from '../main/ets/services/MoonlightPairDiagnosticFacts';
 import { moonlightOwnerScopeFingerprint } from '../main/ets/services/MoonlightRuntimeSupport';
 import {
   MoonlightRuntimeOwnerRegistry
 } from '../main/ets/services/MoonlightRuntimeOwnerRegistry';
 
 const OWNER_A_FP: string = moonlightOwnerScopeFingerprint('owner-a');
+
+function pairRow(stage: string, code: string, httpStatus: number = 0, xmlStatus: number = 0,
+  transportAttempts: number = 0): MoonlightNativeDiagnostic {
+  return {
+    stage: stage, code: code, httpStatus: httpStatus, xmlStatus: xmlStatus,
+    transportAttempts: transportAttempts, byteCount: 0, appIdFingerprint: 0
+  };
+}
 
 function copyBytes(value: Uint8Array): number[] {
   const result: number[] = [];
@@ -438,6 +454,107 @@ export default function moonlightHostServiceTest(): void {
         expect(value.native.requests.length).assertEqual(1);
         expect(value.native.requests[0].operation).assertEqual('catalog');
       });
+
+    it('pair_diagnostics_name_the_failed_step_and_host_error', 0, (): void => {
+      const facts: DiagnosticMoonlightPairFacts = moonlightPairDiagnosticFacts([
+        pairRow('serverinfo', 'ok', 200, 200, 1),
+        pairRow('pairing', 'xml_status_rejected', 200, 401, 6),
+        pairRow('pairing_stage', 'final_challenge'),
+        pairRow('pairing_code', 'transport_failure'),
+        pairRow('pairing_transport', 'parse'),
+        pairRow('pairing_send', 'confirmed_response'),
+        pairRow('pairing_port', 'custom'),
+        pairRow('pairing_cleanup', 'failed')
+      ]);
+      expect(facts.preflight).assertEqual('ok');
+      expect(facts.failedStage).assertEqual('final_challenge');
+      expect(facts.hostError).assertEqual('xml_status_rejected');
+      expect(facts.xmlStatus).assertEqual(401);
+      expect(facts.transportAttempts).assertEqual(6);
+      expect(facts.portClass).assertEqual('custom');
+      expect(facts.remoteCleanup).assertEqual('failed');
+      expect(diagnosticMoonlightPairFactsAreValid(facts)).assertTrue();
+      expect(parseDiagnosticMoonlightPairFacts(JSON.parse(JSON.stringify(facts)) as Object) !== null)
+        .assertTrue();
+    });
+
+    it('pair_diagnostics_use_the_preflight_status_and_drop_unknown_tokens', 0, (): void => {
+      const facts: DiagnosticMoonlightPairFacts = moonlightPairDiagnosticFacts([
+        pairRow('serverinfo', 'connect_failure', 0, 0, 2),
+        pairRow('pairing_stage', '192_168_1_2')
+      ]);
+      expect(facts.preflight).assertEqual('connect_failure');
+      expect(facts.transportAttempts).assertEqual(2);
+      expect(facts.failedStage).assertEqual('unknown');
+      expect(facts.hostError).assertEqual('unknown');
+    });
+
+    it('pair_failure_text_names_the_step_the_user_can_act_on', 0, (): void => {
+      const unreachable: string = moonlightPairFailureText('transport_failure',
+        moonlightPairDiagnosticFacts([
+          pairRow('serverinfo', 'ok', 200, 200, 1),
+          pairRow('pairing', 'connect_failure', 0, 0, 6),
+          pairRow('pairing_stage', 'final_challenge'),
+          pairRow('pairing_code', 'transport_failure')
+        ]));
+      expect(unreachable.indexOf('HTTPS') >= 0).assertTrue();
+      expect(unreachable.indexOf('final_challenge') >= 0).assertTrue();
+      const refused: string = moonlightPairFailureText('action_rejected',
+        moonlightPairDiagnosticFacts([
+          pairRow('pairing', 'xml_status_rejected', 200, 401, 6),
+          pairRow('pairing_stage', 'final_challenge'),
+          pairRow('pairing_code', 'host_rejected')
+        ]));
+      expect(refused.indexOf('证书') >= 0).assertTrue();
+      expect(refused.indexOf('仍显示本设备') >= 0).assertTrue();
+      const pending: string = moonlightPairFailureText('host_busy',
+        moonlightPairDiagnosticFacts([
+          pairRow('pairing', 'xml_status_rejected', 200, 409, 1),
+          pairRow('pairing_stage', 'server_certificate'),
+          pairRow('pairing_code', 'already_in_progress')
+        ]));
+      expect(pending.indexOf('未完成') >= 0).assertTrue();
+      const neverEntered: string = moonlightPairFailureText('timeout',
+        moonlightPairDiagnosticFacts([
+          pairRow('pairing', 'deadline_exceeded', 0, 0, 2),
+          pairRow('pairing_stage', 'server_certificate'),
+          pairRow('pairing_code', 'deadline_exceeded')
+        ]));
+      expect(neverEntered.indexOf('配对码已失效') >= 0).assertTrue();
+      const lateFailure: string = moonlightPairFailureText('timeout',
+        moonlightPairDiagnosticFacts([
+          pairRow('pairing', 'deadline_exceeded', 0, 0, 5),
+          pairRow('pairing_stage', 'final_challenge'),
+          pairRow('pairing_code', 'deadline_exceeded')
+        ]));
+      expect(lateFailure.indexOf('配对码已失效') < 0).assertTrue();
+      const conflict: string = moonlightPairFailureText('transport_failure',
+        moonlightPairDiagnosticFacts([
+          pairRow('pairing', 'trust_conflict', 0, 0, 3),
+          pairRow('pairing_stage', 'final_challenge'),
+          pairRow('pairing_code', 'transport_failure'),
+          pairRow('pairing_cleanup', 'confirmed')
+        ]));
+      expect(conflict.indexOf('转发') >= 0).assertTrue();
+      expect(conflict.indexOf('仍显示本设备') >= 0).assertFalse();
+      const expired: string = moonlightPairFailureText('action_rejected',
+        moonlightPairDiagnosticFacts([
+          pairRow('pairing', 'xml_status_rejected', 200, 408, 1),
+          pairRow('pairing_stage', 'server_certificate'),
+          pairRow('pairing_code', 'host_rejected')
+        ]));
+      expect(expired.indexOf('过期') >= 0).assertTrue();
+      const interrupted: string = moonlightPairFailureText('stale',
+        moonlightPairDiagnosticFacts([
+          pairRow('pairing', 'connect_failure', 0, 0, 2),
+          pairRow('pairing_stage', 'final_challenge'),
+          pairRow('pairing_code', 'stale')
+        ]));
+      expect(interrupted).assertEqual('主机未完成配对（stale）');
+      const unknown: string = moonlightPairFailureText('native_exception',
+        moonlightPairDiagnosticFacts([]));
+      expect(unknown).assertEqual('主机未完成配对（native_exception）');
+    });
 
     it('pair_uses_an_ephemeral_pin_copy', 0, async (): Promise<void> => {
       const value = fixture();

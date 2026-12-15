@@ -7,6 +7,7 @@
  * 父组件持有 handleX/handleY/handleSide, 此组件仅上报位置变化。
  * 此组件不发送任何协议按键, 仅暴露 UI 事件。
  */
+import { appUiTint } from '../common/AppUiColorPolicy';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 
 const TAG = 'ModifierHandle';
@@ -113,7 +114,7 @@ export struct RemoteModifierHandle {
 
   private capsuleBorder(): string {
     if (this.hasActiveModifier()) {
-      return this.accentColor + '66';
+      return appUiTint(this.accentColor, '66');
     }
     if (this.panelVisible) {
       return 'rgba(255,255,255,0.22)';
@@ -175,7 +176,7 @@ export struct RemoteModifierHandle {
       .border({ width: this.hasActiveModifier() ? 1.5 : 1, color: this.capsuleBorder() })
       .shadow({
         radius: this.hasActiveModifier() ? 14 : 8,
-        color: this.hasActiveModifier() ? this.accentColor + '33' : 'rgba(0,0,0,0.30)',
+        color: this.hasActiveModifier() ? appUiTint(this.accentColor, '33') : 'rgba(0,0,0,0.30)',
         offsetY: 2
       })
       .alignItems(VerticalAlign.Center)

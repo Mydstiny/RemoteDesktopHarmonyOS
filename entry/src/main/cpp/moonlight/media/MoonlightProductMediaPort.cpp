@@ -463,6 +463,7 @@ bool MoonlightProductMediaPort::rebindVideo(
     }
     impl_->videoBinding = binding;
     impl_->videoState = restored;
+    impl_->videoBridge->resetIdrGateForRebind(impl_->key);
     return true;
 }
 

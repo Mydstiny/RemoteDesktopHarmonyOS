@@ -1,7 +1,7 @@
 /**
  * GlassmorphicCard.ets — 通用玻璃拟态卡片
  */
-import { AppTheme, buildDark, buildLight } from '../common/Theme';
+import { AppTheme, themePalette } from '../common/Theme';
 
 /**
  * 获取当前主题的玻璃卡片背景色 (base=dark, 因为应用默认深色)
@@ -9,13 +9,13 @@ import { AppTheme, buildDark, buildLight } from '../common/Theme';
 function glassBg(): string {
   const theme: string = AppStorage.get<string>('currentTheme') ?? 'dark';
   const accent: string = AppStorage.get<string>('accentColor') ?? '#007DFF';
-  const p = theme === 'light' ? buildLight(accent) : buildDark(accent);
+  const p = themePalette(theme, accent);
   return p.card;
 }
 function glassBorder(): string {
   const theme: string = AppStorage.get<string>('currentTheme') ?? 'dark';
   const accent: string = AppStorage.get<string>('accentColor') ?? '#007DFF';
-  const p = theme === 'light' ? buildLight(accent) : buildDark(accent);
+  const p = themePalette(theme, accent);
   return p.cardBorder;
 }
 

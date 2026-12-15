@@ -215,6 +215,12 @@ RDP_TEST_CASE(rdp_gateway_policy_does_not_send_credentials_before_gateway_identi
     const int64_t nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::system_clock::now().time_since_epoch()).count();
     RdpPreflightRequest request;
+    RDP_ASSERT(!request.allowLegacyTls);
+    request.allowLegacyTls = true;
+    RdpPreflightRequest copied = request;
+    RdpPreflightRequest moved = std::move(copied);
+    RDP_ASSERT(moved.allowLegacyTls);
+
     RdpCertificateRecord gateway;
     gateway.present = true;
     gateway.fingerprintSha256 =

@@ -373,6 +373,59 @@ RDP_TEST_CASE(moonlight_video_decoder_sink_adopts_only_exact_new_decoder_generat
     RDP_ASSERT(port->lastBinding() == rebound);
 }
 
+RDP_TEST_CASE(moonlight_video_decoder_sink_follows_in_stream_resolution_change_on_new_configuration) {
+    auto port = std::make_shared<FakeOwnedDecoderPort>();
+    auto sink = MoonlightOwnedVideoDecoderSink::createForTesting(port);
+    const auto request = binding({41U, 31U, 231U});
+    RDP_ASSERT_EQ(sink->start(request).status,
+                  MoonlightVideoDecoderStartStatus::Started);
+    RDP_ASSERT_EQ(sink->submit(accessUnit(request, 1,
+                                          MoonlightVideoFrameType::IdR, 1U, true)),
+                  MoonlightVideoSinkStatus::Accepted);
+
+    // The host switched to 2560x1440 mid-game: a new SPS on an IDR, same handles.
+    auto resized = request;
+    resized.width = 2560;
+    resized.height = 1440;
+    port->bindingChanged_ = true;
+    port->reboundBinding_ = resized;
+    RDP_ASSERT_EQ(sink->submit(accessUnit(request, 2,
+                                          MoonlightVideoFrameType::IdR, 2U, true)),
+                  MoonlightVideoSinkStatus::Accepted);
+    const auto changed = sink->snapshot(request.key);
+    RDP_ASSERT(changed.running);
+    RDP_ASSERT_EQ(changed.binding.width, 2560);
+    RDP_ASSERT_EQ(changed.binding.height, 1440);
+    port->bindingChanged_ = false;
+    RDP_ASSERT_EQ(sink->submit(accessUnit(resized, 3,
+                                          MoonlightVideoFrameType::Predicted, 2U, false)),
+                  MoonlightVideoSinkStatus::Accepted);
+    RDP_ASSERT(port->lastBinding() == resized);
+
+    // A size change without a new codec configuration is still a foreign pipeline.
+    auto drifted = resized;
+    drifted.width = 1280;
+    drifted.height = 720;
+    port->bindingChanged_ = true;
+    port->reboundBinding_ = drifted;
+    RDP_ASSERT_EQ(sink->submit(accessUnit(resized, 4,
+                                          MoonlightVideoFrameType::IdR, 2U, false)),
+                  MoonlightVideoSinkStatus::Stale);
+}
+
+RDP_TEST_CASE(moonlight_in_stream_decoder_dimensions_accept_only_new_configuration_in_bounds) {
+    const auto same = moonlightInStreamDecoderDimensions(false, 1920, 1080, 1920, 1080);
+    RDP_ASSERT(same.accepted);
+    RDP_ASSERT_EQ(same.width, 1920);
+    const auto resized = moonlightInStreamDecoderDimensions(true, 1920, 1080, 3840, 2160);
+    RDP_ASSERT(resized.accepted);
+    RDP_ASSERT_EQ(resized.width, 3840);
+    RDP_ASSERT_EQ(resized.height, 2160);
+    RDP_ASSERT(!moonlightInStreamDecoderDimensions(false, 1920, 1080, 3840, 2160).accepted);
+    RDP_ASSERT(!moonlightInStreamDecoderDimensions(true, 1920, 1080, 8192, 2160).accepted);
+    RDP_ASSERT(!moonlightInStreamDecoderDimensions(true, 1920, 1080, 0, 0).accepted);
+}
+
 RDP_TEST_CASE(moonlight_decoder_generation_handoff_adopts_recovery_idr_generation) {
     RDP_ASSERT_EQ(classifyMoonlightDecoderGenerationHandoff(
                       true, 41U, 42U, false),

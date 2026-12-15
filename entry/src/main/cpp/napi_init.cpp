@@ -1,3 +1,4 @@
+#include "vnc/vnc_media_probe_napi.h"
 /**
  * napi_init.cpp — NAPI 模块入口
  *
@@ -19,7 +20,7 @@
 #include "common/stderr_hilog_bridge.h"
 #include "moonlight/moonlight_napi.h"
 #include "terminal/terminal_core_napi.h"
-#include "terminal/ssh_terminal_renderer.h"
+#include "ssh/ssh_lifecycle_napi.h"
 
 #if defined(__has_include)
 #if __has_include("remotedesk_build_identity.h")
@@ -50,22 +51,8 @@ namespace DecoderNapi {
 namespace AudioPlayerNapi {
     napi_value Init(napi_env env, napi_value exports);
 }
-namespace AudioCapturerNapi {
-    napi_value Init(napi_env env, napi_value exports);
-}
-namespace InputHandlerNapi {
-    napi_value Init(napi_env env, napi_value exports);
-}
-namespace ClipboardBridgeNapi {
-    napi_value Init(napi_env env, napi_value exports);
-}
+#include "audio/mic_uplink_registry.h"
 namespace ExtensionLoaderNapi {
-    napi_value Init(napi_env env, napi_value exports);
-}
-namespace SecurityNapi {
-    napi_value Init(napi_env env, napi_value exports);
-}
-namespace RdpSecurityKeyNapi {
     napi_value Init(napi_env env, napi_value exports);
 }
 
@@ -108,7 +95,7 @@ static napi_value InitVersionInfo(napi_env env, napi_value exports) {
 #else
     SetStringProperty(env, versionObj, "buildType", "debug");
 #endif
-    SetStringProperty(env, versionObj, "appVersion", "1.2.0");
+    SetStringProperty(env, versionObj, "appVersion", "1.3.4");
     SetStringProperty(env, versionObj, "gitShortSha", REMOTEDESK_GIT_SHORT_SHA);
     SetStringProperty(env, versionObj, "buildTimeUtc", REMOTEDESK_BUILD_TIME_UTC);
     SetIntProperty(env, versionObj, "rustDeskFfiAbiVersion", 2);
@@ -117,7 +104,7 @@ static napi_value InitVersionInfo(napi_env env, napi_value exports) {
     napi_set_named_property(env, exports, "VERSION", versionObj);
 
     OH_LOG_INFO(LOG_APP,
-                "[NAPI] rdpnapi loaded version=1.0.1 api=21 app=1.2.0 build=%{public}s",
+                "[NAPI] rdpnapi loaded version=1.0.1 api=21 app=1.3.4 build=%{public}s",
                 REMOTEDESK_GIT_SHORT_SHA);
     return exports;
 }
@@ -132,6 +119,9 @@ static napi_value InitVersionInfo(napi_env env, napi_value exports) {
 namespace LocalNameResolverNapi { void Init(napi_env env, napi_value exports); }
 
 namespace SystemKeyCaptureNapi { void Init(napi_env env, napi_value exports); }
+
+namespace PageSweepNapi { void Init(napi_env env, napi_value exports); }
+namespace GlassControlNapi { void Init(napi_env env, napi_value exports); }
 
 static napi_value Init(napi_env env, napi_value exports) {
     // RustDesk FFI logs with eprintln!; make them part of the device log.
@@ -157,34 +147,22 @@ static napi_value Init(napi_env env, napi_value exports) {
     OH_LOG_INFO(LOG_APP, "[NAPI] Decoder 已注册");
 
     LocalNameResolverNapi::Init(env, exports);
+    PageSweepNapi::Init(env, exports);
+    GlassControlNapi::Init(env, exports);
 
     // 音频管线
     AudioPlayerNapi::Init(env, exports);
     OH_LOG_INFO(LOG_APP, "[NAPI] AudioPlayer 已注册");
 
-    AudioCapturerNapi::Init(env, exports);
-    OH_LOG_INFO(LOG_APP, "[NAPI] AudioCapturer 已注册");
+    MicUplink::Init(env, exports);
 
-    // 输入处理
-    InputHandlerNapi::Init(env, exports);
-    OH_LOG_INFO(LOG_APP, "[NAPI] InputHandler 已注册");
-
-    // 剪贴板桥接
-    ClipboardBridgeNapi::Init(env, exports);
-    OH_LOG_INFO(LOG_APP, "[NAPI] ClipboardBridge 已注册");
-
-    // 安全管理
-    SecurityNapi::Init(env, exports);
-    if (RdpSecurityKeyNapi::Init(env, exports) == nullptr) { return nullptr; }
-    OH_LOG_INFO(LOG_APP, "[NAPI] Security 已注册");
+    VncMediaProbeNapi::Init(env, exports);
 
     // 终端核心 (Rust terminal_core bridge)
     TerminalCoreNapi::Init(env, exports);
     OH_LOG_INFO(LOG_APP, "[NAPI] TerminalCore 已注册");
 
-    // SSH 终端原生渲染器 (OH_Drawing 画布)
-    SshTerminalRendererNapi::Init(env, exports);
-    OH_LOG_INFO(LOG_APP, "[NAPI] SshTerminalRenderer 已注册");
+    SshLifecycleNapi::Init(env, exports);
 
     // Moonlight typed bridge remains runtime fail-closed until the in-HAP
     // identity/transport receipts exist. Registering the DTO boundary does not

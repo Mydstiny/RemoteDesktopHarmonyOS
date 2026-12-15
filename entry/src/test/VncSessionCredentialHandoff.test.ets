@@ -1,5 +1,6 @@
 import { describe, it, expect } from '@ohos/hypium';
 import { VncSessionCredentialHandoff } from '../main/ets/services/VncSessionCredentialHandoff';
+import { VncRsaAesRetryCredential, vncRsaAesRetryCredentialFor } from '../main/ets/services/vnc/VncRsaAesTrustPolicy';
 
 export default function vncSessionCredentialHandoffTest(): void {
   describe('VncSessionCredentialHandoff', (): void => {
@@ -41,6 +42,49 @@ export default function vncSessionCredentialHandoffTest(): void {
       expect(handoff.bind('test-user', 'bound-host', endpointB, 'test-user', 7)).assertFalse();
       expect(handoff.takeDecision(
         'test-user', 'bound-host', endpointA, 'test-user', 7)).assertNull();
+    });
+
+    it('carries_a_typed_password_across_an_rsa_aes_trust_retry_only_for_the_same_binding', 0, (): void => {
+      const handoff = VncSessionCredentialHandoff.getInstance();
+      const endpointA: string =
+        'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+      const endpointB: string =
+        'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
+      // A saved password, a Mac 高性能 host or a missing binding hold nothing.
+      expect(vncRsaAesRetryCredentialFor(false, false, 'test-user', 'ra2-host', 'typed', endpointA, 'test-user', 7))
+        .assertNull();
+      expect(vncRsaAesRetryCredentialFor(true, true, 'test-user', 'ra2-host', 'typed', endpointA, 'test-user', 7))
+        .assertNull();
+      expect(vncRsaAesRetryCredentialFor(true, false, 'test-user', 'ra2-host', 'typed', endpointA, 'test-user', 0))
+        .assertNull();
+      const held: VncRsaAesRetryCredential | null =
+        vncRsaAesRetryCredentialFor(true, false, ' test-user ', 'ra2-host', 'typed', endpointA, 'test-user', 7);
+      expect(held === null).assertFalse();
+      if (held === null) { return; }
+      // Same endpoint and account generation: the host list's preflight finds it bound and skips the prompt.
+      handoff.clear('test-user', 'ra2-host');
+      expect(handoff.put(held.userId, held.hostId, held.password, held.endpointBindingFingerprint,
+        held.accountOwnerScopeId, held.accountGeneration)).assertTrue();
+      expect(handoff.bind('test-user', 'ra2-host', endpointA, 'test-user', 7)).assertTrue();
+      expect(handoff.takeDecision('test-user', 'ra2-host', endpointA, 'test-user', 7)?.password)
+        .assertEqual('typed');
+      // The address or the account generation changed meanwhile: the password is dropped and the user is asked.
+      expect(handoff.put(held.userId, held.hostId, held.password, held.endpointBindingFingerprint,
+        held.accountOwnerScopeId, held.accountGeneration)).assertTrue();
+      expect(handoff.bind('test-user', 'ra2-host', endpointB, 'test-user', 7)).assertFalse();
+      expect(handoff.has('test-user', 'ra2-host')).assertFalse();
+      expect(handoff.put(held.userId, held.hostId, held.password, held.endpointBindingFingerprint,
+        held.accountOwnerScopeId, held.accountGeneration)).assertTrue();
+      expect(handoff.bind('test-user', 'ra2-host', endpointA, 'test-user', 8)).assertFalse();
+      expect(handoff.has('test-user', 'ra2-host')).assertFalse();
+      // The old page's teardown keeps only the retry's credential and drops every other pending one.
+      expect(handoff.put('test-user', 'other-host', 'other')).assertTrue();
+      expect(handoff.put(held.userId, held.hostId, held.password, held.endpointBindingFingerprint,
+        held.accountOwnerScopeId, held.accountGeneration)).assertTrue();
+      handoff.clearAllExcept('test-user', 'ra2-host');
+      expect(handoff.has('test-user', 'other-host')).assertFalse();
+      expect(handoff.has('test-user', 'ra2-host')).assertTrue();
+      handoff.clear('test-user', 'ra2-host');
     });
   });
 }

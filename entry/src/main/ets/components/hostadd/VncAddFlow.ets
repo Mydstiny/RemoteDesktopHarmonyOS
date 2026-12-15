@@ -1,14 +1,21 @@
+import { LiquidCheck } from '../ui/LiquidCheckbox';
+
+import { common } from '@kit.AbilityKit';
+import { forgetVncRsaAesPins, hasVncRsaAesPins } from '../../services/vnc/VncRsaAesKeyPinStore';
+import { ColorMetrics, LengthMetrics } from '@kit.ArkUI';
 /**
- * VNC host wizard shared by the modern and classic host FAB paths.
+ * VNC host wizard (全新视觉) opened from the host FAB and from VNC settings.
  *
- * The modern wizard uses two user-facing steps: endpoint, then access/control
- * with a non-sensitive summary. Passwords never appear in the summary and no
- * username field is exposed because the current native viewer uses VNC
- * password authentication.
+ * The standard wizard uses two user-facing steps: endpoint, then access/control
+ * with a non-sensitive summary. Passwords never appear in the summary. The
+ * optional username is only used for macOS Screen Sharing account login
+ * (Apple Remote Desktop security type 30); without it the native viewer uses
+ * VNC password authentication.
  */
-import { accentSecondaryText, appUiOnAccentText } from '../../common/AppUiColorPolicy';
-import { promptAction } from '@kit.ArkUI';
-import { Palette, buildDark, buildLight } from '../../common/Theme';
+import { requestCryptoUnlock } from '../../services/CryptoUnlockCoordinator';
+import { appUiButtonFill } from '../../common/AppUiColorPolicy';
+import { AppConfig, AppMotion, Palette, themePalette } from '../../common/Theme';
+import { AppRadius, AppSize, AppSpace, AppStroke, AppType, AppWeight } from '../../common/AppTokens';
 import { DataCrypto } from '../../services/DataCrypto';
 import {
   VncHostValues,
@@ -33,36 +40,74 @@ import {
   vncSecretEditDecision
 } from '../../services/VncSecretEditPolicy';
 import { vncGatewayAvailability } from '../../services/VncGatewayProtocolPolicy';
-import { protocolIcon } from '../../services/ProtocolIconPolicy';
 import {
   VNC_HOST_ADD_STEP_COUNT,
   nextVncFlowStep,
   previousVncFlowStep
 } from '../../services/VncHostFlowPolicy';
-import { VncSheetScaffold } from '../vnc/VncSheetScaffold';
+import { VNC_SHEET_MAX_WIDTH } from '../../services/VncSheetLayoutPolicy';
+import { HostAddHeader } from './HostAddHeader';
+import { HostAddWindowHeight } from './HostAddWindowHeight';
+import { resolveHostAddBodyMaxHeight } from '../../services/HostAddSheetLayoutPolicy';
+import { AppButton, AppButtonKind, AppButtonSize } from '../ui/AppButton';
+import { AppBanner, AppBannerKind } from '../ui/AppBanner';
+import { AppFormField } from '../ui/AppFormField';
+import { AppGroup, AppGroupDivider } from '../ui/AppGroup';
+import { AppConfirmOptions, AppToastKind, appConfirm, appToast } from '../ui/AppFeedback';
+import { AppSettingsSwitchRow } from '../AppSettingsSwitchRow';
+import { SlidingSegment, SlidingSegmentTone } from '../SlidingSegment';
+import { t, tr, I18N_STORAGE_REVISION_KEY } from '../../services/i18n/I18nService';
 
 /** The VNC host summary in the words of the buttons the user picked, not the stored values. */
 function vncSecurityPolicyLabel(policy: string): string {
-  if (policy === 'secure_only') { return '仅 TLS'; }
-  if (policy === 'allow_plaintext') { return '允许明文'; }
-  return '可信网络';
+  if (policy === 'secure_only') { return t('vnc.vncsettingssheet.bf7943', undefined, '仅加密'); }
+  if (policy === 'allow_plaintext') { return t('vnc.vncsettingssheet.455470', undefined, '允许明文'); }
+  return t('vnc.vncsettingssheet.3e9025', undefined, '可信网络');
 }
 
 function vncScalingModeLabel(mode: string): string {
-  if (mode === 'integer') { return '整数'; }
+  if (mode === 'integer') { return t('vnc.vncaddflow.58306b', undefined, '整数'); }
   if (mode === 'one_to_one') { return '1:1'; }
-  if (mode === 'pan') { return '平移'; }
-  return '适应';
+  if (mode === 'pan') { return t('vnc.vncaddflow.0e855e', undefined, '平移'); }
+  return t('vnc.vncsessiontoolbar.a4fe59', undefined, '适应');
 }
+
+interface VncSummaryRowProps {
+  label: string;
+  value: string;
+}
+
+/** The pick-one values in the order their slider shows them. */
+const VNC_TRANSPORTS: VncTransport[] = ['direct_tcp', 'ultravnc_repeater'];
+const VNC_TRANSPORT_LABELS: string[] = ['TCP 直连', 'Repeater'];
+/** The line under the transport slider, for the chosen option (the old cards' subtitles). */
+const VNC_TRANSPORT_CAPTIONS: string[] = ['服务器地址 + 端口', 'Gateway + target ID'];
+const VNC_SECURITY_POLICIES: VncSecurityPolicy[] = ['secure_only', 'trusted_network', 'allow_plaintext'];
+const VNC_SECURITY_POLICY_LABELS: string[] = ['仅加密', '可信网络', '允许明文'];
+const VNC_SCALING_MODES: VncScalingMode[] = ['fit', 'integer', 'one_to_one', 'pan'];
+const VNC_SCALING_MODE_LABELS: string[] = ['适应', '整数', '1:1', '平移'];
+/** How far a step slides in from the side it comes from. */
+const VNC_STEP_SHIFT: number = 24;
+/** Width of the label column in the summary. */
+const VNC_REVIEW_LABEL_WIDTH: number = 92;
+/** Bottom inset of the pinned action bar (as VncSheetScaffold had it). */
+const VNC_FOOTER_SAFE_PADDING: number = AppSpace.lg + AppSpace.sm;
+
+
+/** Plain fields from an imported host file. Credentials are never part of it. */
+export interface VncAddPrefill { label: string; address: string; port: number; username: string; }
 
 @Component
 export struct VncAddFlow {
+  @StorageProp(I18N_STORAGE_REVISION_KEY) i18nRevision: number = 0;
   @StorageProp('currentTheme') theme: string = 'light';
   @StorageProp('accentColor') accentColor: string = '#007DFF';
   @StorageLink('remoteDesktopBgFlag') @Watch('onBackgroundStateChange')
   appInBackground: boolean = false;
   @Prop gateways: VncGatewayView[] = [];
   @Prop initialHost: VncHostView | null = null;
+  /** A new host pre-filled from an imported file; never an edit. */
+  @Prop prefill: VncAddPrefill | null = null;
   @Prop editingId: string = '';
   @Prop fitContent: boolean = false;
   onBackToProtocols: () => void = (): void => {};
@@ -76,12 +121,18 @@ export struct VncAddFlow {
       _plainStorageConfirmed: boolean, _passwordMutation: SecretEditMutationKind): void => {};
 
   @State step: number = 0;
+  /** Which way the last step change went, so the new step slides in from that side. */
+  @State private stepForward: boolean = true;
+  @State private hoverGatewayId: string = '';
+  @State private pressGatewayId: string = '';
   @State @Watch('reportDirty') transport: VncTransport = 'direct_tcp';
+  /** The 虚拟组网 line picked under the address (spec 8); HostListPage writes it once the record has its id. */
   @State repeaterMode: VncRepeaterMode = 'mode12';
   @State @Watch('reportDirty') label: string = '';
   @State @Watch('reportDirty') directAddress: string = '';
   @State @Watch('reportDirty') repeaterTargetId: string = '';
   @State @Watch('reportDirty') portText: string = '5900';
+  @State @Watch('reportDirty') username: string = '';
   @State password: string = '';
   @State passwordConfigured: boolean = false;
   @State @Watch('reportDirty') passwordChanged: boolean = false;
@@ -104,7 +155,14 @@ export struct VncAddFlow {
   private readonly hosts: VncHostService = VncHostService.getInstance();
   private readonly secretPresentation: SecretPresentationStore = SecretPresentationStore.getInstance();
   private cryptoStateUnsubscribe: (() => void) | null = null;
+  /** Pinned layout (host-add sheet): the window height and the measured header and action bar bound the middle. */
+  @State private windowHeightVp: number = 0;
+  @State private headerHeightVp: number = 0;
+  @State private footerHeightVp: number = 0;
+  private readonly windowHeight: HostAddWindowHeight = new HostAddWindowHeight();
   private secretPresentationUnsubscribe: (() => void) | null = null;
+  /** This host has a pinned RSA-AES server key on this device (RealVNC / TigerVNC). */
+  @State private rsaAesPinned: boolean = false;
 
   private onSaveError(): void {
     if (this.saveError !== '') { this.errorText = this.saveError; }
@@ -123,18 +181,33 @@ export struct VncAddFlow {
     }
   }
 
-  /** The typed password counts through passwordChanged: a remembered one restored later is not an edit. */
+  /**
+   * The typed password counts through passwordChanged: a remembered one restored later is not an edit.
+   * A new host counts typed fields only, so a slider or switch tapped on its own (transport, gateway, security,
+   * scaling, clipboard, Mac options…) loses nothing worth a question; an edit of a saved host counts every choice.
+   */
   private draftSnapshot(): string {
+    if (this.initialHost === null) {
+      return JSON.stringify([this.label, this.directAddress, this.repeaterTargetId, this.portText, this.username,
+        this.passwordChanged]);
+    }
     return JSON.stringify([this.transport, this.label, this.directAddress, this.repeaterTargetId, this.portText,
-      this.passwordChanged, this.rememberPassword, this.gatewayId, this.tls, this.viewOnly,
+      this.username, this.passwordChanged, this.rememberPassword, this.gatewayId, this.tls, this.viewOnly,
       this.displayOverrideEnabled, this.scalingMode, this.clipboardEnabled, this.securityPolicy]);
   }
 
   private pal(): Palette {
-    return this.theme === 'light' ? buildLight(this.accentColor) : buildDark(this.accentColor);
+    return themePalette(this.theme, this.accentColor);
   }
 
   aboutToAppear(): void {
+    if (this.initialHost !== null) {
+      this.rsaAesPinned = hasVncRsaAesPins(getContext(this) as common.Context, this.initialHost.userId,
+        this.initialHost.id);
+    }
+    if (this.fitContent) {
+      this.windowHeight.start(this.getUIContext(), (heightVp: number): void => { this.windowHeightVp = heightVp; });
+    }
     if (this.cryptoStateUnsubscribe === null) {
       this.cryptoStateUnsubscribe = DataCrypto.getInstance().onStateChange(
         (ready: boolean, _configured: boolean): void => {
@@ -188,6 +261,7 @@ export struct VncAddFlow {
       if (host.transport === 'direct_tcp') { this.directAddress = host.host; }
       else { this.repeaterTargetId = host.host; }
       this.portText = host.port.toString();
+      this.username = host.username;
       this.rememberPassword = host.rememberPassword;
       this.passwordConfigured = host.passwordConfigured;
       if (!this.appInBackground && !this.passwordHidden()) {
@@ -208,10 +282,18 @@ export struct VncAddFlow {
         this.portText = gateway.port.toString();
       }
     }
+    const prefill: VncAddPrefill | null = host === null ? this.prefill : null;
+    if (prefill !== null) {
+      this.label = prefill.label;
+      this.directAddress = prefill.address;
+      if (prefill.port > 0) { this.portText = prefill.port.toString(); }
+      this.username = prefill.username;
+    }
     this.draftBaseline = this.draftSnapshot();
   }
 
   aboutToDisappear(): void {
+    this.windowHeight.stop();
     if (this.cryptoStateUnsubscribe !== null) {
       this.cryptoStateUnsubscribe();
       this.cryptoStateUnsubscribe = null;
@@ -232,7 +314,7 @@ export struct VncAddFlow {
 
   private redactedValue(value: string): string {
     const normalized: string = value.trim();
-    if (normalized.length <= 4) { return normalized === '' ? '未填写' : '•••'; }
+    if (normalized.length <= 4) { return normalized === '' ? t('vnc.vncaddflow.287a1d', undefined, '未填写', this.i18nRevision) : '•••'; }
     return normalized.substring(0, 2) + '…' + normalized.substring(normalized.length - 2);
   }
 
@@ -279,8 +361,8 @@ export struct VncAddFlow {
     this.passwordConfigured = false;
     this.passwordFromStoredProjection = false;
     this.passwordProjectionInvalidated = true;
-    this.errorText =
-      'VNC 主机认证绑定已变化；为避免误用密码，请关闭后重新打开编辑面板';
+    this.errorText = t('vnc.vncaddflow.2ff8c3', undefined, '这台 VNC 主机的认证信息已变化', this.i18nRevision) +
+      t('vnc.vncaddflow.a050a1', undefined, '；为避免误用密码，请关闭后重新打开编辑面板', this.i18nRevision);
   }
 
   private restoreStoredPasswordProjection(): void {
@@ -337,7 +419,7 @@ export struct VncAddFlow {
 
   private selectGateway(gateway: VncGatewayView): void {
     if (!this.gatewaySelectable(gateway)) {
-      this.errorText = '只有已启用且支持 mode12 的 VNC Repeater Gateway 可以用于当前 viewer';
+      this.errorText = t('vnc.vncaddflow.affa6d', undefined, '只能选择已启用且支持 mode12 的 VNC 网关', this.i18nRevision);
       return;
     }
     this.gatewayId = gateway.id;
@@ -349,34 +431,34 @@ export struct VncAddFlow {
   }
 
   private stepTitle(): string {
-    if (this.step === 0) { return '连接方式与基础信息'; }
-    return this.editingId.trim() === '' ? '访问、操控与确认' : '访问、操控与确认更新';
+    if (this.step === 0) { return t('vnc.vncaddflow.d24946', undefined, '连接方式与基础信息', this.i18nRevision); }
+    return this.editingId.trim() === '' ? t('vnc.vncaddflow.6155bc', undefined, '访问、操控与确认', this.i18nRevision) : t('vnc.vncaddflow.770dbb', undefined, '访问、操控与确认更新', this.i18nRevision);
   }
 
   private stepDetail(): string {
-    if (this.step === 0) { return '先确定直连还是已保存的 VNC Gateway'; }
-    return '密码、TLS、控制与显示在一处确认；摘要不会显示密码';
+    if (this.step === 0) { return t('vnc.vncaddflow.530764', undefined, '先选择直连，或已保存的 VNC 网关', this.i18nRevision); }
+    return t('vnc.vncaddflow.e75de5', undefined, '密码、TLS、控制与显示在一处确认；摘要不会显示密码', this.i18nRevision);
   }
 
   private endpointValid(): boolean {
-    if (this.label.trim() === '') { this.errorText = '请填写 VNC 主机名称'; return false; }
+    if (this.label.trim() === '') { this.errorText = t('vnc.vncaddflow.b23347', undefined, '请填写 VNC 主机名称', this.i18nRevision); return false; }
     if (this.endpointAddress().trim() === '') {
-      this.errorText = this.transport === 'direct_tcp' ? '请填写服务器地址' : '请填写 Repeater target ID';
+      this.errorText = this.transport === 'direct_tcp' ? t('vnc.vncaddflow.9ac298', undefined, '请填写服务器地址', this.i18nRevision) : t('vnc.vncaddflow.5f1804', undefined, '请填写 Repeater 目标 ID', this.i18nRevision);
       return false;
     }
     const port: number = Number(this.portText);
     if (!Number.isFinite(port) || port < 1 || port > 65535) {
-      this.errorText = 'VNC 端口必须在 1-65535 之间';
+      this.errorText = t('vnc.vncaddflow.8fce1d', undefined, 'VNC 端口必须在 1-65535 之间', this.i18nRevision);
       return false;
     }
     if (this.transport === 'ultravnc_repeater') {
       const gateway: VncGatewayView | undefined = this.selectedGateway();
       if (gateway === undefined || !this.gatewaySelectable(gateway)) {
-        this.errorText = '请选择一个已启用的 VNC 中继';
+        this.errorText = t('vnc.vncaddflow.87b192', undefined, '请选择一个已启用的 VNC 中继', this.i18nRevision);
         return false;
       }
       if (gateway.repeaterMode !== 'mode12') {
-        this.errorText = '这个中继的模式暂不支持：目前只支持 UltraVNC 中继的 mode12';
+        this.errorText = t('vnc.vncaddflow.d3ee0a', undefined, '这个中继的模式暂不支持：目前只支持 UltraVNC 中继的 mode12', this.i18nRevision);
         return false;
       }
     }
@@ -390,7 +472,7 @@ export struct VncAddFlow {
       label: this.label.trim(),
       host: this.endpointAddress().trim(),
       port: Number(this.portText),
-      username: '',
+      username: this.username.trim(),
       gatewayId: this.transport === 'direct_tcp' ? '' : this.gatewayId.trim(),
       transport: this.transport,
       repeaterMode: this.repeaterMode,
@@ -402,30 +484,49 @@ export struct VncAddFlow {
       securityPolicy: this.securityPolicy,
       tls: this.tls,
       locked: initialHost === null ? false : initialHost.locked,
-      lockType: initialHost === null ? 0 : initialHost.lockType
+      lockType: initialHost === null ? 0 : initialHost.lockType,
+      // The editor keeps the record's stored mode.
+      connectionMode: initialHost !== null && initialHost.connectionMode === 'apple_hp' ? 'apple_hp' : 'standard',
+      appleHevc444: initialHost !== null && initialHost.appleHevc444 === true,
+      appleAudioMuted: initialHost !== null && initialHost.appleAudioMuted === true,
+      appleFixedResolution: initialHost !== null && initialHost.appleFixedResolution === true
     };
     const errors: string[] = validateVncHost(values);
     if (errors.length > 0) { this.errorText = errors[0]; return null; }
     if (values.transport === 'direct_tcp') {
       values.host = canonicalVncNetworkHost(values.host, values.port);
     }
-    if (this.securityPolicy === 'secure_only' && !this.tls) {
-      this.errorText = '当前安全策略要求 TLS，请打开 TLS 或选择可信网络/允许明文';
-      return null;
-    }
+    // 仅加密 without TLS is allowed: the connection then accepts only RSA-AES with a trusted server key.
     return values;
   }
+
+  private stepCount(): number { return VNC_HOST_ADD_STEP_COUNT; }
 
   private next(): void {
     this.errorText = '';
     if (this.step === 0 && !this.endpointValid()) { return; }
-    this.step = nextVncFlowStep(this.step, VNC_HOST_ADD_STEP_COUNT);
+    this.changeStep(nextVncFlowStep(this.step, this.stepCount()), true);
+  }
+
+  /** Slides the next step in from the side it comes from (a plain cross-fade under reduced motion). */
+  private changeStep(target: number, forward: boolean): void {
+    if (target === this.step) { return; }
+    this.stepForward = forward;
+    this.getUIContext().animateTo(AppMotion.spring(AppMotion.springStandard()), (): void => { this.step = target; });
+  }
+
+  private stepTransition(): TransitionEffect {
+    if (AppMotion.reduced()) { return TransitionEffect.OPACITY.animation({ duration: 0 }); }
+    const shift: number = this.stepForward ? VNC_STEP_SHIFT : -VNC_STEP_SHIFT;
+    return TransitionEffect.asymmetric(
+      TransitionEffect.OPACITY.combine(TransitionEffect.translate({ x: shift })),
+      TransitionEffect.OPACITY.combine(TransitionEffect.translate({ x: -shift })));
   }
 
   private back(): void {
     this.errorText = '';
     if (this.step > 0) {
-      this.step = previousVncFlowStep(this.step, VNC_HOST_ADD_STEP_COUNT);
+      this.changeStep(previousVncFlowStep(this.step, this.stepCount()), false);
     } else {
       this.onBackToProtocols();
     }
@@ -435,13 +536,13 @@ export struct VncAddFlow {
     connectNow: boolean, plainStorageConfirmed: boolean,
     passwordMutation: SecretEditMutationKind): void {
     if (this.securityPolicy === 'allow_plaintext') {
-      promptAction.showDialog({
-        title: '确认允许 VNC 明文连接',
-        message: '该策略会允许不加密的 VNC 连接。请确认当前网络可信，并了解密码和屏幕内容可能被窃听。',
-        buttons: [{ text: '取消', color: this.pal().text2 }, { text: '确认保存', color: this.pal().danger }]
-      }).then((result: Object): void => {
-        const dialogResult: Record<string, number> = result as Record<string, number>;
-        if (dialogResult['index'] === 1) {
+      const plaintext: AppConfirmOptions = {
+        title: t('vnc.vncaddflow.7ac1d7', undefined, '确认允许 VNC 明文连接', this.i18nRevision),
+        message: t('vnc.vncaddflow.da38ed', undefined, '该策略会允许不加密的 VNC 连接。请确认当前网络可信，并了解密码和屏幕内容可能被窃听。', this.i18nRevision),
+        cancelLabel: t('vnc.vnccertificatetrustmanagersh.4d0b46', undefined, '取消', this.i18nRevision), confirmLabel: t('vnc.vncsettingssheet.706df2', undefined, '确认保存', this.i18nRevision), destructive: true
+      };
+      appConfirm(plaintext).then((confirmed: boolean): void => {
+        if (confirmed) {
           this.onSave(values, password, connectNow, plainStorageConfirmed, passwordMutation);
         }
       });
@@ -452,8 +553,8 @@ export struct VncAddFlow {
 
   private save(connectNow: boolean): void {
     if (this.passwordProjectionInvalidated) {
-      this.errorText =
-        'VNC 主机认证绑定已变化；请关闭后重新打开编辑面板再保存或连接';
+      this.errorText = t('vnc.vncaddflow.2ff8c3', undefined, '这台 VNC 主机的认证信息已变化', this.i18nRevision) +
+        t('vnc.vncaddflow.af561a', undefined, '；请关闭后重新打开编辑面板再保存或连接', this.i18nRevision);
       return;
     }
     const values: VncHostValues | null = this.buildValues();
@@ -463,18 +564,18 @@ export struct VncAddFlow {
     if (password.length > 0 && this.rememberPassword) {
       const crypto: DataCrypto = DataCrypto.getInstance();
       if (crypto.isSetupComplete() && !crypto.isReady()) {
-        this.errorText = '应用加密已锁定；请先解锁，或关闭“记住密码”后保存';
+        this.errorText = t('vnc.vncaddflow.5cb212', undefined, '应用加密已锁定；请先解锁，或关闭「记住密码」后保存', this.i18nRevision);
+        void requestCryptoUnlock(this.getUIContext(), getContext(this) as common.Context, t('vnc.vncaddflow.e0422a', undefined, '解锁后可继续此操作。', this.i18nRevision));
         return;
       }
       if (!crypto.isSetupComplete()) {
-        promptAction.showDialog({
-          title: '确认保存未加密密码',
-          message: '应用加密未启用。打开“记住密码”会把 VNC 密码以未加密形式保存到 VNC 数据中；也可以关闭此选项，仅在连接时临时输入。',
-          buttons: [{ text: '关闭记住密码', color: this.pal().text2 },
-            { text: '确认保存', color: this.pal().danger }]
-        }).then((result: Object): void => {
-          const dialogResult: Record<string, number> = result as Record<string, number>;
-          if (dialogResult['index'] === 1) {
+        const unencrypted: AppConfirmOptions = {
+          title: t('vnc.vncaddflow.045ce9', undefined, '确认保存未加密密码', this.i18nRevision),
+          message: t('vnc.vncaddflow.cbd62d', undefined, '应用加密未启用。打开「记住密码」会把 VNC 密码以未加密形式保存到 VNC 数据中；也可以关闭此选项，仅在连接时临时输入。', this.i18nRevision),
+          cancelLabel: t('vnc.vncaddflow.546ecc', undefined, '关闭记住密码', this.i18nRevision), confirmLabel: t('vnc.vncsettingssheet.706df2', undefined, '确认保存', this.i18nRevision), destructive: true
+        };
+        appConfirm(unencrypted).then((confirmed: boolean): void => {
+          if (confirmed) {
             this.dispatchSave(values, password, connectNow, true,
               decision.storageMutation);
           }
@@ -487,308 +588,467 @@ export struct VncAddFlow {
   }
 
   private rememberPasswordDetail(): string {
-    if (!this.rememberPassword) { return '关闭后不保存密码；连接时可以临时输入'; }
+    if (!this.rememberPassword) { return t('vnc.vncaddflow.f8bad2', undefined, '关闭后不保存密码；连接时可以临时输入', this.i18nRevision); }
     const crypto: DataCrypto = DataCrypto.getInstance();
-    if (crypto.isReady()) { return '使用应用加密保存到独立 VNC secret'; }
-    if (crypto.isSetupComplete()) { return '应用加密已锁定，解锁后才能保存；仍可临时连接'; }
-    return '应用加密未启用，保存前会单独确认未加密风险';
+    if (crypto.isReady()) { return t('vnc.vncaddflow.4af3b5', undefined, '由应用加密保护，单独保存', this.i18nRevision); }
+    if (crypto.isSetupComplete()) { return t('vnc.vncaddflow.63866d', undefined, '应用加密已锁定，解锁后才能保存；仍可临时连接', this.i18nRevision); }
+    return t('vnc.vncaddflow.37bbf7', undefined, '应用加密未启用，保存前会单独确认未加密风险', this.i18nRevision);
   }
 
   private securityStorageHint(): string {
     if (this.password.length === 0 && this.passwordConfigured) {
       return this.rememberPassword
         ? (this.passwordHidden()
-          ? '当前已有已保存密码（不回显）；留空会继续保留，输入新密码才会替换'
-          : '当前已有已保存密码；未修改会保留，输入新密码会替换')
-        : '当前已有已保存密码；关闭“记住密码”并保存会删除它';
+          ? t('vnc.vncaddflow.8bf413', undefined, '已保存密码（不回显）；留空会继续保留，输入新密码才会替换', this.i18nRevision)
+          : t('vnc.vncaddflow.1e3e83', undefined, '已保存密码；不修改会保留，输入新密码会替换', this.i18nRevision))
+        : t('vnc.vncaddflow.4d6d65', undefined, '已保存密码；关闭「记住密码」并保存会删除它', this.i18nRevision);
     }
-    if (this.password.length === 0) { return '未填写密码；连接时可按需输入'; }
-    return this.rememberPassword ? '密码将按上方选项保存；不会出现在确认摘要' :
-      '密码仅用于本次保存并连接；关闭后不会保留';
+    if (this.password.length === 0) { return t('vnc.vncaddflow.ff87b5', undefined, '未填写密码；连接时可按需输入', this.i18nRevision); }
+    return this.rememberPassword ? t('vnc.vncaddflow.686651', undefined, '密码将按上方选项保存；不会出现在确认摘要', this.i18nRevision) :
+      t('vnc.vncaddflow.f9bdef', undefined, '密码仅用于本次保存并连接；关闭后不会保留', this.i18nRevision);
   }
 
-  @Builder private field(title: string, value: string, hint: string,
-    change: (value: string) => void, password: boolean = false) {
-    Column() {
-      Text(title).fontSize(12).fontColor(this.pal().text2).margin({ bottom: 5 })
-      TextInput({ text: value, placeholder: hint }).height(44).fontSize(14)
-        .type(password ? InputType.Password : InputType.Normal)
-        .fontColor(this.pal().text).placeholderColor(this.pal().text3)
-        .backgroundColor(this.pal().surface).borderRadius(11)
-        .padding({ left: 12, right: 12 }).onChange(change)
-    }.alignItems(HorizontalAlign.Start).width('100%').margin({ bottom: 12 })
+
+  private isNew(): boolean { return this.editingId.trim() === ''; }
+
+  private flowTitle(): string {
+    return this.isNew() ? t('vnc.vncaddflow.92251c', undefined, '添加 VNC 主机', this.i18nRevision) : t('vnc.vncaddflow.d7e869', undefined, '编辑 VNC 主机', this.i18nRevision);
   }
 
-  @Builder private transportButton(title: string, subtitle: string, value: VncTransport) {
-    Column() {
-      SymbolGlyph(protocolIcon(value === 'direct_tcp' ? 'vnc' : 'vnc_gateway')).fontSize(22)
-        .fontColor([this.transport === value ? appUiOnAccentText(this.accentColor) : this.pal().text2])
-      Text(title).fontSize(14).fontWeight(FontWeight.Medium)
-        .fontColor(this.transport === value ? appUiOnAccentText(this.accentColor) : this.pal().text).margin({ top: 6 })
-      Text(subtitle).fontSize(10)
-        .fontColor(this.transport === value ? accentSecondaryText(this.accentColor, '#DDEEFF') : this.pal().text3)
-        .margin({ top: 3 })
-    }.alignItems(HorizontalAlign.Start).layoutWeight(1).padding(12).borderRadius(12)
-      .backgroundColor(this.transport === value ? this.accentColor : this.pal().surface)
-      .onClick((): void => { this.selectTransport(value); })
+  /** Step 1's back returns to the protocol list (an edit opened elsewhere just leaves); later ones go one step back. */
+  private backLabel(): string {
+    if (this.step > 0) { return t('vnc.vncaddflow.ea43b5', undefined, '返回上一步', this.i18nRevision); }
+    return this.isNew() ? t('vnc.vncaddflow.963978', undefined, '返回协议选择', this.i18nRevision) : t('vnc.vnccertificatetrustmanagersh.4d0b46', undefined, '取消', this.i18nRevision);
   }
 
-  @Builder private securityButton(title: string, value: VncSecurityPolicy, danger: boolean = false,
-    marginLeft: number = 0) {
-    Button(title).layoutWeight(1).height(36).borderRadius(9)
-      .backgroundColor(this.securityPolicy === value
-        ? (danger ? this.pal().danger : this.accentColor) : this.pal().surface)
-      // White on the danger fill; on the accent fill the colour that reads on that accent.
-      .fontColor(this.securityPolicy === value ? (danger ? '#FFFFFF' : appUiOnAccentText(this.accentColor)) : this.pal().text2)
-      .fontSize(11).margin({ left: marginLeft })
-      .onClick((): void => { this.securityPolicy = value; this.errorText = ''; })
+  private savedPasswordHelper(): string {
+    return this.passwordConfigured && this.password.length === 0 && this.passwordHidden() ?
+      t('vnc.vncaddflow.cf6d22', undefined, '已保存的密码不会显示。留空保存可保留现有密码；输入新密码会替换现有密码。', this.i18nRevision) : '';
   }
 
+  private passwordPlaceholder(): string {
+    return this.passwordConfigured && this.passwordHidden() ? t('vnc.vncaddflow.993fca', undefined, '已保存密码（不回显；留空保留）', this.i18nRevision) : t('vnc.vncaddflow.44622f', undefined, '留空表示连接时输入', this.i18nRevision);
+  }
+
+  private typePassword(value: string): void {
+    this.password = value;
+    this.passwordChanged = true;
+    this.passwordFromStoredProjection = false;
+  }
+
+  private toggleScalingOverride(value: boolean): void {
+    this.getUIContext().animateTo(AppMotion.ease(AppMotion.quick), (): void => { this.displayOverrideEnabled = value; });
+  }
+
+  @Builder private sectionTitle(title: string) {
+    Text(title).fontSize(AppType.callout.size).lineHeight(AppType.callout.lineHeight).fontWeight(AppWeight.semibold)
+      .fontFamily(AppConfig.fontFamily).fontColor(this.pal().text).width('100%')
+  }
+
+  @Builder private caption(text: string) {
+    Text(text).fontSize(AppType.caption.size).lineHeight(AppType.caption.lineHeight).fontColor(this.pal().text3)
+      .width('100%').padding({ left: AppSpace.xs, right: AppSpace.xs })
+  }
+
+  @Builder private fieldLabel(text: string) {
+    Text(text).fontSize(AppType.footnote.size).fontWeight(AppWeight.medium).fontColor(this.pal().text2)
+      .width('100%').accessibilityLevel('no')
+  }
+
+  /** Pick-one transport: a capsule slider, and the chosen option's explanation under it. */
+  @Builder private transportChoice() {
+    Column({ space: AppSpace.sm }) {
+      this.fieldLabel(t('vnc.vncaddflow.999365', undefined, '连接方式', this.i18nRevision))
+      SlidingSegment({ labels: VNC_TRANSPORT_LABELS.map((label: string): string => tr(label, this.i18nRevision)), selected: Math.max(0, VNC_TRANSPORTS.indexOf(this.transport)),
+        tone: SlidingSegmentTone.ACCENT, a11yPrefix: t('vnc.vncaddflow.999365', undefined, '连接方式', this.i18nRevision),
+        onSelect: (index: number): void => { this.selectTransport(VNC_TRANSPORTS[index]); } })
+      // Inline, not this.caption(): a by-value builder argument would keep the first option's line.
+      Text(tr(VNC_TRANSPORT_CAPTIONS[Math.max(0, VNC_TRANSPORTS.indexOf(this.transport))], this.i18nRevision))
+        .fontSize(AppType.caption.size).lineHeight(AppType.caption.lineHeight).fontColor(this.pal().text3)
+        .width('100%').padding({ left: AppSpace.xs, right: AppSpace.xs })
+    }.width('100%')
+  }
+
+  @Builder private securityPolicyChoice() {
+    Column({ space: AppSpace.sm }) {
+      this.fieldLabel(t('vnc.vncaddflow.7fb276', undefined, '安全策略', this.i18nRevision))
+      SlidingSegment({ labels: VNC_SECURITY_POLICY_LABELS.map((label: string): string => tr(label, this.i18nRevision)),
+        selected: Math.max(0, VNC_SECURITY_POLICIES.indexOf(this.securityPolicy)),
+        tone: SlidingSegmentTone.ACCENT, a11yPrefix: t('vnc.vncaddflow.7fb276', undefined, '安全策略', this.i18nRevision),
+        onSelect: (index: number): void => { this.securityPolicy = VNC_SECURITY_POLICIES[index]; this.errorText = ''; } })
+      if (this.securityPolicy === 'secure_only' && !this.tls) {
+        Text(t('vnc.vncaddflow.f1a143', undefined, '未开启 TLS 时只接受 RSA-AES 加密（RealVNC、TigerVNC），首次连接需核对并信任服务器公钥；不加密的 VNC 密码认证会被拒绝。', this.i18nRevision))
+          .fontSize(AppType.caption.size).lineHeight(AppType.caption.lineHeight)
+          .fontColor(this.pal().text2).width('100%').padding({ left: AppSpace.xs, right: AppSpace.xs })
+          .transition(AppMotion.fadeTransition())
+      }
+      if (this.securityPolicy === 'allow_plaintext') {
+        // The plaintext choice keeps its danger cue (it was a red button), now as a warning line under the slider.
+        Row({ space: AppSpace.xs }) {
+          SymbolGlyph($r('sys.symbol.exclamationmark_triangle')).fontSize(AppSize.iconXs)
+            .fontColor([this.pal().danger]).accessibilityLevel('no')
+          Text(t('vnc.vncaddflow.4f63f3', undefined, '该策略会允许不加密的 VNC 连接', this.i18nRevision)).fontSize(AppType.caption.size).lineHeight(AppType.caption.lineHeight)
+            .fontColor(this.pal().danger).layoutWeight(1)
+        }.width('100%').padding({ left: AppSpace.xs, right: AppSpace.xs }).alignItems(VerticalAlign.Top)
+        .transition(AppMotion.fadeTransition())
+      }
+    }.width('100%')
+  }
+
+  @Builder private gatewayRow(gateway: VncGatewayView) {
+    Row({ space: AppSpace.lg }) {
+      Column({ space: AppSpace.xxs }) {
+        Text(gateway.label).fontSize(AppType.body.size).lineHeight(AppType.body.lineHeight)
+          .fontWeight(AppWeight.medium).fontColor(this.pal().text).width('100%')
+        Text(gateway.host + ':' + gateway.port.toString() +
+          (this.gatewaySelectable(gateway) ? ' · mode12' : t('vnc.vncaddflow.e87c6c', undefined, ' · 当前客户端不可用', this.i18nRevision)))
+          .fontSize(AppType.caption.size).lineHeight(AppType.caption.lineHeight)
+          .fontColor(this.gatewaySelectable(gateway) ? this.pal().text3 : this.pal().danger).width('100%')
+      }.alignItems(HorizontalAlign.Start).layoutWeight(1)
+      LiquidCheck({ on: this.gatewayId === gateway.id, round: true, color: appUiButtonFill(this.accentColor), passive: true })
+    }
+    .width('100%').constraintSize({ minHeight: AppSize.settingsRowMinHeight })
+    .padding({ left: AppSpace.xl, right: AppSpace.lg, top: AppSpace.md, bottom: AppSpace.md })
+    .backgroundColor(this.pressGatewayId === gateway.id ? this.pal().pressedOverlay :
+      (this.hoverGatewayId === gateway.id ? this.pal().hoverOverlay : 'rgba(0,0,0,0)'))
+    .opacity(this.gatewaySelectable(gateway) ? 1 : 0.65)
+    .animation(AppMotion.ease(AppMotion.instant))
+    .focusable(true)
+    .focusBox({
+      margin: LengthMetrics.vp(-AppStroke.focus),
+      strokeColor: ColorMetrics.resourceColor(appUiButtonFill(this.accentColor)),
+      strokeWidth: LengthMetrics.vp(AppStroke.focus)
+    })
+    .accessibilityGroup(true)
+    .accessibilityText(gateway.label + t('common.punct.comma_sep', undefined, '，', this.i18nRevision) + gateway.host + ':' + gateway.port.toString() +
+      (this.gatewaySelectable(gateway) ? '' : t('vnc.vncaddflow.d4d61f', undefined, '，当前客户端不可用', this.i18nRevision)))
+    .accessibilityRole(AccessibilityRoleType.RADIO)
+    .accessibilityChecked(this.gatewayId === gateway.id)
+    .onHover((isHover: boolean): void => {
+      if (isHover) { this.hoverGatewayId = gateway.id; }
+      else if (this.hoverGatewayId === gateway.id) { this.hoverGatewayId = ''; }
+    })
+    .onTouch((event: TouchEvent): void => {
+      if (event.type === TouchType.Down) { this.pressGatewayId = gateway.id; }
+      if (event.type === TouchType.Up || event.type === TouchType.Cancel) { this.pressGatewayId = ''; }
+    })
+    .onClick((): void => { this.selectGateway(gateway); })
+  }
+
+  /** Saved gateways are a dynamic list, so they stay rows (radio semantics), not a slider. */
   @Builder private gatewayChoices() {
     if (this.gateways.length === 0) {
-      Column() {
-        Text('还没有 VNC Gateway。请先在第三页中继服务器添加。')
-          .fontSize(12).fontColor(this.pal().danger).lineHeight(17)
-        Button('去添加 VNC Gateway').width('100%').height(40).borderRadius(10).margin({ top: 8 })
-          .backgroundColor(this.pal().surface).fontColor(this.accentColor)
-          .onClick((): void => { this.onOpenSettings(); })
-      }.width('100%').padding({ bottom: 10 })
+      AppBanner({ kind: AppBannerKind.WARNING, message: t('vnc.vncaddflow.29d95e', undefined, '还没有 VNC 网关，请先到「中继服务器」页添加。', this.i18nRevision),
+        actionLabel: t('vnc.vncaddflow.00c166', undefined, '去添加 VNC 网关', this.i18nRevision), onAction: (): void => { this.onOpenSettings(); } })
     } else {
-      Text('选择 VNC Gateway').fontSize(12).fontColor(this.pal().text2).margin({ bottom: 7 })
-      ForEach(this.gateways, (gateway: VncGatewayView) => {
-          Row() {
-            Column() {
-              Text(gateway.label).fontSize(13).fontColor(this.pal().text)
-              Text(gateway.host + ':' + gateway.port.toString() +
-                (this.gatewaySelectable(gateway) ? ' · mode12' : ' · 当前 viewer 不可用'))
-                .fontSize(10).fontColor(this.gatewaySelectable(gateway) ? this.pal().text3 : this.pal().danger)
-                .margin({ top: 2 })
-            }.alignItems(HorizontalAlign.Start).layoutWeight(1)
-          if (this.gatewayId === gateway.id) {
-            SymbolGlyph($r('sys.symbol.checkmark')).fontSize(17).fontColor([this.accentColor])
-          }
-        }.width('100%').padding(11).borderRadius(10)
-          .backgroundColor(this.gatewayId === gateway.id ? this.pal().surface : this.pal().card)
-          .opacity(this.gatewaySelectable(gateway) ? 1 : 0.65)
-          .margin({ bottom: 6 }).onClick((): void => { this.selectGateway(gateway); })
-      }, (gateway: VncGatewayView): string => gateway.id + ':' + gateway.updatedAt.toString())
+      AppGroup({ title: t('vnc.vncaddflow.1063a1', undefined, '选择 VNC 网关', this.i18nRevision) }) {
+        ForEach(this.gateways, (gateway: VncGatewayView, index: number) => {
+          if (index > 0) { AppGroupDivider({ pal: this.pal() }) }
+          this.gatewayRow(gateway)
+        }, (gateway: VncGatewayView): string => gateway.id + ':' + gateway.updatedAt.toString() +
+          (this.gatewayId === gateway.id ? ':on' : ''))
+      }
     }
+  }
+
+  private forgetRsaAesPins(): void {
+    const host: VncHostView | null = this.initialHost;
+    if (host === null) { return; }
+    const ask: AppConfirmOptions = {
+      title: t('vnc.vncaddflow.060312', undefined, '忘记服务器公钥？', this.i18nRevision),
+      message: t('vnc.vncaddflow.459f7d', undefined, '下次连接「', this.i18nRevision) + host.label + t('vnc.vncaddflow.2dd7b6', undefined, '」时会重新显示服务器的 RSA 公钥指纹，确认后才发送密码。', this.i18nRevision),
+      cancelLabel: t('vnc.vnccertificatetrustmanagersh.4d0b46', undefined, '取消', this.i18nRevision), confirmLabel: t('vnc.vnccertificatetrustmanagersh.c1e9b4', undefined, '忘记', this.i18nRevision), destructive: true
+    };
+    appConfirm(ask).then((confirmed: boolean): void => {
+      if (!confirmed) { return; }
+      const cleared: boolean = forgetVncRsaAesPins(getContext(this) as common.Context, host.userId, host.id);
+      if (cleared) {
+        this.getUIContext().animateTo(AppMotion.ease(AppMotion.standard), (): void => { this.rsaAesPinned = false; });
+      }
+      appToast(cleared ? t('vnc.vncaddflow.c35ab9', undefined, '已忘记，下次连接会重新核对公钥', this.i18nRevision) : t('vnc.vncaddflow.60798d', undefined, '忘记失败，请重试', this.i18nRevision),
+        cleared ? AppToastKind.SUCCESS : AppToastKind.ERROR);
+    });
+  }
+
+  @Builder private rememberPasswordRow() {
+    AppSettingsSwitchRow({ title: t('vnc.vncaddflow.c3ce92', undefined, '记住密码', this.i18nRevision), detail: this.rememberPasswordDetail(), isOn: this.rememberPassword,
+      onChange: (value: boolean): void => { this.rememberPassword = value; } })
   }
 
   @Builder private endpointStep() {
-    Column() {
-      Row() {
-        this.transportButton('TCP 直连', '服务器地址 + 端口', 'direct_tcp')
-        Blank().width(8)
-        this.transportButton('Repeater', 'Gateway + target ID', 'ultravnc_repeater')
-      }.width('100%').margin({ bottom: 14 })
-      this.field('名称', this.label, '例如：办公室 VNC', (value: string): void => { this.label = value; })
-      this.field(this.transport === 'direct_tcp' ? '服务器地址' : 'Repeater target ID', this.endpointAddress(),
-        this.transport === 'direct_tcp' ? 'IP 地址或域名' : '例如：office-01',
-        (value: string): void => {
+    Column({ space: AppSpace.lg }) {
+      this.transportChoice()
+      AppFormField({ label: t('vnc.vncaddflow.1be7ae', undefined, '名称', this.i18nRevision), value: this.label, placeholder: t('vnc.vncaddflow.5b428f', undefined, '例如：办公室 VNC', this.i18nRevision),
+        onChange: (value: string): void => { this.label = value; } })
+      AppFormField({ label: this.transport === 'direct_tcp' ? t('vnc.vncaddflow.2eb291', undefined, '服务器地址', this.i18nRevision) : 'Repeater target ID',
+        value: this.endpointAddress(),
+        placeholder: this.transport === 'direct_tcp' ? t('vnc.vncaddflow.a4dc93', undefined, 'IP 地址或域名', this.i18nRevision) : t('vnc.vncaddflow.3e7bb5', undefined, '例如：office-01', this.i18nRevision),
+        onChange: (value: string): void => {
           if (this.transport === 'direct_tcp') { this.directAddress = value; }
           else { this.repeaterTargetId = value; }
-        })
+        } })
       if (this.transport === 'direct_tcp') {
-        this.field('端口', this.portText, '5900',
-          (value: string): void => { this.portText = value; })
+        Column({ space: AppSpace.lg }) {
+          AppFormField({ label: t('vnc.vncaddflow.6cbb73', undefined, '端口', this.i18nRevision), value: this.portText, placeholder: '5900', inputType: InputType.Number,
+            onChange: (value: string): void => { this.portText = value; } })
+        }.width('100%').transition(AppMotion.fadeTransition())
       } else {
-        Row() {
-          Column() {
-            Text('Gateway 端口').fontSize(12).fontColor(this.pal().text2)
-            Text(this.selectedGateway() === undefined ? '请先选择 Gateway' :
-              (this.selectedGateway() as VncGatewayView).host + ':' +
-              (this.selectedGateway() as VncGatewayView).port.toString() + '（由第三页维护）')
-              .fontSize(11).fontColor(this.pal().text3).margin({ top: 4 })
-          }.alignItems(HorizontalAlign.Start).layoutWeight(1)
-          SymbolGlyph($r('sys.symbol.lock_fill')).fontSize(16).fontColor([this.pal().text3])
-        }.width('100%').padding({ top: 8, bottom: 12 })
-      }
-      if (this.transport === 'ultravnc_repeater') {
-        this.gatewayChoices()
-        Text('mode12 是 viewer pairing；mode2 是 server-side listener，本客户端不开放。')
-          .fontSize(11).fontColor(this.pal().text3).lineHeight(17).margin({ top: 3 })
+        Column({ space: AppSpace.lg }) {
+          Row({ space: AppSpace.md }) {
+            Column({ space: AppSpace.xxs }) {
+              Text(t('vnc.vncaddflow.0bcda1', undefined, '网关端口', this.i18nRevision)).fontSize(AppType.footnote.size).fontWeight(AppWeight.medium)
+                .fontColor(this.pal().text2).width('100%')
+              Text(this.selectedGateway() === undefined ? t('vnc.vncaddflow.bdf6ed', undefined, '请先选择网关', this.i18nRevision) :
+                (this.selectedGateway() as VncGatewayView).host + ':' +
+                (this.selectedGateway() as VncGatewayView).port.toString() + t('vnc.vncaddflow.b9c665', undefined, '（在「中继服务器」页修改）', this.i18nRevision))
+                .fontSize(AppType.caption.size).lineHeight(AppType.caption.lineHeight).fontColor(this.pal().text3)
+                .width('100%')
+            }.alignItems(HorizontalAlign.Start).layoutWeight(1)
+            SymbolGlyph($r('sys.symbol.lock_fill')).fontSize(AppSize.iconSm).fontColor([this.pal().text3])
+              .accessibilityLevel('no')
+          }.width('100%').padding(AppSpace.lg).borderRadius(AppRadius.md).backgroundColor(this.pal().surface)
+          .accessibilityGroup(true)
+          this.gatewayChoices()
+          this.caption(t('vnc.vncaddflow.38dec0', undefined, 'mode12 是查看端配对方式；mode2 由服务端监听，本应用不提供。', this.i18nRevision))
+        }.width('100%').transition(AppMotion.fadeTransition())
       }
     }.width('100%')
   }
 
   @Builder private securityStep() {
-    Column() {
-      this.field('VNC 密码（可选）', this.password,
-        this.passwordConfigured && this.passwordHidden() ? '已保存密码（不回显；留空保留）' :
-          '留空表示连接时输入',
-        (value: string): void => {
-          this.password = value;
-          this.passwordChanged = true;
-          this.passwordFromStoredProjection = false;
-        }, true)
-      if (this.passwordConfigured && this.password.length === 0 && this.passwordHidden()) {
-        Text('已保存密码由本地隐藏策略保护。留空保存可保留现有密码；输入新密码会替换现有密码。')
-          .fontSize(11).fontColor(this.pal().text3).lineHeight(17).width('100%').margin({ top: -5, bottom: 8 })
+    Column({ space: AppSpace.lg }) {
+      AppFormField({ label: t('vnc.vncaddflow.d0d5b3', undefined, '用户名（可选，Mac 或 RealVNC 系统账户登录）', this.i18nRevision), value: this.username,
+        placeholder: t('vnc.vncaddflow.4b9712', undefined, '留空则使用 VNC 密码认证', this.i18nRevision),
+        onChange: (value: string): void => { this.username = value; } })
+      AppFormField({ label: this.username.trim() !== '' ? t('vnc.vncaddflow.06db9b', undefined, '账户密码或 VNC 密码（可选）', this.i18nRevision) : t('vnc.vncaddflow.89f35d', undefined, 'VNC 密码（可选）', this.i18nRevision),
+        value: this.password, placeholder: this.passwordPlaceholder(), helper: this.savedPasswordHelper(),
+        secure: true, onChange: (value: string): void => { this.typePassword(value); } })
+      AppGroup() {
+        this.rememberPasswordRow()
+        AppGroupDivider({ pal: this.pal() })
+        AppSettingsSwitchRow({ title: 'TLS', isOn: this.tls,
+          onChange: (value: boolean): void => { this.tls = value; } })
       }
-      Row() {
-        Column() {
-          Text('记住密码').fontSize(14).fontColor(this.pal().text)
-          Text(this.rememberPasswordDetail()).fontSize(11).fontColor(this.pal().text3)
-            .lineHeight(16).margin({ top: 3 })
-        }.alignItems(HorizontalAlign.Start).layoutWeight(1)
-        Toggle({ type: ToggleType.Switch, isOn: this.rememberPassword }).selectedColor(this.accentColor)
-          .onChange((value: boolean): void => { this.rememberPassword = value; })
-      }.width('100%').padding({ top: 2, bottom: 12 })
-      Row() {
-        Text('TLS').fontSize(14).fontColor(this.pal().text).layoutWeight(1)
-        Toggle({ type: ToggleType.Switch, isOn: this.tls }).selectedColor(this.accentColor)
-          .onChange((value: boolean): void => { this.tls = value; })
-      }.width('100%').height(48)
-      Text('安全策略').fontSize(12).fontColor(this.pal().text2).margin({ top: 7, bottom: 7 })
-      Row() {
-        this.securityButton('仅 TLS', 'secure_only')
-        this.securityButton('可信网络', 'trusted_network', false, 6)
-        this.securityButton('允许明文', 'allow_plaintext', true, 6)
-      }.width('100%').margin({ bottom: 10 })
-      Text('密码单独加密保存，只用于这台 VNC 主机。')
-        .fontSize(11).fontColor(this.pal().text3).lineHeight(17).width('100%')
+      this.securityPolicyChoice()
+      this.caption(t('vnc.vncaddflow.479f34', undefined, '密码单独加密保存，只用于这台 VNC 主机。填写用户名时，密码为该账户的登录密码；', this.i18nRevision) +
+        t('vnc.vncaddflow.2e3f9f', undefined, '未填写时，请使用 Mac「屏幕共享」或 VNC Server 中设置的 VNC 密码。RealVNC 等支持 RSA-AES 的服务器会自动加密，', this.i18nRevision) +
+        t('vnc.vncaddflow.0ab79f', undefined, '首次连接会请你核对服务器公钥。', this.i18nRevision))
+      if (this.initialHost !== null && this.rsaAesPinned) {
+        AppGroup() {
+          Row({ space: AppSpace.lg }) {
+            Column({ space: AppSpace.xxs }) {
+              Text(t('vnc.vncaddflow.1f08b4', undefined, '已信任的服务器公钥', this.i18nRevision)).fontSize(AppType.callout.size).lineHeight(AppType.callout.lineHeight)
+                .fontWeight(AppWeight.medium).fontColor(this.pal().text).width('100%')
+              Text(t('vnc.vncaddflow.f7066f', undefined, '重装或重置 VNC Server 后，可以忘记旧公钥；下次连接会重新让你核对', this.i18nRevision))
+                .fontSize(AppType.caption.size).lineHeight(AppType.caption.lineHeight).fontColor(this.pal().text2)
+                .width('100%')
+            }.alignItems(HorizontalAlign.Start).layoutWeight(1)
+            AppButton({ label: t('vnc.vncaddflow.7a59f8', undefined, '忘记公钥', this.i18nRevision), kind: AppButtonKind.DANGER, buttonSize: AppButtonSize.SM,
+              onTap: (): void => { this.forgetRsaAesPins(); } })
+          }.width('100%').constraintSize({ minHeight: AppSize.settingsRowMinHeight })
+          .padding({ left: AppSpace.xl, right: AppSpace.lg, top: AppSpace.md, bottom: AppSpace.md })
+        }
+      }
     }.width('100%')
+  }
+
+  @Builder private scalingOverrideRow() {
+    AppSettingsSwitchRow({ title: t('vnc.vncaddflow.16f419', undefined, '此主机单独设置缩放', this.i18nRevision),
+      detail: (this.displayOverrideEnabled ? t('vnc.vncaddflow.f72668', undefined, '覆盖 VNC 全局显示设置', this.i18nRevision) : t('vnc.vncaddflow.55d1d6', undefined, '跟随 VNC 全局显示设置', this.i18nRevision)),
+      isOn: this.displayOverrideEnabled,
+      onChange: (value: boolean): void => { this.toggleScalingOverride(value); } })
+  }
+
+  /** The scaling slider fades in once the host has its own scaling. */
+  @Builder private scalingModeChoice() {
+    if (this.displayOverrideEnabled) {
+      Column({ space: AppSpace.sm }) {
+        this.fieldLabel(t('vnc.vncaddflow.052948', undefined, '缩放模式', this.i18nRevision))
+        SlidingSegment({ labels: VNC_SCALING_MODE_LABELS.map((label: string): string => tr(label, this.i18nRevision)),
+          selected: Math.max(0, VNC_SCALING_MODES.indexOf(this.scalingMode)),
+          tone: SlidingSegmentTone.ACCENT, a11yPrefix: t('vnc.vncaddflow.052948', undefined, '缩放模式', this.i18nRevision),
+          onSelect: (index: number): void => { this.scalingMode = VNC_SCALING_MODES[index]; } })
+      }.width('100%').transition(AppMotion.fadeTransition())
+    }
+  }
+
+  @Builder private viewOnlyRow() {
+    AppSettingsSwitchRow({ title: t('vnc.vncaddflow.a254ce', undefined, '只读模式', this.i18nRevision),
+      detail: this.viewOnly ? t('vnc.vncaddflow.a5d8f7', undefined, '当前禁止远端键盘和鼠标输入', this.i18nRevision) : t('vnc.vncaddflow.b6e68b', undefined, '当前允许远端键盘和鼠标输入', this.i18nRevision), isOn: this.viewOnly,
+      onChange: (value: boolean): void => { this.viewOnly = value; } })
   }
 
   @Builder private displayStep() {
-    Column() {
-      Row() {
-        Column() {
-          Text('只读模式').fontSize(14).fontColor(this.pal().text)
-          Text(this.viewOnly ? '当前禁止远端键盘和鼠标输入' : '当前允许远端键盘和鼠标输入')
-            .fontSize(11).fontColor(this.pal().text3).margin({ top: 3 })
-        }.alignItems(HorizontalAlign.Start).layoutWeight(1)
-        Toggle({ type: ToggleType.Switch, isOn: this.viewOnly }).selectedColor(this.accentColor)
-          .onChange((value: boolean): void => { this.viewOnly = value; })
-      }.width('100%').padding({ top: 4, bottom: 12 })
-      Row() {
-        Column() {
-          Text('此主机单独设置缩放').fontSize(14).fontColor(this.pal().text)
-          Text(this.displayOverrideEnabled ? '覆盖 VNC 全局显示设置' : '跟随 VNC 全局显示设置')
-            .fontSize(11).fontColor(this.pal().text3).margin({ top: 3 })
-        }.alignItems(HorizontalAlign.Start).layoutWeight(1)
-        Toggle({ type: ToggleType.Switch, isOn: this.displayOverrideEnabled }).selectedColor(this.accentColor)
-          .onChange((value: boolean): void => { this.displayOverrideEnabled = value; })
-      }.width('100%').padding({ top: 2, bottom: 10 })
-      if (this.displayOverrideEnabled) {
-        Text('缩放模式').fontSize(12).fontColor(this.pal().text2).margin({ bottom: 7 })
-        Row() {
-          Button('适应').layoutWeight(1).height(36).borderRadius(9)
-            .backgroundColor(this.scalingMode === 'fit' ? this.accentColor : this.pal().surface)
-            .fontColor(this.scalingMode === 'fit' ? appUiOnAccentText(this.accentColor) : this.pal().text2)
-            .onClick((): void => { this.scalingMode = 'fit'; })
-          Button('整数').layoutWeight(1).height(36).borderRadius(9).margin({ left: 6 })
-            .backgroundColor(this.scalingMode === 'integer' ? this.accentColor : this.pal().surface)
-            .fontColor(this.scalingMode === 'integer' ? appUiOnAccentText(this.accentColor) : this.pal().text2)
-            .onClick((): void => { this.scalingMode = 'integer'; })
-          Button('1:1').layoutWeight(1).height(36).borderRadius(9).margin({ left: 6 })
-            .backgroundColor(this.scalingMode === 'one_to_one' ? this.accentColor : this.pal().surface)
-            .fontColor(this.scalingMode === 'one_to_one' ? appUiOnAccentText(this.accentColor) : this.pal().text2)
-            .onClick((): void => { this.scalingMode = 'one_to_one'; })
-          Button('平移').layoutWeight(1).height(36).borderRadius(9).margin({ left: 6 })
-            .backgroundColor(this.scalingMode === 'pan' ? this.accentColor : this.pal().surface)
-            .fontColor(this.scalingMode === 'pan' ? appUiOnAccentText(this.accentColor) : this.pal().text2)
-            .onClick((): void => { this.scalingMode = 'pan'; })
-        }.width('100%').margin({ bottom: 12 })
+    Column({ space: AppSpace.lg }) {
+      AppGroup() {
+        this.viewOnlyRow()
+        AppGroupDivider({ pal: this.pal() })
+        this.scalingOverrideRow()
+        AppGroupDivider({ pal: this.pal() })
+        AppSettingsSwitchRow({ title: t('vnc.vncsettingssheet.3ab743', undefined, '文本剪贴板', this.i18nRevision), detail: t('vnc.vncaddflow.8944ab', undefined, '默认关闭，需服务器支持 RFB 剪贴板能力', this.i18nRevision),
+          isOn: this.clipboardEnabled, onChange: (value: boolean): void => { this.clipboardEnabled = value; } })
       }
-      Row() {
-        Column() {
-          Text('文本剪贴板').fontSize(14).fontColor(this.pal().text)
-          Text('默认关闭，需服务器支持 RFB 剪贴板能力').fontSize(11).fontColor(this.pal().text3).margin({ top: 3 })
-        }.alignItems(HorizontalAlign.Start).layoutWeight(1)
-        Toggle({ type: ToggleType.Switch, isOn: this.clipboardEnabled }).selectedColor(this.accentColor)
-          .onChange((value: boolean): void => { this.clipboardEnabled = value; })
-      }.width('100%').padding({ top: 4, bottom: 4 })
+      this.scalingModeChoice()
     }.width('100%')
   }
 
-  @Builder private reviewRow(label: string, value: string) {
-    Row() {
-      Text(label).fontSize(12).fontColor(this.pal().text3).width(92)
-      Text(value).fontSize(13).fontColor(this.pal().text).layoutWeight(1)
-        .maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis })
-    }.width('100%').padding({ top: 7, bottom: 7 })
+  // A single object literal keeps state-backed values reactive in @Builder.
+  // Multiple primitive arguments freeze the first security/control summary.
+  @Builder private reviewRow(params: VncSummaryRowProps) {
+    Row({ space: AppSpace.md }) {
+      Text(params.label).fontSize(AppType.footnote.size).lineHeight(AppType.footnote.lineHeight)
+        .fontColor(this.pal().text3).width(VNC_REVIEW_LABEL_WIDTH)
+      Text(params.value).fontSize(AppType.body.size).lineHeight(AppType.body.lineHeight).fontColor(this.pal().text)
+        .layoutWeight(1).maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis })
+    }.width('100%').alignItems(VerticalAlign.Top)
+    .padding({ left: AppSpace.xl, right: AppSpace.xl, top: AppSpace.sm, bottom: AppSpace.sm })
+    .accessibilityGroup(true)
   }
 
   @Builder private reviewStep() {
-    Column() {
+    AppGroup({ footer: this.securityStorageHint() }) {
       Column() {
-        this.reviewRow('连接方式', this.transport === 'direct_tcp' ? 'TCP 直连' : 'UltraVNC 中继')
-        this.reviewRow('名称', this.label.trim())
+        this.reviewRow({ label: t('vnc.vncaddflow.999365', undefined, '连接方式', this.i18nRevision), value:
+          this.transport === 'direct_tcp' ? t('vnc.vncdiagnosticshud.a1f653', undefined, 'TCP 直连', this.i18nRevision) : t('vnc.vncaddflow.87653c', undefined, 'UltraVNC 中继', this.i18nRevision) })
+        this.reviewRow({ label: t('vnc.vncaddflow.1be7ae', undefined, '名称', this.i18nRevision), value: this.label.trim() })
         if (this.transport === 'direct_tcp') {
-          this.reviewRow('服务器', this.redactedValue(this.endpointAddress()))
-          this.reviewRow('端口', this.portText)
+          this.reviewRow({ label: t('vnc.vncaddflow.30d94c', undefined, '服务器', this.i18nRevision), value: this.redactedValue(this.endpointAddress()) })
+          this.reviewRow({ label: t('vnc.vncaddflow.6cbb73', undefined, '端口', this.i18nRevision), value: this.portText })
         } else {
-          this.reviewRow('网关', this.selectedGateway() === undefined ? '未选择' :
-            (this.selectedGateway() as VncGatewayView).label)
-          this.reviewRow('网关地址', this.selectedGateway() === undefined ? '未选择' :
-            this.redactedValue((this.selectedGateway() as VncGatewayView).host) + ':' + this.portText)
-          this.reviewRow('目标 ID', this.redactedValue(this.endpointAddress()))
+          this.reviewRow({ label: t('vnc.vncaddflow.86ab11', undefined, '网关', this.i18nRevision), value: this.selectedGateway() === undefined ? t('vnc.vncaddflow.53e2db', undefined, '未选择', this.i18nRevision) :
+            (this.selectedGateway() as VncGatewayView).label })
+          this.reviewRow({ label: t('vnc.vncaddflow.d66031', undefined, '网关地址', this.i18nRevision), value: this.selectedGateway() === undefined ? t('vnc.vncaddflow.53e2db', undefined, '未选择', this.i18nRevision) :
+            this.redactedValue((this.selectedGateway() as VncGatewayView).host) + ':' + this.portText })
+          this.reviewRow({ label: t('vnc.vncaddflow.7c727b', undefined, '目标 ID', this.i18nRevision), value: this.redactedValue(this.endpointAddress()) })
         }
-        this.reviewRow('安全', (this.tls ? 'TLS 加密' : '不加密') + ' · 策略：' + vncSecurityPolicyLabel(this.securityPolicy))
-        this.reviewRow('交互', (this.viewOnly ? '只读' : '可控制') + ' · ' +
-          (this.displayOverrideEnabled ? vncScalingModeLabel(this.scalingMode) : '跟随全局显示') +
-          (this.clipboardEnabled ? ' · 剪贴板' : ' · 无剪贴板'))
-      }.width('100%').padding(12).borderRadius(12).backgroundColor(this.pal().surface)
-      Text(this.securityStorageHint())
-        .fontSize(11).fontColor(this.pal().text3).lineHeight(17).width('100%').margin({ top: 12 })
+        if (this.username.trim() !== '') {
+          this.reviewRow({ label: t('vnc.vncaddflow.e92e8f', undefined, '登录方式', this.i18nRevision), value: t('vnc.vncaddflow.bb08e4', undefined, 'Mac 账户 · ', this.i18nRevision) + this.redactedValue(this.username.trim()) })
+        }
+        {
+          this.reviewRow({ label: t('vnc.vncaddflow.8e662a', undefined, '安全', this.i18nRevision), value: (this.tls ? t('vnc.vncaddflow.9421c0', undefined, 'TLS 加密', this.i18nRevision) : this.securityPolicy === 'secure_only' ?
+            t('vnc.vncaddflow.1d3c2e', undefined, '需 RSA-AES 加密', this.i18nRevision) : t('vnc.vncaddflow.c326e9', undefined, '不加密', this.i18nRevision)) + t('vnc.vncaddflow.ead958', undefined, ' · 策略：', this.i18nRevision) + vncSecurityPolicyLabel(this.securityPolicy) })
+          this.reviewRow({ label: t('vnc.vncaddflow.1b2c73', undefined, '交互', this.i18nRevision), value: (this.viewOnly ? t('vnc.vncsessiontoolbar.ffc1d0', undefined, '只读', this.i18nRevision) : t('vnc.vncaddflow.458078', undefined, '可控制', this.i18nRevision)) + ' · ' +
+            (this.displayOverrideEnabled ? vncScalingModeLabel(this.scalingMode) : t('vnc.vncaddflow.246e68', undefined, '跟随全局显示', this.i18nRevision)) +
+            (this.clipboardEnabled ? t('vnc.vncaddflow.1c291c', undefined, ' · 剪贴板', this.i18nRevision) : t('vnc.vncaddflow.daa803', undefined, ' · 无剪贴板', this.i18nRevision)) })
+        }
+      }.width('100%').padding({ top: AppSpace.sm, bottom: AppSpace.sm })
+    }
+  }
+
+  /** The last step: access (standard flow), display and the summary, each a titled section. */
+  @Builder private finalStep() {
+    Column({ space: AppSpace.sectionGap }) {
+      this.sectionTitle(t('vnc.vncaddflow.fa7dc7', undefined, '认证与安全', this.i18nRevision))
+      this.securityStep()
+      this.sectionTitle(t('vnc.vncaddflow.5b2a91', undefined, '显示与交互', this.i18nRevision))
+      this.displayStep()
+      this.sectionTitle(t('vnc.vncaddflow.d43e26', undefined, '连接摘要', this.i18nRevision))
+      this.reviewStep()
     }.width('100%')
   }
 
+  /** The step's main action is a full-width primary button; going back and saving without connecting sit beside it. */
   @Builder private actionBar() {
-    Row() {
-      Button(this.step === 0 ? '返回协议' : '上一步').layoutWeight(1).height(44).borderRadius(12)
-        .backgroundColor(this.pal().surface).fontColor(this.pal().text2).onClick((): void => { this.back(); })
-      if (this.step < VNC_HOST_ADD_STEP_COUNT - 1) {
-        Button('下一步').layoutWeight(1).height(44).borderRadius(12).margin({ left: 8 })
-          .backgroundColor(this.accentColor).fontColor(appUiOnAccentText(this.accentColor)).onClick((): void => { this.next(); })
+    Column({ space: AppSpace.md }) {
+      // The error sits with the buttons, so it is in view while the middle scrolls.
+      if (this.errorText !== '') {
+        Column() {
+          AppBanner({ kind: AppBannerKind.ERROR, message: this.errorText })
+        }.width('100%').margin({ bottom: AppSpace.xs }).transition(AppMotion.fadeTransition())
+      }
+      if (this.step < this.stepCount() - 1) {
+        Row({ space: AppSpace.md }) {
+          AppButton({ label: this.step === 0 ? (this.isNew() ? t('vnc.vncaddflow.1dc375', undefined, '返回协议', this.i18nRevision) : t('vnc.vnccertificatetrustmanagersh.4d0b46', undefined, '取消', this.i18nRevision)) : t('vnc.vncaddflow.75ef12', undefined, '上一步', this.i18nRevision),
+            kind: AppButtonKind.SECONDARY, buttonSize: AppButtonSize.LG, stretch: true,
+            onTap: (): void => { this.back(); } }).layoutWeight(1)
+          AppButton({ label: t('vnc.vncaddflow.ea0ef2', undefined, '下一步', this.i18nRevision), kind: AppButtonKind.PRIMARY, buttonSize: AppButtonSize.LG, stretch: true,
+            onTap: (): void => { this.next(); } }).layoutWeight(2)
+        }.width('100%')
       } else {
-        Button(this.editingId.trim() === '' ? '保存' : '更新').layoutWeight(1).height(44).borderRadius(12).margin({ left: 8 })
-          .backgroundColor(this.pal().surface).fontColor(this.accentColor).onClick((): void => { this.save(false); })
-        Button(this.editingId.trim() === '' ? '保存并连接' : '更新并连接')
-          .layoutWeight(1).height(44).borderRadius(12).margin({ left: 8 })
-          .backgroundColor(this.accentColor).fontColor(appUiOnAccentText(this.accentColor)).onClick((): void => { this.save(true); })
+        AppButton({ label: this.isNew() ? t('vnc.vncaddflow.47f418', undefined, '保存并连接', this.i18nRevision) : t('vnc.vncaddflow.a1d432', undefined, '更新并连接', this.i18nRevision), kind: AppButtonKind.PRIMARY,
+          buttonSize: AppButtonSize.LG, stretch: true, onTap: (): void => { this.save(true); } }).width('100%')
+        Row({ space: AppSpace.md }) {
+          AppButton({ label: t('vnc.vncaddflow.75ef12', undefined, '上一步', this.i18nRevision), kind: AppButtonKind.SECONDARY, stretch: true,
+            onTap: (): void => { this.back(); } }).layoutWeight(1)
+          AppButton({ label: this.isNew() ? t('vnc.vncsettingssheet.fadf24', undefined, '保存', this.i18nRevision) : t('vnc.vncaddflow.d9db02', undefined, '更新', this.i18nRevision), kind: AppButtonKind.TONAL, stretch: true,
+            onTap: (): void => { this.save(false); } }).layoutWeight(1)
+        }.width('100%')
       }
     }.width('100%')
   }
 
   @Builder private flowBody() {
-    Column() {
-      if (this.step === 0) {
-        this.endpointStep()
-      } else {
-        Text('认证与安全').fontSize(13).fontWeight(FontWeight.Medium)
-          .fontColor(this.pal().text).width('100%').margin({ bottom: 10 })
-        this.securityStep()
-        Divider().strokeWidth(0.5).color(this.pal().divider).margin({ top: 16, bottom: 16 })
-        Text('显示与交互').fontSize(13).fontWeight(FontWeight.Medium)
-          .fontColor(this.pal().text).width('100%').margin({ bottom: 10 })
-        this.displayStep()
-        Divider().strokeWidth(0.5).color(this.pal().divider).margin({ top: 16, bottom: 16 })
-        Text('连接摘要').fontSize(13).fontWeight(FontWeight.Medium)
-          .fontColor(this.pal().text).width('100%').margin({ bottom: 10 })
-        this.reviewStep()
-      }
-      if (this.errorText !== '') {
-        Text(this.errorText).fontSize(12).fontColor(this.pal().danger).lineHeight(18)
-          .width('100%').margin({ top: 12 })
-      }
+    Column({ space: AppSpace.lg }) {
+      Text(this.stepDetail()).fontSize(AppType.caption.size).lineHeight(AppType.caption.lineHeight)
+        .fontColor(this.pal().text2).width('100%')
+      // The steps share one slot, so the outgoing step slides out over the incoming one.
+      Stack({ alignContent: Alignment.TopStart }) {
+        if (this.step === 0) {
+          Column() {
+            this.endpointStep()
+          }.width('100%').transition(this.stepTransition())
+        } else {
+          Column() {
+            this.finalStep()
+          }.width('100%').transition(this.stepTransition())
+        }
+      }.width('100%')
     }.width('100%')
   }
 
+  /** Header and action bar sit outside the scroll; the middle takes what the window leaves (a short step fits). */
+  private bodyMaxHeight(): number {
+    return resolveHostAddBodyMaxHeight(this.windowHeightVp, this.headerHeightVp + this.footerHeightVp);
+  }
+
   build() {
-    VncSheetScaffold({
-      title: this.editingId.trim() === '' ? '添加 VNC 主机' : '编辑 VNC 主机',
-      subtitle: this.stepDetail(),
-      stepText: (this.step + 1).toString() + '/' + VNC_HOST_ADD_STEP_COUNT.toString() + '  ' + this.stepTitle(),
-      leadingBack: true,
-      trailingClose: true,
-      fitContent: this.fitContent,
-      onLeadingAction: (): void => { this.back(); },
-      onTrailingClose: (): void => { this.onClose(); },
-      contentBuilder: (): void => { this.flowBody(); },
-      footerBuilder: (): void => { this.actionBar(); }
-    })
+    Column() {
+      Column() {
+        HostAddHeader({ title: this.flowTitle(), step: this.step + 1, steps: this.stepCount(),
+          stepName: this.stepTitle(), backLabel: this.backLabel(),
+          onBack: (): void => { this.back(); }, onClose: (): void => { this.onClose(); } })
+      }.width('100%').padding({ left: AppSpace.sheetPadding, right: AppSpace.sheetPadding, top: AppSpace.xl })
+      .onAreaChange((_old: Area, area: Area): void => { this.headerHeightVp = Number(area.height); })
+      if (this.fitContent) {
+        // The host-add sheet sizes to its content (FIT_CONTENT): a short step fits; a tall one scrolls in the middle
+        // within the window's share, so the header and the action bar stay put. No layoutWeight here: in a
+        // FIT_CONTENT sheet it would collapse the body. bindSheet still lifts the whole tree above the keyboard.
+        Scroll() {
+          Column() {
+            this.flowBody()
+          }.width('100%').padding({ left: AppSpace.sheetPadding, right: AppSpace.sheetPadding })
+        }
+        .width('100%').align(Alignment.Top)
+        .constraintSize({ maxHeight: this.bodyMaxHeight() })
+        .scrollBar(BarState.Auto).edgeEffect(EdgeEffect.Spring, { alwaysEnabled: false })
+        .nestedScroll({ scrollForward: NestedScrollMode.SELF_FIRST, scrollBackward: NestedScrollMode.SELF_FIRST })
+        Column() {
+          this.actionBar()
+        }.width('100%')
+        .padding({ left: AppSpace.sheetPadding, right: AppSpace.sheetPadding, top: AppSpace.xl, bottom: AppSpace.xl })
+        .onAreaChange((_old: Area, area: Area): void => { this.footerHeightVp = Number(area.height); })
+      } else {
+        // VNC settings hosts it in a bounded sheet: the body scrolls, the action bar stays reachable.
+        Scroll() {
+          Column() {
+            this.flowBody()
+          }.width('100%').padding({ left: AppSpace.sheetPadding, right: AppSpace.sheetPadding, bottom: AppSpace.xl })
+        }
+        .layoutWeight(1).width('100%').align(Alignment.Top)
+        .scrollBar(BarState.Auto).edgeEffect(EdgeEffect.Spring)
+        Column() {
+          Divider().strokeWidth(AppStroke.hairline).color(this.pal().divider)
+          Column() {
+            this.actionBar()
+          }.width('100%')
+          .padding({ left: AppSpace.sheetPadding, right: AppSpace.sheetPadding, top: AppSpace.lg, bottom: AppSpace.md })
+        }
+        .width('100%').safeAreaPadding({ bottom: VNC_FOOTER_SAFE_PADDING }).backgroundColor(this.pal().card)
+      }
+    }
+    .width('100%')
+    .height(this.fitContent ? 'auto' : '100%')
+    .constraintSize({ maxWidth: VNC_SHEET_MAX_WIDTH })
+    .backgroundColor(this.pal().sheetBg)
   }
 }

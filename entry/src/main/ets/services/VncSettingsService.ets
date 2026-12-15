@@ -28,6 +28,8 @@ import {
   PERSONALIZATION_DEFAULTS_FRESH_INSTALL_KEY,
   personalizationDefaults
 } from './PersonalizationDefaultsPolicy';
+import { t } from './i18n/I18nService';
+import { vncSettingsSessionDefault, vncSettingsWithSessionDefault } from './VncSessionSettingsPolicy';
 
 export interface VncSettingsSaveResult {
   ok: boolean;
@@ -91,7 +93,7 @@ export class VncSettingsService {
       customScalePercent: current.customScalePercent,
       imageQualityPreset: current.imageQualityPreset,
       preferredEncoding: current.preferredEncoding, colorDepth: current.colorDepth,
-      frameRateLimit: current.frameRateLimit, jpegQuality: current.jpegQuality,
+      frameRateLimit: current.frameRateLimit, jpegQuality: current.jpegQuality, jpegEnabled: current.jpegEnabled,
       localCursorMode: current.localCursorMode, touchpadSpeed: current.touchpadSpeed,
       reverseWheel: current.reverseWheel, swapMouseButtons: current.swapMouseButtons,
       diagnosticsExpanded: current.diagnosticsExpanded,
@@ -133,20 +135,37 @@ export class VncSettingsService {
     const normalized: VncSettingsValues = this.normalize(next);
     if (normalized.defaultTransport === 'ultravnc_repeater' &&
       !this.isSelectableDefaultGateway(normalized.defaultGatewayId)) {
-      result.message = 'VNC Repeater 默认必须选择当前账号下已启用的 mode12 Gateway';
+      result.message = t('vnc.vncsettingsservice.552a76', undefined, 'VNC 默认网关必须是当前账号下已启用的 mode12 网关');
       return result;
     }
     if (!validVncPort(normalized.defaultPort)) {
-      result.message = 'VNC 默认端口必须在 1-65535 之间';
+      result.message = t('vnc.vncsettingsservice.24d28b', undefined, 'VNC 默认端口必须在 1-65535 之间');
       return result;
     }
     if (normalized.connectTimeoutMs < 1000 || normalized.authTimeoutMs < 1000 ||
       normalized.firstFrameTimeoutMs < 1000) {
-      result.message = 'VNC 超时时间不能小于 1000ms';
+      result.message = t('vnc.vncsettingsservice.471315', undefined, 'VNC 超时时间不能小于 1000 毫秒');
       return result;
     }
     this.saveRecord(normalized, result);
     return result;
+  }
+
+  /** One session default (host-follow global, plan 2026-12-09 M5); undefined for a field the layer does not know. */
+  sessionDefault(field: string): boolean | number | string | undefined {
+    return vncSettingsSessionDefault(this.get(), field);
+  }
+
+  /**
+   * 「应用到所有主机」 from a VNC session: writes one field of the account's VNC settings record at once (no gateway or
+   * timeout re-validation: only this field changes). False when the value does not fit or the save failed.
+   */
+  saveSessionDefault(field: string, value: boolean | number | string): boolean {
+    const next: VncSettingsValues | null = vncSettingsWithSessionDefault(this.get(), field, value);
+    if (next === null) { return false; }
+    const result: VncSettingsSaveResult = { ok: false, message: '' };
+    this.saveRecord(this.normalize(next), result);
+    return result.ok;
   }
 
   private saveRecord(
@@ -172,7 +191,7 @@ export class VncSettingsService {
       const mutationMessage: string =
         this.cloud.getLastMutationResult().message;
       result.message = mutationMessage ||
-        'VNC 设置保存失败';
+        t('vnc.vncsettingsservice.543de1', undefined, 'VNC 设置保存失败');
       return;
     }
     this.values = normalized;
@@ -185,11 +204,11 @@ export class VncSettingsService {
   cryptoReady(): boolean { return DataCrypto.getInstance().isReady(); }
 
   cloudSyncStatus(): string {
-    if (!this.cloud.isCloudAvailable()) { return '华为云空间不可用，VNC 数据仍保存在本机'; }
+    if (!this.cloud.isCloudAvailable()) { return t('vnc.vncsettingsservice.25cd14', undefined, '华为云空间不可用，VNC 数据仍保存在本机'); }
     if (this.cloud.syncableTables().indexOf(VNC_CLOUD_TABLE) < 0) {
-      return '普通云同步未勾选 vncrecordv2；VNC 数据仍保存在本机';
+      return t('vnc.vncsettingsservice.e44377', undefined, '普通云同步没有勾选 VNC 数据；VNC 数据仍保存在本机');
     }
-    return 'vncrecordv2 已启用：设置、主机、网关、加密机密与 trust 统一同步';
+    return t('vnc.vncsettingsservice.fc79f6', undefined, 'VNC 云同步已开启：设置、主机、网关、加密数据和信任记录一起同步');
   }
 
   async manualUpload(): Promise<boolean> { return (await this.sync.requestManualUpload()).ok; }
@@ -246,14 +265,16 @@ export class VncSettingsService {
       customScalePercent: Number.isFinite(values.customScalePercent) ?
         Math.max(50, Math.min(300, Math.floor(values.customScalePercent))) : defaults.customScalePercent,
       imageQualityPreset: values.imageQualityPreset === 'speed' ||
-        values.imageQualityPreset === 'quality' ?
+        values.imageQualityPreset === 'quality' || values.imageQualityPreset === 'custom' ?
         values.imageQualityPreset : 'balanced',
       preferredEncoding: values.preferredEncoding === 'raw' ||
-        values.preferredEncoding === 'zrle' ? values.preferredEncoding : 'auto',
+        values.preferredEncoding === 'zrle' || values.preferredEncoding === 'hextile' ||
+        values.preferredEncoding === 'tight' ? values.preferredEncoding : 'auto',
       colorDepth: values.colorDepth === '32' || values.colorDepth === '16' ||
         values.colorDepth === '8' ? values.colorDepth : 'auto',
       frameRateLimit: values.frameRateLimit === 0 || values.frameRateLimit === 15 ||
         values.frameRateLimit === 60 ? values.frameRateLimit : 30,
+      jpegEnabled: values.jpegEnabled === true,
       jpegQuality: Number.isFinite(values.jpegQuality) ?
         Math.max(0, Math.min(9, Math.floor(values.jpegQuality))) : defaults.jpegQuality,
       localCursorMode: values.localCursorMode === 'arrow' || values.localCursorMode === 'circle' ||
@@ -320,6 +341,9 @@ export class VncSettingsService {
       if (typeof values['frameRateLimit'] === 'number') {
         result.frameRateLimit = values['frameRateLimit'] as number;
       }
+      if (typeof values['jpegEnabled'] === 'boolean') {
+        result.jpegEnabled = values['jpegEnabled'] as boolean;
+      }
       if (typeof values['jpegQuality'] === 'number') {
         result.jpegQuality = values['jpegQuality'] as number;
       }
@@ -367,7 +391,7 @@ export class VncSettingsService {
       customScalePercent: values.customScalePercent,
       imageQualityPreset: values.imageQualityPreset,
       preferredEncoding: values.preferredEncoding, colorDepth: values.colorDepth,
-      frameRateLimit: values.frameRateLimit, jpegQuality: values.jpegQuality,
+      frameRateLimit: values.frameRateLimit, jpegQuality: values.jpegQuality, jpegEnabled: values.jpegEnabled,
       localCursorMode: values.localCursorMode, touchpadSpeed: values.touchpadSpeed,
       reverseWheel: values.reverseWheel, swapMouseButtons: values.swapMouseButtons,
       diagnosticsExpanded: values.diagnosticsExpanded,

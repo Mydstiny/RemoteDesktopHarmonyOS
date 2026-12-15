@@ -1,0 +1,122 @@
+Backport of libssh2 3186a1a7ce972cf6f457ee45d0e1351c3c88d74c (BSD-3-Clause).
+Use OpenSSL allocation and clearing for the DER signature on all exits.
+The SSH-encoded signature retains the session allocator.
+Use bounded scratch storage for the temporary serialized EC public key.
+
+--- a/src/openssl.c
++++ b/src/openssl.c
+@@ -2952,6 +2952,9 @@
+ #ifdef USE_OPENSSL_3
+     EVP_PKEY_CTX *ctx = EVP_PKEY_CTX_new(ec_ctx, NULL);
+     const unsigned char *p = NULL;
++    unsigned char *der_buffer = NULL;
++    size_t der_len = 0;
++    int der_capacity;
+     rc = -1;
+
+     if(!ctx) {
+@@ -2959,9 +2962,13 @@
+                               "out of memory");
+     }
+
+-    out_buffer_len = EVP_PKEY_get_size(ec_ctx);
+-    temp_buffer = LIBSSH2_ALLOC(session, out_buffer_len);
+-    if(!temp_buffer) {
++    der_capacity = EVP_PKEY_get_size(ec_ctx);
++    if(der_capacity <= 0) {
++        goto clean_exit;
++    }
++    der_len = (size_t)der_capacity;
++    der_buffer = OPENSSL_malloc(der_len);
++    if(!der_buffer) {
+         goto clean_exit;
+     }
+
+@@ -2971,17 +2978,19 @@
+         goto clean_exit;
+     }
+
+-    rc = EVP_PKEY_sign(ctx, temp_buffer, &out_buffer_len, hash, hash_len);
++    rc = EVP_PKEY_sign(ctx, der_buffer, &der_len, hash, hash_len);
+     if(rc <= 0) {
+         rc = -1;
+         goto clean_exit;
+     }
+
++    p = der_buffer;
++    sig = d2i_ECDSA_SIG(NULL, &p, (long)der_len);
++    if(!sig) {
++        rc = -1;
++        goto clean_exit;
++    }
+     rc = 0;
+-
+-    p = temp_buffer;
+-    sig = d2i_ECDSA_SIG(NULL, &p, (long)out_buffer_len);
+-    OPENSSL_clear_free(temp_buffer, out_buffer_len);
+ #else
+     sig = ECDSA_do_sign(hash, (int)hash_len, ec_ctx);
+     if(!sig)
+@@ -3030,8 +3039,10 @@
+         ECDSA_SIG_free(sig);
+
+ #ifdef USE_OPENSSL_3
+-    if(ctx)
+-        EVP_PKEY_CTX_free(ctx);
++    if(der_buffer)
++        OPENSSL_clear_free(der_buffer, (size_t)der_capacity);
++
++    EVP_PKEY_CTX_free(ctx);
+ #endif
+
+     return rc;
+@@ -3420,7 +3431,7 @@
+     unsigned char *key;
+     size_t  method_buf_len = 0;
+     size_t  key_len = 0;
+-    unsigned char *octal_value = NULL;
++    unsigned char octal_value[EC_MAX_POINT_LEN];
+     size_t octal_len;
+     libssh2_curve_type type;
+
+@@ -3488,22 +3499,19 @@
+     }
+
+ #ifdef USE_OPENSSL_3
+-    octal_len = EC_MAX_POINT_LEN;
+-    octal_value = LIBSSH2_ALLOC(session, octal_len);
+-    EVP_PKEY_get_octet_string_param(pk, OSSL_PKEY_PARAM_PUB_KEY,
+-                                    octal_value, octal_len, &octal_len);
++    if(EVP_PKEY_get_octet_string_param(pk, OSSL_PKEY_PARAM_PUB_KEY,
++                                      octal_value, sizeof(octal_value),
++                                      &octal_len) <= 0 ||
++       !octal_len || octal_len > sizeof(octal_value)) {
++        rc = -1;
++        goto clean_exit;
++    }
+ #else
+     /* get length */
+     octal_len = EC_POINT_point2oct(group, public_key,
+                                    POINT_CONVERSION_UNCOMPRESSED,
+                                    NULL, 0, bn_ctx);
+-    if(octal_len > EC_MAX_POINT_LEN) {
+-        rc = -1;
+-        goto clean_exit;
+-    }
+-
+-    octal_value = malloc(octal_len);
+-    if(!octal_value) {
++    if(!octal_len || octal_len > sizeof(octal_value)) {
+         rc = -1;
+         goto clean_exit;
+     }
+@@ -3561,9 +3569,6 @@
+         BN_CTX_free(bn_ctx);
+     }
+ #endif
+-
+-    if(octal_value)
+-        free(octal_value);
+
+     if(rc == 0)
+         return 0;

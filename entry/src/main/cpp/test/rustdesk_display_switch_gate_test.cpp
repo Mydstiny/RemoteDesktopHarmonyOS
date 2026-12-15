@@ -81,7 +81,7 @@ RDP_TEST_CASE(rustdesk_display_switch_can_return_to_the_confirmed_display) {
     RDP_ASSERT_EQ(gate.snapshot().confirmedDisplay, 0);
 }
 
-RDP_TEST_CASE(rustdesk_multi_canvas_budget_keeps_focus_and_one_preview) {
+RDP_TEST_CASE(rustdesk_multi_canvas_budget_keeps_focus_and_previews_within_memory) {
     const std::vector<RustDeskMultiCanvasDisplayBudgetInput> catalog {
         {0, 1920, 1080, true},
         {1, 2560, 1440, true},
@@ -90,11 +90,31 @@ RDP_TEST_CASE(rustdesk_multi_canvas_budget_keeps_focus_and_one_preview) {
     const auto decision = RustDeskSelectMultiCanvasDisplays(
         1, {2, 0, 2}, catalog);
     RDP_ASSERT(decision.accepted);
-    RDP_ASSERT(decision.degraded);
-    RDP_ASSERT_EQ(decision.displays.size(), 2U);
+    RDP_ASSERT(!decision.degraded);
+    RDP_ASSERT_EQ(decision.displays.size(), 3U);
     RDP_ASSERT_EQ(decision.displays[0], 1);
     RDP_ASSERT_EQ(decision.displays[1], 2);
-    RDP_ASSERT(decision.reason == "resource_budget");
+    RDP_ASSERT_EQ(decision.displays[2], 0);
+    RDP_ASSERT(decision.reason == "ok");
+}
+
+RDP_TEST_CASE(rustdesk_multi_canvas_budget_caps_at_four_and_at_two_4k_surfaces) {
+    const std::vector<RustDeskMultiCanvasDisplayBudgetInput> fullHd {
+        {0, 1920, 1080, true}, {1, 1920, 1080, true}, {2, 1920, 1080, true},
+        {3, 1920, 1080, true}, {4, 1920, 1080, true},
+    };
+    const auto five = RustDeskSelectMultiCanvasDisplays(0, {1, 2, 3, 4}, fullHd);
+    RDP_ASSERT(five.accepted);
+    RDP_ASSERT(five.degraded);
+    RDP_ASSERT_EQ(five.displays.size(), kRustDeskMultiCanvasMaxDisplays);
+    const std::vector<RustDeskMultiCanvasDisplayBudgetInput> uhd {
+        {0, 3840, 2160, true}, {1, 3840, 2160, true}, {2, 3840, 2160, true},
+    };
+    const auto threeUhd = RustDeskSelectMultiCanvasDisplays(0, {1, 2}, uhd);
+    RDP_ASSERT(threeUhd.accepted);
+    RDP_ASSERT(threeUhd.degraded);
+    RDP_ASSERT_EQ(threeUhd.displays.size(), 2U);
+    RDP_ASSERT(threeUhd.reason == "resource_budget");
 }
 
 RDP_TEST_CASE(rustdesk_multi_canvas_budget_rejects_offline_focus) {

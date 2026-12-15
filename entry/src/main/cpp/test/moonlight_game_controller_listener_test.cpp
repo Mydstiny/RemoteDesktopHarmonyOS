@@ -1,3 +1,5 @@
+#include "moonlight/input/MoonlightControllerIdentity.h"
+#include "moonlight/input/MoonlightControllerTuning.h"
 #include "moonlight/input/MoonlightGameControllerListener.h"
 #include "test/test_runner.h"
 
@@ -84,6 +86,10 @@ RDP_TEST_CASE(moonlight_game_controller_listener_maps_registered_controls_withou
     RDP_ASSERT((sample.buttonFlags & kMoonlightControllerButtonLeftStick) != 0U);
     RDP_ASSERT(applyMoonlightGameControllerButtonInput(
         MoonlightGameControllerButtonInput::Home, true, sample));
+    RDP_ASSERT((sample.buttonFlags & kMoonlightControllerButtonBack) != 0U);
+    RDP_ASSERT((sample.buttonFlags & kMoonlightControllerButtonSpecial) == 0U);
+    RDP_ASSERT(applyMoonlightGameControllerButtonInput(
+        MoonlightGameControllerButtonInput::Guide, true, sample));
     RDP_ASSERT((sample.buttonFlags & kMoonlightControllerButtonSpecial) != 0U);
 
     RDP_ASSERT(applyMoonlightGameControllerButtonInput(
@@ -114,6 +120,84 @@ RDP_TEST_CASE(moonlight_game_controller_listener_maps_digital_trigger_fallback) 
         MoonlightGameControllerButtonInput::LeftTrigger, false, sample));
     RDP_ASSERT_EQ(sample.leftTrigger, 0.0);
     RDP_ASSERT_EQ(sample.rightTrigger, 1.0);
+}
+
+RDP_TEST_CASE(moonlight_game_controller_listener_reads_each_control_from_its_own_axes) {
+    MoonlightGameControllerAxisValues values;
+    values.x = 0.1;
+    values.y = 0.2;
+    values.z = 0.3;
+    values.rz = 0.4;
+    values.brake = 0.5;
+    values.gas = 0.6;
+    MoonlightControllerSample sample;
+    RDP_ASSERT(!applyMoonlightGameControllerAxisInput(
+        MoonlightGameControllerAxisSource::LeftStick, values, sample));
+    RDP_ASSERT_EQ(sample.leftStickX, 0.1);
+    RDP_ASSERT_EQ(sample.leftStickY, 0.2);
+    RDP_ASSERT_EQ(sample.rightStickX, 0.0);
+    RDP_ASSERT(!applyMoonlightGameControllerAxisInput(
+        MoonlightGameControllerAxisSource::RightStick, values, sample));
+    RDP_ASSERT_EQ(sample.rightStickX, 0.3);
+    RDP_ASSERT_EQ(sample.rightStickY, 0.4);
+    RDP_ASSERT_EQ(sample.leftTrigger, 0.0);
+    // A right stick pushed over must not bleed into the triggers.
+    values.z = 1.0;
+    values.rz = 1.0;
+    RDP_ASSERT(applyMoonlightGameControllerAxisInput(
+        MoonlightGameControllerAxisSource::LeftTrigger, values, sample));
+    RDP_ASSERT_EQ(sample.leftTrigger, 0.5);
+    RDP_ASSERT(applyMoonlightGameControllerAxisInput(
+        MoonlightGameControllerAxisSource::RightTrigger, values, sample));
+    RDP_ASSERT_EQ(sample.rightTrigger, 0.6);
+    // A pad that only ever reports zero keeps its digital trigger.
+    values.brake = 0.0;
+    RDP_ASSERT(!applyMoonlightGameControllerAxisInput(
+        MoonlightGameControllerAxisSource::LeftTrigger, values, sample));
+}
+
+RDP_TEST_CASE(moonlight_controller_tuning_swaps_faces_and_stretches_dead_zones) {
+    MoonlightControllerSample sample;
+    sample.buttonFlags = kMoonlightControllerButtonA | kMoonlightControllerButtonY;
+    sample.leftStickX = 0.15;
+    sample.rightStickY = -1.0;
+    sample.leftTrigger = 0.6;
+    MoonlightControllerTuning tuning;
+    auto result = tuneMoonlightControllerSample(sample, tuning);
+    RDP_ASSERT_EQ(result.buttonFlags, sample.buttonFlags);
+    RDP_ASSERT_EQ(result.leftStickX, 0.15);
+    tuning.swapFaceAB = true;
+    tuning.stickDeadzone = 0.2;
+    tuning.triggerDeadzone = 0.2;
+    result = tuneMoonlightControllerSample(sample, tuning);
+    RDP_ASSERT_EQ(result.buttonFlags,
+        kMoonlightControllerButtonB | kMoonlightControllerButtonY);
+    RDP_ASSERT_EQ(result.leftStickX, 0.0);
+    RDP_ASSERT_EQ(result.rightStickY, -1.0);
+    RDP_ASSERT(result.leftTrigger > 0.499 && result.leftTrigger < 0.501);
+    tuning.swapFaceXY = true;
+    result = tuneMoonlightControllerSample(sample, tuning);
+    RDP_ASSERT_EQ(result.buttonFlags,
+        kMoonlightControllerButtonB | kMoonlightControllerButtonX);
+}
+
+RDP_TEST_CASE(moonlight_controller_identity_classifies_mainstream_pads) {
+    const auto type = [](std::uint32_t vendor, const char* name) {
+        return static_cast<int>(classifyMoonlightController(vendor, name));
+    };
+    const int unknown = static_cast<int>(MoonlightControllerType::Unknown);
+    const int xbox = static_cast<int>(MoonlightControllerType::Xbox);
+    const int playStation = static_cast<int>(MoonlightControllerType::PlayStation);
+    const int nintendo = static_cast<int>(MoonlightControllerType::Nintendo);
+    RDP_ASSERT_EQ(type(0x045eU, "Xbox Wireless Controller"), xbox);
+    RDP_ASSERT_EQ(type(0x054cU, "Wireless Controller"), playStation);
+    RDP_ASSERT_EQ(type(0x057eU, "8BitDo Pro 2"), nintendo);
+    RDP_ASSERT_EQ(type(0x2dc8U, "8BitDo Ultimate"), xbox);
+    RDP_ASSERT_EQ(type(0x3537U, "GameSir X2s"), xbox);
+    RDP_ASSERT_EQ(type(0U, "DualSense Wireless Controller"), playStation);
+    RDP_ASSERT_EQ(type(0U, "Nintendo Switch Pro Controller"), nintendo);
+    RDP_ASSERT_EQ(type(0U, "Wireless Controller"), unknown);
+    RDP_ASSERT_EQ(type(0x1234U, ""), unknown);
 }
 
 } // namespace

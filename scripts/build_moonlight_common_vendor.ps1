@@ -110,7 +110,7 @@ $opensslRoot = Join-Path $root 'libs/openssl/install'
 $buildRoot = Join-Path ([IO.Path]::GetTempPath()) ('remotedesk-moonlight-common.' + [Guid]::NewGuid().ToString('N'))
 [void](New-Item -ItemType Directory -Path $buildRoot)
 
-foreach ($abi in @('arm64-v8a', 'x86_64')) {
+foreach ($abi in @('arm64-v8a')) {
   $buildDir = Join-Path $buildRoot $abi
   $configureArguments = @(
     '-S', $sourceDir,

@@ -24,6 +24,8 @@ export interface DiscoveredRustDeskPeer {
   host: string;       // 局域网 IP 地址
   port: number;       // 直连端口 (RustDesk direct access TCP, 默认 21118)
   version: string;    // RustDesk 版本 (如能解析)
+  /** MAC reported by the peer's LAN listener; used to fill Wake-on-LAN. */
+  mac?: string;
 }
 
 export interface RustDeskLanPeerDiscovery {
@@ -390,7 +392,8 @@ export class RustDeskLanDiscoveryService {
       deviceName: peer.hostname.length > 0 ? peer.hostname : peer.id,
       host: remoteAddr,
       port: RD_DIRECT_PORT,
-      version: peer.platform
+      version: peer.platform,
+      mac: peer.mac
     };
   }
 }

@@ -12,6 +12,7 @@ export class RemoteSessionInputOwner {
   private overlays: Array<RemoteInputOverlay> = [];
   private physicalDown: Array<number> = [];
   private actionDepth: number = 0;
+  private overlayRevisionValue: number = 0;
   private notify: () => void = (): void => {};
 
   observe(notify: () => void): void { this.notify = notify; }
@@ -59,6 +60,8 @@ export class RemoteSessionInputOwner {
     if (index < 0) { return false; }
     this.physicalDown.splice(index, 1); return true;
   }
+  /** Counts overlay leases taken and returned. */
+  overlayRevision(): number { return this.overlayRevisionValue; }
   blocked(): boolean { return this.flags.length > 0 || this.overlays.length > 0; }
   /** Overlay leases only; page flags are evaluated by their owner without mutating state. */
   overlaysActive(): boolean { return this.overlays.length > 0; }
@@ -102,9 +105,13 @@ export class RemoteSessionInputOwner {
       return result;
     };
   }
-  invalidate(): void { this.physicalDown = []; this.epochValue++; }
+  /**
+   * Pending focus and IME actions are stale. A key that is down stays known: its release is still due, and
+   * dropping it here would leave the key held on the remote.
+   */
+  invalidate(): void { this.epochValue++; }
   dispose(): void { this.flags = ''; this.overlays = []; this.changed(); this.notify = (): void => {}; }
-  private changed(): void { this.physicalDown = []; this.epochValue++; this.notify(); }
+  private changed(): void { this.physicalDown = []; this.overlayRevisionValue++; this.epochValue++; this.notify(); }
 }
 
 /** Acquire before opening an OS dialog, release on success, cancellation and synchronous failure. */
@@ -112,4 +119,29 @@ export async function withRemoteInputDialog<T>(owner: RemoteSessionInputOwner,
   open: () => Promise<T>): Promise<T> {
   const token: number = owner.acquire('system-dialog', 'system');
   try { return await open(); } finally { owner.release(token); }
+}
+
+/** Floating panels that sit beside the canvas instead of covering it. */
+const REMOTE_FLOATING_INPUT_PANELS: Array<string> = ['modifierPanelVisible', 'shortcutPanelVisible'];
+
+/** Pointer sources: moving, clicking, dragging and scrolling the remote mouse. */
+const REMOTE_POINTER_INPUT_SOURCES: Array<string> = [
+  'mouse', 'mouseMove', 'mouseButton', 'mouseWheel', 'toolbar-mouse', 'touch', 'touch-pad',
+  'phone-touchpad', 'physical-touchpad-axis', 'physicalMouseDragStart', 'physicalMouseChordStart',
+  'rustdesk-touch-pan'
+];
+
+/**
+ * The modifier and shortcut panels float beside the canvas. While only they
+ * are open, the pointer keeps working so a locked Ctrl/Shift/Alt can combine
+ * with a click or drag. Keys and sheets stay gated as before.
+ */
+export function remotePointerPassesFloatingPanels(modalFlags: Array<string>, overlaysActive: boolean,
+  source: string): boolean {
+  if (overlaysActive || modalFlags.length === 0) { return false; }
+  if (REMOTE_POINTER_INPUT_SOURCES.indexOf(source) < 0) { return false; }
+  for (const flag of modalFlags) {
+    if (REMOTE_FLOATING_INPUT_PANELS.indexOf(flag) < 0) { return false; }
+  }
+  return true;
 }

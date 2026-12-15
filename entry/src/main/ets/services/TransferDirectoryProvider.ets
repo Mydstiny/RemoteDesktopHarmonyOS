@@ -362,3 +362,69 @@ export async function exportTransferArtifactTree(artifacts: TransferArtifact[], 
     for (const owner of holders) { try { owner.release(holder); } catch (_error) { /* Keep a failed durable release conservative. */ } }
   }
 }
+
+export interface TransferFolderFileExportResult {
+  status: 'saved' | 'cancelled' | 'failed' | 'commitUnknown' | 'unavailable';
+  /** The name it got in the folder: the original one, or 「name (1).ext」… when that was taken. */
+  savedName: string;
+  destinationUri: string;
+  writtenBytes: number;
+  diagnosticCode: string;
+}
+
+/**
+ * Saves one received file into a folder the user granted, never replacing anything: a taken name gets the next
+ * free 「 (n)」 suffix and the file is created exclusively before it is written.
+ */
+export async function exportTransferArtifactIntoFolder(artifact: TransferArtifact, folderUri: string,
+  guard: () => boolean, progress: (written: number, total: number) => void): Promise<TransferFolderFileExportResult> {
+  const result: TransferFolderFileExportResult = { status: 'failed', savedName: '', destinationUri: '', writtenBytes: 0,
+    diagnosticCode: '' };
+  let folder: fileIo.File | null = null;
+  let targetFd: number = -1;
+  try {
+    check(guard);
+    if (artifact.directory === true || !validName(artifact.name)) { throw new Error('transfer_folder_export_invalid'); }
+    const selected: SelectedDirectory = selectedDirectory(folderUri);
+    folder = await fileIo.open(folderUri, fileIo.OpenMode.READ_ONLY | fileIo.OpenMode.NOFOLLOW);
+    check(guard);
+    const folderStat: fileIo.Stat = await fileIo.stat(folder.fd);
+    ensureDirectory(folderStat);
+    const existing: string[] = await fileIo.listFile(selected.path, { recursion: false, listNum: 10001 });
+    const occupied: Set<string> = new Set<string>(existing.map((name: string): string => key(name)));
+    const loader: ExtensionLoader = ExtensionLoader.getInstance();
+    const dot: number = artifact.name.lastIndexOf('.');
+    const stem: string = dot > 0 ? artifact.name.substring(0, dot) : artifact.name;
+    const ext: string = dot > 0 ? artifact.name.substring(dot) : '';
+    for (let suffix: number = 0; suffix < 1000 && targetFd < 0; suffix++) {
+      check(guard);
+      const candidate: string = suffix === 0 ? artifact.name : stem + ' (' + suffix.toString() + ')' + ext;
+      if (!validName(candidate) || occupied.has(key(candidate))) { continue; }
+      targetFd = loader.openExclusiveTransferFile(folder.fd, candidate);
+      if (targetFd < 0) {
+        // Taken meanwhile: try the next name. Not taken: this grant cannot create files here.
+        try { fileIo.lstatSync(selected.path + '/' + candidate); occupied.add(key(candidate)); continue; }
+        catch (_error) { throw new Error('transfer_folder_exclusive_create_unavailable'); }
+      }
+      result.savedName = candidate;
+      result.destinationUri = childUri(selected.uri, candidate);
+    }
+    if (targetFd < 0) { throw new Error('transfer_folder_name_exhausted'); }
+    const fileResult: TransferArtifactExportResult = await exportTransferArtifactToFd(artifact, targetFd, guard, progress);
+    result.writtenBytes = fileResult.writtenBytes;
+    result.status = fileResult.status === 'saved' && !current(guard) ? 'commitUnknown' :
+      fileResult.status === 'saved' ? 'saved' : fileResult.status === 'commitUnknown' ? 'commitUnknown' :
+      fileResult.status === 'cancelled' ? 'cancelled' : 'failed';
+    result.diagnosticCode = fileResult.diagnosticCode;
+    return result;
+  } catch (error) {
+    result.status = !current(guard) ? 'cancelled' : unavailable(error as Error) ? 'unavailable' : 'failed';
+    result.diagnosticCode = diagnostic(error as Error);
+    return result;
+  } finally {
+    if (targetFd >= 0) {
+      try { fileIo.closeSync(targetFd); } catch (_error) { if (result.status === 'saved') { result.status = 'commitUnknown'; } }
+    }
+    if (folder !== null) { try { await fileIo.close(folder); } catch (_error) { /* read-only handle */ } }
+  }
+}

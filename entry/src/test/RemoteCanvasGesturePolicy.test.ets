@@ -68,6 +68,14 @@ export default function remoteCanvasGesturePolicyTest(): void {
       expect(claimCanvasTwoFingerPinch(scroll.state, false).owner).assertEqual('canvas-pinch');
     });
 
+    it('locks a two-finger scroll once it has travelled', 0, (): void => {
+      const candidate = beginCanvasTwoFingerCandidate(10, 100, 100, 0, true, false, 80);
+      const started = advanceCanvasTwoFingerMove(candidate, 100, 106, 1, false, 81);
+      const far = advanceCanvasTwoFingerMove(started.state, 100, 140, 2, false, 82);
+      expect(far.action).assertEqual('scroll');
+      expect(claimCanvasTwoFingerPinch(far.state, false).owner).assertEqual('touchpad-scroll');
+    });
+
     it('does not let pinch steal a committed pan', 0, (): void => {
       const candidate = beginCanvasTwoFingerCandidate(6, 100, 100, 0, true, true, 80);
       const pan = claimCanvasTwoFingerPan(candidate, false);

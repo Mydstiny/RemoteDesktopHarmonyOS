@@ -3,6 +3,7 @@ import {
   sameSshSessionHandle,
   SshSessionHandle
 } from '../../SshSessionStore';
+import { t } from '../../i18n/I18nService';
 
 /**
  * A workspace reference is deliberately non-owning. SshSessionStore remains
@@ -74,7 +75,7 @@ export class SshWorkspaceRuntimeAdapter {
     const next: SshWorkspaceRuntimeRef | null =
       sshWorkspaceRuntimeRef(tabId, hostId, handle);
     if (next === null) {
-      return { accepted: false, replaced: null, current: null, reason: '运行态引用无效' };
+      return { accepted: false, replaced: null, current: null, reason: t('ssh.sshworkspaceruntimeadapter.513244', undefined, '运行态引用无效') };
     }
     const existing: SshWorkspaceRuntimeRef | undefined = this.refs.get(next.tabId);
     if (existing !== undefined && existing.hostId !== next.hostId) {
@@ -82,7 +83,7 @@ export class SshWorkspaceRuntimeAdapter {
         accepted: false,
         replaced: null,
         current: cloneRef(existing),
-        reason: '标签已绑定到其他主机'
+        reason: t('ssh.sshworkspaceruntimeadapter.c11abb', undefined, '标签已绑定到其他主机')
       };
     }
     if (existing !== undefined && existing.generation > next.generation) {
@@ -90,7 +91,7 @@ export class SshWorkspaceRuntimeAdapter {
         accepted: false,
         replaced: null,
         current: cloneRef(existing),
-        reason: '拒绝旧 generation 覆盖新会话'
+        reason: t('ssh.sshworkspaceruntimeadapter.95aef7', undefined, '旧会话不能覆盖新会话')
       };
     }
     if (existing !== undefined && existing.generation === next.generation) {
@@ -99,7 +100,7 @@ export class SshWorkspaceRuntimeAdapter {
           accepted: false,
           replaced: null,
           current: cloneRef(existing),
-          reason: '拒绝同 generation 的不同会话覆盖当前绑定'
+          reason: t('ssh.sshworkspaceruntimeadapter.ef9cb9', undefined, '当前会话不能被同一轮的另一个会话替换')
         };
       }
       return { accepted: true, replaced: null, current: cloneRef(existing), reason: '' };

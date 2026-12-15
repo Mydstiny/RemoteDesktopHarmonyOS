@@ -13,7 +13,8 @@
 # and add symbolic links to their hash values.
 
 my $dir = "";
-my $prefix = "C:/Users/14288/DevEcoStudioProjects/RemoteDesktop/libs/openssl/install/arm64-v8a";
+use FindBin;
+my $prefix = "$FindBin::Bin/..";
 
 my $errorcount = 0;
 my $openssl = $ENV{OPENSSL} || "openssl";

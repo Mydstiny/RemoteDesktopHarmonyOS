@@ -4,12 +4,12 @@ import {
   SETTINGS_SHEET_DIAGNOSTIC_LOG,
   SETTINGS_SHEET_SECRET_VISIBILITY,
   SETTINGS_SHEET_REMOTE_WHEEL_DIRECTION,
+  SETTINGS_SHEET_REMOTE_MOUSE_STYLE,
   SETTINGS_SHEET_REMOTE_PINCH_ZOOM,
   SETTINGS_SHEET_SESSION_CONTROL_BAR,
   SETTINGS_SHEET_HARMONY_SHORTCUT_BLOCKING,
   SETTINGS_SHEET_VIRTUAL_KEYBOARD,
   SETTINGS_SHEET_VIRTUAL_KEYBOARD_BEHAVIOR,
-  SETTINGS_SHEET_VIRTUAL_KEYBOARD_CUSTOM,
   SETTINGS_SHEET_VIRTUAL_KEYBOARD_FUNCTIONS,
   SETTINGS_SHEET_VIRTUAL_KEYBOARD_SHORTCUTS,
   SETTINGS_SHEET_MOONLIGHT_AUDIO,
@@ -36,6 +36,7 @@ import {
   diagnosticLogSettingsLeafSheetHeight,
   secretVisibilitySettingsLeafSheetHeight,
   remoteWheelDirectionSettingsLeafSheetHeight,
+  remoteMouseStyleSettingsLeafSheetHeight,
   remotePinchZoomSettingsLeafSheetHeight,
   sessionControlBarSettingsLeafSheetHeight,
   isVirtualKeyboardSettingsMode,
@@ -98,6 +99,13 @@ export default function settingsSheetRoutePolicyTest() {
       expect(moonlightSettingsRouteSpec(SETTINGS_SHEET_REMOTE_PINCH_ZOOM)).assertNull();
     });
 
+    it('allocates_one_per_protocol_mouse_style_editor_leaf', 0, (): void => {
+      expect(SETTINGS_SHEET_REMOTE_MOUSE_STYLE).assertEqual(60);
+      expect(remoteMouseStyleSettingsLeafSheetHeight(SETTINGS_SHEET_REMOTE_MOUSE_STYLE)).assertEqual(560);
+      expect(remoteMouseStyleSettingsLeafSheetHeight(SETTINGS_SHEET_ACCOUNT)).assertEqual(0);
+      expect(moonlightSettingsRouteSpec(SETTINGS_SHEET_REMOTE_MOUSE_STYLE)).assertNull();
+    });
+
     it('allocates_one_per_protocol_session_control_bar_editor_leaf', 0, (): void => {
       expect(SETTINGS_SHEET_SESSION_CONTROL_BAR).assertEqual(40);
       expect(sessionControlBarSettingsLeafSheetHeight(
@@ -106,30 +114,26 @@ export default function settingsSheetRoutePolicyTest() {
       expect(moonlightSettingsRouteSpec(SETTINGS_SHEET_SESSION_CONTROL_BAR)).assertNull();
     });
 
-    it('allocates_six_independent_keyboard_leaves', 0, (): void => {
+    it('allocates_five_independent_keyboard_leaves', 0, (): void => {
       expect(SETTINGS_SHEET_VIRTUAL_KEYBOARD).assertEqual(32);
       expect(SETTINGS_SHEET_VIRTUAL_KEYBOARD_BEHAVIOR).assertEqual(33);
       expect(SETTINGS_SHEET_VIRTUAL_KEYBOARD_SHORTCUTS).assertEqual(34);
       expect(SETTINGS_SHEET_VIRTUAL_KEYBOARD_FUNCTIONS).assertEqual(35);
-      expect(SETTINGS_SHEET_VIRTUAL_KEYBOARD_CUSTOM).assertEqual(36);
       const specs = virtualKeyboardSettingsRouteSpecs();
       expect(SETTINGS_SHEET_HARMONY_SHORTCUT_BLOCKING).assertEqual(41);
-      expect(specs.length).assertEqual(6);
+      expect(specs.length).assertEqual(5);
       expect(specs[0].section).assertEqual('system');
       expect(specs[1].section).assertEqual('behavior');
       expect(specs[2].section).assertEqual('shortcuts');
       expect(specs[3].section).assertEqual('functions');
-      expect(specs[4].section).assertEqual('custom');
-      expect(specs[5].section).assertEqual('harmonyShortcuts');
+      expect(specs[4].section).assertEqual('harmonyShortcuts');
       for (let i = 0; i < specs.length; i++) {
-        if (i < 5) { expect(specs[i].mode).assertEqual(32 + i); }
+        if (i < 4) { expect(specs[i].mode).assertEqual(32 + i); }
         expect(specs[i].height > 0).assertTrue();
         expect(specs[i].title.length > 0).assertTrue();
         expect(isVirtualKeyboardSettingsMode(specs[i].mode)).assertTrue();
         expect(virtualKeyboardSettingsLeafSheetHeight(specs[i].mode)).assertEqual(specs[i].height);
       }
-      expect(virtualKeyboardSettingsRouteSpec(SETTINGS_SHEET_VIRTUAL_KEYBOARD_CUSTOM)?.title)
-        .assertEqual('自定义组合键');
       expect(virtualKeyboardSettingsRouteSpec(SETTINGS_SHEET_HARMONY_SHORTCUT_BLOCKING)?.title)
         .assertEqual('屏蔽鸿蒙快捷键');
       expect(virtualKeyboardSettingsLeafSheetHeight(SETTINGS_SHEET_HARMONY_SHORTCUT_BLOCKING))
@@ -149,21 +153,15 @@ export default function settingsSheetRoutePolicyTest() {
       expect(virtualKeyboardSettingsLeafSheetHeight(
         SETTINGS_SHEET_VIRTUAL_KEYBOARD_FUNCTIONS, 300)).assertEqual(288);
       expect(virtualKeyboardSettingsLeafSheetHeight(
-        SETTINGS_SHEET_VIRTUAL_KEYBOARD_CUSTOM, 900)).assertEqual(520);
-      expect(virtualKeyboardSettingsLeafSheetHeight(
-        SETTINGS_SHEET_VIRTUAL_KEYBOARD_CUSTOM, 900, true)).assertEqual(820);
-      expect(virtualKeyboardSettingsLeafSheetHeight(
-        SETTINGS_SHEET_VIRTUAL_KEYBOARD_CUSTOM, 720, true)).assertEqual(680);
-      expect(virtualKeyboardSettingsLeafSheetHeight(
         SETTINGS_SHEET_HARMONY_SHORTCUT_BLOCKING, 900)).assertEqual(560);
       expect(virtualKeyboardSettingsLeafSheetHeight(
         SETTINGS_SHEET_HARMONY_SHORTCUT_BLOCKING, 720)).assertEqual(560);
       expect(virtualKeyboardSettingsLeafUsesBottomSheet(
-        SETTINGS_SHEET_VIRTUAL_KEYBOARD_CUSTOM, 800, 'sm')).assertTrue();
+        SETTINGS_SHEET_VIRTUAL_KEYBOARD_FUNCTIONS, 800, 'sm')).assertTrue();
       expect(virtualKeyboardSettingsLeafUsesBottomSheet(
-        SETTINGS_SHEET_VIRTUAL_KEYBOARD_CUSTOM, 360, 'md')).assertTrue();
+        SETTINGS_SHEET_VIRTUAL_KEYBOARD_FUNCTIONS, 360, 'md')).assertTrue();
       expect(virtualKeyboardSettingsLeafUsesBottomSheet(
-        SETTINGS_SHEET_VIRTUAL_KEYBOARD_CUSTOM, 720, 'md')).assertFalse();
+        SETTINGS_SHEET_VIRTUAL_KEYBOARD_FUNCTIONS, 720, 'md')).assertFalse();
       expect(virtualKeyboardSettingsLeafUsesBottomSheet(
         SETTINGS_SHEET_ACCOUNT, 360, 'sm')).assertFalse();
     });

@@ -10,7 +10,7 @@
 - ArkTS + ArkUI 声明式 UI，使用 HarmonyOS 原生 Kit。
 - C/C++ NAPI 扩展承载 FreeRDP、VNC、音视频、渲染和输入桥接。
 - Rust 承载 RustDesk 协议桥和 SSH 终端相关逻辑。
-- 构建系统为 DevEco Studio Hvigor；当前产物覆盖 ARM64 与 x86_64 原生库。
+- 构建系统为 DevEco Studio Hvigor；当前产物只包含 ARM64（arm64-v8a）原生库。
 
 ## 架构
 
@@ -40,8 +40,8 @@ ArkUI pages/components
 | `entry/src/main/ets/` | ArkTS 页面、组件、模型、服务和策略 |
 | `entry/src/main/cpp/` | NAPI、协议适配、渲染、音视频与原生测试 |
 | `rustdesk_ffi/` | RustDesk Rust FFI、协议会话与 Rust 测试 |
-| `freerdp/` | 指向本仓库公开 `freerdp-ohos` 基线的 FreeRDP 子模块；OHOS 差异位于 `patches/freerdp-ohos/` |
-| `scripts/` | 依赖构建、SBOM、合规和 clean-clone 脚本 |
+| `freerdp/` | 指向本仓库公开 `freerdp-ohos-3.33` 基线的 FreeRDP 子模块；OHOS 差异位于 `patches/freerdp-ohos/` |
+| `scripts/` | 依赖构建、SBOM、合规 和 clean-clone 脚本 |
 | `docs/compliance/` | SPDX SBOM、来源、发布门禁、回滚和开源合规记录 |
 | `LICENSES/` | 项目与第三方许可证文本 |
 
@@ -53,18 +53,12 @@ Set-Location RemoteDesktopHarmonyOS
 ```
 
 如果已普通 clone，执行 `git submodule update --init --recursive`。FreeRDP
-公开基线位于同一 GitHub 仓库的 `freerdp-ohos` 分支；主分支以 gitlink
+公开基线位于同一 GitHub 仓库的 `freerdp-ohos-3.33` 分支；主分支以 gitlink
 固定基线，并通过仓库内有序 patch 系列重建经过复核的 OHOS 源码 tree。
 
 ## macOS 环境
 
-```sh
-source scripts/macos_env.sh
-```
-
-`scripts/macos_env.sh` 会自动发现 DevEco Studio SDK、内置 JBR/Java、
-Node/Hvigor/ohpm、OHOS LLVM/CMake/Ninja 和 rustup 管理的 cargo/rustc。它只
-设置当前 shell，不会写入私有配置；合规门禁需要 PowerShell 7（`pwsh`）。
+在仓库根目录运行 `source scripts/macos_env.sh`，启用 DevEco Studio 自带的 JBR、Node、Hvigor、ohpm 及 native 工具链。PowerShell 7 需要单独安装。安装项目依赖时运行 `ohpm install`，或使用 DevEco Studio 的依赖同步功能。
 
 ## 本地私有配置
 
@@ -84,11 +78,11 @@ Node/Hvigor/ohpm、OHOS LLVM/CMake/Ninja 和 rustup 管理的 cargo/rustc。它�
 1. 安装 DevEco Studio 和 HarmonyOS API 26 SDK；按项目脚本配置保留兼容目标所需的 native SDK。
 2. 安装 Git、PowerShell 7、Rust/Cargo，以及项目脚本所需的 C/C++ 工具链。
 3. 准备上述本地私有配置。
-4. 首次 clean clone 或 RustDesk/Opus 输入变化后构建双 ABI 原生依赖：
+4. 首次 clean clone 或 RustDesk/Opus 输入变化后构建 ARM64 原生依赖：
 
 ```text
-bash scripts/build_opus_ohos.sh all
-bash scripts/build_rustdesk_ffi_ohos.sh all
+bash scripts/build_opus_ohos.sh arm64-v8a
+bash scripts/build_rustdesk_ffi_ohos.sh arm64-v8a
 ```
 
 macOS 可先执行 `source scripts/macos_env.sh`。SDK 位置由项目脚本根据本机安装与
@@ -102,7 +96,7 @@ FreeRDP、FFmpeg 或其他原生依赖变化时，使用 `scripts/` 下对应的
 
 ## 构建 HAP
 
-Windows 使用 DevEco 自带的 `hvigorw.js` / `hvigorw.bat`，执行与下方相同的两项任务、参数和 `--no-daemon`。根据本机安装位置选择启动器，不覆盖已配置的 SDK 环境。
+Windows 使用 DevEco 自带的 `hvigorw.js` / `hvigorw.bat`，执行与下方相同的三项任务、参数和 `--no-daemon`。根据本机安装位置选择启动器，不覆盖已配置的 SDK 环境。
 
 在 macOS shell 中：
 
@@ -112,7 +106,12 @@ hvigorw --mode module -p module=entry -p product=default default@OhosTestCompile
   --analyze=normal --parallel --incremental --no-daemon
 hvigorw --mode module -p module=entry -p product=default assembleHap \
   --analyze=normal --parallel --incremental --no-daemon
+hvigorw --mode module -p module=entry@ohosTest -p product=default ohosTest@OhosTestCompileArkTS \
+  --analyze=normal --parallel --incremental --no-daemon
+node scripts/tests/test_unit_test_registration.cjs --self-test
 ```
+
+第一项只编译主代码，第三项按严格 ArkTS 编译单元测试（新增测试文件须登记到 `List.test.ets`）。ohosTest 只编译、不要在设备或模拟器上运行：测试与应用共用沙箱，会改写真实数据。
 
 常见输出目录：
 
@@ -133,19 +132,12 @@ pwsh -File scripts/verify_open_source_release.ps1 -Mode Light
 
 其他主要验证入口：
 
-- ArkTS：`default@OhosTestCompileArkTS`（主代码）与 `ohosTest@OhosTestCompileArkTS`（单元测试，只编译）。单元测试与应用共用沙箱，请勿在装有真实数据的设备上运行。
-- Native：项目生成的 `rdp_native_tests` 测试程序。
-- Rust：在 `rustdesk_ffi/` 执行 `cargo test --lib --no-default-features`。
+- ArkTS：`default@OhosTestCompileArkTS` 与 `ohosTest@OhosTestCompileArkTS`（只编译）。
+- 脚本测试：`node scripts/tests/check_obfuscation_rules.cjs --self-test`。
+- Native：在 `entry/src/main/cpp` 启用 `RDP_BUILD_TESTS` 和 `RDP_TESTS_ONLY`，构建并运行 `rdp_native_tests`。使用 OpenSSL 3、libssh2 和 Opus，确保头文件与链接库来自同一版本。
+- Rust：安装宿主机的 libopus 后，在 `rustdesk_ffi/` 执行 `cargo test --locked --lib`。macOS 可通过 `LIBRARY_PATH="$(brew --prefix opus)/lib" cargo test --locked --lib` 指定链接目录。
 - Clean clone：`scripts/verify_clean_clone_build.ps1`。
 - 正式发布：`scripts/verify_open_source_release.ps1 -Mode Release`。
 
 Release 模式还要求凭据轮换、完整设备矩阵和私有构建配置，不能用一次
 Light 通过或一次本地 HAP 构建代替。
-
-## 贡献流程
-
-1. Fork 本仓库并基于 `main` 创建分支。
-2. 修改后至少通过上面的两项 Hvigor 构建、单元测试编译和 `verify_open_source_release.ps1 -Mode Light`。
-3. 提交 Pull Request，说明改动、验证方式和涉及的设备/协议。
-
-依赖、proto、许可证和构建输入变化必须同步更新 SBOM、NOTICE、provenance 与哈希。

@@ -1,3 +1,4 @@
+import { t } from '../../i18n/I18nService';
 /**
  * Pure admission rules for SSH broadcast input. The policy owns no session,
  * credentials, or transport state; callers must re-build the plan immediately
@@ -96,13 +97,13 @@ export function sshBroadcastTargetEligible(target: SshBroadcastTargetV1): boolea
 
 export function sshBroadcastTargetReasonText(reason: SshBroadcastTargetBlockReason | ''): string {
   switch (reason) {
-    case 'not_connected': return '未连接';
-    case 'safety_unknown': return '终端安全状态确认中';
-    case 'authentication': return '认证/密码提示中';
-    case 'raw_mode': return '全屏 TUI/raw 模式';
-    case 'fullscreen': return '沉浸全屏中';
-    case 'invalid_identity': return '会话身份不可用';
-    default: return '可广播';
+    case 'not_connected': return t('ssh.sshbrowsertabstrip.f2f3e9', undefined, '未连接');
+    case 'safety_unknown': return t('ssh.sshbroadcastpolicy.3a2593', undefined, '终端安全状态确认中');
+    case 'authentication': return t('ssh.sshbroadcastpolicy.f484a1', undefined, '认证/密码提示中');
+    case 'raw_mode': return t('ssh.sshbroadcastpolicy.7e92a6', undefined, '正在运行全屏程序');
+    case 'fullscreen': return t('ssh.sshbroadcastpolicy.d8d704', undefined, '沉浸全屏中');
+    case 'invalid_identity': return t('ssh.sshbroadcastpolicy.fbb962', undefined, '会话身份不可用');
+    default: return t('ssh.sshbroadcastpolicy.1a8c70', undefined, '可广播');
   }
 }
 
@@ -123,12 +124,12 @@ function isHighRiskCommand(value: string): boolean {
 }
 
 function needsSecondConfirmation(value: string, mode: SshBroadcastMode): string {
-  if (mode === 'execute') { return '执行模式会向所有已选会话发送回车'; }
+  if (mode === 'execute') { return t('ssh.sshbroadcastpolicy.4c9bdf', undefined, '执行模式会向所有已选会话发送回车'); }
   if (value.indexOf('\n') >= 0 || value.indexOf('\r') >= 0) {
-    return '多行粘贴会同时写入多个会话';
+    return t('ssh.sshbroadcastpolicy.af49a9', undefined, '多行粘贴会同时写入多个会话');
   }
-  if (hasControlCharacters(value)) { return '内容包含控制字符'; }
-  if (isHighRiskCommand(value)) { return '内容可能包含高风险命令'; }
+  if (hasControlCharacters(value)) { return t('ssh.sshbroadcastpolicy.601283', undefined, '内容包含控制字符'); }
+  if (isHighRiskCommand(value)) { return t('ssh.sshbroadcastpolicy.550ab8', undefined, '内容可能包含高风险命令'); }
   return '';
 }
 

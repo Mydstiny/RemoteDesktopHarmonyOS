@@ -17,8 +17,4 @@ private:
     std::atomic<uint64_t> frameCount_ {0};
 };
 
-void recordRemoteVideoFrame(size_t bytes, int width, int height);
-bool isRemoteVideoPlaybackActive();
-void resetRemoteVideoActivity();
-
 #endif // VIDEO_ACTIVITY_STATE_H

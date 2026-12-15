@@ -20,6 +20,24 @@ export default function remotePointerFocusPolicyTest(): void {
       expect(shouldRecoverRemotePointerFocus(state)).assertFalse();
     });
 
+    it('recovers_when_proxy_is_expected_but_not_currently_active', 0, (): void => {
+      const state: RemotePointerFocusRecoveryState = {
+        proxyExpected: true,
+        recoveryNeeded: false,
+        requestScheduled: false,
+        requestPending: false,
+        proxyActive: false
+      };
+      expect(shouldRecoverRemotePointerFocus(state)).assertTrue();
+      expect(shouldRecoverRemotePointerFocus({
+        proxyExpected: true,
+        recoveryNeeded: false,
+        requestScheduled: false,
+        requestPending: false,
+        proxyActive: true
+      })).assertFalse();
+    });
+
     it('recovers_after_explicit_focus_loss_evidence', 0, (): void => {
       const state: RemotePointerFocusRecoveryState = {
         proxyExpected: true,

@@ -4,6 +4,7 @@ import {
   clampFloatingPanel,
   floatingPanelAvailableHeight,
   floatingPanelOrientationSuffix,
+  floatingPanelRightMargin,
   placeFloatingCompanion,
   remoteModifierPanelWidth,
   FloatingPanelViewport
@@ -63,6 +64,22 @@ export default function remoteFloatingPanelPlacementPolicyTest(): void {
       expect(shortcut.y >= 48).assertTrue();
       expect(shortcut.y + 300 <= 507).assertTrue();
       expect(overlapWidth * overlapHeight < 280 * 300).assertTrue();
+    });
+
+    it('keeps_the_rdp_rail_handle_edge_free', 0, (): void => {
+      const viewport: FloatingPanelViewport = {
+        width: 1280, height: 800, topMargin: 48, bottomMargin: 24, sideMargin: 8, rightInset: 40
+      };
+      expect(floatingPanelRightMargin(viewport)).assertEqual(40);
+      const anchored = anchorFloatingPanelToHandle('right', 400, 300, 200, viewport);
+      expect(anchored.x).assertEqual(940);
+      expect(clampFloatingPanel(2000, 100, 300, 200, viewport).x).assertEqual(940);
+      expect(clampFloatingPanel(-5, 100, 300, 200, viewport).x).assertEqual(8);
+      const companion = placeFloatingCompanion(anchored.x, anchored.y, 300, 200, 300, 240, viewport);
+      expect(companion.x + 300 <= 1240).assertTrue();
+      const plain: FloatingPanelViewport = { width: 1280, height: 800, topMargin: 48, bottomMargin: 24, sideMargin: 8 };
+      expect(floatingPanelRightMargin(plain)).assertEqual(8);
+      expect(anchorFloatingPanelToHandle('right', 400, 300, 200, plain).x).assertEqual(972);
     });
 
     it('uses_orientation_specific_suffix', 0, (): void => {

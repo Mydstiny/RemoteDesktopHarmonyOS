@@ -137,6 +137,33 @@ class SystemDiagnosticClock implements DiagnosticClock {
   }
 }
 
+/** Modules the in-memory flight recorder keeps (RDP connection evidence and app context). */
+const FLIGHT_MODULES: DiagnosticModuleId[] = ['core.app', 'connection.rdp'];
+/** How far back, and how many events, the flight recorder keeps. */
+export const DIAGNOSTIC_FLIGHT_WINDOW_MS: number = 5 * 60 * 1000;
+export const DIAGNOSTIC_FLIGHT_MAX_EVENTS: number = 300;
+/** A flight snapshot is serialized as a capture of this length (its window always fits). */
+const FLIGHT_CAPTURE_MINUTES: number = 10;
+/** Flight snapshots are numbered from here (manual captures count from 1). */
+const FLIGHT_CAPTURE_ID_BASE: number = 900000;
+
+/** One sanitized event in the flight recorder (same facts a capture keeps, before session refs). */
+interface DiagnosticFlightEntry {
+  uptimeMs: number;
+  moduleId: DiagnosticModuleId;
+  eventCode: string;
+  outcome: DiagnosticOutcome;
+  correlationId: number;
+  generation: number;
+  code: number;
+  durationMs: number;
+  count: number;
+  bytes: number;
+  runtime: DiagnosticRuntimeFacts;
+  network: DiagnosticNetworkFacts;
+  window: DiagnosticWindowFacts;
+}
+
 export class DiagnosticCaptureRuntime {
   private static instance: DiagnosticCaptureRuntime | null = null;
 
@@ -160,6 +187,16 @@ export class DiagnosticCaptureRuntime {
   private sessionIds: number[] = [];
   private finalizing: boolean = false;
   private boundaryListeners: DiagnosticCaptureBoundaryListener[] = [];
+  /**
+   * The flight recorder: the last few minutes of RDP and app events, in memory only (never
+   * written to disk, gone when the app exits), so a failed connection's log exists even when
+   * nobody started a capture. It leaves the device only when the user sends it. Off until the
+   * app applies 「连接失败时提示发送诊断日志」 (on by default) at start-up, so an idle runtime keeps
+   * its clock-free fast path.
+   */
+  private flightEnabled: boolean = false;
+  private flight: DiagnosticFlightEntry[] = [];
+  private flightOrdinal: number = 0;
 
   constructor(clock: DiagnosticClock = new SystemDiagnosticClock()) {
     this.clock = clock;
@@ -243,11 +280,12 @@ export class DiagnosticCaptureRuntime {
     runtime?: DiagnosticRuntimeFacts,
     network?: DiagnosticNetworkFacts,
     window?: DiagnosticWindowFacts): boolean {
-    if (!this.isModuleCapturing(moduleId)) { return false; }
+    const flightWanted: boolean = this.flightEnabled && FLIGHT_MODULES.indexOf(moduleId) >= 0;
+    if (!this.isModuleCapturing(moduleId) && !flightWanted) { return false; }
     try {
       if (!diagnosticEventIsAllowed(moduleId, eventCode) ||
         !diagnosticOutcomeIsAllowed(outcome)) {
-        this.droppedEventCount += 1;
+        this.countDropped(moduleId);
         return false;
       }
       const safeCorrelation: number | null = diagnosticSafeInteger(correlationId);
@@ -269,10 +307,19 @@ export class DiagnosticCaptureRuntime {
         !diagnosticRuntimeFactsAreValid(safeRuntime) ||
         !diagnosticNetworkFactsAreValid(safeNetwork) ||
         !diagnosticWindowFactsAreValid(safeWindow)) {
-        this.droppedEventCount += 1;
+        this.countDropped(moduleId);
         return false;
       }
       const uptime: number = this.safeClockInteger(this.clock.uptimeMs());
+      if (flightWanted) {
+        this.keepInFlight({
+          uptimeMs: uptime, moduleId: moduleId, eventCode: eventCode, outcome: outcome,
+          correlationId: safeCorrelation, generation: safeGeneration, code: safeCode,
+          durationMs: safeDuration, count: safeCount, bytes: safeBytes,
+          runtime: safeRuntime, network: safeNetwork, window: safeWindow
+        });
+      }
+      if (!this.isModuleCapturing(moduleId)) { return false; }
       let eventUptime: number = uptime;
       if (uptime >= this.deadlineUptimeMs) {
         if (!this.finalizing) {
@@ -288,7 +335,7 @@ export class DiagnosticCaptureRuntime {
         safeCorrelation, safeGeneration, safeCode, safeDuration, safeCount, safeBytes,
         safeRuntime, safeNetwork, safeWindow);
     } catch (_err) {
-      this.droppedEventCount += 1;
+      this.countDropped(moduleId);
       return false;
     }
   }
@@ -305,10 +352,16 @@ export class DiagnosticCaptureRuntime {
         return 'ok';
       }
       this.finalizing = true;
+      let stoppedUptime: number = uptime;
+      // A failed final sampler must not cost the capture its stop event: export refuses a capture without one.
+      try { this.notifyBoundary('stopping'); } catch (_err) { /* the capture still ends below */ }
       try {
-        this.notifyBoundary('stopping');
-        const elapsed: number = Math.max(0, uptime - this.startedUptimeMs);
-        this.appendEventAt(uptime, 'core.app', 'capture_stopped',
+        // The final samplers stamped their events with a later clock than `uptime`. Ending the capture before them
+        // made its own events fall outside it, and export then refused the whole capture on every save.
+        stoppedUptime = Math.min(this.deadlineUptimeMs,
+          Math.max(uptime, this.safeClockInteger(this.clock.uptimeMs())));
+        const elapsed: number = Math.max(0, stoppedUptime - this.startedUptimeMs);
+        this.appendEventAt(stoppedUptime, 'core.app', 'capture_stopped',
           'succeeded', 0, 0, 0, elapsed, this.events.length, this.approximateBytes,
           emptyDiagnosticRuntimeFacts());
       } catch (_err) {
@@ -316,7 +369,7 @@ export class DiagnosticCaptureRuntime {
       } finally {
         this.finalizing = false;
       }
-      this.freeze('manual', uptime);
+      this.freeze('manual', stoppedUptime);
       return 'ok';
     } catch (_err) {
       return 'clock_unavailable';
@@ -473,6 +526,114 @@ export class DiagnosticCaptureRuntime {
     this.events.push(event);
     this.approximateBytes += eventBytes;
     return true;
+  }
+
+  /** A dropped event counts against the capture only when the capture would have kept it. */
+  private countDropped(moduleId: DiagnosticModuleId): void {
+    if (this.isModuleCapturing(moduleId)) { this.droppedEventCount += 1; }
+  }
+
+  /** Turn the flight recorder on or off (「设置 › 反馈」); off also forgets what it kept. */
+  setFlightRecorderEnabled(enabled: boolean): void {
+    this.flightEnabled = enabled;
+    if (!enabled) { this.flight = []; }
+  }
+
+  flightRecorderEnabled(): boolean {
+    return this.flightEnabled;
+  }
+
+  private keepInFlight(entry: DiagnosticFlightEntry): void {
+    this.flight.push(entry);
+    const oldest: number = entry.uptimeMs - DIAGNOSTIC_FLIGHT_WINDOW_MS;
+    while (this.flight.length > DIAGNOSTIC_FLIGHT_MAX_EVENTS ||
+      (this.flight.length > 0 && this.flight[0].uptimeMs < oldest)) {
+      this.flight.shift();
+    }
+  }
+
+  /**
+   * The flight recorder's last minutes as a frozen capture of the given modules, in exactly the
+   * format a manual capture exports (capture_started … capture_stopped), for the user to send.
+   * Null when nothing was kept or the clock is unavailable.
+   */
+  flightSnapshot(): FrozenDiagnosticCapture | null {
+    try {
+      const now: number = this.safeClockInteger(this.clock.uptimeMs());
+      const wallNow: number = this.safeClockInteger(this.clock.wallTimeMs());
+      const kept: DiagnosticFlightEntry[] = this.flight.filter((entry: DiagnosticFlightEntry): boolean =>
+        entry.uptimeMs >= now - DIAGNOSTIC_FLIGHT_WINDOW_MS && entry.uptimeMs <= now);
+      if (kept.length === 0) { return null; }
+      const startedUptime: number = kept[0].uptimeMs;
+      const startedWall: number = Math.max(1, wallNow - (now - startedUptime));
+      const modules: DiagnosticModuleId[] = FLIGHT_MODULES.slice();
+      const sessionIds: number[] = [];
+      const events: DiagnosticCaptureEvent[] = [];
+      let bytes: number = 0;
+      const encoder: util.TextEncoder = new util.TextEncoder();
+      const push = (uptime: number, entry: DiagnosticFlightEntry): void => {
+        let sessionRef: string = '';
+        if (entry.correlationId > 0) {
+          let index: number = sessionIds.indexOf(entry.correlationId);
+          if (index < 0 && sessionIds.length < DIAGNOSTIC_MAX_SESSION_REFS) {
+            sessionIds.push(entry.correlationId);
+            index = sessionIds.length - 1;
+          }
+          if (index < 0) { return; }
+          sessionRef = 'session-' + (index + 1).toString();
+        }
+        const elapsed: number = Math.max(0, uptime - startedUptime);
+        const event: DiagnosticCaptureEvent = {
+          sequence: events.length + 1, elapsedMs: elapsed, wallTimeMs: startedWall + elapsed,
+          moduleId: entry.moduleId, eventCode: entry.eventCode,
+          level: diagnosticLevelForOutcome(entry.outcome), outcome: entry.outcome, sessionRef: sessionRef,
+          generation: entry.generation, code: entry.code, durationMs: entry.durationMs,
+          count: entry.count, bytes: entry.bytes,
+          runtime: copyDiagnosticRuntimeFacts(entry.runtime), network: copyDiagnosticNetworkFacts(entry.network),
+          window: copyDiagnosticWindowFacts(entry.window)
+        };
+        const size: number = encoder.encode(JSON.stringify(event)).length + 1;
+        if (size > DIAGNOSTIC_MAX_EVENT_BYTES || bytes + size > DIAGNOSTIC_MAX_CAPTURE_BYTES) { return; }
+        events.push(event);
+        bytes += size;
+      };
+      const marker = (uptime: number, eventCode: string, outcome: DiagnosticOutcome, durationMs: number,
+        count: number, extraBytes: number): DiagnosticFlightEntry => {
+        return {
+          uptimeMs: uptime, moduleId: 'core.app', eventCode: eventCode, outcome: outcome, correlationId: 0,
+          generation: 0, code: 0, durationMs: durationMs, count: count, bytes: extraBytes,
+          runtime: emptyDiagnosticRuntimeFacts(), network: emptyDiagnosticNetworkFacts(),
+          window: emptyDiagnosticWindowFacts()
+        };
+      };
+      push(startedUptime, marker(startedUptime, 'capture_started', 'started', 0, modules.length, 0));
+      kept.forEach((entry: DiagnosticFlightEntry): void => {
+        if (entry.moduleId === 'core.app' &&
+          (entry.eventCode === 'capture_started' || entry.eventCode === 'capture_stopped' ||
+            entry.eventCode === 'capture_expired')) {
+          return;
+        }
+        push(entry.uptimeMs, entry);
+      });
+      push(now, marker(now, 'capture_stopped', 'succeeded', now - startedUptime, events.length, bytes));
+      this.flightOrdinal += 1;
+      return {
+        // Its own id range, never equal to a manual capture's capture-N.
+        captureId: 'capture-' + (FLIGHT_CAPTURE_ID_BASE + this.flightOrdinal).toString(),
+        durationMinutes: FLIGHT_CAPTURE_MINUTES,
+        profile: 'selected',
+        fullLog: false,
+        selectedModules: modules,
+        startedWallTimeMs: startedWall,
+        endedWallTimeMs: startedWall + Math.max(0, now - startedUptime),
+        stopReason: 'manual',
+        events: events,
+        droppedEventCount: 0,
+        approximateBytes: bytes
+      };
+    } catch (_err) {
+      return null;
+    }
   }
 
   private sessionRefFor(correlationId: number): string {

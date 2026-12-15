@@ -19,6 +19,8 @@ export interface MoonlightDesktopFlipPreferenceAdapter {
     key: string): MoonlightDesktopFlipPreferenceRead;
   write(context: common.Context, storeName: string,
     key: string, value: string): boolean;
+  remove?(context: common.Context, storeName: string,
+    key: string): boolean;
 }
 
 class HarmonyMoonlightDesktopFlipPreferenceAdapter implements
@@ -38,6 +40,16 @@ class HarmonyMoonlightDesktopFlipPreferenceAdapter implements
     try {
       const prefs = preferences.getPreferencesSync(context, { name: storeName });
       prefs.putSync(key, value);
+      prefs.flushSync();
+      return true;
+    } catch (_error) { return false; }
+  }
+
+  remove(context: common.Context, storeName: string,
+    key: string): boolean {
+    try {
+      const prefs = preferences.getPreferencesSync(context, { name: storeName });
+      prefs.deleteSync(key);
       prefs.flushSync();
       return true;
     } catch (_error) { return false; }
@@ -85,6 +97,21 @@ export class MoonlightDesktopFlipStore {
       return flipPreferenceAdapter.write(context,
         MOONLIGHT_DESKTOP_FLIP_PREFERENCES_NAME, key,
         normalizeMoonlightDesktopFlipMode(mode));
+    } catch (_error) { return false; }
+  }
+
+  clear(context: common.Context, ownerScopeFingerprint: string,
+    hostId: string): boolean {
+    const key: string = moonlightDesktopFlipPreferenceKey(
+      ownerScopeFingerprint, hostId);
+    if (key === '') { return false; }
+    try {
+      if (flipPreferenceAdapter.remove !== undefined) {
+        return flipPreferenceAdapter.remove(context,
+          MOONLIGHT_DESKTOP_FLIP_PREFERENCES_NAME, key);
+      }
+      return flipPreferenceAdapter.write(context,
+        MOONLIGHT_DESKTOP_FLIP_PREFERENCES_NAME, key, 'reset');
     } catch (_error) { return false; }
   }
 }

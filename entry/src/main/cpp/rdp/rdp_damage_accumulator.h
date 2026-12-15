@@ -1,10 +1,13 @@
 #ifndef RDP_DAMAGE_ACCUMULATOR_H
 #define RDP_DAMAGE_ACCUMULATOR_H
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <limits>
 #include <mutex>
+#include <optional>
 #include <vector>
 
 struct RdpDamageRect {
@@ -45,6 +48,7 @@ struct RdpDamageSnapshot {
 class RdpDamageAccumulator {
 public:
     static constexpr uint64_t kFullFrameThresholdPercent = 70;
+    static constexpr size_t kMaxExactDamageRects = 16;
 
     static RdpDamageRect ClipRect(int frameWidth, int frameHeight,
                                   int x, int y, int width, int height);
@@ -53,6 +57,13 @@ public:
                                  int width, int height, int sourceStride,
                                  int dirtyX, int dirtyY, int dirtyWidth, int dirtyHeight,
                                  uint64_t rendererGeneration, bool forceFullResync);
+    // Use the exact regions to stage source pixels when they agree with the
+    // invalid bounds. The snapshot keeps the existing single-rectangle contract.
+    RdpDamageUpdateResult update(const uint8_t* data, size_t size,
+                                 int width, int height, int sourceStride,
+                                 int dirtyX, int dirtyY, int dirtyWidth, int dirtyHeight,
+                                 uint64_t rendererGeneration, bool forceFullResync,
+                                 const RdpDamageRect* exactRects, size_t exactRectCount);
     bool requestFullSnapshot(uint64_t rendererGeneration);
     RdpDamageSnapshot takeSnapshot();
     // Return a consumed snapshot's storage to the accumulator.  Full-frame
@@ -60,28 +71,42 @@ public:
     // stale storage is discarded instead of being exposed to a later frame.
     void recycleSnapshot(RdpDamageSnapshot&& snapshot);
     void clear();
+    // A stopped pipeline rejects future writes and recycling, including
+    // callbacks already holding a reference to this accumulator.
+    void retire() noexcept;
     bool hasPending() const;
     void setSnapshotAllocationLimitForTest(size_t limit);
+    // An empty result means retirement has been published and reclamation
+    // is still in progress. The optional test callback holds the storage lock.
+    std::optional<size_t> allocatedFrameBytesForTest(
+        const std::function<void()>& whileLocked = {}) const;
 
 private:
+    class StorageAccess;
+    static constexpr unsigned kStorageInUse = 1U;
+    static constexpr unsigned kStorageRetired = 2U;
+    static constexpr unsigned kStorageReleased = 4U;
+    static_assert(std::atomic<unsigned>::is_always_lock_free);
+
+    bool hasCompleteRetainedFrame(size_t frameBytes) const;
+    void releaseRetiredStorage() const noexcept;
+
     static RdpDamageRect UnionRect(const RdpDamageRect& left,
                                    const RdpDamageRect& right);
     static bool CoversFullThreshold(const RdpDamageRect& rect,
                                     int frameWidth, int frameHeight);
-    static bool LooksLikeBroadRefresh(const RdpDamageRect& rect,
-                                      int frameWidth, int frameHeight);
-    static bool LooksLikeRefreshContinuation(const RdpDamageRect& rect,
-                                             int frameWidth, int frameHeight);
 
     mutable std::mutex mutex_;
-    std::vector<uint8_t> staging_;
+    mutable std::atomic<unsigned> storageState_{0};
+    // The final admitted access can release these caches, including a reader.
+    mutable std::vector<uint8_t> staging_;
     // A bootstrap full-frame buffer lets the first snapshot hand ownership to
     // the render worker without blocking the producer. After that handoff,
     // the worker-retained frame is kept only as a recovery source; normal
     // dirty/full updates never mirror every row into a second buffer.
-    std::vector<uint8_t> fullFrameSpare_;
-    std::vector<uint8_t> retainedFrame_;
-    std::vector<uint8_t> dirtySnapshotScratch_;
+    mutable std::vector<uint8_t> fullFrameSpare_;
+    mutable std::vector<uint8_t> retainedFrame_;
+    mutable std::vector<uint8_t> dirtySnapshotScratch_;
     int width_ = 0;
     int height_ = 0;
     int stride_ = 0;
@@ -98,12 +123,6 @@ private:
     uint64_t stagingVersion_ = 0;
     uint64_t retainedFrameVersion_ = 0;
     bool preferRetainedRefresh_ = false;
-    bool visualCommitActive_ = false;
-    bool visualCommitBurstDetected_ = false;
-    bool visualCommitContinuation_ = false;
-    int64_t visualCommitStartedUs_ = 0;
-    int64_t visualCommitLastUpdateUs_ = 0;
-    int64_t visualCommitLastCommitUs_ = 0;
     size_t snapshotAllocationLimit_ = std::numeric_limits<size_t>::max();
 };
 

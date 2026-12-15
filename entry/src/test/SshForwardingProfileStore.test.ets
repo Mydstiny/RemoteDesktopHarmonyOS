@@ -30,13 +30,14 @@ class MemoryForwardingPreferences implements SshForwardingPreferenceAdapter {
     return { ok: true, value: this.values.get(this.key(storeName, key)) || '' };
   }
 
-  write(_context: common.Context, storeName: string, key: string, value: string): boolean {
-    if (this.failWrite) { return false; }
+  async write(_context: common.Context, storeName: string, key: string, value: string,
+    isCurrent: () => boolean): Promise<boolean> {
+    if (this.failWrite || !isCurrent()) { return false; }
     this.values.set(this.key(storeName, key), value);
     return true;
   }
 
-  remove(_context: common.Context, storeName: string, key: string): boolean {
+  async remove(_context: common.Context, storeName: string, key: string): Promise<boolean> {
     if (this.failRemove) { return false; }
     this.values.delete(this.key(storeName, key));
     return true;
@@ -71,7 +72,7 @@ export default function sshForwardingProfileStoreTest(): void {
       setSshForwardingPreferenceAdapterForTest(null);
     });
 
-    it('reuses_the_existing_forwarding_policy_and_preserves_bind_port_zero_behavior', 0, (): void => {
+    it('reuses_the_existing_forwarding_policy_and_preserves_bind_port_zero_behavior', 0, async (): Promise<void> => {
       const dynamic: SshForwardingProfile = forwardingProfile('dynamic');
       dynamic.mode = 'dynamic';
       dynamic.bindPort = 1080;
@@ -83,15 +84,15 @@ export default function sshForwardingProfileStoreTest(): void {
       expect(validateSshForwardingProfile(zeroPort).valid).assertFalse();
       const store: SshForwardingProfileStore = new SshForwardingProfileStore();
       expect(store.init(context)).assertTrue();
-      expect(store.upsert('host-a', zeroPort)).assertFalse();
+      expect(await store.upsert('host-a', zeroPort)).assertFalse();
       expect(store.list('host-a').length).assertEqual(0);
     });
 
-    it('isolates_owners_and_makes_save_load_remove_clear_idempotent', 0, (): void => {
+    it('isolates_owners_and_makes_save_load_remove_clear_idempotent', 0, async (): Promise<void> => {
       const store: SshForwardingProfileStore = new SshForwardingProfileStore();
       expect(store.init(context)).assertTrue();
-      expect(store.upsert('host-a', forwardingProfile('rule-a'))).assertTrue();
-      expect(store.upsert('host-b', forwardingProfile('rule-b'))).assertTrue();
+      expect(await store.upsert('host-a', forwardingProfile('rule-a'))).assertTrue();
+      expect(await store.upsert('host-b', forwardingProfile('rule-b'))).assertTrue();
       expect(store.load('host-a').length).assertEqual(1);
       expect(store.load('  host-a  ')[0].id).assertEqual('rule-a');
       expect(store.list('  host-a  ')[0].id).assertEqual('rule-a');
@@ -99,15 +100,15 @@ export default function sshForwardingProfileStoreTest(): void {
       expect(store.list('host-b')[0].id).assertEqual('rule-b');
       expect(store.list('host-a').some((item: SshForwardingProfile): boolean =>
         item.id === 'rule-b')).assertFalse();
-      expect(store.upsert('host-a', forwardingProfile('rule-a'))).assertTrue();
-      expect(store.remove('host-a', 'rule-a')).assertTrue();
-      expect(store.remove('host-a', 'rule-a')).assertTrue();
-      expect(store.clear('host-a')).assertTrue();
-      expect(store.clear('host-a')).assertTrue();
+      expect(await store.upsert('host-a', forwardingProfile('rule-a'))).assertTrue();
+      expect(await store.remove('host-a', 'rule-a')).assertTrue();
+      expect(await store.remove('host-a', 'rule-a')).assertTrue();
+      expect(await store.clear('host-a')).assertTrue();
+      expect(await store.clear('host-a')).assertTrue();
       expect(store.list('host-b').length).assertEqual(1);
     });
 
-    it('fails_closed_for_corrupt_unknown_schema_duplicate_and_secret_payloads', 0, (): void => {
+    it('fails_closed_for_corrupt_unknown_schema_duplicate_and_secret_payloads', 0, async (): Promise<void> => {
       const valid: SshForwardingProfile = forwardingProfile('rule-a');
       const invalidPayloads: string[] = [
         '{not-json',
@@ -124,7 +125,7 @@ export default function sshForwardingProfileStoreTest(): void {
         expect(store.init(context)).assertTrue();
         expect(store.load('host-a').length).assertEqual(0);
         expect(adapter.raw('host-a')).assertEqual(invalidPayloads[index]);
-        expect(store.upsert('host-a', valid)).assertFalse();
+        expect(await store.upsert('host-a', valid)).assertFalse();
         expect(adapter.raw('host-a')).assertEqual(invalidPayloads[index]);
       }
     });

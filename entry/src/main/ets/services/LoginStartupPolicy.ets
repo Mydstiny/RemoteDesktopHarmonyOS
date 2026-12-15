@@ -1,3 +1,4 @@
+import { t } from './i18n/I18nService';
 /** Login startup fallback rules kept independent from ArkUI lifecycle code. */
 
 export const SILENT_LOGIN_TIMEOUT_MS: number = 8000;
@@ -12,7 +13,7 @@ export function shouldPreserveAccountAfterSilentFailure(restored: boolean): bool
 }
 
 export function silentLoginFallbackMessage(code: number, timedOut: boolean): string {
-  if (timedOut) { return '登录状态检查超时，请重试登录'; }
+  if (timedOut) { return t('common.loginstartuppolicy.dc4ea8', undefined, '登录状态检查超时，请重试登录'); }
   if (code === 0 || code === 1001502002) { return ''; }
-  return '账号需要重新授权，请重试登录';
+  return t('common.loginstartuppolicy.3931c9', undefined, '账号需要重新授权，请重试登录');
 }

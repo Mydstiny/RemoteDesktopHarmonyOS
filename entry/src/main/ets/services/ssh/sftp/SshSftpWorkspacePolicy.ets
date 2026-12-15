@@ -1,3 +1,4 @@
+import { t } from '../../i18n/I18nService';
 /** Pure state and validation policy for the M3 SFTP workbench surface. */
 
 export type SshSftpPaneMode = 'single' | 'dual';
@@ -209,6 +210,6 @@ export function planSshSftpExternalDrop(items: Array<SshSftpDropItem>,
     totalBytes,
     containsDirectory,
     requiresConflictConfirmation: targetHasConflict,
-    actionLabel: target === 'ssh' ? '上传到远端目录' : '导入到本机传输箱'
+    actionLabel: target === 'ssh' ? t('ssh.sshsftpworkspacepolicy.ad25d6', undefined, '上传到远端目录') : t('ssh.sshsftpworkspacepolicy.164357', undefined, '导入到本机传输箱')
   };
 }

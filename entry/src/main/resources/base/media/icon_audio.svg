@@ -1,5 +1,6 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-  <path d="M4 9v6h4l5 4V5L8 9H4z"/>
-  <path d="M16 9.5c1.2 1.3 1.2 3.7 0 5"/>
-  <path d="M18.5 7c2.4 2.7 2.4 7.3 0 10"/>
+<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="#000000">
+  <!-- Outlines, not strokes: Image.fillColor tints fills only. -->
+  <path d="M4 8.1H7.68L12.44 4.3A.9.9 0 0 1 13.9 5V19A.9.9 0 0 1 12.44 19.7L7.68 15.9H4A.9.9 0 0 1 3.1 15V9A.9.9 0 0 1 4 8.1Z"/>
+  <path d="M16.66 8.89C18.16 10.52 18.16 13.49 16.66 15.11A.9.9 0 0 1 15.34 13.89C16.24 12.92 16.24 11.08 15.34 10.11A.9.9 0 0 1 16.66 8.89Z"/>
+  <path d="M19.17 6.4C21.87 9.44 21.87 14.56 19.17 17.6A.9.9 0 0 1 17.83 16.4C19.93 14.04 19.93 9.96 17.83 7.6A.9.9 0 0 1 19.17 6.4Z"/>
 </svg>

@@ -92,6 +92,7 @@ for ABI_TARGET in "${ABIS[@]}"; do
         fi
     }
     require_symbol rustdesk_get_transfer_status
+    require_symbol rustdesk_report_av1_unavailable
     require_symbol rustdesk_send_text_accepted
     require_symbol rustdesk_send_key_events_accepted
     require_symbol rustdesk_get_clipboard
@@ -101,11 +102,35 @@ for ABI_TARGET in "${ABIS[@]}"; do
     require_symbol rustdesk_send_touch_pan
     require_symbol rustdesk_connect_v6
     require_symbol rustdesk_connect_v7
+    require_symbol rustdesk_connect_v7_with_decoder_mask
+    require_symbol rustdesk_last_error_for_thread
+    require_symbol rustdesk_channel_capabilities_v1
+    require_symbol rustdesk_channel_set_offered
+    require_symbol rustdesk_channel_submit_auth_v1
+    require_symbol rustdesk_channel_cancel_v1
+    require_symbol rustdesk_port_forward_open_v1
+    require_symbol rustdesk_port_forward_close_v1
+    require_symbol rustdesk_terminal_open_v1
+    require_symbol rustdesk_terminal_open_v2
+    require_symbol rustdesk_terminal_request_stop_v2
+    require_symbol rustdesk_terminal_send_v1
+    require_symbol rustdesk_terminal_resize_v1
+    require_symbol rustdesk_terminal_close_v1
     require_symbol rustdesk_get_transport_capabilities_v1
+    require_symbol rustdesk_set_transport_rollout_v1
+    require_symbol rustdesk_get_incoming_voice_call
+    require_symbol rustdesk_answer_voice_call
+    require_symbol rustdesk_send_chat_message
+    require_symbol rustdesk_take_chat_message
+    require_symbol rustdesk_send_restart_remote
+    require_symbol rustdesk_send_toggle_block_input
+    require_symbol rustdesk_send_touch_pan_for_display
+    require_symbol rustdesk_configure_file_resume
     require_symbol rustdesk_rearm_pending_connect_for_session
     require_symbol rustdesk_forget_cancelled_connect_session
     require_symbol rustdesk_set_custom_fps
     require_symbol rustdesk_send_ctrl_alt_del
+    require_symbol rustdesk_set_lock_state
     require_symbol rustdesk_send_trackpad_scroll
 done
 

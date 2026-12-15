@@ -88,6 +88,7 @@ struct MoonlightProductInputSnapshot final {
     bool physicalControllerReady = false;
     bool inputMayBeStuck = false;
     bool recoveryResetFailed = false;
+    std::uint64_t controllerMenuHeldMs = 0U;
     std::uint64_t inputGeneration = 0U;
     std::uint64_t acceptedEvents = 0U;
     std::uint64_t rejectedEvents = 0U;
@@ -110,10 +111,13 @@ constexpr bool moonlightProductRemoteInputReleaseProven(
 
 class MoonlightProductInputRuntime final {
   public:
-    static MoonlightProductInputRuntime& process() noexcept;
+    static MoonlightProductInputRuntime& process(
+        MoonlightCoreSlot slot = MoonlightCoreSlot::Primary) noexcept;
 
     bool activate(const MoonlightSessionKey& key,
-                  bool resetRemoteInputBeforeAdmission = false) noexcept;
+                  bool resetRemoteInputBeforeAdmission = false,
+                  bool deferPhysicalController = false) noexcept;
+    void setPresentationController(const MoonlightSessionKey& key, bool enabled) noexcept;
     MoonlightProductInputStopResult stop(
         const MoonlightSessionKey& key) noexcept;
     MoonlightProductInputSnapshot snapshot(const MoonlightSessionKey& key) noexcept;
@@ -137,7 +141,10 @@ class MoonlightProductInputRuntime final {
         const MoonlightProductVirtualControllerRequest& request) noexcept;
 
   private:
-    MoonlightProductInputRuntime() = default;
+    explicit MoonlightProductInputRuntime(MoonlightCoreSlot slot) noexcept : slot_(slot) {}
+    void updatePresentationController(const MoonlightSessionKey& key, bool enabled, bool retryOnly) noexcept;
+    void revokePhysicalControllerForHandoff() noexcept;
+    const MoonlightCoreSlot slot_;
     struct State;
     State& state() noexcept;
 };

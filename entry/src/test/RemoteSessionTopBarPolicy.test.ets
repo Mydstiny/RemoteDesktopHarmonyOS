@@ -44,6 +44,12 @@ import {
   shouldShowRustDeskTopBar,
   shouldUseRustDeskEdgeRail
 } from '../main/ets/services/RemoteSessionTopBarPolicy';
+import {
+  rustDeskSessionControlMode,
+  rustDeskSessionControlModeChoices,
+  rustDeskSessionControlModeLabel,
+  rustDeskTouchpadSpeedLeadsMenu
+} from '../main/ets/services/RemoteSessionTopBarPolicy';
 
 class QuickExitPreferencePortFake implements RemoteSessionBooleanPreferencePort {
   private values: Map<string, boolean> = new Map<string, boolean>();
@@ -521,6 +527,32 @@ export default function remoteSessionTopBarPolicyTest(): void {
     it('shared_visual_keys_should_be_shared', 0, (): void => {
       expect(protocolPreferenceOwner('currentTheme')).assertEqual('shared');
       expect(protocolPreferenceOwner('accentColor')).assertEqual('shared');
+    });
+
+    it('rustdesk_sidebar_lists_three_control_modes_in_settings_order', 0, (): void => {
+      let labels: string = '';
+      const choices = rustDeskSessionControlModeChoices();
+      for (let index = 0; index < choices.length; index++) {
+        labels += (index > 0 ? '|' : '') + choices[index].label;
+        expect(choices[index].mode).assertEqual(index);
+      }
+      expect(labels).assertEqual('触控板|直接触控|键鼠');
+      expect(rustDeskSessionControlModeLabel(2)).assertEqual('键鼠');
+      expect(rustDeskSessionControlModeLabel(9)).assertEqual('触控板');
+    });
+
+    it('rustdesk_android_peer_is_locked_to_direct_touch', 0, (): void => {
+      expect(rustDeskSessionControlMode(2, true)).assertEqual(1);
+      expect(rustDeskSessionControlMode(0, true)).assertEqual(1);
+      expect(rustDeskSessionControlMode(2, false)).assertEqual(2);
+      expect(rustDeskSessionControlMode(-1, false)).assertEqual(0);
+      expect(rustDeskSessionControlMode(1.5, false)).assertEqual(0);
+    });
+
+    it('rustdesk_touchpad_speed_leads_the_menu_only_in_touchpad_mode', 0, (): void => {
+      expect(rustDeskTouchpadSpeedLeadsMenu(0, false)).assertTrue();
+      expect(rustDeskTouchpadSpeedLeadsMenu(2, false)).assertFalse();
+      expect(rustDeskTouchpadSpeedLeadsMenu(0, true)).assertFalse();
     });
   });
   });

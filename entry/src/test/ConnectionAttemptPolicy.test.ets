@@ -1,10 +1,25 @@
 import { describe, it, expect } from '@ohos/hypium';
 import {
   allocateConnectionAttemptGeneration,
+  ConnectionAttemptLivenessSnapshot,
   nextConnectionAttemptGeneration,
   shouldBeginConnectionAttempt,
-  shouldApplyConnectionAttempt
+  shouldApplyConnectionAttempt,
+  shouldReconcileOrphanConnectionAttempt
 } from '../main/ets/services/ConnectionAttemptPolicy';
+
+function idleSnapshot(hostId: string): ConnectionAttemptLivenessSnapshot {
+  return {
+    activeHostId: hostId,
+    asyncPrepActive: false,
+    remoteHostSheetActiveOrClosing: false,
+    pendingSheetOpenTimerActive: false,
+    pendingAttemptTransitionActive: false,
+    activeRdpCertificateProbe: false,
+    queuedProtocolPreflight: false,
+    activeHeadlessPreflight: false
+  };
+}
 
 export default function connectionAttemptPolicyTest(): void {
   describe('ConnectionAttemptPolicy', (): void => {
@@ -26,6 +41,40 @@ export default function connectionAttemptPolicyTest(): void {
       expect(first > 0).assertTrue();
       expect(second > 0).assertTrue();
       expect(second === first).assertFalse();
+    });
+
+    it('reconciles_orphan_connection_lock_only_when_every_owner_is_inactive', 0, (): void => {
+      expect(shouldReconcileOrphanConnectionAttempt(idleSnapshot(''))).assertFalse();
+      expect(shouldReconcileOrphanConnectionAttempt(idleSnapshot('   '))).assertFalse();
+      expect(shouldReconcileOrphanConnectionAttempt(idleSnapshot('host-a'))).assertTrue();
+
+      const asyncPrep: ConnectionAttemptLivenessSnapshot = idleSnapshot('host-a');
+      asyncPrep.asyncPrepActive = true;
+      expect(shouldReconcileOrphanConnectionAttempt(asyncPrep)).assertFalse();
+
+      const sheetActive: ConnectionAttemptLivenessSnapshot = idleSnapshot('host-a');
+      sheetActive.remoteHostSheetActiveOrClosing = true;
+      expect(shouldReconcileOrphanConnectionAttempt(sheetActive)).assertFalse();
+
+      const pendingTimer: ConnectionAttemptLivenessSnapshot = idleSnapshot('host-a');
+      pendingTimer.pendingSheetOpenTimerActive = true;
+      expect(shouldReconcileOrphanConnectionAttempt(pendingTimer)).assertFalse();
+
+      const pendingTransition: ConnectionAttemptLivenessSnapshot = idleSnapshot('host-a');
+      pendingTransition.pendingAttemptTransitionActive = true;
+      expect(shouldReconcileOrphanConnectionAttempt(pendingTransition)).assertFalse();
+
+      const rdpProbe: ConnectionAttemptLivenessSnapshot = idleSnapshot('host-a');
+      rdpProbe.activeRdpCertificateProbe = true;
+      expect(shouldReconcileOrphanConnectionAttempt(rdpProbe)).assertFalse();
+
+      const queuedPreflight: ConnectionAttemptLivenessSnapshot = idleSnapshot('host-a');
+      queuedPreflight.queuedProtocolPreflight = true;
+      expect(shouldReconcileOrphanConnectionAttempt(queuedPreflight)).assertFalse();
+
+      const headless: ConnectionAttemptLivenessSnapshot = idleSnapshot('host-a');
+      headless.activeHeadlessPreflight = true;
+      expect(shouldReconcileOrphanConnectionAttempt(headless)).assertFalse();
     });
   });
 }

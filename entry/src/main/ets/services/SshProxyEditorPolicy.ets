@@ -1,5 +1,5 @@
-import { RemoteHost } from '../model/RemoteHost';
-import { SshJumpHop, SshRoute } from '../types/rdpnapi';
+import { RemoteHost, SshProxyType } from '../model/RemoteHost';
+import { SshJumpHop, SshRoute, SshRouteType } from '../types/rdpnapi';
 import {
   SshProxyHopMetadataV1,
   SshProxyProfileV1,
@@ -7,6 +7,7 @@ import {
   validateSshProxyProfile
 } from './SshProxyProfilePolicy';
 import { parseEndpointPortText } from './EndpointAddressPolicy';
+import { t } from './i18n/I18nService';
 
 export type SshProxyEditorKind = 'direct' | 'http_connect' | 'socks5' | 'ssh_jump' | 'frp_tcp';
 export type SshProxyEditorAuthMethod = 'password' | 'publickey' | 'kbd-interactive';
@@ -49,7 +50,7 @@ export function sshProxyEditorInputKey(value: SshProxyEditorValue): string {
 export function defaultSshProxyHop(index: number): SshProxyHopDraft {
   return {
     hopId: 'hop-' + Date.now().toString(36) + '-' + index.toString(),
-    label: '跳板机 ' + (index + 1).toString(),
+    label: t('ssh.sshproxyeditor.7c7605', undefined, '跳板机 ') + (index + 1).toString(),
     host: '', portText: '22', username: '', authMethod: 'password', keyId: '',
     expectedHostKeyFingerprintSha256: '', connectTimeoutMs: 10000
   };
@@ -76,7 +77,7 @@ export function sshProxyEditorValueFromProfile(profile: SshProxyProfileV1): SshP
         ? undefined : profile.hopMetadata[index];
       return {
         hopId: metadata === undefined ? 'hop-' + index.toString() : metadata.hopId,
-        label: metadata === undefined ? '跳板机 ' + (index + 1).toString() : metadata.label,
+        label: metadata === undefined ? t('ssh.sshproxyeditor.7c7605', undefined, '跳板机 ') + (index + 1).toString() : metadata.label,
         host: hop.host,
         portText: hop.port.toString(),
         username: hop.username,
@@ -116,7 +117,7 @@ export function buildSshProxyProfile(hostId: string, targetHost: string, targetP
   }
   if (value.kind === 'ssh_jump') {
     if (value.hops.length < 1 || value.hops.length > 3) {
-      return { valid: false, code: 'E-SSH-PROXY-HOP-LIMIT', message: 'ProxyJump 需要 1-3 跳', profile: null };
+      return { valid: false, code: 'E-SSH-PROXY-HOP-LIMIT', message: t('ssh.sshproxyeditorpolicy.3f33ae', undefined, '需要 1–3 台跳板机'), profile: null };
     }
     const metadata: SshProxyHopMetadataV1[] = [];
     for (let index: number = 0; index < value.hops.length; index++) {
@@ -130,7 +131,7 @@ export function buildSshProxyProfile(hostId: string, targetHost: string, targetP
         return {
           valid: false,
           code: 'E-SSH-PROXY-HOP-HOST-KEY-REQUIRED',
-          message: '第 ' + (index + 1).toString() + ' 跳缺少 SHA256 host-key 指纹',
+          message: t('ssh.sshproxyeditor.f49534', undefined, '第 ') + (index + 1).toString() + t('ssh.sshproxyeditorpolicy.a0ecfe', undefined, ' 跳缺少主机密钥的 SHA256 指纹'),
           profile: null
         };
       }
@@ -151,9 +152,24 @@ export function buildSshProxyProfile(hostId: string, targetHost: string, targetP
   };
 }
 
+function legacyProxyTypeOf(type: SshRouteType): SshProxyType {
+  if (type === 'direct' || type === 'http_connect' || type === 'socks5' || type === 'frp_tcp' ||
+    type === 'frp_visitor' || type === 'frp_stcp' || type === 'frp_sudp' || type === 'frp_xtcp' ||
+    type === 'ssh_jump') {
+    return type;
+  }
+  return 'legacy_gateway';
+}
+
 /** Keep old flat host fields as additive compatibility only; never copy a secret. */
 export function applySshProxyProfileToLegacyHost(host: RemoteHost, profile: SshProxyProfileV1): void {
-  host.sshProxyType = profile.route.type;
+  if (profile.route.type === 'rustdesk_port_forward') {
+    // Never copied into an ordinary host: that host would be saved, synced and read by older versions. The only
+    // value those versions refuse to connect with is legacy_gateway.
+    host.sshProxyType = 'legacy_gateway';
+    return;
+  }
+  host.sshProxyType = legacyProxyTypeOf(profile.route.type);
   host.proxyHost = profile.proxyHost || '';
   host.proxyPort = profile.proxyPort || 0;
   host.proxyUsername = profile.proxyUsername || '';

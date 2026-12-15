@@ -37,5 +37,12 @@ export function projectVncHost(host: VncHostView): RemoteHost {
   projection.syncVersion = host.syncVersion;
   projection.createdAt = host.createdAt;
   projection.sourceType = 'vnc';
+  projection.vncConnectionMode = host.connectionMode === 'apple_hp' ? 'apple_hp' : '';
+  projection.wakeOnLan = host.wakeOnLan ?? '';
   return projection;
+}
+
+/** A Mac high performance card: still a VNC record and VNC route, shown as its own Pro host type. */
+export function isMacHighPerformanceProjection(host: RemoteHost): boolean {
+  return isVncHostProjection(host) && host.vncConnectionMode === 'apple_hp';
 }

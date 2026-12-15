@@ -7,6 +7,7 @@
  * navigation cannot reorder or silently discard SSH output.
  */
 import { webview } from '@kit.ArkWeb';
+import { SSH_DEFAULT_TERMINAL_BACKGROUND_COLOR, SSH_DEFAULT_TERMINAL_FOREGROUND_COLOR } from '../services/SshSettingsPolicy';
 import { SshTerminalCaretSnapshot } from '../services/SshTerminalCaretPolicy';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { sshDiagnosticErrorCode } from
@@ -32,12 +33,23 @@ import {
 import { matchesSshXtermCopyFence } from '../services/SshXtermTabSurfacePolicy';
 
 const XTERM_DOMAIN: number = 0x0000;
+/** The key bar and the terminal's text follow the system keyboard over this long. */
+export const SSH_KEYBOARD_GLIDE_MS: number = 260;
+/** The bundled face a terminal uses until a profile or skin names another; other scripts fall back to the system's. */
+const SSH_TERMINAL_DEFAULT_FONT: string = '"Source Code Pro", monospace';
 const XTERM_TAG: string = 'SshXtermSurface';
 const XTERM_DOCUMENT_RELOAD_TIMEOUT_MS: number = 3000;
+const XTERM_OUTPUT_ACK_TIMEOUT_MS: number = 640;
+const XTERM_OUTPUT_PROBE_INTERVAL_MS: number = 1500;
+const XTERM_OUTPUT_PROBE_MAX_SILENT: number = 4;
 export const SSH_XTERM_RETRY_MAX_ATTEMPTS: number = 240;
 export const SSH_XTERM_OUTPUT_BUFFER_MAX_BYTES: number = 8 * 1024 * 1024;
 export const SSH_XTERM_OUTPUT_BUFFER_MAX_CHUNKS: number = 512;
 export const SSH_XTERM_OUTPUT_CHUNK_MAX_BYTES: number = 64 * 1024;
+/** One bridge call of bulk output; the message port keeps the smaller frame it validates. */
+const XTERM_OUTPUT_BATCH_MAX_BYTES: number = 256 * 1024;
+/** Past this many queued chunks, small ones are joined: a hidden tab running top must not run out of slots. */
+const XTERM_OUTPUT_MERGE_AFTER_CHUNKS: number = 64;
 
 /** Retry loops must stop when a WebView remains unavailable for one lifecycle. */
 export function sshXtermRetryAllowed(attempt: number): boolean {
@@ -75,6 +87,8 @@ export class XtermOutputBuffer {
    * may drain either the snapshot or those later bytes into the pre-reset DOM.
    */
   private documentResetPending: boolean = false;
+  /** The page, which slows the shell down while this queue is long. */
+  onDrained: (() => void) | null = null;
   private readonly onOverflow: (() => void) | null;
   private readonly maxBytes: number;
   private readonly maxChunks: number;
@@ -103,7 +117,14 @@ export class XtermOutputBuffer {
       this.notifyOverflow();
       return false;
     }
-    this.pending = this.pending.concat(entries);
+    const last: XtermOutputEntry | undefined = this.pending[this.pending.length - 1];
+    if (this.pending.length >= XTERM_OUTPUT_MERGE_AFTER_CHUNKS && entries.length === 1 && last !== undefined &&
+      last.bytes + admittedBytes <= this.maxChunkBytes) {
+      last.value += entries[0].value;
+      last.bytes += admittedBytes;
+    } else {
+      for (let index: number = 0; index < entries.length; index++) { this.pending.push(entries[index]); }
+    }
     this.pendingBytes += admittedBytes;
     this.notifyReadable();
     return true;
@@ -156,6 +177,7 @@ export class XtermOutputBuffer {
     for (let index: number = 0; index < drained.length; index++) {
       values.push(drained[index].value);
     }
+    if (this.onDrained !== null) { this.onDrained(); }
     return values;
   }
 
@@ -277,11 +299,13 @@ class SshXtermBridgeProxy {
   onInputCallback: (data: string) => void = (_data: string): void => {};
   onResizeCallback: (cols: number, rows: number) => void = (_cols: number, _rows: number): void => {};
   onSelectionCallback: (text: string) => void = (_text: string): void => {};
+  onSecondaryClickCallback: (x: number, y: number) => void = (_x: number, _y: number): void => {};
+  onOpenLinkCallback: (url: string) => void = (_url: string): void => {};
   onFocusCallback: (focused: boolean) => void = (_focused: boolean): void => {};
   onModeCallback: (mouseTracking: boolean, applicationCursorKeys: boolean,
-    applicationKeypad: boolean, alternateBuffer: boolean) => void =
+    applicationKeypad: boolean, alternateBuffer: boolean, bracketedPaste: boolean) => void =
     (_mouseTracking: boolean, _applicationCursorKeys: boolean,
-      _applicationKeypad: boolean, _alternateBuffer: boolean): void => {};
+      _applicationKeypad: boolean, _alternateBuffer: boolean, _bracketedPaste: boolean): void => {};
 
   onReady(cols: number, rows: number): void {
     this.onReadyCallback(cols, rows);
@@ -307,6 +331,14 @@ class SshXtermBridgeProxy {
     this.onSelectionCallback(text);
   }
 
+  onSecondaryClick(x: number, y: number): void {
+    this.onSecondaryClickCallback(x, y);
+  }
+
+  onOpenLink(url: string): void {
+    this.onOpenLinkCallback(url);
+  }
+
   onFocus(focused: boolean): void {
     this.onFocusCallback(focused);
   }
@@ -319,9 +351,9 @@ class SshXtermBridgeProxy {
   }
 
   onMode(mouseTracking: boolean, applicationCursorKeys: boolean,
-    applicationKeypad: boolean, alternateBuffer: boolean): void {
+    applicationKeypad: boolean, alternateBuffer: boolean, bracketedPaste: boolean): void {
     this.onModeCallback(mouseTracking, applicationCursorKeys,
-      applicationKeypad, alternateBuffer);
+      applicationKeypad, alternateBuffer, bracketedPaste);
   }
 }
 
@@ -366,15 +398,17 @@ export struct SshXtermSurface {
   @Prop @Watch('onAppearanceChange') bottomAlignSparseContent: boolean = false;
   @Prop @Watch('onAppearanceChange') bottomAlignSafeRows: number = 0;
   @Prop @Watch('onAppearanceChange') bottomInsetPx: number = 10;
+  /** How far the page reaches under the key bar and software keyboard; it keeps its size while they come and go. */
+  @Prop @Watch('onUnderlapChange') underlapVp: number = 0;
   @Prop @Watch('onAppearanceChange') keyboardCaretAvoidance: boolean = false;
   @Prop @Watch('onAppearanceChange') keyboardCaretNearBottom: boolean = true;
   @Prop @Watch('onAppearanceChange') keyboardCaretGap: number = 16;
   @Prop @Watch('onAppearanceChange') profileEnabled: boolean = false;
-  @Prop @Watch('onAppearanceChange') profileForegroundColor: string = '#33FF33';
-  @Prop @Watch('onAppearanceChange') profileBackgroundColor: string = '#0D0D0D';
+  @Prop @Watch('onAppearanceChange') profileForegroundColor: string = SSH_DEFAULT_TERMINAL_FOREGROUND_COLOR;
+  @Prop @Watch('onAppearanceChange') profileBackgroundColor: string = SSH_DEFAULT_TERMINAL_BACKGROUND_COLOR;
   @Prop @Watch('onAppearanceChange') profilePalette: string[] = [];
   @Prop @Watch('onAppearanceChange') profileFontFamily: string = 'monospace';
-  // Skin colors; empty keeps the terminal defaults (cursor follows the foreground).
+  // Pro skin colors; empty keeps the terminal defaults (cursor follows the foreground).
   @Prop @Watch('onAppearanceChange') profileCursorColor: string = '';
   @Prop @Watch('onAppearanceChange') profileSelectionColor: string = '';
   @Prop @Watch('onAppearanceChange') profileFontWeight: string = 'normal';
@@ -383,11 +417,13 @@ export struct SshXtermSurface {
   @Prop @Watch('onAppearanceChange') profileScrollback: number = 10000;
   @Prop @Watch('onAppearanceChange') profileBellStyle: string = 'none';
   @Prop profileCopyOnSelect: boolean = false;
+  @Prop @Watch('onAppearanceChange') profileLinkHandling: boolean = false;
+  @Prop @Watch('onAppearanceChange') profileMouseReporting: boolean = true;
   /** Reverse only remote-terminal wheel input; touch dragging remains natural. */
   @Prop @Watch('onAppearanceChange') reverseWheel: boolean = false;
   /** 设置 › 远程滚轮 › SSH 速度 (percent): xterm's rows per wheel notch. */
   @Prop @Watch('onAppearanceChange') wheelSpeed: number = 100;
-  @StorageProp('sshTerminalForegroundColor') @Watch('onAppearanceChange') terminalFgColor: string = '#33FF33';
+  @StorageProp('sshTerminalForegroundColor') @Watch('onAppearanceChange') terminalFgColor: string = SSH_DEFAULT_TERMINAL_FOREGROUND_COLOR;
   /** Low-frequency lifecycle wake; live output is delivered by outputBuffer. */
   @Prop @Watch('onOutputSequenceChange') outputSequence: number = 0;
   /**
@@ -401,6 +437,13 @@ export struct SshXtermSurface {
   @Prop @Watch('onTranscriptResetRequestChange') transcriptResetRequest: number = 0;
   @Prop @Watch('onFocusRequest') focusRequest: number = 0;
   @Prop @Watch('onCopyRequest') copyRequest: number = 0;
+  @Prop @Watch('onCopyAllRequest') copyAllRequest: number = 0;
+  /** Drops the scrollback and everything above the prompt line. */
+  @Prop @Watch('onClearRequest') clearRequest: number = 0;
+  /** Touch select mode: a finger drag marks text in the page instead of scrolling. */
+  @Prop @Watch('onSelectModeChange') selectMode: boolean = false;
+  /** 屏幕文字交给 AI (Pro): bumped for the interactive surface only; the text comes back through onScreenText. */
+  @Prop @Watch('onScreenTextRequest') screenTextRequest: number = 0;
   @Prop @Watch('onScrollToBottomRequest') scrollToBottomRequest: number = 0;
   @Prop @Watch('onForceScrollToBottomRequest') forceScrollToBottomRequest: number = 0;
   @Prop @Watch('onExternalScrollRequest') externalScrollRequest: number = 0;
@@ -412,14 +455,25 @@ export struct SshXtermSurface {
   /** Ordinary reference: it is deliberately outside ArkUI observation. */
   outputBuffer: XtermOutputBuffer = new XtermOutputBuffer();
   @Link copiedText: string;
+  /** The document is being replaced and its screen is gone: the parent restores the transcript into the new one. */
+  onDocumentLost: () => void = (): void => {};
   onData?: (data: string, surfaceKey: string) => void;
   onResize?: (cols: number, rows: number, surfaceKey: string) => void;
   onReady?: (surfaceKey: string) => void;
   onTerminalFocus?: (focused: boolean, surfaceKey: string) => void;
   onTerminalCaret?: (snapshot: SshTerminalCaretSnapshot, surfaceKey: string) => void;
   onTerminalMode?: (mouseTracking: boolean, applicationCursorKeys: boolean,
-    applicationKeypad: boolean, alternateBuffer: boolean, surfaceKey: string) => void;
+    applicationKeypad: boolean, alternateBuffer: boolean, bracketedPaste: boolean, surfaceKey: string) => void;
   onSearchResult?: (result: SshTerminalSearchResult, surfaceKey: string) => void;
+  onScreenText?: (text: string, surfaceKey: string) => void;
+  /** Whether text is selected now, for Ctrl+C and the right click; never the text itself. */
+  onSelectionPresence?: (hasSelection: boolean) => void;
+  /** A mouse right click at this point of the surface, in vp. */
+  onSecondaryClick?: (x: number, y: number) => void;
+  /** Ctrl+click on a web address in the output; the page asks before it leaves the app. */
+  onOpenLink?: (url: string) => void;
+  /** A copy finished: whether it found anything to write. */
+  onCopyFinished?: (copied: boolean) => void;
 
   private controller: webview.WebviewController = new webview.WebviewController();
   private bridge: SshXtermBridgeProxy = new SshXtermBridgeProxy();
@@ -806,9 +860,21 @@ export struct SshXtermSurface {
       }
     };
     this.bridge.onSelectionCallback = (text: string): void => {
-      if (lifecycleToken === this.lifecycleToken && !this.disposed &&
-        this.active && this.profileEnabled && this.profileCopyOnSelect && text.length > 0) {
+      if (lifecycleToken !== this.lifecycleToken || this.disposed || !this.active) { return; }
+      if (this.onSelectionPresence) { this.onSelectionPresence(text.length > 0); }
+      if (this.profileEnabled && this.profileCopyOnSelect && text.length > 0) {
         this.copiedText = text;
+      }
+    };
+    this.bridge.onSecondaryClickCallback = (x: number, y: number): void => {
+      if (lifecycleToken === this.lifecycleToken && !this.disposed && this.active && this.onSecondaryClick) {
+        this.onSecondaryClick(Number.isFinite(x) ? Math.max(0, x) : 0, Number.isFinite(y) ? Math.max(0, y) : 0);
+      }
+    };
+    this.bridge.onOpenLinkCallback = (url: string): void => {
+      if (lifecycleToken === this.lifecycleToken && !this.disposed && this.active && this.onOpenLink &&
+        typeof url === 'string' && url.length <= 2048 && /^https?:\/\/[^\s\/]+/i.test(url)) {
+        this.onOpenLink(url);
       }
     };
     this.bridge.onFocusCallback = (focused: boolean): void => {
@@ -817,10 +883,10 @@ export struct SshXtermSurface {
       }
     };
     this.bridge.onModeCallback = (mouseTracking: boolean, applicationCursorKeys: boolean,
-      applicationKeypad: boolean, alternateBuffer: boolean): void => {
+      applicationKeypad: boolean, alternateBuffer: boolean, bracketedPaste: boolean): void => {
       if (lifecycleToken === this.lifecycleToken && this.onTerminalMode && !this.disposed) {
         this.onTerminalMode(mouseTracking === true, applicationCursorKeys === true,
-          applicationKeypad === true, alternateBuffer === true, this.surfaceIdentity());
+          applicationKeypad === true, alternateBuffer === true, bracketedPaste === true, this.surfaceIdentity());
       }
     };
   }
@@ -858,7 +924,7 @@ export struct SshXtermSurface {
       this.controller.registerJavaScriptProxy(
         this.bridge,
         'sshTerminalBridge',
-        ['onReady', 'onFrame', 'onFrameError', 'onInput', 'onResize', 'onSelection', 'onFocus',
+        ['onReady', 'onFrame', 'onFrameError', 'onInput', 'onResize', 'onSelection', 'onSecondaryClick', 'onOpenLink', 'onFocus',
           'onMode', 'onCaret']
       );
       this.bridgeRegistered = true;
@@ -898,22 +964,24 @@ export struct SshXtermSurface {
       lineHeight: normalizedLineSpacing,
       fontFamily: this.profileEnabled && this.profileFontFamily !== 'monospace' ?
         (this.profileFontFamily.endsWith('monospace') ? this.profileFontFamily : this.profileFontFamily + ', monospace') :
-        'monospace',
+        SSH_TERMINAL_DEFAULT_FONT,
       cursor: this.profileEnabled ? this.profileCursorColor : '',
       selection: this.profileEnabled ? this.profileSelectionColor : '',
       fontWeight: this.profileEnabled ? this.profileFontWeight : 'normal',
       foreground: this.profileEnabled ? this.profileForegroundColor : this.terminalFgColor,
-      background: this.profileEnabled ? this.profileBackgroundColor : '#0D0D0D',
+      background: this.profileEnabled ? this.profileBackgroundColor : SSH_DEFAULT_TERMINAL_BACKGROUND_COLOR,
       palette: this.profileEnabled ? this.profilePalette : [],
       cursorStyle: this.profileEnabled ? this.profileCursorStyle : 'bar',
       cursorBlink: this.profileEnabled ? this.profileCursorBlink : true,
       scrollback: this.profileEnabled ? this.profileScrollback : 10000,
       bellStyle: this.profileEnabled ? this.profileBellStyle : 'none',
+      linkHandling: this.onOpenLink !== undefined && this.profileEnabled && this.profileLinkHandling,
+      mouseReporting: !this.profileEnabled || this.profileMouseReporting,
       reverseWheel: this.reverseWheel,
       wheelSpeed: Math.max(0.25, Math.min(4, this.wheelSpeed / 100)),
       bottomAlignSparseContent: this.bottomAlignSparseContent,
       bottomAlignSafeRows: Math.max(0, Math.min(6, Math.floor(this.bottomAlignSafeRows))),
-      bottomInsetPx: Math.max(0, Math.min(32, Math.floor(this.bottomInsetPx))),
+      bottomInsetPx: this.pageBottomInset(),
       keyboardCaretAvoidance: this.keyboardCaretAvoidance,
       keyboardCaretNearBottom: this.keyboardCaretNearBottom,
       keyboardCaretGap: Math.max(8, Math.min(32, this.keyboardCaretGap))
@@ -1226,6 +1294,7 @@ export struct SshXtermSurface {
     if (!this.active) { return; }
     this.applyPageConfigAfterLoad();
     this.runPageScript('window.__sshXtermReportCaret && window.__sshXtermReportCaret();');
+    if (this.selectMode) { this.onSelectModeChange(); }
     if (this.outputBuffer.isDocumentResetPending() &&
       this.transcriptResetIdentity.trim() === this.surfaceIdentity()) {
       this.onTranscriptResetRequestChange();
@@ -1328,6 +1397,7 @@ export struct SshXtermSurface {
     hilog.warn(XTERM_DOMAIN, XTERM_TAG,
       'xterm output write failed, replaying batch=' + replayBatch.length.toString() +
       ' after consumed=' + consumed.toString());
+    this.onDocumentLost();
     this.reloadDocumentForCoreKey();
   }
 
@@ -1468,21 +1538,54 @@ export struct SshXtermSurface {
         this.awaitingOutputBatch !== batchSequence) {
         return;
       }
-      hilog.warn(XTERM_DOMAIN, XTERM_TAG,
-        'xterm output frame ack timeout, reloading document');
+      this.probeOutputBatch(lifecycleToken, batchSequence, 0);
+    }, XTERM_OUTPUT_ACK_TIMEOUT_MS);
+  }
+
+  /**
+   * A late acknowledgement usually means a busy page (bulk output, a layout, the app just came back), and reloading it
+   * would throw away the screen and its scrollback. Ask the page first; only one that answers nothing is replaced.
+   */
+  private probeOutputBatch(lifecycleToken: number, batchSequence: number, attempt: number): void {
+    const current = (): boolean => lifecycleToken === this.lifecycleToken && !this.disposed &&
+      this.awaitingOutputBatch === batchSequence;
+    if (!current()) { return; }
+    if (attempt >= XTERM_OUTPUT_PROBE_MAX_SILENT) {
+      hilog.warn(XTERM_DOMAIN, XTERM_TAG, 'xterm page stopped answering, reloading document');
       if (this.restoreQueuedWrites()) {
+        this.onDocumentLost();
         this.reloadDocumentForCoreKey();
       } else {
         hilog.error(XTERM_DOMAIN, XTERM_TAG,
           'xterm output timeout recovery stopped after renderer backlog overflow');
       }
-    }, 640);
+      return;
+    }
+    let answered: boolean = false;
+    try {
+      this.controller.runJavaScript('String(window.__sshXtermLastBatch||0)').then((value: string): void => {
+        answered = true;
+        if (!current()) { return; }
+        const last: number = Number(value.replace(/"/g, ''));
+        if (Number.isFinite(last) && last >= batchSequence) {
+          hilog.info(XTERM_DOMAIN, XTERM_TAG, 'xterm output ack recovered');
+          this.handleOutputFrame(batchSequence);
+        }
+      }).catch((_err: Error): void => {});
+    } catch (_err) { /* counts as silent */ }
+    this.outputBatchAckTimer = setTimeout((): void => {
+      this.outputBatchAckTimer = -1;
+      this.probeOutputBatch(lifecycleToken, batchSequence, answered ? 0 : attempt + 1);
+    }, XTERM_OUTPUT_PROBE_INTERVAL_MS);
+  }
+
+  private outputBatchMaxBytes(): number {
+    return this.webMessagePortReady ? SSH_XTERM_OUTPUT_CHUNK_MAX_BYTES : XTERM_OUTPUT_BATCH_MAX_BYTES;
   }
 
   private enqueueOutput(): void {
     if (!this.active || this.disposed) { return; }
-    const values: Array<string> = this.outputBuffer.drain(8,
-      SSH_XTERM_OUTPUT_CHUNK_MAX_BYTES);
+    const values: Array<string> = this.outputBuffer.drain(32, this.outputBatchMaxBytes());
     if (values.length === 0) { return; }
     if (this.pendingOutputBuffer === null) { this.pendingOutputBuffer = this.outputBuffer; }
     for (let index = 0; index < values.length; index++) {
@@ -1526,11 +1629,13 @@ export struct SshXtermSurface {
     this.outputPumpRunning = true;
     const batch: Array<string> = [];
     let batchBytes: number = 0;
-    while (this.pendingWrites.length > 0 && batch.length < 8) {
+    while (this.pendingWrites.length > 0 && batch.length < 32) {
       const next: string = this.pendingWrites[0];
       // Keep a bridge call below one frame-sized payload while allowing a
       // single oversized SSH chunk to pass through without being truncated.
-      if (batch.length > 0 && !sshXtermOutputBatchFitsByteBudget(batchBytes, next)) { break; }
+      if (batch.length > 0 && !sshXtermOutputBatchFitsByteBudget(batchBytes, next, this.outputBatchMaxBytes())) {
+        break;
+      }
       batch.push(this.pendingWrites.shift() as string);
       batchBytes += sshUtf8ByteLength(next);
     }
@@ -1745,6 +1850,15 @@ export struct SshXtermSurface {
     this.runPageScript(this.pageConfigScript());
   }
 
+  private pageBottomInset(): number {
+    return Math.max(0, Math.min(32, Math.floor(this.bottomInsetPx))) + Math.max(0, Math.round(this.underlapVp));
+  }
+
+  private onUnderlapChange(): void {
+    this.runPageScript('if(typeof window.__sshXtermInset==="function"){window.__sshXtermInset(' +
+      this.pageBottomInset().toString() + ',' + SSH_KEYBOARD_GLIDE_MS.toString() + ');}');
+  }
+
   private onAppearanceChange(): void {
     this.runPageScript(this.pageConfigScript());
   }
@@ -1807,16 +1921,34 @@ export struct SshXtermSurface {
   }
 
   private onCopyRequest(): void {
+    this.copyFromPage('window.__sshXtermGetSelection();', (): number => this.copyRequest);
+  }
+
+  private onCopyAllRequest(): void {
+    this.copyFromPage('window.__sshXtermGetAllText();', (): number => this.copyAllRequest);
+  }
+
+  private onClearRequest(): void {
+    if (!this.active || this.clearRequest <= 0) { return; }
+    this.runPageScript('window.__sshXtermClear();');
+  }
+
+  private onSelectModeChange(): void {
+    if (!this.pageReady || this.disposed) { return; }
+    this.runPageScript('window.__sshXtermSetSelectMode(' + (this.selectMode ? 'true' : 'false') + ');');
+  }
+
+  private copyFromPage(script: string, currentRequest: () => number): void {
     if (!this.active || !this.pageReady || this.disposed) { return; }
     const lifecycleToken: number = this.lifecycleToken;
     const surfaceIdentity: string = this.surfaceIdentity();
-    const copyRequest: number = Number.isFinite(this.copyRequest)
-      ? Math.max(0, Math.floor(this.copyRequest)) : 0;
+    const requested: number = currentRequest();
+    const copyRequest: number = Number.isFinite(requested) ? Math.max(0, Math.floor(requested)) : 0;
     try {
-      this.controller.runJavaScript('window.__sshXtermGetSelection();').then((result: string): void => {
+      this.controller.runJavaScript(script).then((result: string): void => {
         if (!matchesSshXtermCopyFence(
           lifecycleToken, surfaceIdentity, copyRequest,
-          this.lifecycleToken, this.surfaceIdentity(), this.copyRequest,
+          this.lifecycleToken, this.surfaceIdentity(), currentRequest(),
           this.active && this.pageReady && !this.documentReloadPending && !this.disposed)) {
           return;
         }
@@ -1829,6 +1961,33 @@ export struct SshXtermSurface {
           // a JSON string literal. Both are accepted here.
         }
         this.copiedText = selection;
+        if (this.onCopyFinished) { this.onCopyFinished(selection.length > 0); }
+      }).catch((_err: Error): void => {
+        if (this.onCopyFinished) { this.onCopyFinished(false); }
+      });
+    } catch (_err) { /* page is leaving */ }
+  }
+
+  private onScreenTextRequest(): void {
+    if (this.screenTextRequest <= 0 || !this.active || !this.pageReady || this.disposed) { return; }
+    const lifecycleToken: number = this.lifecycleToken;
+    const surfaceIdentity: string = this.surfaceIdentity();
+    const request: number = this.screenTextRequest;
+    try {
+      this.controller.runJavaScript('(typeof window.__sshXtermGetScreenText==="function")?' +
+        'window.__sshXtermGetScreenText():"";').then((result: string): void => {
+        if (lifecycleToken !== this.lifecycleToken || surfaceIdentity !== this.surfaceIdentity() ||
+          request !== this.screenTextRequest || !this.active || this.disposed) {
+          return;
+        }
+        let text: string = result ?? '';
+        try {
+          const decoded: Object = JSON.parse(text) as Object;
+          if (typeof decoded === 'string') { text = decoded; }
+        } catch (_err) {
+          // Raw string (see onCopyRequest).
+        }
+        if (this.onScreenText) { this.onScreenText(text, surfaceIdentity); }
       }).catch((_err: Error): void => {});
     } catch (_err) { /* page is leaving */ }
   }
@@ -1887,8 +2046,8 @@ export struct SshXtermSurface {
         this.scheduleFit();
       })
       .width('100%')
-      .height('100%')
-      .backgroundColor('#0D0D0D');
+      .height(this.underlapVp > 0 ? 'calc(100% + ' + this.underlapVp.toString() + 'vp)' : '100%')
+      .backgroundColor(this.profileEnabled ? this.profileBackgroundColor : SSH_DEFAULT_TERMINAL_BACKGROUND_COLOR);
   }
 }
 

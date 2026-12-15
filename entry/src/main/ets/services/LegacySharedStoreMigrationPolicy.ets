@@ -52,18 +52,21 @@ export function legacyRowOwnershipDecision(
   legacyUserId: string,
   targetKind: AccountScopeKind,
   verifiedUnionId: string,
-  targetOwnerScopeId: string = ''
+  targetOwnerScopeId: string = '',
+  allowOfflineBlankOwner: boolean = false
 ): LegacyRowOwnershipDecision {
   const owner: string = legacyUserId.trim();
   const unionId: string = verifiedUnionId.trim();
   const targetScope: string = targetOwnerScopeId.trim();
-  // 1.0.7/1.0.8 wrote account rows into the single physical cloud store
-  // before ownerScopeId existed.  A blank owner is therefore compatible only
-  // when the active Huawei account has already supplied a stable UnionID.
-  // Device-local data keeps the old fail-closed behavior.
+  // 1.0.7/1.0.8 wrote rows with blank userid before ownerScopeId existed.
+  // For signed-in Huawei accounts, blank owners belong to the active account;
+  // for offline-only installs with zero non-local account rows and no saved
+  // Huawei Account credential (`allowOfflineBlankOwner === true`), admit them
+  // into device-local instead of permanently quarantining offline user data.
   if (owner.length === 0) {
-    return targetKind === 'huawei_account' && unionId.length > 0
-      ? 'target' : 'quarantine_missing_owner';
+    if (targetKind === 'huawei_account' && unionId.length > 0) { return 'target'; }
+    if (targetKind === 'device_local' && allowOfflineBlankOwner) { return 'target'; }
+    return 'quarantine_missing_owner';
   }
   if (targetKind === 'device_local') {
     return owner === 'local' || owner === 'device-local'

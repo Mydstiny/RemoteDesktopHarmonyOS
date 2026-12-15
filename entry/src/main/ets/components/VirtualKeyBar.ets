@@ -1,19 +1,67 @@
 /**
- * VirtualKeyBar.ets — 终端虚拟键盘栏 (双行 14 键)
+ * VirtualKeyBar.ets — 终端虚拟键盘条（两行）
  *
- * 设计参考: ServerBox (flutter_server_box) virt_key.dart + virtual_keyboard.dart
+ * 第一行横向滚动：Esc Tab Ctrl Alt ⇧ Home End，其后是符号、常用控制键和 F1–F12。
+ * 第二行固定：方向键、翻页、回车。
  *
- * Row1: Esc  Tab  Ctrl  Alt  Shift  Home  End
- * Row2: ↑    ↓    ←    →    PgUp   PgDn   Enter
- *
- * 修饰键: 短按切换锁定, 状态由父组件持有.
- * 长按重复: 仅 ↑↓←→ 启用, 137ms 间隔 (与 ServerBox 一致).
- * 触觉反馈: 每次按键调 vibrator.startVibration (preset soft).
+ * 修饰键状态由父组件持有。oneShot 时点一下只作用于下一个键，连点两下锁定；否则点一下锁定。
+ * 方向键、翻页键、Del 和回车长按连发。
  */
+import { LengthMetrics } from '@kit.ArkUI';
 import { vibrator } from '@kit.SensorServiceKit';
+import { AppMotion } from '../common/Theme';
+import { AppRadius, AppSize, AppSpace, AppStroke, AppType, AppWeight } from '../common/AppTokens';
+import { appUiOnAccentText } from '../common/AppUiColorPolicy';
+import { nextTerminalKeyBarModifier, TerminalKeyBarModifierMode } from '../services/SshTerminalInputPolicy';
+import { t, I18N_STORAGE_REVISION_KEY } from '../services/i18n/I18nService';
+
+/** What a key of the bar sends; a modifier key sends nothing. */
+interface TerminalBarKey {
+  label: string;
+  seq: string;
+  modifier: string;
+  repeat: boolean;
+}
+
+function barKey(label: string, seq: string, repeat: boolean = false): TerminalBarKey {
+  return { label, seq, modifier: '', repeat };
+}
+
+function barModifier(label: string, modifier: string): TerminalBarKey {
+  return { label, seq: '', modifier, repeat: false };
+}
+
+const TOP_KEYS: TerminalBarKey[] = [
+  barKey('Esc', '\x1b'), barKey('Tab', '\t'),
+  barModifier('Ctrl', 'ctrl'), barModifier('Alt', 'alt'), barModifier('⇧', 'shift'),
+  barKey('Home', '\x1b[H'), barKey('End', '\x1b[F'),
+  barKey('|', '|'), barKey('/', '/'), barKey('-', '-'), barKey('~', '~'), barKey('_', '_'), barKey('*', '*'),
+  barKey('&', '&'), barKey('$', '$'), barKey('"', '"'), barKey('\'', '\''), barKey('`', '`'), barKey('\\', '\\'),
+  barKey('^C', '\x03'), barKey('^D', '\x04'), barKey('^Z', '\x1a'), barKey('^L', '\x0c'), barKey('^R', '\x12'),
+  barKey('Ins', '\x1b[2~'), barKey('Del', '\x1b[3~', true),
+  barKey('F1', '\x1bOP'), barKey('F2', '\x1bOQ'), barKey('F3', '\x1bOR'), barKey('F4', '\x1bOS'),
+  barKey('F5', '\x1b[15~'), barKey('F6', '\x1b[17~'), barKey('F7', '\x1b[18~'), barKey('F8', '\x1b[19~'),
+  barKey('F9', '\x1b[20~'), barKey('F10', '\x1b[21~'), barKey('F11', '\x1b[23~'), barKey('F12', '\x1b[24~')
+];
+
+const BOTTOM_KEYS: TerminalBarKey[] = [
+  barKey('←', '\x1b[D', true), barKey('↓', '\x1b[B', true), barKey('↑', '\x1b[A', true), barKey('→', '\x1b[C', true),
+  barKey('PgUp', '\x1b[5~', true), barKey('PgDn', '\x1b[6~', true), barKey('↵', '\r', true)
+];
+
+const KEY_HEIGHT: number = 36;
+const KEY_GAP: number = 6;
+const ROW_HEIGHT: number = 42;
+/** Half a key stays in view at the end of the first row, so it is plain that the row scrolls. */
+const NARROW_KEYS_IN_VIEW: number = 7.5;
+const WIDE_KEY_WIDTH: number = 52;
+const REPEAT_DELAY_MS: number = 320;
+const REPEAT_INTERVAL_MS: number = 60;
+const DOUBLE_TAP_MS: number = 360;
 
 @Component
 export struct VirtualKeyBar {
+  @StorageProp(I18N_STORAGE_REVISION_KEY) i18nRevision: number = 0;
   /** 修饰键状态 — 由父组件 (SshTerminal) 持有, VirtualKeyBar 仅 UI 翻转 */
   @Link ctrlActive: boolean;
   @Link altActive: boolean;
@@ -25,22 +73,53 @@ export struct VirtualKeyBar {
   onModifierTap: () => void = (): void => {};
   onModifierLock: (modifier: string) => void = (_modifier: string): void => {};
   onModifierUnlock: (modifier: string) => void = (_modifier: string): void => {};
+  /** A tap arms the modifier for one key and a double tap locks it; the page then answers onModifierMode. */
+  @Prop oneShot: boolean = false;
+  /** Which of the active modifiers are locked, as a comma-separated list (oneShot only). */
+  @Prop lockedModifiers: string = '';
+  onModifierMode: (modifier: string, mode: TerminalKeyBarModifierMode) => void =
+    (_modifier: string, _mode: TerminalKeyBarModifierMode): void => {};
+  /** The page's software keyboard; without onToggleKeyboard the bar has no keyboard key. */
+  @Prop keyboardShown: boolean = false;
+  onToggleKeyboard?: () => void;
   @StorageProp('accentColor') accentColor: string = '#007DFF';
-  // SSH skin colors; empty values keep the built-in dark bar.
+  // The terminal frame's colours; empty values keep the built-in dark bar.
   @Prop skinBar: string = '';
   @Prop skinKey: string = '';
   @Prop skinKeyText: string = '';
   @Prop skinAccent: string = '';
   @Prop skinDivider: string = '';
 
-  private static readonly KEY_H: number = 36;
   /** 键盘栏总高 (vp) — 两行各 42 + 上下 padding(4+6) = 94; 父级用于布局占位与栅格行数计算 */
   public static readonly TOTAL_H: number = 94;
   @State pressedKey: string = '';
+  @State private topKeyWidth: number = WIDE_KEY_WIDTH;
+  private repeatTimer: number = -1;
+  private lastModifier: string = '';
+  private lastModifierAt: number = 0;
 
-  // ============================================================
-  // 内部辅助
-  // ============================================================
+  aboutToDisappear(): void { this.stopRepeat(); }
+
+  /** Screen-reader names of the key labels (symbols read as their key). */
+  private static spokenName(label: string): string {
+    if (label === '⇧') { return 'Shift'; }
+    if (label === '↑') { return t('common.virtualkeybar.20a2a8', undefined, '上方向键'); }
+    if (label === '↓') { return t('common.virtualkeybar.2c8765', undefined, '下方向键'); }
+    if (label === '←') { return t('common.virtualkeybar.bd761c', undefined, '左方向键'); }
+    if (label === '→') { return t('common.virtualkeybar.98e24e', undefined, '右方向键'); }
+    if (label === '↵') { return t('common.virtualkeybar.67d8ad', undefined, '回车'); }
+    if (label === 'PgUp') { return t('common.virtualkeybar.2d991b', undefined, '向上翻页'); }
+    if (label === 'PgDn') { return t('common.virtualkeybar.004281', undefined, '向下翻页'); }
+    if (label.length === 2 && label.charAt(0) === '^') { return 'Ctrl+' + label.charAt(1); }
+    return label;
+  }
+
+  private accessibleName(key: TerminalBarKey): string {
+    const name: string = VirtualKeyBar.spokenName(key.label);
+    const mode: TerminalKeyBarModifierMode = this.modifierMode(key.modifier);
+    if (mode === 'locked') { return name + t('common.virtualkeybar.5ba0ef', undefined, '，已锁定', this.i18nRevision); }
+    return mode === 'once' ? name + t('ssh.keybar.once', undefined, '，只作用于下一个键', this.i18nRevision) : name;
+  }
 
   private feedback(): void {
     try {
@@ -51,27 +130,58 @@ export struct VirtualKeyBar {
     } catch (_e) { /* 设备不支持/无权限静默 */ }
   }
 
-  private send(seq: string): void {
+  private pressKey(key: TerminalBarKey): void {
+    this.pressedKey = key.label;
     this.feedback();
-    if (this.onKey) { this.onKey(seq); }
-  }
-
-  private pressKey(id: string, seq: string): void {
-    this.pressedKey = id;
-    this.send(seq);
+    this.onKey(key.seq);
     setTimeout((): void => {
-      if (this.pressedKey === id) { this.pressedKey = ''; }
+      if (this.pressedKey === key.label && this.repeatTimer === -1) { this.pressedKey = ''; }
     }, 120);
   }
 
-  private toggleModifier(modifier: string, active: boolean): void {
+  private startRepeat(key: TerminalBarKey): void {
+    this.stopRepeat();
+    this.pressKey(key);
+    this.repeatTimer = setInterval((): void => { this.onKey(key.seq); }, REPEAT_INTERVAL_MS);
+  }
+
+  private stopRepeat(): void {
+    if (this.repeatTimer === -1) { return; }
+    clearInterval(this.repeatTimer);
+    this.repeatTimer = -1;
+    this.pressedKey = '';
+  }
+
+  private modifierActive(modifier: string): boolean {
+    if (modifier === 'ctrl') { return this.ctrlActive; }
+    if (modifier === 'alt') { return this.altActive; }
+    return modifier === 'shift' && this.shiftActive;
+  }
+
+  private modifierMode(modifier: string): TerminalKeyBarModifierMode {
+    if (!this.modifierActive(modifier)) { return 'off'; }
+    return !this.oneShot || this.lockedModifiers.split(',').indexOf(modifier) >= 0 ? 'locked' : 'once';
+  }
+
+  private tapModifier(modifier: string): void {
     this.feedback();
-    if (active) {
-      if (this.onModifierUnlock) { this.onModifierUnlock(modifier); }
+    if (this.oneShot) {
+      const now: number = Date.now();
+      const again: boolean = this.lastModifier === modifier && now - this.lastModifierAt < DOUBLE_TAP_MS;
+      this.lastModifier = modifier;
+      this.lastModifierAt = now;
+      this.onModifierMode(modifier, nextTerminalKeyBarModifier(this.modifierMode(modifier), again));
+    } else if (this.modifierActive(modifier)) {
+      this.onModifierUnlock(modifier);
     } else {
-      if (this.onModifierLock) { this.onModifierLock(modifier); }
+      this.onModifierLock(modifier);
     }
     this.onModifierTap();
+  }
+
+  private tapKey(key: TerminalBarKey): void {
+    if (key.modifier.length > 0) { this.tapModifier(key.modifier); }
+    else { this.pressKey(key); }
   }
 
   private accent(): string { return this.skinAccent.length > 0 ? this.skinAccent : this.accentColor; }
@@ -82,179 +192,116 @@ export struct VirtualKeyBar {
     return /^#[0-9A-Fa-f]{6}$/.test(base) ? '#' + alpha + base.substring(1) : base;
   }
 
-  private keyBg(): string {
-    return this.skinKey.length > 0 ? this.skinKey : 'rgba(255,255,255,0.075)';
+  private keyText(): string { return this.skinKeyText.length > 0 ? this.skinKeyText : '#F2F4F7'; }
+
+  private isPressed(label: string): boolean { return this.pressedKey === label; }
+
+  private solidKey(key: TerminalBarKey): boolean {
+    return key.label === '↵' || this.modifierMode(key.modifier) === 'locked';
   }
 
-  private keyText(opacity: number): string {
-    if (this.skinKeyText.length === 7) {
-      const alpha: string = Math.round(opacity * 255).toString(16).toUpperCase();
-      return '#' + (alpha.length < 2 ? '0' + alpha : alpha) + this.skinKeyText.substring(1);
-    }
-    return this.skinKeyText.length > 0 ? this.skinKeyText : 'rgba(242,244,247,' + opacity.toString() + ')';
+  private keyBackground(key: TerminalBarKey): string {
+    if (this.solidKey(key)) { return this.accent(); }
+    if (this.modifierMode(key.modifier) === 'once' || this.isPressed(key.label)) { return this.accentTint('3D'); }
+    return this.skinKey.length > 0 ? this.skinKey : 'rgba(255,255,255,0.10)';
   }
 
-  private keyPressedBg(): string {
-    return this.accentTint('33');
+  private keyForeground(key: TerminalBarKey): string {
+    return this.solidKey(key) ? appUiOnAccentText(this.accent()) : this.keyText();
   }
 
-  private keyActiveBg(): string {
-    return this.accentTint('44');
+  private keyBorder(key: TerminalBarKey): string {
+    return this.modifierMode(key.modifier) === 'once' ? this.accent() : 'rgba(0,0,0,0)';
   }
 
-  private keyBorderColor(active: boolean, pressed: boolean): string {
-    if (active) { return this.accent(); }
-    if (pressed) { return this.keyText(0.55); }
-    return this.skinDivider.length > 0 ? this.skinDivider : 'rgba(255,255,255,0.10)';
-  }
-
-  private isPressed(id: string): boolean {
-    return this.pressedKey === id;
-  }
-
-  private enterBg(): string {
-    return this.accentTint('99');
-  }
-
-  private modifierActive(modifier: string): boolean {
-    if (modifier === 'ctrl') { return this.ctrlActive; }
-    if (modifier === 'alt') { return this.altActive; }
-    return this.shiftActive;
-  }
-
-  // ============================================================
-  // UI 构建器
-  // ============================================================
-
-  /** 普通键 — 点击发送序列 */
   @Builder
-  KeyBtn(label: string, seq: string) {
-    Text(label).fontSize(12).fontColor(this.keyText(0.82))
-      .height(VirtualKeyBar.KEY_H).layoutWeight(1)
+  private Key(key: TerminalBarKey) {
+    Text(key.label).fontSize(key.label.length > 1 ? AppType.caption.size + 1 : AppType.callout.size)
+      .fontColor(this.keyForeground(key))
+      .fontWeight(this.modifierMode(key.modifier) === 'off' ? AppWeight.regular : AppWeight.semibold)
+      .maxFontScale(AppType.denseMaxFontScale).maxLines(1)
+      .width('100%').height(KEY_HEIGHT)
       .textAlign(TextAlign.Center)
-      .borderRadius(10)
-      .backgroundColor(this.isPressed(label) ? this.keyPressedBg() : this.keyBg())
-      .border({ width: this.isPressed(label) ? 1 : 0.5, color: this.keyBorderColor(false, this.isPressed(label)) })
-      .shadow({
-        radius: this.isPressed(label) ? 12 : 8,
-        color: this.isPressed(label) ? this.accentTint('33') : 'rgba(0,0,0,0.10)',
-        offsetY: 2
-      })
-      .scale({ x: this.isPressed(label) ? 0.92 : 1, y: this.isPressed(label) ? 0.92 : 1 })
-      .animation({ duration: 120, curve: Curve.FastOutSlowIn })
-      .margin({ left: 3, right: 3 })
-      .gesture(TapGesture({ count: 1 }).onAction((): void => { this.pressKey(label, seq); }))
-  }
-
-  /** 修饰键 — 短按切换锁定状态 */
-  @Builder
-  ModBtn(label: string, modifier: string) {
-    Text(label).fontSize(12)
-      .fontColor(this.modifierActive(modifier) ? '#FFFFFF' : this.keyText(0.82))
-      .fontWeight(this.modifierActive(modifier) ? FontWeight.Bold : FontWeight.Normal)
-      .height(VirtualKeyBar.KEY_H).layoutWeight(1)
-      .textAlign(TextAlign.Center)
-      .borderRadius(10)
-      .backgroundColor(this.modifierActive(modifier) ? this.keyActiveBg() : this.keyBg())
-      .border({
-        width: this.modifierActive(modifier) ? 2 : 0.5,
-        color: this.keyBorderColor(this.modifierActive(modifier), false)
-      })
-      .shadow({
-        radius: this.modifierActive(modifier) ? 18 : 8,
-        color: this.modifierActive(modifier) ? this.accentTint('66') : 'rgba(0,0,0,0.10)',
-        offsetY: 2
-      })
-      .animation({ duration: 160, curve: Curve.FastOutSlowIn })
-      .margin({ left: 3, right: 3 })
-      .gesture(TapGesture({ count: 1 })
-        .onAction((): void => { this.toggleModifier(modifier, this.modifierActive(modifier)); }))
-  }
-
-  /** 方向键 — 长按重复 137ms (LongPressGesture repeat=true) */
-  @Builder
-  ArrowBtn(label: string, seq: string) {
-    Text(label).fontSize(14).fontColor(this.keyText(0.86))
-      .height(VirtualKeyBar.KEY_H).layoutWeight(1)
-      .textAlign(TextAlign.Center)
-      .borderRadius(10)
-      .backgroundColor(this.isPressed(label) ? this.keyPressedBg() : this.keyBg())
-      .border({ width: this.isPressed(label) ? 1 : 0.5, color: this.keyBorderColor(false, this.isPressed(label)) })
-      .shadow({
-        radius: this.isPressed(label) ? 12 : 8,
-        color: this.isPressed(label) ? this.accentTint('33') : 'rgba(0,0,0,0.10)',
-        offsetY: 2
-      })
-      .scale({ x: this.isPressed(label) ? 0.92 : 1, y: this.isPressed(label) ? 0.92 : 1 })
-      .animation({ duration: 120, curve: Curve.FastOutSlowIn })
-      .margin({ left: 3, right: 3 })
+      .borderRadius(AppRadius.md)
+      .backgroundColor(this.keyBackground(key))
+      .border({ width: AppStroke.thin, color: this.keyBorder(key) })
+      .scale({ x: this.isPressed(key.label) ? 0.94 : 1, y: this.isPressed(key.label) ? 0.94 : 1 })
+      .animation(AppMotion.ease(AppMotion.instant))
+      .responseRegion({ x: -KEY_GAP / 2, y: -(ROW_HEIGHT - KEY_HEIGHT) / 2, width: '115%', height: ROW_HEIGHT })
       .gesture(
         GestureGroup(GestureMode.Exclusive,
-          LongPressGesture({ repeat: true, duration: 137 })
-            .onAction((_event: GestureEvent) => {
-              // 长按首发 + repeat 各发一次
-              this.pressKey(label, seq);
-            }),
-          TapGesture({ count: 1 })
-            .onAction((): void => { this.pressKey(label, seq); })
+          LongPressGesture({ repeat: false, duration: key.repeat ? REPEAT_DELAY_MS : 600000 })
+            .onAction((): void => { this.startRepeat(key); })
+            .onActionEnd((): void => { this.stopRepeat(); })
+            .onActionCancel((): void => { this.stopRepeat(); }),
+          TapGesture({ count: 1 }).onAction((): void => { this.tapKey(key); })
         )
       )
+      .accessibilityRole(AccessibilityRoleType.BUTTON)
+      .accessibilityText(this.accessibleName(key))
   }
 
-  /** Enter 键 — 强调显示 (终端核心键) */
   @Builder
-  EnterBtn() {
-    Text('↵').fontSize(16).fontColor('#FFFFFF').fontWeight(FontWeight.Medium)
-      .height(VirtualKeyBar.KEY_H).layoutWeight(1)
-      .textAlign(TextAlign.Center)
-      .borderRadius(10).backgroundColor(this.isPressed('Enter') ? this.accent() : this.enterBg())
-      .border({ width: 1, color: this.isPressed('Enter') ? '#FFFFFF' : this.accent() })
-      .shadow({ radius: this.isPressed('Enter') ? 16 : 12, color: this.accentTint('44'), offsetY: 2 })
-      .scale({ x: this.isPressed('Enter') ? 0.92 : 1, y: this.isPressed('Enter') ? 0.92 : 1 })
-      .animation({ duration: 120, curve: Curve.FastOutSlowIn })
-      .margin({ left: 3, right: 3 })
-      .gesture(TapGesture({ count: 1 }).onAction((): void => { this.pressKey('Enter', '\r'); }))
+  private KeyboardKey() {
+    Stack() {
+      SymbolGlyph($r('sys.symbol.keyboard'))
+        .fontSize(AppSize.iconMd).fontColor([this.keyText()]).accessibilityLevel('no')
+    }
+    .width(WIDE_KEY_WIDTH).height(KEY_HEIGHT).borderRadius(AppRadius.md)
+    .backgroundColor(this.keyboardShown ? this.accentTint('3D') :
+      this.skinKey.length > 0 ? this.skinKey : 'rgba(255,255,255,0.10)')
+    .responseRegion({ x: 0, y: -(ROW_HEIGHT - KEY_HEIGHT) / 2, width: '100%', height: ROW_HEIGHT })
+    .gesture(TapGesture({ count: 1 }).onAction((): void => {
+      this.feedback();
+      if (this.onToggleKeyboard !== undefined) { this.onToggleKeyboard(); }
+    }))
+    .accessibilityRole(AccessibilityRoleType.BUTTON)
+    .accessibilityText(this.keyboardShown ? t('ssh.keybar.hide_keyboard', undefined, '收起软键盘', this.i18nRevision) :
+      t('ssh.keybar.show_keyboard', undefined, '打开软键盘', this.i18nRevision))
   }
 
   build() {
     Column() {
       Column() {
-        // Row 1: 控制 / 跳转
-        Row() {
-          this.KeyBtn('Esc', '\x1b')
-          this.KeyBtn('Tab', '\t')
-          this.ModBtn('Ctrl', 'ctrl')
-          this.ModBtn('Alt', 'alt')
-          this.ModBtn('⇧', 'shift')
-          this.KeyBtn('Home', '\x1b[H')
-          this.KeyBtn('End', '\x1b[F')
+        Row({ space: KEY_GAP }) {
+        Scroll() {
+          Row({ space: KEY_GAP }) {
+            ForEach(TOP_KEYS, (key: TerminalBarKey): void => {
+              Column() { this.Key(key) }.width(this.topKeyWidth)
+            }, (key: TerminalBarKey): string => key.label)
+          }
+          .height(ROW_HEIGHT).alignItems(VerticalAlign.Center)
         }
-        .width('100%').height(42).alignItems(VerticalAlign.Center)
+        .layoutWeight(1).height(ROW_HEIGHT)
+        .scrollable(ScrollDirection.Horizontal).scrollBar(BarState.Off)
+        .align(Alignment.Start)
+        .edgeEffect(EdgeEffect.Spring)
+        .fadingEdge(true, { fadingEdgeLength: LengthMetrics.vp(AppSpace.xl) })
+        .onAreaChange((_o: Area, n: Area): void => {
+          const width: number = n.width as number;
+          this.topKeyWidth = width >= 600 ? WIDE_KEY_WIDTH :
+            Math.max(40, (width - KEY_GAP * Math.floor(NARROW_KEYS_IN_VIEW)) / NARROW_KEYS_IN_VIEW);
+        })
+          if (this.onToggleKeyboard !== undefined) { this.KeyboardKey() }
+        }.width('100%').height(ROW_HEIGHT).alignItems(VerticalAlign.Center)
 
-        // Row 2: 方向 + 翻页 + Enter
-        Row() {
-          this.ArrowBtn('↑', '\x1b[A')
-          this.ArrowBtn('↓', '\x1b[B')
-          this.ArrowBtn('←', '\x1b[D')
-          this.ArrowBtn('→', '\x1b[C')
-          this.KeyBtn('PgUp', '\x1b[5~')
-          this.KeyBtn('PgDn', '\x1b[6~')
-          this.EnterBtn()
+        Row({ space: KEY_GAP }) {
+          ForEach(BOTTOM_KEYS, (key: TerminalBarKey): void => {
+            Column() { this.Key(key) }.layoutWeight(1)
+          }, (key: TerminalBarKey): string => key.label)
         }
-        .width('100%').height(42).alignItems(VerticalAlign.Center)
+        .width('100%').height(ROW_HEIGHT).alignItems(VerticalAlign.Center)
       }
       .width('100%')
-      .constraintSize({ maxWidth: 720 })
-      .padding({ left: 8, right: 8, top: 4, bottom: 6 })
+      .constraintSize({ maxWidth: 960 })
+      .padding({ left: AppSpace.md, right: AppSpace.md, top: 4, bottom: 6 })
     }
     .width('100%')
     .alignItems(HorizontalAlign.Center)
-    // SSH 终端始终深色模式 — 背景和文字硬编码, 不跟随系统主题
     .backgroundColor(this.skinBar.length > 0 ? this.skinBar : '#11151C')
-    .backgroundBlurStyle(BlurStyle.NONE)
-    .linearGradient({
-      direction: GradientDirection.Bottom,
-      colors: [['rgba(255,255,255,0.04)', 0], ['rgba(255,255,255,0.00)', 1]]
+    .border({
+      width: { top: AppStroke.hairline },
+      color: this.skinDivider.length > 0 ? this.skinDivider : 'rgba(255,255,255,0.10)'
     })
   }
 }

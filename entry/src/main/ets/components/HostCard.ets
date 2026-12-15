@@ -2,10 +2,12 @@
  * HostCard.ets — 主机卡片组件 (纯主题色，无 emoji)
  */
 import { RemoteHost } from '../model/RemoteHost';
-import { AppTheme, Palette, buildDark, buildLight, AppConfig } from '../common/Theme';
+import { AppTheme, Palette, AppConfig, themePalette } from '../common/Theme';
+import { t, I18N_STORAGE_REVISION_KEY } from '../services/i18n/I18nService';
 
 @Component
 export struct HostCard {
+  @StorageProp(I18N_STORAGE_REVISION_KEY) i18nRevision: number = 0;
   @Prop host: RemoteHost = new RemoteHost();
   @StorageProp('currentTheme') theme: string = 'light';
   @StorageProp('accentColor') accentColor: string = '#007DFF';
@@ -13,7 +15,7 @@ export struct HostCard {
   cardClick?: () => void;
 
   private pal(): Palette {
-    return this.theme === 'light' ? buildLight(this.accentColor) : buildDark(this.accentColor);
+    return themePalette(this.theme, this.accentColor);
   }
 
   private protoLabel(): string {
@@ -42,7 +44,7 @@ export struct HostCard {
         Row() {
           Text(this.host.label)
             .fontSize(this.breakpoint === 'sm' ? 16 : 17).fontWeight(FontWeight.Medium)
-            .fontColor(this.pal().text).maxLines(1).layoutWeight(1)
+            .fontColor(this.pal().text).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).layoutWeight(1)
           if (this.host.locked) {
             SymbolGlyph($r('sys.symbol.ohos_lock'))
               .fontSize(this.breakpoint === 'sm' ? 14 : 18)
@@ -52,10 +54,10 @@ export struct HostCard {
         }
         if (!this.host.locked) {
           Text(`${this.host.host}:${this.host.port}  ·  ${this.host.username}`)
-            .fontSize(this.breakpoint === 'sm' ? 12 : 14).fontColor(this.pal().text2).maxLines(1)
+            .fontSize(this.breakpoint === 'sm' ? 12 : 14).fontColor(this.pal().text2).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
             .margin({ top: this.breakpoint === 'sm' ? 2 : 4 })
         } else {
-          Text('已锁定 · 需要验证')
+          Text(t('nav_hosts.hostcard.2db5e9', undefined, '已锁定 · 需要验证', this.i18nRevision))
             .fontSize(this.breakpoint === 'sm' ? 11 : 13).fontColor(this.pal().text3)
             .margin({ top: this.breakpoint === 'sm' ? 2 : 4 })
         }

@@ -21,6 +21,7 @@ import {
 } from './MoonlightCloudSyncSelectionPolicy';
 import { remoteHostEndpointIsDevicePrivateForTransfer } from './LanHostAddressPolicy';
 import { moonlightValidateRecord } from './MoonlightRecordPolicy';
+import { VNC_CLOUD_TABLE } from './VncRecordPolicy';
 
 export type CloudCiphertextProbe = (value: string) => boolean;
 export type CloudDownloadValidationMode =
@@ -42,8 +43,89 @@ const SENSITIVE_COLUMNS: Record<string, string[]> = {
   'totpentries': ['secret']
 };
 
+/**
+ * True only when every problem in the rows is a secret in the clear, which this
+ * device can fix once it has the key. Structural damage stays unsafe.
+ */
+export function cloudRowsFailOnlyOnPlaintextSecrets(
+  table: string,
+  rows: Array<Record<string, string>>,
+  ciphertextProbe: CloudCiphertextProbe
+): boolean {
+  if (SENSITIVE_BUSINESS_TABLES.indexOf(table) < 0) { return false; }
+  return !encryptedRowsAreSafe(table, rows, ciphertextProbe) &&
+    encryptedRowsAreSafe(table, rows, (_value: string): boolean => true) &&
+    cloudTableRowsAreDownloadCompatible(table, rows, false, ciphertextProbe);
+}
+
+function plaintextReplacesCiphertext(before: string, after: string,
+  ciphertextProbe: CloudCiphertextProbe): boolean {
+  return before !== '' && after !== '' &&
+    ciphertextProbe(before) && !ciphertextProbe(after);
+}
+
+function relayAccountPasswords(raw: string): Record<string, string> {
+  const result: Record<string, string> = {};
+  if (raw === '') { return result; }
+  try {
+    const accounts: Array<Record<string, string>> =
+      JSON.parse(raw) as Array<Record<string, string>>;
+    for (let i = 0; i < accounts.length; i++) {
+      result[accounts[i]['id']] = accounts[i]['password'] || '';
+    }
+  } catch (_e) {
+    return {};
+  }
+  return result;
+}
+
+/** A download that turns local ciphertext into plaintext is a downgrade, never a repair. */
+export function cloudDownloadDowngradesSecrets(
+  table: string,
+  beforeRows: Array<Record<string, string>>,
+  afterRows: Array<Record<string, string>>,
+  ciphertextProbe: CloudCiphertextProbe
+): boolean {
+  const columns: string[] = SENSITIVE_COLUMNS[table] || [];
+  const before: Map<string, Record<string, string>> =
+    new Map<string, Record<string, string>>();
+  for (let i = 0; i < beforeRows.length; i++) {
+    before.set(beforeRows[i]['id'] || '', beforeRows[i]);
+  }
+  for (let i = 0; i < afterRows.length; i++) {
+    const previous: Record<string, string> | undefined = before.get(afterRows[i]['id'] || '');
+    if (previous === undefined) { continue; }
+    for (let c = 0; c < columns.length; c++) {
+      if (plaintextReplacesCiphertext(previous[columns[c]] || '',
+        afterRows[i][columns[c]] || '', ciphertextProbe)) {
+        return true;
+      }
+    }
+    if (table === 'rustdeskrelays') {
+      const previousPasswords: Record<string, string> =
+        relayAccountPasswords(previous['accountsjson'] || '');
+      const passwords: Record<string, string> =
+        relayAccountPasswords(afterRows[i]['accountsjson'] || '');
+      const ids: string[] = Object.keys(passwords);
+      for (let a = 0; a < ids.length; a++) {
+        if (plaintextReplacesCiphertext(previousPasswords[ids[a]] || '',
+          passwords[ids[a]], ciphertextProbe)) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
 export function cloudSensitiveBusinessTables(): string[] {
   return SENSITIVE_BUSINESS_TABLES.slice();
+}
+
+/** Tables a device cannot sync correctly without knowing the account's crypto parameters. */
+export function cloudTableDependsOnCryptoParams(table: string): boolean {
+  return SENSITIVE_BUSINESS_TABLES.indexOf(table) >= 0 ||
+    table === VNC_CLOUD_TABLE || table === MOONLIGHT_CLOUD_TABLE;
 }
 
 export function cloudTableRequiresConfiguredCrypto(table: string): boolean {

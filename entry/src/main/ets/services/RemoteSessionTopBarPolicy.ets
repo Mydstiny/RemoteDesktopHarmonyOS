@@ -1,4 +1,5 @@
 import { RemoteSessionCapabilities, resolveSessionCapabilities } from './RemoteSessionCapabilityPolicy';
+import { t } from './i18n/I18nService';
 
 export type RemoteTopBarDeviceClass = 'pc' | 'pad' | 'phone';
 
@@ -247,6 +248,46 @@ export function reduceRustDeskTopBarSubMenuState(
   return { active: subMenu, pinned: true };
 }
 
+/** One RustDesk session control mode as the 鼠标与触控 menu lists it. */
+export interface RustDeskSessionControlModeChoice {
+  mode: number;
+  label: string;
+}
+
+/** 0 = touchpad, 1 = direct touch, 2 = keyboard/mouse: the order of 设置 and RDP's 控制与显示. */
+export function rustDeskSessionControlModeChoices(): RustDeskSessionControlModeChoice[] {
+  return [
+    { mode: 0, label: t('common.remotesessiontopbarpolicy.d19ab1', undefined, '触控板') },
+    { mode: 1, label: t('common.remotesessiontopbar.3f2ef3', undefined, '直接触控') },
+    { mode: 2, label: t('common.remotesessiontopbarpolicy.dec974', undefined, '鼠标') }
+  ];
+}
+
+/**
+ * The mode the session actually uses. An Android peer under explicit phone
+ * control only takes absolute touches, so it is always direct touch whatever
+ * was saved; anything out of range falls back to the touchpad default.
+ */
+export function rustDeskSessionControlMode(savedMode: number, explicitPhone: boolean): number {
+  if (explicitPhone) { return 1; }
+  return savedMode === 1 || savedMode === 2 ? savedMode : 0;
+}
+
+export function rustDeskSessionControlModeLabel(mode: number): string {
+  const choice: RustDeskSessionControlModeChoice | undefined = rustDeskSessionControlModeChoices()
+    .find((item: RustDeskSessionControlModeChoice): boolean => item.mode === mode);
+  return choice === undefined ? t('common.remotesessiontopbarpolicy.d19ab1', undefined, '触控板') : choice.label;
+}
+
+/**
+ * 触控板速度 sits right under the mode choice while the finger is the
+ * touchpad. It stays in the menu in the other modes too: it also scales a
+ * physical touchpad's scrolling and the phone-axis pan there.
+ */
+export function rustDeskTouchpadSpeedLeadsMenu(savedMode: number, explicitPhone: boolean): boolean {
+  return rustDeskSessionControlMode(savedMode, explicitPhone) === 0;
+}
+
 export function rustDeskTouchpadSpeedOptions(): number[] {
   return [0.4, 0.6, 0.8, 1.0, 1.2, 1.4, 1.6, 1.8, 2.0, 2.2];
 }
@@ -315,13 +356,13 @@ export function shouldDismissRemoteSessionControlSheet(
 export function remoteSessionControlBarSelectionSummary(
   visibility: RemoteSessionControlBarVisibility,
   quickExitDisabled: boolean = false): string {
-  if (quickExitDisabled) { return '快捷退出已关闭 · 全部显示'; }
+  if (quickExitDisabled) { return t('common.remotesessiontopbarpolicy.292a5e', undefined, '快捷退出已关闭 · 全部显示'); }
   const hiddenLabels: string[] = [];
   if (visibility.rdpHidden) { hiddenLabels.push('RDP'); }
   if (visibility.rustDeskHidden) { hiddenLabels.push('RustDesk'); }
   if (visibility.vncHidden) { hiddenLabels.push('VNC'); }
   if (visibility.moonlightHidden) { hiddenLabels.push('Moonlight'); }
-  return hiddenLabels.length === 0 ? '全部显示' : '已隐藏：' + hiddenLabels.join('、');
+  return hiddenLabels.length === 0 ? t('common.remotesessiontopbarpolicy.3c8da6', undefined, '全部显示') : t('common.remotesessiontopbarpolicy.821ee3', undefined, '已隐藏：') + hiddenLabels.join(t('common.punct.enum_sep', undefined, '、'));
 }
 
 /** Merge a settings-sheet draft without reverting protocols changed after it opened. */
@@ -396,20 +437,20 @@ export function remoteKeyboardSidebarAction(
 }
 
 const RUSTDESK_DISABLED_REASONS: Record<string, string> = {
-  'relativeMouse': '当前 RustDesk 传输未提供相对鼠标模式',
-  'screenshot': '截屏需要本地截图保存和权限链路接入后启用',
-  'textChat': '文字聊天需要 RustDesk 会话消息通道接入后启用',
-  'voiceCall': '语音通话需要 RustDesk 音频输入和通话信令接入后启用',
-  'recordSession': '录制需要本地录屏/编码保存链路接入后启用',
-  'resolutionSettings': '远端显示器能力尚未同步完成',
+  'relativeMouse': '当前 RustDesk 连接不支持相对鼠标模式',
+  'screenshot': '暂不支持截屏',
+  'textChat': '暂不支持文字聊天',
+  'voiceCall': '暂不支持语音通话',
+  'recordSession': '暂不支持录制',
+  'resolutionSettings': '远端显示器信息尚未同步完成',
   'virtualDisplay': '虚拟显示器只支持已安装 RustDesk 且带虚拟显示驱动的 Windows 被控端',
-  'remoteCamera': '查看摄像头需要 RustDesk 摄像头流接入后启用',
-  'terminal': '终端需要 RustDesk 远程 shell 能力接入后启用',
-  'tcpTunnel': 'TCP 隧道需要 RustDesk tunnel 控制通道接入后启用',
-  'lockRemote': '锁定远程电脑需要确认远端系统键码后启用',
-  'reverseAccess': '反转访问方向需要 RustDesk 反向会话协议接入后启用',
-  'blockRemoteInput': '阻止用户输入需要远端权限控制协议接入后启用',
-  'restartRemote': '重启远程电脑需要远端系统命令协议接入后启用'
+  'remoteCamera': '暂不支持查看摄像头',
+  'terminal': '暂不支持 RustDesk 终端',
+  'tcpTunnel': '暂不支持 TCP 隧道',
+  'lockRemote': '暂不支持锁定远程电脑',
+  'reverseAccess': '暂不支持反转访问方向',
+  'blockRemoteInput': '暂不支持阻止远端用户输入',
+  'restartRemote': '暂不支持重启远程电脑'
 };
 
 export function remoteTopBarDeviceClass(isDesktopDevice: boolean, _breakpoint: string,
@@ -447,7 +488,7 @@ export function shouldUseRustDeskEdgeRail(protocol: string, isDesktopDevice: boo
 }
 
 /** Phone and Pad always use a right rail; PC always uses a top bar. */
-/** The Phone/Pad session rail's width: its buttons plus 6 vp a side. */
+/** The Phone/Pad session rail's width: its buttons plus 6 vp a side (the AI orb rests just inside it). */
 export function remoteSessionEdgeRailWidth(iconSize: number): number {
   return iconSize + 12;
 }
@@ -491,17 +532,17 @@ export function remoteSessionActionAvailability(actionId: string, protocol: stri
     return rustDeskActionAvailability(actionId, capabilities);
   }
   if (protocol !== 'rdp') {
-    return { enabled: false, reason: '当前协议不支持该会话工具栏操作' };
+    return { enabled: false, reason: t('common.remotesessiontopbarpolicy.c924e8', undefined, '当前协议不支持该会话工具栏操作') };
   }
   if (actionId === 'fileTransfer') { return fileTransferAvailability(capabilities); }
   if (actionId === 'toggleClipboard') { return capabilities.clipboardSend; }
   if (actionId === 'disconnect' || actionId === 'refreshFrame' || actionId === 'toggleFullscreen' ||
-      actionId === 'ctrlAltDel' || actionId === 'toggleKeyboard' ||
+      actionId === 'ctrlAltDel' || actionId === 'toggleKeyboard' || actionId === 'toggleSoftKeyboard' ||
       actionId === 'toggleModifiers' || actionId === 'displaySettings' ||
       actionId === 'keyboardMouseSettings') {
     return capabilities.connect;
   }
-  return { enabled: false, reason: 'RDP 当前未提供该操作' };
+  return { enabled: false, reason: t('common.remotesessiontopbarpolicy.492a9d', undefined, 'RDP 当前未提供该操作') };
 }
 
 /** The file panel opens when either direction works (an RDP shared folder can receive while clipboard sending is off). */
@@ -532,11 +573,21 @@ export function rustDeskActionAvailability(actionId: string,
   }
   if (actionId === 'disconnect' || actionId === 'refreshFrame' || actionId === 'ctrlAltDel' ||
     actionId === 'toggleFullscreen' || actionId === 'toggleKeyboard' || actionId === 'toggleModifiers' ||
+    actionId === 'toggleSoftKeyboard' ||
     actionId === 'displaySettings' ||
     actionId === 'rotateDisplay' ||
     actionId === 'desktopFlip' ||
     actionId === 'keyboardMouseSettings' || actionId === 'browseMode' ||
-    actionId === 'togglePrivacyMode' || actionId === 'toggleAudio' || actionId === 'sessionScreenshot') {
+    actionId === 'togglePrivacyMode' || actionId === 'toggleAudio' || actionId === 'toggleVoiceCall' ||
+    actionId === 'sessionScreenshot') {
+    return capabilities.connect;
+  }
+  // SSH over RustDesk (Debug builds): needs a connected session, like the other session actions.
+  if (actionId === 'rustDeskSsh') {
+    return capabilities.connect;
+  }
+  // The native RustDesk terminal (Debug builds): the same rule.
+  if (actionId === 'rustDeskTerminal') {
     return capabilities.connect;
   }
   if (actionId === 'diagnostics') {
@@ -545,7 +596,7 @@ export function rustDeskActionAvailability(actionId: string,
   if (actionId === 'resolutionSettings') {
     return capabilities.multiDisplay;
   }
-  const reason: string = RUSTDESK_DISABLED_REASONS[actionId] ?? '当前版本尚未接入该 RustDesk 官方能力';
+  const reason: string = RUSTDESK_DISABLED_REASONS[actionId] ?? t('common.remotesessiontopbarpolicy.ad30b5', undefined, '当前版本暂不支持这项 RustDesk 功能');
   return { enabled: false, reason };
 }
 

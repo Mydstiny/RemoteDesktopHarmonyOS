@@ -1,4 +1,5 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-  <rect x="5" y="2" width="14" height="20" rx="2" ry="2"/>
-  <line x1="12" y1="18" x2="12" y2="18"/>
+<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="#000000">
+  <!-- Outlines, not strokes: Image.fillColor tints fills only. -->
+  <path d="M7 1.1H17A2.9 2.9 0 0 1 19.9 4V20A2.9 2.9 0 0 1 17 22.9H7A2.9 2.9 0 0 1 4.1 20V4A2.9 2.9 0 0 1 7 1.1ZM7 2.9A1.1 1.1 0 0 0 5.9 4V20A1.1 1.1 0 0 0 7 21.1H17A1.1 1.1 0 0 0 18.1 20V4A1.1 1.1 0 0 0 17 2.9Z"/>
+  <path d="M12 17A1 1 0 1 1 12 19A1 1 0 1 1 12 17Z"/>
 </svg>

@@ -26,8 +26,8 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 PROJECT_DIR="$(dirname "$SCRIPT_DIR")"
 FREERDP_SRC="$PROJECT_DIR/freerdp"
-FREERDP_BASE_REVISION="dae8276ac7361b8d14f7b87d41163fe03dbb944e"
-FREERDP_PATCHED_TREE="24a880d801892e3d6f1b8c78534e51eaeca8b0d8"
+FREERDP_BASE_REVISION="5a10d7b6b79a2fbc62e8eba77085cd356dc303a6"
+FREERDP_PATCHED_TREE="35b8832f69e7a3d7a24ffcc8520a178bc9b9985c"
 FREERDP_PATCH_DIR="$PROJECT_DIR/patches/freerdp-ohos"
 FREERDP_PATCH_FILES=(
     "$FREERDP_PATCH_DIR/0001-fix-omit-TLS-SNI-for-IP-literals.patch"
@@ -35,6 +35,19 @@ FREERDP_PATCH_FILES=(
     "$FREERDP_PATCH_DIR/0003-Add-gateway-safe-dual-stack-routing.patch"
     "$FREERDP_PATCH_DIR/0004-Fix-thread-termination-on-OHOS.patch"
     "$FREERDP_PATCH_DIR/0005-Add-deterministic-IPv6-gateway-and-resolver-tests.patch"
+    "$FREERDP_PATCH_DIR/0006-Add-legacy-TLS-compatibility-and-handshake-evidence.patch"
+    "$FREERDP_PATCH_DIR/0007-Accept-servers-that-skip-licensing-or-omit-the-licensing-flag.patch"
+    "$FREERDP_PATCH_DIR/0008-Harden-upstream-reliable-UDP-multitransport.patch"
+    "$FREERDP_PATCH_DIR/0009-Route-OHOS-rdpsnd-fake-backend-and-avoid-duplicate-channels.patch"
+    "$FREERDP_PATCH_DIR/0010-Log-transport-failures-to-hilog-on-OHOS.patch"
+    "$FREERDP_PATCH_DIR/0011-Refuse-RDPGFX-AVC-surface-commands-that-were-not-negotiated.patch"
+    "$FREERDP_PATCH_DIR/0012-Keep-gateway-channels-on-one-peer-and-fall-back-to-NetBIOS.patch"
+    "$FREERDP_PATCH_DIR/0013-Report-UDP-channel-classes-and-silence-and-bound-tunnel-input.patch"
+    "$FREERDP_PATCH_DIR/0014-Keep-the-UDP-tunnel-end-reason-past-the-failed-connect-and-skip-the-UDP-reconnect.patch"
+    "$FREERDP_PATCH_DIR/0015-Accept-a-bitmap-wider-than-its-rectangle.patch"
+    "$FREERDP_PATCH_DIR/0016-Serialize-DISP-writes-with-DVC-channel-retirement.patch"
+    "$FREERDP_PATCH_DIR/0017-Dispatch-RDPDR-device-work-on-its-channel-worker.patch"
+    "$FREERDP_PATCH_DIR/0018-Drain-AUDIN-capture-before-publishing-format-changes.patch"
 )
 BUILD_OUTPUT_DIR="${REMOTEDESK_FREERDP_OUTPUT_DIR:-$PROJECT_DIR/build/freerdp-ohos}"
 PREBUILT_DIR="${REMOTEDESK_FREERDP_PREBUILT_DIR:-$PROJECT_DIR/libs/freerdp-ohos}"
@@ -233,6 +246,31 @@ build_arch() {
 
     export PKG_CONFIG_PATH="$FFMPEG_DIR/lib/pkgconfig:${PKG_CONFIG_PATH:-}"
 
+    local OPUS_CMAKE_ARGS=(-DWITH_OPUS=OFF)
+    if [ "$ARCH" = "arm64-v8a" ]; then
+        local OPUS_DIR="$PROJECT_DIR/libs/opus-ohos/$ARCH"
+        local OPUS_PACKAGE="$BUILD/opus-package"
+        if [ ! -f "$OPUS_DIR/libopus.a" ] || [ ! -f "$OPUS_DIR/include/opus/opus.h" ]; then
+            echo "ERROR: missing pinned ARM64 Opus archive or headers"
+            exit 1
+        fi
+        mkdir -p "$OPUS_PACKAGE"
+        # An explicit package prevents CMake from detecting an incompatible host Opus.
+        cat > "$OPUS_PACKAGE/OpusConfig.cmake" <<EOF
+if(NOT TARGET Opus::opus)
+  add_library(Opus::opus STATIC IMPORTED GLOBAL)
+  set_target_properties(Opus::opus PROPERTIES
+    IMPORTED_LOCATION "$OPUS_DIR/libopus.a"
+    INTERFACE_INCLUDE_DIRECTORIES "$OPUS_DIR/include;$OPUS_DIR/include/opus")
+endif()
+# FreeRDP 3.33 builds the DSP in a separate codec object target before linking.
+include_directories(SYSTEM "$OPUS_DIR/include")
+set(Opus_FOUND TRUE)
+set(OPUS_FOUND TRUE)
+EOF
+        OPUS_CMAKE_ARGS=(-DWITH_OPUS=ON "-DOpus_DIR=$OPUS_PACKAGE")
+    fi
+
     # OHOS clang stores the absolute source filename in ThinLTO bitcode module
     # identifiers even when all prefix-map flags are present.  These archives
     # are linked into the app later, so disable archive-level IPO to keep the
@@ -246,6 +284,7 @@ build_arch() {
         -DCMAKE_INTERPROCEDURAL_OPTIMIZATION=OFF \
         -DBUILD_SHARED_LIBS=OFF \
         -DWITH_CLIENT_COMMON=ON \
+        -DWITH_RDPEUDP=ON \
         -DWITH_CLIENT=OFF \
         -DWITH_CLIENT_SDL=OFF \
         -DWITH_SERVER=OFF \
@@ -257,7 +296,8 @@ build_arch() {
         -DWITH_SERVER_CHANNELS=OFF \
         -DCHANNEL_AINPUT=ON \
         -DCHANNEL_AINPUT_CLIENT=ON \
-        -DCHANNEL_AUDIN=OFF \
+        -DCHANNEL_AUDIN=ON \
+        -DCHANNEL_AUDIN_CLIENT=ON \
         -DCHANNEL_CLIPRDR=ON \
         -DCHANNEL_CLIPRDR_CLIENT=ON \
         -DCHANNEL_DISP=ON \
@@ -296,6 +336,7 @@ build_arch() {
         -DWITH_FFMPEG=ON \
         -DWITH_VIDEO_FFMPEG=ON \
         -DWITH_DSP_FFMPEG=OFF \
+        "${OPUS_CMAKE_ARGS[@]}" \
         -DWITH_OPENH264=OFF \
         -DWITH_GSTREAMER=OFF \
         -DWITH_VAAPI=OFF \
@@ -362,6 +403,7 @@ build_arch() {
         rdpsnd-client \
         rdpsnd-common \
         rdpsnd-client-fake \
+        audin-client \
         rdpdr-client \
         drive-client \
         cliprdr-client \
@@ -373,11 +415,11 @@ build_arch() {
 
     local SETTINGS_KEYS="$BUILD/include/freerdp/settings_keys.h"
     local BUILD_CONFIG="$BUILD/include/freerdp/config.h"
-    if ! grep -F "FreeRDP_GatewayConnectHostname = 2027" "$SETTINGS_KEYS" >/dev/null; then
+    if ! grep -F "FreeRDP_GatewayConnectHostname = 2111" "$SETTINGS_KEYS" >/dev/null; then
         echo "ERROR: generated settings_keys.h is missing FreeRDP_GatewayConnectHostname"
         exit 1
     fi
-    for required_define in CHANNEL_DISP_CLIENT CHANNEL_DRIVE_CLIENT; do
+    for required_define in CHANNEL_DISP_CLIENT CHANNEL_DRIVE_CLIENT WITH_RDPEUDP; do
         if ! grep -E "^#define ${required_define}[[:space:]]*$" "$BUILD_CONFIG" >/dev/null; then
             echo "ERROR: generated config.h is missing $required_define"
             exit 1
@@ -406,6 +448,14 @@ build_arch() {
         exit 1
     fi
 
+    if [ "$ARCH" = "arm64-v8a" ]; then
+        if ! grep -E '^#define WITH_OPUS[[:space:]]*$' "$BUILD_CONFIG" >/dev/null ||
+           ! "$OHOS_NM" -u "$OUTPUT/libfreerdp3.a" | grep -E ' U opus_encode$' >/dev/null; then
+            echo "ERROR: ARM64 FreeRDP Opus encoder was not built"
+            exit 1
+        fi
+    fi
+
     local CHANNEL_LIB="$OUTPUT/libfreerdp-client-channels.a"
     local CHANNEL_OBJECTS=()
     local OBJECT_DIRS=(
@@ -414,6 +464,7 @@ build_arch() {
         "$BUILD/channels/rdpsnd/client/CMakeFiles/rdpsnd-client.dir"
         "$BUILD/channels/rdpsnd/common/CMakeFiles/rdpsnd-common.dir"
         "$BUILD/channels/rdpsnd/client/fake/CMakeFiles/rdpsnd-client-fake.dir"
+        "$BUILD/channels/audin/client/CMakeFiles/audin-client.dir"
         "$BUILD/channels/rdpdr/client/CMakeFiles/rdpdr-client.dir"
         "$BUILD/channels/drive/client/CMakeFiles/drive-client.dir"
         "$BUILD/channels/cliprdr/client/CMakeFiles/cliprdr-client.dir"
@@ -437,7 +488,7 @@ build_arch() {
     # Explicit deterministic mode plus stable member ordering makes the
     # vendored archive checksum reproducible across clean builds.
     "$OHOS_AR" rcsD "$CHANNEL_LIB" "${CHANNEL_OBJECTS[@]}"
-    for required_symbol in drive_DeviceServiceEntry disp_DVCPluginEntry rdpdr_VirtualChannelEntryEx; do
+    for required_symbol in drive_DeviceServiceEntry disp_DVCPluginEntry rdpdr_VirtualChannelEntryEx audin_DVCPluginEntry freerdp_disp_get_channel_generation freerdp_disp_send_monitor_layout_for_generation freerdp_rdpdr_post_device_work; do
         if ! "$OHOS_NM" "$CHANNEL_LIB" | grep " $required_symbol$" >/dev/null; then
             echo "ERROR: $CHANNEL_LIB is missing required symbol $required_symbol"
             exit 1
@@ -452,6 +503,13 @@ build_arch() {
         exit 1
     fi
 
+    for required_symbol in freerdp_multitransport_get_stats freerdp_multitransport_poll rdpemt_start rdpudp_connect; do
+        if ! "$OHOS_NM" "$OUTPUT/libfreerdp3.a" | grep " $required_symbol$" >/dev/null; then
+            echo "ERROR: $OUTPUT/libfreerdp3.a is missing UDP symbol $required_symbol"
+            exit 1
+        fi
+    done
+
     # 同步到 libs/ 下作为 IDE 可复用预编译依赖，避免 DevEco clean 删除 build/ 后丢库。
     local PREBUILT="$PREBUILT_DIR/$ARCH"
     local PREBUILT_STAGE="$BUILD_WORK_DIR/prebuilt-$ARCH"
@@ -462,6 +520,14 @@ build_arch() {
     cp -v "$OUTPUT/libfreerdp-client-channels.a" "$PREBUILT_STAGE/"
     cp -R "$BUILD/include" "$PREBUILT_STAGE/"
     cp -R "$BUILD/winpr/include" "$PREBUILT_STAGE/winpr/"
+    # Public headers changed by the reviewed series must match the archive ABI.
+    # Generated headers precede the public base in the application include path.
+    for header in multitransport.h channels/channels.h client/drdynvc.h settings_types_private.h client/disp.h dvc.h client/rdpdr.h; do
+        mkdir -p "$PREBUILT_STAGE/include/freerdp/$(dirname "$header")"
+        cp "$FREERDP_BUILD_SRC/include/freerdp/$header" "$PREBUILT_STAGE/include/freerdp/$header"
+    done
+    cp "$FREERDP_BUILD_SRC/winpr/include/winpr/wtypes.h" "$PREBUILT_STAGE/winpr/include/winpr/wtypes.h"
+
     # CMake install/test metadata is host-specific and not consumed by the app.
     find "$PREBUILT_STAGE" -type f \( \
         -name "cmake_install*.cmake" -o \

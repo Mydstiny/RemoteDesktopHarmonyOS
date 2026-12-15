@@ -1,3 +1,14 @@
+import { CRYPTO_AUTO_LOCK_MAIN_WINDOW, CryptoAutoLockService } from '../services/CryptoAutoLockService';
+import { recoverSshStoreCryptoTransition } from '../services/ssh/SshStoreCryptoTransition';
+import { LocalBackupService } from '../services/LocalBackupService';
+import { CURRENT_RELEASE_VERSION } from '../services/ReleaseNotesRegistry';
+import { SYSTEM_TRANSFER_ENABLED } from '../services/SystemTransferPolicy';
+import { DiagnosticAutoFeedbackStore } from '../services/DiagnosticAutoFeedbackStore';
+import { runVncMediaProbeFromWant } from '../services/VncMediaRuntimeProbe';
+import { ConnectionJournal } from '../services/ConnectionJournal';
+import { SessionBackgroundCoordinator, sessionBackgroundNoticeText } from '../services/SessionBackgroundCoordinator';
+
+import { LiteModeStore } from '../services/lite/LiteModeStore';
 /**
  * EntryAbility.ets — 应用入口 UIAbility
  *
@@ -19,6 +30,10 @@ import { UIContext, window } from '@kit.ArkUI';
 import { buffer } from '@kit.ArkTS';
 import { preferences } from '@kit.ArkData';
 import { KeyVaultService } from '../services/KeyVaultService';
+import {
+  TOUCHPAD_GESTURE_SCHEME_KEY,
+  resolveStoredTouchpadGestureScheme
+} from '../services/TouchGestureTimingPolicy';
 import { HostSyncService } from '../services/HostSyncService';
 import { DataCrypto } from '../services/DataCrypto';
 import {
@@ -36,6 +51,7 @@ import { FOCUS_SESSION_WINDOW_PARAM } from '../services/SessionWindowFocusParam'
 import { scheduleTransferArtifactMaintenance } from '../services/TransferArtifactMaintenance';
 import { recordDiagnosticAppLifecycleEvent } from '../services/DiagnosticCaptureRuntime';
 import { AppFaultHistoryService } from '../services/AppFaultHistoryService';
+import { AppWindowSwitchService } from '../services/AppWindowSwitchService';
 import { GuideVisibilityService } from '../services/GuideVisibilityService';
 import { RemoteKeyboardSettingsService } from '../services/RemoteKeyboardSettingsService';
 import {
@@ -54,8 +70,16 @@ import {
   resolvePersonalizationDefaultsProfile
 } from '../services/PersonalizationDefaultsPolicy';
 import { startupContentPathForAttempt } from '../services/AppStartupPolicy';
+import { StartupSignIn } from '../services/StartupSignIn';
+import { StartupVeil } from '../components/startup/StartupVeil';
+import { StartupQuietGate } from '../services/StartupQuietGate';
+import { SystemMotionPreference } from '../services/SystemMotionPreference';
 import { AppCloneContext } from '../services/AppCloneContext';
+import { HostDeletionCascadeService } from '../services/HostDeletionCascadeService';
+import { HarmonyI18nBridge } from '../services/i18n/HarmonyI18nBridge';
+import { t } from '../services/i18n/I18nService';
 import auth from '@hw-agconnect/auth';
+import { AppColorModeGate } from '../services/AppColorModeGate';
 
 const DOMAIN = 0x0000;
 const TAG = 'EntryAbility';
@@ -65,6 +89,7 @@ const BG_FLAG_KEY = 'remoteDesktopBgFlag';
 const ENV_COLOR_MODE_UNKNOWN = -1;
 const ENV_COLOR_MODE_LIGHT = 0;
 const ENV_COLOR_MODE_DARK = 1;
+
 
 export default class EntryAbility extends UIAbility {
   private windowStage: window.WindowStage | null = null;
@@ -140,8 +165,27 @@ export default class EntryAbility extends UIAbility {
   // process-wide asynchronous teardown that can retire a successor session.
 
   onCreate(want: Want, launchParam: AbilityConstant.LaunchParam): void {
-    // Crashes/freezes of earlier runs arrive at start-up; keep their kind and time for diagnostics.
-    AppFaultHistoryService.init(this.context);
+    // Nice-to-have startup work (WebView prewarm and the like) waits for the home page.
+    StartupQuietGate.beginColdStart();
+    // Initialize app language before any UI or toast renders.
+    HarmonyI18nBridge.initEarly(this.context, this.context.config);
+    // The system's 减少动画 setting, for AppMotion; read before the first page builds.
+    SystemMotionPreference.start();
+    // Watch system faults from launch. Load historical rows on first use or once the home page settles.
+    AppFaultHistoryService.init(this.context, true);
+    StartupQuietGate.whenSettled((): void => { AppFaultHistoryService.prewarm(); });
+    // 连接记录 for the AI chat's reports, per signed-in account.
+    ConnectionJournal.init(this.context, (): string => {
+      const scope = AccountSessionCoordinator.getInstance().currentScope();
+      return scope.ownerScopeId.trim() === '' ? 'device-local' : scope.ownerScopeId;
+    }, true);
+    StartupQuietGate.whenSettled((): void => { ConnectionJournal.prewarm(); });
+    // 「连接失败时提示发送诊断日志」 off also stops the in-memory flight recorder.
+    DiagnosticAutoFeedbackStore.getInstance().applyToRuntime(this.context);
+    // 精简设置: read before the first frame, so the home page never starts in the wrong form.
+    LiteModeStore.getInstance().load(this.context);
+    // Unified host/profile/session deletion cascade (WP-4e, P2-14).
+    HostDeletionCascadeService.getInstance().install(this.context);
     try {
       const appClone: AppCloneContext = AppCloneContext.getInstance();
       appClone.init(this.context);
@@ -184,6 +228,9 @@ export default class EntryAbility extends UIAbility {
         if (prefLightHalo.length > 0) { savedLightHalo = prefLightHalo; }
         if (prefDarkHalo.length > 0) { savedDarkHalo = prefDarkHalo; }
         if (prefWallpaper.length > 0) { savedWallpaper = prefWallpaper; }
+        AppStorage.setOrCreate(TOUCHPAD_GESTURE_SCHEME_KEY, resolveStoredTouchpadGestureScheme(
+          prefs.hasSync(TOUCHPAD_GESTURE_SCHEME_KEY),
+          prefs.getSync(TOUCHPAD_GESTURE_SCHEME_KEY, '') as string));
       } catch (_e) { /* 首次启动或 Preferences 不可用时使用系统主题 */ }
       const effectiveDark: boolean = followSystem ? sysDark : savedTheme === 'dark';
       const lightHalo: string = resolveStoredHaloColorForTheme('light', savedLightHalo, savedDarkHalo, savedHalo);
@@ -198,7 +245,7 @@ export default class EntryAbility extends UIAbility {
       AppStorage.setOrCreate<string>(HALO_COLOR_LEGACY_KEY, effectiveHalo);
       AppStorage.setOrCreate<string>('wallpaperColor', savedWallpaper);
       // 跟随系统必须使用 NOT_SET；手动模式才显式指定深/浅色。
-      this.context.getApplicationContext().setColorMode(
+      AppColorModeGate.apply(this.context.getApplicationContext(),
         followSystem ? ConfigurationConstant.ColorMode.COLOR_MODE_NOT_SET
           : (effectiveDark ? ConfigurationConstant.ColorMode.COLOR_MODE_DARK
                            : ConfigurationConstant.ColorMode.COLOR_MODE_LIGHT)
@@ -211,7 +258,8 @@ export default class EntryAbility extends UIAbility {
       AppStorage.setOrCreate<boolean>('liveViewEnabled', true);
       AppStorage.setOrCreate<number>('liveViewMode', 1);
       RemoteKeyboardSettingsService.getInstance().init(this.context);
-      GuideVisibilityService.getInstance().init(this.context);
+      GuideVisibilityService.getInstance().init(this.context, true);
+      StartupQuietGate.whenSettled((): void => { GuideVisibilityService.getInstance().isAlwaysVisible(); });
       this.migrateTerminalFontUnit();
       // 应用分身第一版固定本地模式，不初始化 AGC Auth 或任何云账号入口。
       if (appClone.accountKitAllowed()) {
@@ -234,12 +282,13 @@ export default class EntryAbility extends UIAbility {
           hilog.warn(0x0001, 'AccountSession',
             '账号生命周期初始化失败；仅保留安全空状态');
         }
-        return KeyVaultService.getInstance().init(this.context);
-      }).then(() => {
-        hilog.info(0x0001, 'CloudSync', 'KeyVaultService init done');
-        return HostSyncService.getInstance().init(this.context);
+        return Promise.all([
+          KeyVaultService.getInstance().init(this.context),
+          HostSyncService.getInstance().init(this.context)
+        ]).then((): void => {
+          hilog.info(0x0001, 'CloudSync', 'KeyVaultService and HostSyncService init done');
+        });
       }).then((): Promise<void> => {
-        hilog.info(0x0001, 'CloudSync', 'HostSyncService init done');
         if (!CloudStore.getInstance().isCloudAvailable()) {
           hilog.warn(0x0001, 'CloudSync',
             'EntryAbility startup cloud pull skipped: account-scoped cloud store unavailable');
@@ -258,11 +307,12 @@ export default class EntryAbility extends UIAbility {
     // 提取 rustdesk_helper 到沙箱并配置 IPC 路径
     this.extractAndSetupHelper();
     hilog.info(DOMAIN, TAG, 'Ability onCreate');
+    runVncMediaProbeFromWant(want);
   }
-
 
   onNewWant(want: Want, launch: AbilityConstant.LaunchParam): void {
     this.focusSessionWindow(want);
+    runVncMediaProbeFromWant(want);
   }
 
   /** A tap on a session window's notification (file transfer, background session) brings that window forward. */
@@ -281,12 +331,8 @@ export default class EntryAbility extends UIAbility {
     }, 300);
   }
 
-
-
-
-  onWindowStageRestore(stage: window.WindowStage): void {
-    // A warm target keeps its existing session/UI; the host library offers explicit acceptance.
-    if (this.windowStage === null) { void this.onWindowStageCreate(stage); }
+  async onContinue(_parameters: Record<string, Object>): Promise<AbilityConstant.OnContinueResult> {
+    return AbilityConstant.OnContinueResult.REJECT;
   }
 
   private migrateTerminalFontUnit(): void {
@@ -320,6 +366,7 @@ export default class EntryAbility extends UIAbility {
   }
 
   onDestroy(): void {
+    SessionBackgroundCoordinator.getInstance().forgetAbility(this.context);
     // 最终销毁 — 必须完全断连所有远程会话 + 移除灵动岛
     // Keep authenticated runtimes owned by the session services.
     hilog.info(DOMAIN, TAG, 'Ability onDestroy');
@@ -330,6 +377,7 @@ export default class EntryAbility extends UIAbility {
     try {
       const mainWindow: window.Window = windowStage.getMainWindowSync();
       this.initArkUIEnvironment(mainWindow);
+      AppWindowSwitchService.getInstance().registerMain(mainWindow, this.context);
     } catch (err) {
       hilog.warn(DOMAIN, TAG, '预初始化 ArkUI environment 失败: %{public}s', JSON.stringify(err));
     }
@@ -344,6 +392,7 @@ export default class EntryAbility extends UIAbility {
       if (page.length === 0) { break; }
       try {
         await windowStage.loadContent(page);
+        HarmonyI18nBridge.applyRuntimeLanguage(this.context);
         hilog.info(DOMAIN, TAG,
           '启动页面加载成功: page=%{public}s attempt=%{public}d', page, attempt + 1);
         await this.initImmersiveWindow();
@@ -358,6 +407,8 @@ export default class EntryAbility extends UIAbility {
   }
 
   onWindowStageDestroy(): void {
+    StartupVeil.drop();
+    StartupSignIn.getInstance().taken();
     // A live transport survives presentation destruction; idle services may be retired.
     // No global protocol/PiP teardown from presentation destruction.
     try {
@@ -366,24 +417,46 @@ export default class EntryAbility extends UIAbility {
         win.off('avoidAreaChange', this.avoidAreaCallback);
       }
     } catch (_e) { /* ignore */ }
+    AppWindowSwitchService.getInstance().unregisterMain(null);
     this.avoidAreaCallback = null;
     this.windowStage = null;
     hilog.info(DOMAIN, TAG, 'Ability onWindowStageDestroy');
   }
 
   onForeground(): void {
+    HostDeletionCascadeService.getInstance().resumeMoonlightAuxDeletion();
     recordDiagnosticAppLifecycleEvent('state', 'foreground',
       ++this.diagnosticLifecycleGeneration, 1);
+    CryptoAutoLockService.getInstance().load(this.context);
+    CryptoAutoLockService.getInstance().windowForeground(CRYPTO_AUTO_LOCK_MAIN_WINDOW);
+    void recoverSshStoreCryptoTransition(this.context);
     void RemoteSessionWindowCoordinator.getInstance().restoreDetached(this.context);
     // 前台恢复 — 清除后台标志, 停止后台保活任务
     // 注意: 实况窗由 RemoteDesktop.restoreFromBackground() 控制, 不在此处提前关闭
     AppStorage.setOrCreate<boolean>(BG_FLAG_KEY, false);
+    // Protection the system (not the user) withdrew in the background is asked for again, and the kept
+    // task is checked against the system's list.
+    void SessionBackgroundCoordinator.getInstance().resumeForeground(this.context).then((): void => {
+      this.showSessionBackgroundNotice();
+    });
     this.syncEffectiveTheme('foreground');
     // Each restored session releases its own background member. A foreground
     // Ability may still contain hidden live sessions or active file transfers.
 
     this.resumeCloudAfterForeground();
     hilog.info(DOMAIN, TAG, 'Ability onForeground');
+  }
+
+  /** Says once, after a return, that the system stopped the app or its protection while sessions were live. */
+  private showSessionBackgroundNotice(): void {
+    const text: string = sessionBackgroundNoticeText(
+      SessionBackgroundCoordinator.getInstance().takeNotice(this.context));
+    if (text.length === 0 || this.windowStage === null) { return; }
+    try {
+      this.windowStage.getMainWindowSync().getUIContext().getPromptAction().showToast({ message: text, duration: 4000 });
+    } catch (_error) {
+      hilog.warn(DOMAIN, TAG, 'session background notice not shown');
+    }
   }
 
   onWillBackground(): void {
@@ -396,16 +469,25 @@ export default class EntryAbility extends UIAbility {
   }
 
   onBackground(): void {
+    void ConnectionJournal.flushPending();
     recordDiagnosticAppLifecycleEvent('state', 'background',
       ++this.diagnosticLifecycleGeneration, 3);
     // 切后台 — 标记后台标志, 不再无条件断连
     // RemoteDesktop.aboutToDisappear() 读取此标志决定是保活还是完全断连
     AppStorage.setOrCreate<boolean>(BG_FLAG_KEY, true);
+    SessionBackgroundCoordinator.getInstance().noteBackground(this.context);
 
-    // 清除内存 DEK (安全策略保持不变)
-    try {
-      DataCrypto.getInstance().lock();
-    } catch (_e) { /* ignore */ }
+    // DAT-01: the system-transfer outbox is prepared here, never in the backup extension (D-023).
+    if (SYSTEM_TRANSFER_ENABLED) {
+      try {
+        LocalBackupService.getInstance().refreshSystemTransferOutbox(this.context.filesDir, CURRENT_RELEASE_VERSION);
+      } catch (_error) {
+        hilog.warn(DOMAIN, TAG, 'system transfer outbox not refreshed');
+      }
+    }
+
+    // 清除内存 DEK：默认立即，用户可在加密设置里放宽
+    CryptoAutoLockService.getInstance().windowBackground(CRYPTO_AUTO_LOCK_MAIN_WINDOW);
 
     // 注意: 不在这里调用 disconnectRemoteSessions.
     // 后台保活决策由 RemoteDesktop 的 aboutToDisappear 配合 BackgroundTaskService 处理.
@@ -415,8 +497,9 @@ export default class EntryAbility extends UIAbility {
     hilog.info(DOMAIN, TAG, 'Ability onBackground (background flag set, sessions preserved if active)');
   }
 
-  // 监听系统主题变化, 同步到 AppStorage
+  // 监听系统主题与语言变化, 同步到 AppStorage
   onConfigurationUpdate(newConfig: Configuration): void {
+    HarmonyI18nBridge.onSystemConfigurationUpdate(this.context, newConfig);
     const sysMode: number = this.resolveSystemColorMode(newConfig);
     const isDark: boolean = sysMode === ConfigurationConstant.ColorMode.COLOR_MODE_DARK;
     const follow: boolean = AppStorage.get<boolean>('followSystem') ?? true;
@@ -490,7 +573,7 @@ export default class EntryAbility extends UIAbility {
     }
     const theme: string = AppStorage.get<string>('currentTheme') ?? 'light';
     const isDark: boolean = theme === 'dark';
-    this.context.getApplicationContext().setColorMode(
+    AppColorModeGate.apply(this.context.getApplicationContext(),
       isDark ? ConfigurationConstant.ColorMode.COLOR_MODE_DARK
         : ConfigurationConstant.ColorMode.COLOR_MODE_LIGHT
     );
@@ -607,6 +690,9 @@ export default class EntryAbility extends UIAbility {
 
       this.avoidAreaCallback = (data: window.AvoidAreaOptions): void => {
         if (data.type === window.AvoidAreaType.TYPE_SYSTEM) {
+          // The AI hides the status bar while its panel covers the top: the page keeps its inset, so nothing under
+          // the panel moves (and nothing jumps when the bar comes back).
+          if (data.area.topRect.height === 0 && AppStorage.get<boolean>('ai.statusBarHidden') === true) { return; }
           AppStorage.setOrCreate<number>('topRectHeight', data.area.topRect.height);
         } else if (data.type === window.AvoidAreaType.TYPE_NAVIGATION_INDICATOR) {
           AppStorage.setOrCreate<number>('bottomRectHeight', data.area.bottomRect.height);

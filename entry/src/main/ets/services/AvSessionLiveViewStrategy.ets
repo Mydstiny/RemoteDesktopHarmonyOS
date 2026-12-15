@@ -29,6 +29,7 @@ import {
   avSessionTypeForRemoteMediaKind,
   RemoteSessionMediaKind
 } from './RemoteSessionMediaStatePolicy';
+import { t } from './i18n/I18nService';
 
 const TAG = 'AvSessionLiveView';
 const DOMAIN = 0x0015;
@@ -66,10 +67,12 @@ export class AvSessionLiveViewStrategy implements LiveViewStrategy {
       hilog.info(DOMAIN, TAG, 'AVSession created sessionId=' + this.session.sessionId);
 
       // 设置媒体元数据: 标题=协议+地址, 艺术家=连接时长
-      const title: string = info.protocolLabel + ' 远程连接';
+      const title: string = t('common.liveview.remote_title',
+        [{ key: 'protocol', value: info.protocolLabel }], info.protocolLabel + ' 远程连接');
       const artist: string = info.hostAddress;
       const stateText: string = mediaKind === RemoteSessionMediaKind.VIDEO ?
-        '远端视频播放中' : '远端音频播放中';
+        t('common.liveview.video_playing', undefined, '远端视频播放中') :
+        t('common.liveview.audio_playing', undefined, '远端音频播放中');
       const logo: image.PixelMap | null = await this.ensureLogoPixelMap(context);
       const metadata: avSession.AVMetadata = {
         assetId: info.sessionId.toString(),
@@ -122,7 +125,8 @@ export class AvSessionLiveViewStrategy implements LiveViewStrategy {
       return;
     }
     try {
-      const title: string = info.protocolLabel + ' 远程连接';
+      const title: string = t('common.liveview.remote_title',
+        [{ key: 'protocol', value: info.protocolLabel }], info.protocolLabel + ' 远程连接');
       const artist: string = info.hostAddress;
       await this.session.setAVMetadata({
         assetId: info.sessionId.toString(),
@@ -132,7 +136,8 @@ export class AvSessionLiveViewStrategy implements LiveViewStrategy {
         duration: 0,
         author: info.protocolLabel,
         description: this.resolveMediaKind(info) === RemoteSessionMediaKind.VIDEO ?
-          '远端视频播放中' : '远端音频播放中',
+          t('common.liveview.video_playing', undefined, '远端视频播放中') :
+          t('common.liveview.audio_playing', undefined, '远端音频播放中'),
         mediaImage: this.logoPixelMap === null ? undefined : this.logoPixelMap
       });
       await this.refreshPlaybackState();

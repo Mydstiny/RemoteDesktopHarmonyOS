@@ -41,7 +41,7 @@ function testLease(): AccountSessionLease {
   };
 }
 
-class MemoryMoonlightHostPort implements MoonlightRepositoryPort, MoonlightAppCachePort {
+export class MemoryMoonlightHostPort implements MoonlightRepositoryPort, MoonlightAppCachePort {
   active: AccountSessionLease = testLease();
   rows: Map<string, MoonlightRecord> = new Map<string, MoonlightRecord>();
   localOnly: Map<string, number> = new Map<string, number>();
@@ -150,7 +150,7 @@ class MemoryMoonlightHostPort implements MoonlightRepositoryPort, MoonlightAppCa
   }
 }
 
-function readyAddState(): MoonlightHostAddState {
+export function readyAddState(): MoonlightHostAddState {
   const state: MoonlightHostAddState = new MoonlightHostAddState();
   state.ownerToken = 7;
   state.generation = 4;
@@ -175,7 +175,7 @@ function readyAddState(): MoonlightHostAddState {
   return state;
 }
 
-function saveKey(state: MoonlightHostAddState): MoonlightHostAddOperationKey {
+export function saveKey(state: MoonlightHostAddState): MoonlightHostAddOperationKey {
   const key: MoonlightHostAddOperationKey = new MoonlightHostAddOperationKey();
   key.ownerToken = 7;
   key.generation = state.generation;

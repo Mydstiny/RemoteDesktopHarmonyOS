@@ -1,9 +1,12 @@
 #pragma once
 
+#include <algorithm>
+#include <array>
+#include <cstddef>
 #include <cstdint>
 
 /**
- * RDP 多显示器 (plan 2026-10-09 §4 D0/D1): the monitors this client declares to Windows — 2 to 4 side by side,
+ * RDP 多显示器 (Pro, plan 2026-10-09 §4 D0/D1): the monitors this client declares to Windows — 2 to 4 side by side,
  * primary first — and the downgrade to 1920 × 1080 per monitor when the whole desktop would be wider than 8192 or
  * larger than two 4K screens. Mirrors entry/src/main/ets/services/RdpMultiMonitorPolicy.ets.
  */
@@ -16,7 +19,44 @@ struct RdpMultimonLayout {
     bool downgraded = false;
 };
 
+struct RdpRemoteMonitorRect {
+    int32_t left = 0;
+    int32_t top = 0;
+    int32_t right = 0;
+    int32_t bottom = 0;
+    bool primary = false;
+};
+
+struct RdpRemoteMonitorLayout {
+    static constexpr size_t kMaxMonitors = 16;
+    std::array<RdpRemoteMonitorRect, kMaxMonitors> rects {};
+    size_t count = 0;
+};
+
 namespace RdpMultimonPolicy {
+
+inline bool IsValidRemoteLayout(const RdpRemoteMonitorLayout& layout, int maxDesktopDimension) {
+    if (layout.count == 0 || layout.count > layout.rects.size() || maxDesktopDimension <= 0) {
+        return false;
+    }
+    int32_t left = layout.rects[0].left;
+    int32_t top = layout.rects[0].top;
+    int32_t right = layout.rects[0].right;
+    int32_t bottom = layout.rects[0].bottom;
+    size_t primaryCount = 0;
+    for (size_t i = 0; i < layout.count; ++i) {
+        const auto& rect = layout.rects[i];
+        if (rect.right < rect.left || rect.bottom < rect.top) { return false; }
+        left = std::min(left, rect.left);
+        top = std::min(top, rect.top);
+        right = std::max(right, rect.right);
+        bottom = std::max(bottom, rect.bottom);
+        if (rect.primary) { ++primaryCount; }
+    }
+    return primaryCount <= 1 && static_cast<int64_t>(right) - left + 1 <= maxDesktopDimension &&
+        static_cast<int64_t>(bottom) - top + 1 <= maxDesktopDimension;
+}
+
 
 constexpr int kMaxCount = 4;
 constexpr int kMaxDesktopWidth = 8192;

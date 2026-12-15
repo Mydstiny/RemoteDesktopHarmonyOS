@@ -36,6 +36,7 @@ import {
   moonlightControlCenterLayout,
   moonlightToolbarAutoHideDelayMs,
   moonlightToolbarDeviceClass,
+  moonlightRequestsOrientation,
   moonlightToolbarLayout,
   moonlightToolbarItems,
   MoonlightToolbarItem,
@@ -315,6 +316,14 @@ export default function moonlightUiPolicyTest(): void {
         expect(moonlightUsesEntryAbilityImmersiveBars(true, '')).assertFalse();
         expect(moonlightUsesEntryAbilityImmersiveBars(
           false, 'moonlight-window')).assertFalse();
+      });
+
+    it('requests_stream_orientation_only_for_a_phone_form_entry_window', 0,
+      (): void => {
+        expect(moonlightRequestsOrientation(false, false, '')).assertTrue();
+        expect(moonlightRequestsOrientation(false, true, '')).assertFalse();
+        expect(moonlightRequestsOrientation(true, false, '')).assertFalse();
+        expect(moonlightRequestsOrientation(false, false, 'moonlight-window')).assertFalse();
       });
 
     it('resolves_adaptive_input_from_device_class_and_latest_real_source', 0,

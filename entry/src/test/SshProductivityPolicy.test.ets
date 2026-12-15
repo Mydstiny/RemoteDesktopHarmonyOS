@@ -320,7 +320,7 @@ export default function sshProductivityPolicyTest(): void {
       (): void => {
         const persistence: MemoryProductivityPersistence = new MemoryProductivityPersistence();
         const crypto: FakeProductivityCrypto = new FakeProductivityCrypto();
-        const store: SshProductivityStore = new SshProductivityStore(persistence, crypto);
+        const store: SshProductivityStore = new SshProductivityStore(persistence, crypto, new FakeProductivityScope());
         const context: common.Context = {} as common.Context;
         expect(store.init(context)).assertTrue();
         expect((persistence.value as string).indexOf('schemaVersion')).assertEqual(-1);
@@ -336,14 +336,14 @@ export default function sshProductivityPolicyTest(): void {
       const persistence: MemoryProductivityPersistence = new MemoryProductivityPersistence();
       const crypto: FakeProductivityCrypto = new FakeProductivityCrypto();
       const context: common.Context = {} as common.Context;
-      const store: SshProductivityStore = new SshProductivityStore(persistence, crypto);
+      const store: SshProductivityStore = new SshProductivityStore(persistence, crypto, new FakeProductivityScope());
       expect(store.init(context)).assertTrue();
       const created = buildSshQuickCommandSnippet({
         id: '', title: 'Pods', command: 'kubectl get pods',
         scope: 'host', hostId: 'host-one'
       }, 2000, 1) as SshSnippetV1;
       expect(store.upsertSnippet(created)).assertTrue();
-      const restored: SshProductivityStore = new SshProductivityStore(persistence, crypto);
+      const restored: SshProductivityStore = new SshProductivityStore(persistence, crypto, new FakeProductivityScope());
       expect(restored.init(context)).assertTrue();
       expect(restored.snapshot().snippets.length).assertEqual(1);
       const updated = buildSshQuickCommandSnippet({
@@ -365,7 +365,7 @@ export default function sshProductivityPolicyTest(): void {
       (): void => {
         const persistence: MemoryProductivityPersistence = new MemoryProductivityPersistence();
         const crypto: FakeProductivityCrypto = new FakeProductivityCrypto();
-        const store: SshProductivityStore = new SshProductivityStore(persistence, crypto);
+        const store: SshProductivityStore = new SshProductivityStore(persistence, crypto, new FakeProductivityScope());
         const context: common.Context = {} as common.Context;
         expect(store.init(context)).assertTrue();
         expect(store.upsertSnippet(snippet())).assertTrue();

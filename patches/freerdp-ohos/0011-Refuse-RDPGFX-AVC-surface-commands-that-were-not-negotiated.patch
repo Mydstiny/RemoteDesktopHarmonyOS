@@ -1,0 +1,157 @@
+diff --git a/channels/rdpgfx/client/rdpgfx_main.c b/channels/rdpgfx/client/rdpgfx_main.c
+index 3b1a7d96beefdbf9374dc06346611954e5dcc5e1..286f7924c92cacd7e15fd2f9490c2f176a2cdb81 100644
+--- a/channels/rdpgfx/client/rdpgfx_main.c
++++ b/channels/rdpgfx/client/rdpgfx_main.c
+@@ -401,7 +401,9 @@ static UINT rdpgfx_send_supported_caps(GENERIC_CHANNEL_CALLBACK* callback)
+ 			capsSet->flags = caps10Flags;
+ 		}
+ 
+-		if (!rdpgfx_is_capability_filtered(gfx, RDPGFX_CAPVERSION_101))
++		/* Version 10.1 has no flags, so it can not tell the server that AVC is disabled. */
++		if (((caps10Flags & RDPGFX_CAPS_FLAG_AVC_DISABLED) == 0) &&
++		    !rdpgfx_is_capability_filtered(gfx, RDPGFX_CAPVERSION_101))
+ 		{
+ 			RDPGFX_CAPSET* capsSet = nextCapset(&pdu, ARRAYSIZE(capsSets));
+ 			if (!capsSet)
+diff --git a/libfreerdp/gdi/gfx.c b/libfreerdp/gdi/gfx.c
+index 2569d9dfd595512cbba7d14ae788e911714b6f2a..daa5cf1b2faefecc8c51c89016586a76f4a9190e 100644
+--- a/libfreerdp/gdi/gfx.c
++++ b/libfreerdp/gdi/gfx.c
+@@ -31,6 +31,7 @@
+ #include <freerdp/gdi/gfx.h>
+ #include <freerdp/gdi/region.h>
+ #include <freerdp/utils/gfx.h>
++#include "gfx_avc_gate.h"
+ #include <math.h>
+ 
+ #define TAG FREERDP_TAG("gdi")
+@@ -1233,12 +1234,16 @@ static UINT gdi_SurfaceCommand(RdpgfxClientContext* context, const RDPGFX_SURFAC
+ 			break;
+ 
+ 		case RDPGFX_CODECID_AVC420:
+-			status = gdi_SurfaceCommand_AVC420(gdi, context, cmd);
++			status = gdi_gfx_avc_negotiated(gdi->context->settings, codecId)
++			             ? gdi_SurfaceCommand_AVC420(gdi, context, cmd)
++			             : ERROR_INVALID_DATA;
+ 			break;
+ 
+ 		case RDPGFX_CODECID_AVC444v2:
+ 		case RDPGFX_CODECID_AVC444:
+-			status = gdi_SurfaceCommand_AVC444(gdi, context, cmd);
++			status = gdi_gfx_avc_negotiated(gdi->context->settings, codecId)
++			             ? gdi_SurfaceCommand_AVC444(gdi, context, cmd)
++			             : ERROR_INVALID_DATA;
+ 			break;
+ 
+ 		case RDPGFX_CODECID_ALPHA:
+diff --git a/libfreerdp/gdi/gfx_avc_gate.h b/libfreerdp/gdi/gfx_avc_gate.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..d9f22190143635579679da34c4186810401fcfcf
+--- /dev/null
++++ b/libfreerdp/gdi/gfx_avc_gate.h
+@@ -0,0 +1,44 @@
++/**
++ * FreeRDP: A Remote Desktop Protocol Implementation
++ * RDPGFX: only decode AVC when it was negotiated
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *     http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++#ifndef FREERDP_LIB_GDI_GFX_AVC_GATE_H
++#define FREERDP_LIB_GDI_GFX_AVC_GATE_H
++
++#include <freerdp/settings.h>
++#include <freerdp/channels/rdpgfx.h>
++
++/* The client only advertises AVC420 with FreeRDP_GfxH264 and only leaves AVC enabled in the
++ * version 10 capability sets with FreeRDP_GfxAVC444. A surface command with any other AVC codec
++ * was not negotiated: refuse it so that it never reaches the H.264 decoder. */
++static inline BOOL gdi_gfx_avc_negotiated(const rdpSettings* settings, UINT32 codecId)
++{
++	const BOOL avc444 = freerdp_settings_get_bool(settings, FreeRDP_GfxAVC444) ||
++	                    freerdp_settings_get_bool(settings, FreeRDP_GfxAVC444v2);
++
++	switch (codecId)
++	{
++		case RDPGFX_CODECID_AVC420:
++			return freerdp_settings_get_bool(settings, FreeRDP_GfxH264) || avc444;
++		case RDPGFX_CODECID_AVC444:
++		case RDPGFX_CODECID_AVC444v2:
++			return avc444;
++		default:
++			return TRUE;
++	}
++}
++
++#endif /* FREERDP_LIB_GDI_GFX_AVC_GATE_H */
+diff --git a/libfreerdp/gdi/test/CMakeLists.txt b/libfreerdp/gdi/test/CMakeLists.txt
+index 84e1075253f6e60632759921095dcd886465198d..2c87a612345ff1d691921a1f2e2e99912bd9188f 100644
+--- a/libfreerdp/gdi/test/CMakeLists.txt
++++ b/libfreerdp/gdi/test/CMakeLists.txt
+@@ -15,6 +15,7 @@ set(${MODULE_PREFIX}_TESTS
+     TestGdiEllipse.c
+     TestGdiClip.c
+     TestGdiGfx.c
++    TestGdiAvcGate.c
+ )
+ 
+ create_test_sourcelist(${MODULE_PREFIX}_SRCS ${${MODULE_PREFIX}_DRIVER} ${${MODULE_PREFIX}_TESTS})
+diff --git a/libfreerdp/gdi/test/TestGdiAvcGate.c b/libfreerdp/gdi/test/TestGdiAvcGate.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..82c5db0d31a3bfb9b7bdb96871aec27ea0a0e39e
+--- /dev/null
++++ b/libfreerdp/gdi/test/TestGdiAvcGate.c
+@@ -0,0 +1,43 @@
++#include <winpr/crt.h>
++
++#include <freerdp/settings.h>
++
++#include "../gfx_avc_gate.h"
++
++int TestGdiAvcGate(int argc, char* argv[])
++{
++	int rc = -1;
++	rdpSettings* settings = freerdp_settings_new(0);
++
++	WINPR_UNUSED(argc);
++	WINPR_UNUSED(argv);
++
++	if (!settings)
++		return -1;
++
++	/* The defaults advertise no AVC at all. */
++	if (gdi_gfx_avc_negotiated(settings, RDPGFX_CODECID_AVC420) ||
++	    gdi_gfx_avc_negotiated(settings, RDPGFX_CODECID_AVC444) ||
++	    gdi_gfx_avc_negotiated(settings, RDPGFX_CODECID_AVC444v2))
++		goto out;
++	if (!gdi_gfx_avc_negotiated(settings, RDPGFX_CODECID_PLANAR) ||
++	    !gdi_gfx_avc_negotiated(settings, RDPGFX_CODECID_CAPROGRESSIVE))
++		goto out;
++
++	if (!freerdp_settings_set_bool(settings, FreeRDP_GfxH264, TRUE))
++		goto out;
++	if (!gdi_gfx_avc_negotiated(settings, RDPGFX_CODECID_AVC420) ||
++	    gdi_gfx_avc_negotiated(settings, RDPGFX_CODECID_AVC444))
++		goto out;
++
++	if (!freerdp_settings_set_bool(settings, FreeRDP_GfxAVC444, TRUE))
++		goto out;
++	if (!gdi_gfx_avc_negotiated(settings, RDPGFX_CODECID_AVC444) ||
++	    !gdi_gfx_avc_negotiated(settings, RDPGFX_CODECID_AVC444v2))
++		goto out;
++
++	rc = 0;
++out:
++	freerdp_settings_free(settings);
++	return rc;
++}

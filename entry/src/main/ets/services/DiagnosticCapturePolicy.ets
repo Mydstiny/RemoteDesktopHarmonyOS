@@ -1,9 +1,21 @@
+import { RdpUdpStats } from '../types/rdpnapi';
+import { copyRdpUdpStats, rdpUdpStatsAreValid } from './RdpTransportPolicy';
 import { VideoDiagnosticEvidence, copyVideoDiagnosticEvidence, parseVideoDiagnosticEvidence } from './VideoDiagnosticEvidence';
 import {
   DiagnosticRdpGraphicsFacts,
   copyDiagnosticRdpGraphicsFacts,
   diagnosticRdpGraphicsFactsAreValid
 } from './RdpGraphicsEvidencePolicy';
+import {
+  DiagnosticMoonlightPairFacts,
+  copyDiagnosticMoonlightPairFacts,
+  diagnosticMoonlightPairFactsAreValid
+} from './MoonlightPairDiagnosticFacts';
+import {
+  DiagnosticVncFlowFacts,
+  copyDiagnosticVncFlowFacts,
+  diagnosticVncFlowFactsAreValid
+} from './VncRuntimeDiagnosticFacts';
 import {
   EndpointAddressResult,
   parseEndpointAuthority,
@@ -49,7 +61,7 @@ export type DiagnosticRuntimeCodec =
   'unknown' | 'h264' | 'h265' | 'vp8' | 'vp9' | 'av1' | 'raw';
 
 export type DiagnosticRuntimePath =
-  'unknown' | 'direct' | 'relay' | 'gateway' | 'proxy';
+  'unknown' | 'direct' | 'relay' | 'gateway' | 'proxy' | 'lan_v1';
 
 export type DiagnosticPeerPlatform =
   'unknown' | 'windows' | 'macos' | 'linux' | 'android' | 'ios' | 'other';
@@ -204,6 +216,12 @@ export interface DiagnosticRuntimeFacts {
   video?: VideoDiagnosticEvidence;
   /** RDP only: requested graphics mode vs. observed RDPGFX caps and wire codec. */
   rdpGraphics?: DiagnosticRdpGraphicsFacts;
+  /** v11: fixed boolean/numeric UDP facts; never addresses or security cookie. */
+  rdpTransport?: RdpUdpStats;
+  /** v12: where a Moonlight pairing stopped; fixed tokens and status numbers only. */
+  moonlightPair?: DiagnosticMoonlightPairFacts;
+  /** v16: VNC request flow and first-picture evidence; numbers and fixed protocol values only. */
+  vncFlow?: DiagnosticVncFlowFacts;
   state: DiagnosticRuntimeState;
   backend: DiagnosticRuntimeBackend;
   codec: DiagnosticRuntimeCodec;
@@ -266,8 +284,21 @@ export type DiagnosticCaptureProfile = 'selected' | 'full';
 // rustdesk_display_layout (which display's origin RustDesk pointer input uses).
 // Catalog v6 adds the remote text input / keyboard avoidance events under core.app
 // (reason codes only; see RemoteInputDiagnosticEvents).
-export const DIAGNOSTIC_CAPTURE_SCHEMA_VERSION: number = 10;
-export const DIAGNOSTIC_EVENT_CATALOG_VERSION: number = 6;
+// Catalog v7 adds rdp_tls_failure (why an RDP TLS handshake failed, as OpenSSL
+// reason / alert numbers) and rdp_auto_feedback (the offer to mail a failed
+// connection's log to the developer), rdp_licensing (what a failed connection
+// accepted in the licensing phase without the licensing flag).
+// v11: optional runtime.rdpTransport, counters and observed migration separate from readiness.
+// v12: optional runtime.moonlightPair on moonlight_pair, naming the failed step and host error.
+// v13: runtime.rdpGraphics evidence v2 — per-codec rows (bytes, decode time, failures),
+// classic RemoteFX and Progressive V2 counters.
+// v14: runtime.rdpTransport gains channelMask (classes of channel on the UDP tunnel) and silenceMs.
+// v16: optional runtime.vncFlow on vnc_runtime_snapshot, separating a silent server from a black first picture.
+export const DIAGNOSTIC_CAPTURE_SCHEMA_VERSION: number = 16;
+// Catalog v9 adds the rdp_udp_* events (policy, offer, tunnel, migration, stall, lost, recovery, breaker)
+// and session_window_launch.
+// Catalog v14 (open-source edition): only the modules and events of the features this edition ships.
+export const DIAGNOSTIC_EVENT_CATALOG_VERSION: number = 14;
 export const DIAGNOSTIC_REDACTION_POLICY_VERSION: number = 5;
 export const DIAGNOSTIC_DEFAULT_DURATION_MINUTES: number = 10;
 export const DIAGNOSTIC_MAX_EVENTS: number = 10000;
@@ -308,6 +339,11 @@ const DIAGNOSTIC_EVENTS: DiagnosticEventSpec[] = [
   { moduleId: 'core.app', eventCode: 'window_orientation_state' },
   { moduleId: 'core.app', eventCode: 'app_fault_history' },
   { moduleId: 'core.app', eventCode: 'app_exception' },
+  { moduleId: 'core.app', eventCode: 'session_background_task' },
+  { moduleId: 'core.app', eventCode: 'session_background_suspend' },
+  { moduleId: 'core.app', eventCode: 'session_background_freeze' },
+  { moduleId: 'core.app', eventCode: 'session_pip' },
+  { moduleId: 'core.app', eventCode: 'session_window_launch' },
   { moduleId: 'core.app', eventCode: 'remote_text_capability' },
   { moduleId: 'core.app', eventCode: 'remote_text_focus' },
   { moduleId: 'core.app', eventCode: 'remote_keyboard_auto_open' },
@@ -332,6 +368,17 @@ const DIAGNOSTIC_EVENTS: DiagnosticEventSpec[] = [
   { moduleId: 'connection.rdp', eventCode: 'rdp_name_resolution' },
   { moduleId: 'connection.rdp', eventCode: 'rdp_security_choice' },
   { moduleId: 'connection.rdp', eventCode: 'rdp_security_layer' },
+  { moduleId: 'connection.rdp', eventCode: 'rdp_tls_failure' },
+  { moduleId: 'connection.rdp', eventCode: 'rdp_auto_feedback' },
+  { moduleId: 'connection.rdp', eventCode: 'rdp_licensing' },
+  { moduleId: 'connection.rdp', eventCode: 'rdp_udp_policy' },
+  { moduleId: 'connection.rdp', eventCode: 'rdp_udp_offer' },
+  { moduleId: 'connection.rdp', eventCode: 'rdp_udp_tunnel' },
+  { moduleId: 'connection.rdp', eventCode: 'rdp_udp_migration' },
+  { moduleId: 'connection.rdp', eventCode: 'rdp_udp_stall' },
+  { moduleId: 'connection.rdp', eventCode: 'rdp_udp_lost' },
+  { moduleId: 'connection.rdp', eventCode: 'rdp_udp_recovery' },
+  { moduleId: 'connection.rdp', eventCode: 'rdp_udp_breaker' },
 
   { moduleId: 'connection.rustdesk', eventCode: 'rustdesk_presence' },
   { moduleId: 'connection.rustdesk', eventCode: 'rustdesk_preflight' },
@@ -346,6 +393,7 @@ const DIAGNOSTIC_EVENTS: DiagnosticEventSpec[] = [
   { moduleId: 'connection.rustdesk', eventCode: 'rustdesk_clipboard' },
   { moduleId: 'connection.rustdesk', eventCode: 'rustdesk_failure' },
   { moduleId: 'connection.rustdesk', eventCode: 'rustdesk_first_frame' },
+  { moduleId: 'connection.rustdesk', eventCode: 'rustdesk_windows_session' },
   { moduleId: 'connection.rustdesk', eventCode: 'rustdesk_quality_request' },
   { moduleId: 'connection.rustdesk', eventCode: 'rustdesk_quality_result' },
   { moduleId: 'connection.rustdesk', eventCode: 'rustdesk_direct_stage' },
@@ -375,6 +423,7 @@ const DIAGNOSTIC_EVENTS: DiagnosticEventSpec[] = [
   { moduleId: 'connection.moonlight', eventCode: 'moonlight_runtime_snapshot' },
   { moduleId: 'connection.moonlight', eventCode: 'moonlight_orientation_observation' },
 
+
   { moduleId: 'data.cloud_sync', eventCode: 'cloud_sync_requested' },
   { moduleId: 'data.cloud_sync', eventCode: 'cloud_sync_started' },
   { moduleId: 'data.cloud_sync', eventCode: 'cloud_sync_completed' },
@@ -387,6 +436,13 @@ const DIAGNOSTIC_EVENTS: DiagnosticEventSpec[] = [
   { moduleId: 'data.local_store', eventCode: 'local_store_mutation' },
   { moduleId: 'data.local_store', eventCode: 'local_backup_export' },
   { moduleId: 'data.local_store', eventCode: 'local_backup_restore' },
+  { moduleId: 'data.local_store', eventCode: 'crypto_enable' },
+  { moduleId: 'data.local_store', eventCode: 'crypto_unlock' },
+  { moduleId: 'data.local_store', eventCode: 'crypto_migrate' },
+  { moduleId: 'data.local_store', eventCode: 'crypto_disable' },
+  { moduleId: 'data.local_store', eventCode: 'crypto_reset' },
+  { moduleId: 'data.local_store', eventCode: 'crypto_gate' },
+  { moduleId: 'data.local_store', eventCode: 'crypto_lifecycle' },
 
   { moduleId: 'network.routing', eventCode: 'routing_rdp_gateway' },
   { moduleId: 'network.routing', eventCode: 'routing_rustdesk_relay' },
@@ -394,6 +450,7 @@ const DIAGNOSTIC_EVENTS: DiagnosticEventSpec[] = [
   { moduleId: 'network.routing', eventCode: 'routing_vnc_gateway' },
   { moduleId: 'network.routing', eventCode: 'routing_ssh_proxy' },
   { moduleId: 'network.routing', eventCode: 'routing_ssh_forwarding' },
+
 
   { moduleId: 'security.ssh_key', eventCode: 'ssh_key_generate' },
   { moduleId: 'security.ssh_key', eventCode: 'ssh_key_import' },
@@ -484,7 +541,7 @@ const DIAGNOSTIC_RUNTIME_CODECS: DiagnosticRuntimeCodec[] = [
   'unknown', 'h264', 'h265', 'vp8', 'vp9', 'av1', 'raw'
 ];
 const DIAGNOSTIC_RUNTIME_PATHS: DiagnosticRuntimePath[] = [
-  'unknown', 'direct', 'relay', 'gateway', 'proxy'
+  'unknown', 'direct', 'relay', 'gateway', 'proxy', 'lan_v1'
 ];
 const DIAGNOSTIC_PEER_PLATFORMS: DiagnosticPeerPlatform[] = [
   'unknown', 'windows', 'macos', 'linux', 'android', 'ios', 'other'
@@ -730,8 +787,12 @@ export function emptyDiagnosticRuntimeFacts(): DiagnosticRuntimeFacts {
 
 export function diagnosticRuntimeFactsAreValid(facts: DiagnosticRuntimeFacts): boolean {
   if (facts.video !== undefined && parseVideoDiagnosticEvidence(facts.video) === null) { return false; }
+  if (facts.rdpTransport !== undefined && !rdpUdpStatsAreValid(facts.rdpTransport)) { return false; }
   if (facts.rdpGraphics !== undefined &&
     !diagnosticRdpGraphicsFactsAreValid(facts.rdpGraphics)) { return false; }
+  if (facts.moonlightPair !== undefined &&
+    !diagnosticMoonlightPairFactsAreValid(facts.moonlightPair)) { return false; }
+  if (facts.vncFlow !== undefined && !diagnosticVncFlowFactsAreValid(facts.vncFlow)) { return false; }
   if (!diagnosticProtocolFactsAreValid(facts.protocol) ||
     !diagnosticResourceFactsAreValid(facts.resources)) { return false; }
   if (DIAGNOSTIC_RUNTIME_STATES.indexOf(facts.state) < 0 ||
@@ -784,8 +845,12 @@ export function copyDiagnosticRuntimeFacts(
   facts: DiagnosticRuntimeFacts): DiagnosticRuntimeFacts {
   return {
     video: facts.video === undefined ? undefined : copyVideoDiagnosticEvidence(facts.video),
+    rdpTransport: facts.rdpTransport === undefined ? undefined : copyRdpUdpStats(facts.rdpTransport),
     rdpGraphics: facts.rdpGraphics === undefined ? undefined :
       copyDiagnosticRdpGraphicsFacts(facts.rdpGraphics),
+    moonlightPair: facts.moonlightPair === undefined ? undefined :
+      copyDiagnosticMoonlightPairFacts(facts.moonlightPair),
+    vncFlow: facts.vncFlow === undefined ? undefined : copyDiagnosticVncFlowFacts(facts.vncFlow),
     state: facts.state, backend: facts.backend, codec: facts.codec, path: facts.path,
     peerPlatform: facts.peerPlatform, presentation: facts.presentation,
     producerTransform: facts.producerTransform,

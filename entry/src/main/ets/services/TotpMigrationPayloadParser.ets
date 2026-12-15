@@ -1,3 +1,4 @@
+import { t } from './i18n/I18nService';
 /**
  * Google Authenticator "Transfer accounts" export: otpauth-migration://offline?data=<base64 protobuf>.
  *
@@ -86,15 +87,22 @@ function decodeUtf8(bytes: Uint8Array): string {
     const b0: number = bytes[i];
     let code: number = 0xFFFD;
     let size: number = 1;
-    if (b0 < 0x80) { code = b0; }
-    else if ((b0 & 0xE0) === 0xC0 && i + 1 < bytes.length) {
-      code = ((b0 & 0x1F) << 6) | (bytes[i + 1] & 0x3F); size = 2;
-    } else if ((b0 & 0xF0) === 0xE0 && i + 2 < bytes.length) {
-      code = ((b0 & 0x0F) << 12) | ((bytes[i + 1] & 0x3F) << 6) | (bytes[i + 2] & 0x3F); size = 3;
-    } else if ((b0 & 0xF8) === 0xF0 && i + 3 < bytes.length) {
-      code = ((b0 & 0x07) << 18) | ((bytes[i + 1] & 0x3F) << 12) | ((bytes[i + 2] & 0x3F) << 6) |
-        (bytes[i + 3] & 0x3F);
-      size = 4;
+    if (b0 < 0x80) {
+      code = b0;
+    } else if ((b0 & 0xE0) === 0xC0 && i + 1 < bytes.length &&
+      (bytes[i + 1] & 0xC0) === 0x80) {
+      const candidate: number = ((b0 & 0x1F) << 6) | (bytes[i + 1] & 0x3F);
+      if (candidate >= 0x80) { code = candidate; size = 2; }
+    } else if ((b0 & 0xF0) === 0xE0 && i + 2 < bytes.length &&
+      (bytes[i + 1] & 0xC0) === 0x80 && (bytes[i + 2] & 0xC0) === 0x80) {
+      const candidate: number = ((b0 & 0x0F) << 12) | ((bytes[i + 1] & 0x3F) << 6) | (bytes[i + 2] & 0x3F);
+      if (candidate >= 0x800 && (candidate < 0xD800 || candidate > 0xDFFF)) { code = candidate; size = 3; }
+    } else if ((b0 & 0xF8) === 0xF0 && i + 3 < bytes.length &&
+      (bytes[i + 1] & 0xC0) === 0x80 && (bytes[i + 2] & 0xC0) === 0x80 && (bytes[i + 3] & 0xC0) === 0x80) {
+      const candidate: number = ((b0 & 0x07) << 18) | ((bytes[i + 1] & 0x3F) << 12) |
+        ((bytes[i + 2] & 0x3F) << 6) | (bytes[i + 3] & 0x3F);
+      // P2-16: Guard upper Unicode bound <= 0x10FFFF so String.fromCodePoint never throws RangeError.
+      if (candidate >= 0x10000 && candidate <= 0x10FFFF) { code = candidate; size = 4; }
     }
     out += String.fromCodePoint(code);
     i += size;
@@ -232,11 +240,11 @@ export function parseMigrationPayload(bytes: Uint8Array): TotpMigrationParseResu
       }
     }
   } catch (_error) {
-    return failure('Google 验证器迁移码数据损坏，请重新导出');
+    return failure(t('keyvault_crypto.totpmigrationpayloadparser.e8c646', undefined, 'Google 验证器迁移码数据损坏，请重新导出'));
   }
   if (accounts.length === 0) {
     return { ok: false, accounts, skipped, batchIndex, batchSize,
-      error: skipped > 0 ? '迁移码里只有计数器型（HOTP）账户，暂不支持' : '迁移码里没有账户' };
+      error: skipped > 0 ? t('keyvault_crypto.totpmigrationpayloadparser.63d015', undefined, '迁移码里只有计数器型（HOTP）账户，暂不支持') : t('keyvault_crypto.totpmigrationpayloadparser.d3f86e', undefined, '迁移码里没有账户') };
   }
   return { ok: true, accounts, skipped, batchIndex, batchSize, error: '' };
 }
@@ -244,20 +252,20 @@ export function parseMigrationPayload(bytes: Uint8Array): TotpMigrationParseResu
 /** Parse an otpauth-migration://offline?data=... URI (from a QR code or pasted text). */
 export function parseOtpAuthMigrationUri(uri: string): TotpMigrationParseResult {
   const value: string = uri.trim();
-  if (!isOtpAuthMigrationUri(value)) { return failure('不是 Google 验证器迁移码'); }
+  if (!isOtpAuthMigrationUri(value)) { return failure(t('keyvault_crypto.totpmigrationpayloadparser.5835f7', undefined, '不是 Google 验证器迁移码')); }
   const query: number = value.indexOf('?');
-  if (query < 0) { return failure('迁移码缺少数据'); }
+  if (query < 0) { return failure(t('keyvault_crypto.totpmigrationpayloadparser.b58440', undefined, '迁移码缺少数据')); }
   let data: string = '';
   const pairs: string[] = value.substring(query + 1).split('&');
   for (let i = 0; i < pairs.length; i++) {
     const eq: number = pairs[i].indexOf('=');
     if (eq > 0 && pairs[i].substring(0, eq) === 'data') { data = pairs[i].substring(eq + 1); }
   }
-  if (data.length === 0) { return failure('迁移码缺少数据'); }
-  try { data = decodeURIComponent(data); } catch (_error) { return failure('迁移码编码无效'); }
+  if (data.length === 0) { return failure(t('keyvault_crypto.totpmigrationpayloadparser.b58440', undefined, '迁移码缺少数据')); }
+  try { data = decodeURIComponent(data); } catch (_error) { return failure(t('keyvault_crypto.totpmigrationpayloadparser.5f68d8', undefined, '迁移码编码无效')); }
   // A pasted URI may have had its '+' turned into spaces (form/URL decoding); base64 has no spaces.
   data = data.trim().replace(/ /g, '+');
   const bytes: Uint8Array | null = decodeMigrationBase64(data);
-  if (bytes === null) { return failure('迁移码编码无效'); }
+  if (bytes === null) { return failure(t('keyvault_crypto.totpmigrationpayloadparser.5f68d8', undefined, '迁移码编码无效')); }
   return parseMigrationPayload(bytes);
 }

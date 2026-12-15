@@ -98,6 +98,9 @@ bool endpointValid(const MoonlightBridgeRequest& request) noexcept {
     if (request.operation == MoonlightBridgeOperation::Pair) {
         return endpoint.allowHttpPairingCandidate;
     }
+    if (request.operation == MoonlightBridgeOperation::ServerInfo) {
+        return !endpoint.pinnedTrustAvailable && !endpoint.allowHttpPairingCandidate;
+    }
     return endpoint.pinnedTrustAvailable && !endpoint.allowHttpPairingCandidate;
 }
 
@@ -209,6 +212,13 @@ bool requestValid(const MoonlightBridgeRequest& request) noexcept {
                request.pin.empty() &&
                request.riKey.empty() && request.appId == 0U &&
                request.catalogGeneration == 0U && !request.allowLegacySha1;
+    case MoonlightBridgeOperation::ServerInfo:
+        return request.installationId.empty() &&
+               request.pinnedCertificateSha256.empty() &&
+               request.pin.empty() && request.riKey.empty() &&
+               request.appId == 0U && request.catalogGeneration == 0U &&
+               request.expectedCurrentAppId == 0U &&
+               !request.userConfirmedTermination && !request.allowLegacySha1;
     case MoonlightBridgeOperation::DeleteIdentity:
         return false;
     default:
@@ -220,6 +230,9 @@ bool runtimeReadyFor(const MoonlightBridgeCapabilities& capabilities,
                      MoonlightBridgeOperation operation) noexcept {
     if (operation == MoonlightBridgeOperation::Pair) {
         return capabilities.pairingReady;
+    }
+    if (operation == MoonlightBridgeOperation::ServerInfo) {
+        return capabilities.transportReady;
     }
     if (operation == MoonlightBridgeOperation::Unpair) {
         // Sunshine exposes /unpair over HTTP. Local trust revocation must not
@@ -244,7 +257,7 @@ bool cancellationRequested(
 
 bool bridgeCodeValid(MoonlightBridgeCode code) noexcept {
     return code >= MoonlightBridgeCode::Ok &&
-           code <= MoonlightBridgeCode::ShuttingDown;
+           code <= MoonlightBridgeCode::CodecUnavailable;
 }
 
 bool terminalStageValid(MoonlightBridgeTerminalStage stage) noexcept {
@@ -325,6 +338,16 @@ bool resultValid(const MoonlightBridgeResult& result,
         !sha256HexOrEmpty(result.certificateSha256) ||
         (result.rtspSessionUrl.has_value() &&
          !boundedText(*result.rtspSessionUrl, kMaxRtspSessionUrlBytes))) {
+        return false;
+    }
+    if (result.code == MoonlightBridgeCode::CodecUnavailable) {
+        if ((operation != MoonlightBridgeOperation::Launch &&
+             operation != MoonlightBridgeOperation::Resume) ||
+            result.mutationMayHaveBeenSent || result.actionTruth != MoonlightBridgeTruth::NotAttempted ||
+            (result.supportedVideoCodecMask & ~0x10101U) != 0U) {
+            return false;
+        }
+    } else if (result.supportedVideoCodecMask != 0U) {
         return false;
     }
     if (operation == MoonlightBridgeOperation::DeleteIdentity) {
@@ -545,6 +568,7 @@ MoonlightBridgeResult::MoonlightBridgeResult(MoonlightBridgeResult&& other) noex
       partialAppCount(other.partialAppCount), observedAtMs(other.observedAtMs),
       idempotent(other.idempotent),
       mutationMayHaveBeenSent(other.mutationMayHaveBeenSent),
+      supportedVideoCodecMask(other.supportedVideoCodecMask),
       identityExistingCount(other.identityExistingCount),
       identityDeletedCount(other.identityDeletedCount),
       identityRemainingCount(other.identityRemainingCount),
@@ -575,6 +599,7 @@ MoonlightBridgeResult& MoonlightBridgeResult::operator=(
         observedAtMs = other.observedAtMs;
         idempotent = other.idempotent;
         mutationMayHaveBeenSent = other.mutationMayHaveBeenSent;
+        supportedVideoCodecMask = other.supportedVideoCodecMask;
         identityExistingCount = other.identityExistingCount;
         identityDeletedCount = other.identityDeletedCount;
         identityRemainingCount = other.identityRemainingCount;
@@ -949,6 +974,8 @@ const char* moonlightBridgeOperationName(MoonlightBridgeOperation operation) noe
         return "unpair";
     case MoonlightBridgeOperation::DeleteIdentity:
         return "delete_identity";
+    case MoonlightBridgeOperation::ServerInfo:
+        return "serverinfo";
     default:
         return "unknown";
     }
@@ -980,6 +1007,8 @@ const char* moonlightBridgeCodeName(MoonlightBridgeCode code) noexcept {
         return "confirmation_required";
     case MoonlightBridgeCode::ActionRejected:
         return "action_rejected";
+    case MoonlightBridgeCode::CodecUnavailable:
+        return "codec_unavailable";
     case MoonlightBridgeCode::OutcomeUnknown:
         return "outcome_unknown";
     case MoonlightBridgeCode::Cancelled:

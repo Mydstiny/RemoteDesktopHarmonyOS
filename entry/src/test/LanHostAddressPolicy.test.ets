@@ -3,6 +3,7 @@ import {
   lanHostCanSelectDynamic,
   lanHostLocalOnlyStorageIsValid,
   lanLocalExtensionMayEnterPortableBackup,
+  lanLocalExtensionSurvivesRestore,
   lanRestrictedAdminSecretOwnedByScope,
   lanHostMayUseRemoteHostsCloudTable,
   lanHostNeedsAddressRefresh,
@@ -115,6 +116,18 @@ export default function lanHostAddressPolicyTest() {
       expect(lanRestrictedAdminSecretOwnedByScope(false, 'owner-a', 'owner-a')).assertTrue();
       expect(lanRestrictedAdminSecretOwnedByScope(false, 'owner-b', 'owner-a')).assertFalse();
       expect(lanRestrictedAdminSecretOwnedByScope(false, 'owner-a', '')).assertFalse();
+    });
+
+    it('keeps device-only hosts through rollback and backup restores', 0, () => {
+      const dynamicHostIds: Set<string> = new Set<string>(['lan-1']);
+      // The dynamic host itself and its own Restricted Admin secret stay.
+      expect(lanLocalExtensionSurvivesRestore('dynamiclanhosts', 'lan-1', dynamicHostIds)).assertTrue();
+      expect(lanLocalExtensionSurvivesRestore('dynamiclanhosts', 'lan-2', dynamicHostIds)).assertTrue();
+      expect(lanLocalExtensionSurvivesRestore('rdprestrictedadminsecrets', 'lan-1', dynamicHostIds)).assertTrue();
+      // Everything the snapshot does carry is still replaced by it.
+      expect(lanLocalExtensionSurvivesRestore('rdprestrictedadminsecrets', 'host-1', dynamicHostIds)).assertFalse();
+      expect(lanLocalExtensionSurvivesRestore('remotehosts', 'lan-1', dynamicHostIds)).assertFalse();
+      expect(lanLocalExtensionSurvivesRestore('sshkeys', 'key-1', dynamicHostIds)).assertFalse();
     });
   });
 }

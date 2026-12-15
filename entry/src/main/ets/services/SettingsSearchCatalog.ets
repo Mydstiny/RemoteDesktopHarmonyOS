@@ -1,3 +1,4 @@
+import { t } from './i18n/I18nService';
 import {
   SETTINGS_SECTION_ABOUT,
   SETTINGS_SECTION_APPEARANCE,
@@ -5,6 +6,7 @@ import {
   SETTINGS_SECTION_CONNECTION_LIVE,
   SETTINGS_SECTION_DIAGNOSTICS,
   SETTINGS_SECTION_DISPLAY_INTERACTION,
+  SETTINGS_SECTION_FEEDBACK,
   SETTINGS_SECTION_HOME,
   SETTINGS_SECTION_MOONLIGHT,
   SETTINGS_SECTION_RDP,
@@ -19,8 +21,9 @@ import {
 /**
  * 设置搜索 (全新视觉). One entry per settings row: its title, words people use for it, the section it sits in,
  * what a tap does and when the row exists.
- * - action: '' expands the section and scrolls to it; anything else is an action id that opens that settings sheet.
- * - requires: '' always shown; otherwise a visibility flag the host page answers (device kind, cloud…), so a
+ * - action: '' expands the section and scrolls to it; anything else is an app action id that opens that
+ *   settings sheet.
+ * - requires: '' always shown; otherwise a visibility flag the host page answers (device kind…), so a
  *   search never offers a row the page itself hides.
  */
 export interface SettingsSearchEntry {
@@ -38,13 +41,14 @@ function entry(section: string, title: string, keywords: string, action: string 
 
 const ENTRIES: SettingsSearchEntry[] = [
   // 个性化
-  entry(SETTINGS_SECTION_APPEARANCE, '全新视觉', '设置外观 新版设置 经典设置 分组 搜索 界面'),
   entry(SETTINGS_SECTION_APPEARANCE, '主题色', '强调色 颜色 配色 主色 accent', 'settings.appearance'),
   entry(SETTINGS_SECTION_APPEARANCE, '深色模式', '暗色 夜间 黑色主题 浅色 dark 主题'),
   entry(SETTINGS_SECTION_APPEARANCE, '跟随系统', '自动深色 系统主题 外观'),
+  entry(SETTINGS_SECTION_APPEARANCE, '语言', '多语言 中文 英文 English 界面语言 locale language', 'settings.language'),
   entry(SETTINGS_SECTION_APPEARANCE, '壁纸', '背景 背景色', 'settings.wallpaper'),
   entry(SETTINGS_SECTION_APPEARANCE, '光晕颜色', '沉浸光晕 光效 光晕', 'settings.haloColor'),
   entry(SETTINGS_SECTION_APPEARANCE, '环境光调节光效', '沉浸光感 光感 环境光 玻璃'),
+  entry(SETTINGS_SECTION_APPEARANCE, '智感握姿', '握持 握姿 左手 右手 按钮位置 单手 添加按钮', '', 'touchDevice'),
   entry(SETTINGS_SECTION_APPEARANCE, '隐藏主机卡片敏感信息', '隐私 地址 用户名 端口 隐藏 卡片'),
   // 主页与主机列表
   entry(SETTINGS_SECTION_HOME, 'RustDesk 在线检测', '在线 状态 检测 离线'),
@@ -64,18 +68,15 @@ const ENTRIES: SettingsSearchEntry[] = [
   entry(SETTINGS_SECTION_DISPLAY_INTERACTION, '竖屏显示', '竖屏 旋转 方向 横屏', 'settings.remotePortrait'),
   entry(SETTINGS_SECTION_DISPLAY_INTERACTION, '关闭快捷退出', '返回 退出 误触 防误退'),
   entry(SETTINGS_SECTION_DISPLAY_INTERACTION, '会话侧栏与顶栏', '控制栏 工具栏 侧栏 顶栏 隐藏 显示', 'settings.controlBar'),
-  entry(SETTINGS_SECTION_DISPLAY_INTERACTION, '触控板鼠标样式', '虚拟鼠标 光标 圆环 箭头 指针', '', 'touchDevice'),
-  entry(SETTINGS_SECTION_DISPLAY_INTERACTION, '握持手感知对齐', '左手 右手 按钮位置 单手', '', 'touchDevice'),
+  entry(SETTINGS_SECTION_DISPLAY_INTERACTION, '触控板单指手势', '单指 手势 长按 拖动 拖拽 误拖 右键 滚动 双击 AVNC 触控板'),
+  entry(SETTINGS_SECTION_DISPLAY_INTERACTION, '触控板鼠标样式', '虚拟鼠标 光标 圆环 箭头 指针 真实鼠标 RDP RustDesk VNC Moonlight', 'settings.remoteMouseStyle', 'touchDevice'),
   // 键盘
   entry(SETTINGS_SECTION_VIRTUAL_KEYBOARD, '系统输入法', '输入法 键盘 中文输入', 'settings.keyboard'),
   entry(SETTINGS_SECTION_VIRTUAL_KEYBOARD, '输入行为', '自动弹出 键盘 实体键盘', 'settings.keyboardBehavior'),
   entry(SETTINGS_SECTION_VIRTUAL_KEYBOARD, '快捷键平台', 'windows mac 快捷键 系统', 'settings.keyboardShortcuts'),
   entry(SETTINGS_SECTION_VIRTUAL_KEYBOARD, '功能键与面板', 'f1 esc tab 功能键 面板', 'settings.keyboardFunctions'),
   entry(SETTINGS_SECTION_VIRTUAL_KEYBOARD, '屏蔽鸿蒙快捷键', '系统快捷键 冲突 harmonyos', 'settings.harmonyShortcut'),
-  entry(SETTINGS_SECTION_VIRTUAL_KEYBOARD, '自定义组合键', '组合键 宏 快捷键 按键序列', 'settings.keyboardCustom',
-    'personalization'),
   // Windows RDP
-  entry(SETTINGS_SECTION_RDP, '远端显示方案', '分辨率 缩放 桌面尺寸 dpi', 'settings.rdpDisplay', 'rdpAdvanced'),
   entry(SETTINGS_SECTION_RDP, '远端桌面尺寸', '分辨率 桌面大小 屏幕尺寸', '', 'rdpBasic'),
   entry(SETTINGS_SECTION_RDP, '远端界面大小', '缩放 dpi 字体 windows 缩放', '', 'rdpBasic'),
   entry(SETTINGS_SECTION_RDP, 'RDP 色深', '颜色 位深 画质 32 位 16 位'),
@@ -86,6 +87,7 @@ const ENTRIES: SettingsSearchEntry[] = [
   entry(SETTINGS_SECTION_RDP, '恢复各电脑的默认安全设置', '旧版 tls 降级 nla 恢复 撤销 安全 win7 2008', 'rdp.restoreSecurity',
     'rdpDowngrades'),
   entry(SETTINGS_SECTION_RDP, 'RDP 远端音频', '声音 音频 扬声器'),
+  entry(SETTINGS_SECTION_RDP, 'RDP 麦克风', '麦克风 录音 话筒 语音 会议 远程音频 mic'),
   entry(SETTINGS_SECTION_RDP, 'RDP 剪贴板同步', '复制 粘贴 剪贴板'),
   entry(SETTINGS_SECTION_RDP, '性能监视与诊断日志', '诊断 帧率 延迟 gfx'),
   entry(SETTINGS_SECTION_RDP, '文件共享盘', '驱动器 共享文件夹 tsclient 文件'),
@@ -96,6 +98,7 @@ const ENTRIES: SettingsSearchEntry[] = [
   entry(SETTINGS_SECTION_RUSTDESK, 'RustDesk 操控方式', '触控板 触控 键鼠'),
   entry(SETTINGS_SECTION_RUSTDESK, '允许隐私模式', '黑屏 隐私 隐藏远端屏幕'),
   entry(SETTINGS_SECTION_RUSTDESK, 'RustDesk 远端音频', '声音 音频'),
+  entry(SETTINGS_SECTION_RUSTDESK, 'RustDesk 语音对讲', '麦克风 对讲 通话 语音 话筒 mic'),
   entry(SETTINGS_SECTION_RUSTDESK, '远端应用双指缩放', 'touchscale 双指 缩放'),
   entry(SETTINGS_SECTION_RUSTDESK, '显示连接诊断信息', '诊断 延迟 帧率 码率'),
   entry(SETTINGS_SECTION_RUSTDESK, 'LAN 发现', '局域网 扫描 发现设备'),
@@ -105,7 +108,6 @@ const ENTRIES: SettingsSearchEntry[] = [
   entry(SETTINGS_SECTION_SSH, '终端字体颜色', '文字颜色 前景色 颜色', 'settings.terminalColor'),
   entry(SETTINGS_SECTION_SSH, '终端字体大小', '字号 字体 大小', 'settings.terminalFontSize'),
   entry(SETTINGS_SECTION_SSH, '终端行距', '行高 行间距', 'settings.terminalSpacing'),
-  entry(SETTINGS_SECTION_SSH, '终端皮肤', '主题 配色 字体 外观', 'settings.sshSkin', 'personalization'),
   entry(SETTINGS_SECTION_SSH, '新 SSH 工作台', '工作台 多会话'),
   entry(SETTINGS_SECTION_SSH, 'SSH 系统通知', '通知 提醒 后台'),
   entry(SETTINGS_SECTION_SSH, 'SSH 输入方式', '输入 键盘 命令'),
@@ -120,7 +122,7 @@ const ENTRIES: SettingsSearchEntry[] = [
   entry(SETTINGS_SECTION_VNC, 'VNC 剪贴板', '复制 粘贴', 'settings.vncClipboard'),
   entry(SETTINGS_SECTION_VNC, 'VNC 证书管理', 'trust 证书 指纹 信任', 'settings.vncTrust'),
   entry(SETTINGS_SECTION_VNC, '管理 VNC 主机', 'vnc 主机', 'settings.vncHosts'),
-  entry(SETTINGS_SECTION_VNC, '管理 VNC Gateway', '网关 gateway', 'settings.vncGateway'),
+  entry(SETTINGS_SECTION_VNC, '管理 VNC 网关', '网关 gateway', 'settings.vncGateway'),
   // Moonlight
   entry(SETTINGS_SECTION_MOONLIGHT, 'Moonlight 画面', '分辨率 帧率 码率 hdr 编码 串流', 'settings.moonlightVideo'),
   entry(SETTINGS_SECTION_MOONLIGHT, 'Moonlight 音频', '声音 环绕声 音频', 'settings.moonlightAudio'),
@@ -129,7 +131,7 @@ const ENTRIES: SettingsSearchEntry[] = [
   entry(SETTINGS_SECTION_MOONLIGHT, 'Moonlight 诊断', '诊断 统计 日志', 'settings.moonlightDiagnostics'),
   entry(SETTINGS_SECTION_MOONLIGHT, 'Moonlight 配对与信任', '配对 pin 信任 证书', 'settings.moonlightTrust'),
   entry(SETTINGS_SECTION_MOONLIGHT, 'Moonlight 数据管理', '删除 数据 清理', 'settings.moonlightData'),
-  entry(SETTINGS_SECTION_DIAGNOSTICS, '传统日志抓取', '日志 诊断 抓取 导出', 'diagnostic.log'),
+  entry(SETTINGS_SECTION_DIAGNOSTICS, '传统日志抓取', '日志 诊断 抓取 导出', 'diagnostics.classicLogs'),
   // 数据安全
   entry(SETTINGS_SECTION_SECURITY, '端到端加密', '加密 主密码 aes 解锁'),
   entry(SETTINGS_SECTION_SECURITY, '密码与秘密回显', '回显 隐藏密码 显示密码', 'settings.secretVisibility'),
@@ -146,31 +148,50 @@ const ENTRIES: SettingsSearchEntry[] = [
   entry(SETTINGS_SECTION_TUTORIAL, '连接前准备', '准备 sunshine 服务端 开启远程桌面'),
   // 关于
   entry(SETTINGS_SECTION_ABOUT, '关于应用', '开源 许可 作者 联系方式'),
-  entry(SETTINGS_SECTION_ABOUT, '隐私政策', '隐私 权限 数据收集')
+  entry(SETTINGS_SECTION_ABOUT, '隐私政策', '隐私 权限 数据收集'),
+  // 反馈
+  entry(SETTINGS_SECTION_FEEDBACK, '反馈', '邮件 群聊 建议 问题 联系', 'feedback'),
+  // 按主机关闭连接鉴权弹窗
+  entry(SETTINGS_SECTION_SECURITY, '连接鉴权弹窗', '鉴权 弹窗 免弹窗 直连 关闭鉴权 跳过预检 rustdesk ssh vnc rdp auth popup preflight', 'settings.hostAuthPopup'),
+  entry(SETTINGS_SECTION_HOME, '精简设置', '精简 隐藏 协议 功能 只留 首页 简洁 极简 入口 显示', 'settings.lite')
 ];
 
 /** Section titles as the settings page shows them; a search result names where its row lives. */
 export function settingsSectionTitle(section: string): string {
-  if (section === SETTINGS_SECTION_APPEARANCE) { return '个性化'; }
-  if (section === SETTINGS_SECTION_HOME) { return '主页与主机列表'; }
-  if (section === SETTINGS_SECTION_CLOUD_SYNC) { return '云同步'; }
-  if (section === SETTINGS_SECTION_CONNECTION_LIVE) { return '连接实况窗'; }
-  if (section === SETTINGS_SECTION_DISPLAY_INTERACTION) { return '显示与交互'; }
-  if (section === SETTINGS_SECTION_VIRTUAL_KEYBOARD) { return '键盘'; }
-  if (section === SETTINGS_SECTION_RDP) { return 'Windows RDP'; }
-  if (section === SETTINGS_SECTION_RUSTDESK) { return 'RustDesk'; }
-  if (section === SETTINGS_SECTION_SSH) { return 'SSH 终端'; }
-  if (section === SETTINGS_SECTION_VNC) { return 'VNC'; }
-  if (section === SETTINGS_SECTION_MOONLIGHT) { return 'Moonlight'; }
-  if (section === SETTINGS_SECTION_DIAGNOSTICS) { return '诊断日志'; }
-  if (section === SETTINGS_SECTION_SECURITY) { return '数据安全'; }
-  if (section === SETTINGS_SECTION_TUTORIAL) { return '教程'; }
-  if (section === SETTINGS_SECTION_ABOUT) { return '关于'; }
-  return '设置';
+  if (section === SETTINGS_SECTION_APPEARANCE) { return t('settings.section.appearance', undefined, '个性化'); }
+  if (section === SETTINGS_SECTION_HOME) { return t('settings.section.homeLayout', undefined, '主页与主机列表'); }
+  if (section === SETTINGS_SECTION_CLOUD_SYNC) { return t('settings.section.cloudSync', undefined, '云同步'); }
+  if (section === SETTINGS_SECTION_CONNECTION_LIVE) { return t('settings.section.connectionLive', undefined, '连接实况窗'); }
+  if (section === SETTINGS_SECTION_DISPLAY_INTERACTION) { return t('settings.section.displayInteraction', undefined, '显示与交互'); }
+  if (section === SETTINGS_SECTION_VIRTUAL_KEYBOARD) { return t('settings.section.virtualKeyboard', undefined, '键盘'); }
+  if (section === SETTINGS_SECTION_RDP) { return t('settings.section.windowsRdp', undefined, 'Windows RDP'); }
+  if (section === SETTINGS_SECTION_RUSTDESK) { return t('settings.section.rustdesk', undefined, 'RustDesk'); }
+  if (section === SETTINGS_SECTION_SSH) { return t('settings.section.ssh', undefined, 'SSH 终端'); }
+  if (section === SETTINGS_SECTION_VNC) { return t('settings.section.vnc', undefined, 'VNC'); }
+  if (section === SETTINGS_SECTION_MOONLIGHT) { return t('settings.section.moonlight', undefined, 'Moonlight'); }
+  if (section === SETTINGS_SECTION_DIAGNOSTICS) { return t('nav_hosts.hostlistpage.e0b478', undefined, '诊断'); }
+  if (section === SETTINGS_SECTION_SECURITY) { return t('settings.section.security', undefined, '数据安全'); }
+  if (section === SETTINGS_SECTION_TUTORIAL) { return t('settings.section.tutorial', undefined, '教程'); }
+  if (section === SETTINGS_SECTION_ABOUT) { return t('settings.section.about', undefined, '关于'); }
+  if (section === SETTINGS_SECTION_FEEDBACK) { return t('settings.section.feedback', undefined, '反馈'); }
+  return t('settings.section.default', undefined, '设置');
 }
 
 export function settingsSearchEntries(): SettingsSearchEntry[] {
-  return ENTRIES.slice();
+  return ENTRIES.map((item: SettingsSearchEntry, index: number): SettingsSearchEntry => {
+    const localizedTitle: string = t('settings.search.r' + index.toString() + '.title', undefined, item.title);
+    const localizedKeywords: string = t('settings.search.r' + index.toString() + '.keywords', undefined, '');
+    const combinedKeywords: string = localizedKeywords !== '' && localizedKeywords !== item.keywords ?
+      (item.title + ' ' + item.keywords + ' ' + localizedKeywords) :
+      item.keywords;
+    return {
+      title: localizedTitle,
+      keywords: combinedKeywords,
+      section: item.section,
+      action: item.action,
+      requires: item.requires
+    };
+  });
 }
 
 function normalized(text: string): string {

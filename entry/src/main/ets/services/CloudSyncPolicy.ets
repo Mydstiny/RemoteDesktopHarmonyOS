@@ -22,6 +22,13 @@ export const OPTIONAL_CLOUD_SYNC_TABLES: string[] = [
   MOONLIGHT_CLOUD_TABLE
 ];
 
+// D-009 / P1-14: Tables whose single-table AGC failure during cloud-first must
+// be isolated so healthy core tables never roll back or lose bootstrap progress.
+export const ISOLATED_CLOUD_FIRST_TABLES: string[] = [
+  MOONLIGHT_CLOUD_TABLE,
+  'vncrecordv2'
+];
+
 export interface CloudDistributedRegistrationPlan {
   /** Already deployed tables that must remain usable after every upgrade. */
   baseline: string[];
@@ -43,6 +50,10 @@ export function coreCloudSyncTableNames(): string[] {
 
 export function optionalCloudSyncTableNames(): string[] {
   return OPTIONAL_CLOUD_SYNC_TABLES.slice();
+}
+
+export function isolatedCloudFirstTableNames(): string[] {
+  return ISOLATED_CLOUD_FIRST_TABLES.slice();
 }
 
 /**

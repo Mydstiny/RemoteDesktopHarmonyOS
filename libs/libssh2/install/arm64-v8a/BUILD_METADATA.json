@@ -1,0 +1,28 @@
+{
+  "schema": 1,
+  "version": "1.11.1",
+  "license": "BSD-3-Clause",
+  "source": "https://libssh2.org/download/libssh2-1.11.1.tar.gz",
+  "sourceSha256": "d9ec76cbe34db98eec3539fe2c899d26b0c837cb3eb466a56b0f109cabf658f7",
+  "upstreamAllocatorFix": "3186a1a7ce972cf6f457ee45d0e1351c3c88d74c",
+  "patches": {
+    "0001-openssl-ecdsa-allocator-ownership.patch": "bede4f17b7952a9d1c939b390609747e55ba37a6d25b899b3a671edeb2c9f2cb"
+  },
+  "target": "aarch64-linux-ohos",
+  "abi": "arm64-v8a",
+  "nativeSdkApi": "26",
+  "nativeSdkVersion": "26.0.0.105",
+  "cryptoBackend": "OpenSSL",
+  "zlibCompression": true,
+  "zlibInputs": {
+    "sysroot/usr/include/zlib.h": "8a5579af72ea4f427ff00a4150f0ccb3fc5c1e4379f726e101133b1ab9fc600c"
+  },
+  "opensslInputs": {
+    "lib/libcrypto.a": "f0947a889eb6ae9338c352c4f03f8fa8fb06f711155eb95bc2e3411ac7ac6449",
+    "lib/libssl.a": "2f6c1f10176bd9373ec6f68ffacea27d5b76187b9f5b9f6bb145c6baa120b338",
+    "include/openssl/opensslv.h": "266366d956c114ed6d23a1440a2cbb20abf9bd06c7703307c3d7fdd276f34a83"
+  },
+  "files": {
+    "lib/libssh2.a": "e347fd421d9c61764df6e0f0df030ab52d3753a203ced83e1e96f13badf4f8aa"
+  }
+}

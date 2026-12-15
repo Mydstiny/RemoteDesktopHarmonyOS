@@ -21,6 +21,7 @@ public:
     static void clear(ConnectionConfig& config) {
         secureClear(config.password);
         secureClear(config.rdpRestrictedAdminHash);
+        secureClear(config.rdpGatewayPassword);
     }
 
     static void replace(

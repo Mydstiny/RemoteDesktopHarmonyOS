@@ -228,7 +228,7 @@ createMoonlightInputOwnerGate(MoonlightSessionOwner& sessionOwner,
                               Render::SessionSinkOwnerLease& sharedOwner) noexcept;
 
 REMOTEDESK_MOONLIGHT_INPUT_HIDDEN std::shared_ptr<MoonlightInputOwnerGate>
-createProcessMoonlightInputOwnerGate() noexcept;
+createProcessMoonlightInputOwnerGate(MoonlightCoreSlot slot = MoonlightCoreSlot::Primary) noexcept;
 
 class REMOTEDESK_MOONLIGHT_INPUT_HIDDEN MoonlightInputBridge final {
   private:

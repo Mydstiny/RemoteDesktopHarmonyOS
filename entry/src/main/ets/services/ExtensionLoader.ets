@@ -1,15 +1,21 @@
+import { recordRdpTlsProbeEvidence, RdpTlsProbeFacts, rdpAuthIdentityDiagnosticCode, rdpConnectionRequestAuthFlags } from './RdpDiagnosticEvents';
+import { localizeNativeMessage, localizeVncEncoding } from './i18n/NativeMessageLocalizer';
 import { RustDeskPhoneOwner } from './RustDeskPhoneActions';
 import { RustDeskClipboardNative } from './RustDeskClipboardClient';
+import { SystemLockKeySnapshot } from './RemoteNumpadPolicy';
 /**
  * ExtensionLoader.ets — NAPI 桥接门面
  *
  * 对接 librdpnapi.so 的 C++ ExtensionSystem
  */
 import rdpnapi from 'librdpnapi.so';
+import { SessionMicState } from './MicrophoneRedirect';
 import { deviceInfo } from '@kit.BasicServicesKit';
 import {
   isRemotePictureProtocolName,
+  REMOTE_PICTURE_FACADE_BUSY_CODE,
   REMOTE_PICTURE_SESSION_LIMIT_CODE,
+  remotePictureFacadeBusy,
   remotePictureSessionAllowed,
   remotePictureSessionLimit
 } from './RemotePictureSessionLimitPolicy';
@@ -24,20 +30,28 @@ import {
   GeneratedSshKeyPair,
   SshPrivateKeyInfo,
   SshPublicKeyInstallResult,
+  SshWakeRelayResult,
   SshAuthTestResult,
   SshHostKeyInfo,
   RdpCertificateInfo,
   RdpCertificateRecord,
+  RdpProbeIdentity,
   RdpPreflightRequest,
   RdpPreflightResult,
   RustDeskPresenceResult,
   RustDeskPresenceProbePromise,
+  RustDeskChannelCapabilities,
+  RustDeskTerminalEvent,
+  RustDeskTerminalOpenConfig,
+  VncCertificateInfo,
   VncCertificateProbePromise,
   VncGatewayDeepHealthPromise,
   VncGatewayDeepHealthResult,
   RdpRenderStats,
   RdpDisplayLayoutRequest,
+  RdpRemoteMonitorRect,
   RdpDisplayLayoutResult,
+  VncViewSizeResult,
   RendererViewport,
   RustDeskDisplayCapabilities,
   RustDeskDisplaySwitchRequest,
@@ -71,9 +85,13 @@ import {
   SshForwardingConfig,
   SshForwardingSnapshotsResult,
   SftpListAsyncResult,
+  SftpStatAsyncResult,
+  SftpSymlinkAsyncResult,
   SftpReadAsyncResult,
   SftpWriteAsyncResult,
   SftpMutationAsyncResult,
+  SshFileChannelAsyncResult,
+  RemoteStreamOpenAsyncResult,
   NativeSessionOwnerIdentity,
   NativeDisconnectReceipt
 } from '../types/rdpnapi';
@@ -140,6 +158,7 @@ import {
   RDP_PREFLIGHT_DRAIN_POLL_INTERVAL_MS,
   rdpPreflightDrainMaximumPolls
 } from './RdpPreflightScopeTransitionPolicy';
+import { t } from './i18n/I18nService';
 
 const TAG = 'ExtensionLoader';
 
@@ -183,6 +202,13 @@ function diagnosticConnectionModule(protocol: string): DiagnosticConnectionModul
   }
 }
 
+interface PendingDiagnosticDisconnect {
+  moduleId: DiagnosticConnectionModule;
+  sessionId: number;
+  generation: number;
+  startedAtMs: number;
+}
+
 function diagnosticConnectionEventCode(moduleId: DiagnosticConnectionModule,
   kind: DiagnosticConnectionEventKind): string {
   if (moduleId === 'connection.rdp') {
@@ -200,7 +226,20 @@ function diagnosticConnectionEventCode(moduleId: DiagnosticConnectionModule,
   return kind === 'disconnect' ? 'ssh_disconnect' : 'ssh_session_event';
 }
 
-/** rdp_preflight count: 1 when the host could only be reached over legacy TLS. */
+/** The TLS facts of a probe result, for its diagnostics evidence. */
+function rdpTlsProbeFacts(result: RdpCertificateInfo): RdpTlsProbeFacts {
+  const facts: RdpTlsProbeFacts = {
+    errorCode: result.errorCode,
+    tlsFailureReason: result.tlsFailureReason,
+    tlsFailureAlert: result.tlsFailureAlert,
+    tlsEvidenceFlags: result.tlsEvidenceFlags,
+    tlsLegacyFailureReason: result.tlsLegacyFailureReason,
+    tlsLegacyFailureAlert: result.tlsLegacyFailureAlert
+  };
+  return facts;
+}
+
+/** rdp_preflight count: 1 when the host could only be reached over legacy TLS (the AI glossary reads it). */
 function rdpPreflightLegacyTlsCount(flags: string[] | undefined): number {
   return (flags ?? []).indexOf('LEGACY_TLS') >= 0 ? 1 : 0;
 }
@@ -224,6 +263,7 @@ function diagnosticRouteTypeCode(value: string): number {
     case 'frp_sudp': return 12;
     case 'frp_xtcp': return 13;
     case 'legacy_gateway': return 14;
+    case 'rustdesk_port_forward': return 15;
     default: return 0;
   }
 }
@@ -277,6 +317,12 @@ export interface NativeDisconnectSubmission extends
 export interface NativeDisconnectIdentity extends
   RemoteSessionExactDisconnectIdentity {}
 
+/** A short-lived observation of only the native owners captured before an asynchronous page close. */
+export interface NativeDisconnectObservation {
+  get: (identity: NativeDisconnectIdentity) => NativeDisconnectSubmission | null;
+  release: () => void;
+}
+
 export class ExtensionLoader implements RustDeskClipboardNative {
   private static instance: ExtensionLoader;
   private static nextFacadeGeneration: number = 1;
@@ -290,6 +336,7 @@ export class ExtensionLoader implements RustDeskClipboardNative {
   private decoderHandle: number = -1;
   private audioPlayerHandle: number = -1;
   private teardownRequestId: number = 0;
+  private disconnectObservers: Array<(identity: RemoteSessionExactDisconnectIdentity, submission: NativeDisconnectSubmission) => void> = [];
   private diagnosticsLastErrorAtMs: number = 0;
   private detachedSshSessions: DetachedSshSession[] = [];
   private diagnosticSessionModules: Map<number, DiagnosticConnectionModule> =
@@ -304,6 +351,7 @@ export class ExtensionLoader implements RustDeskClipboardNative {
   // rdp_graphics_negotiation event independent of runtime snapshot throttling.
   private diagnosticRdpGraphicsSignatures: Map<number, string> = new Map<number, string>();
   private readonly diagnosticRuntimeSamplingLoop: DiagnosticRuntimeSamplingLoop;
+  private readonly removeDiagnosticBoundaryListener: () => void;
 
   constructor(diagnosticRuntimeScheduler: DiagnosticRuntimeSamplingScheduler =
     new SystemDiagnosticRuntimeSamplingScheduler()) {
@@ -311,7 +359,7 @@ export class ExtensionLoader implements RustDeskClipboardNative {
       diagnosticRuntimeScheduler, (sessionId: number): void => {
         this.sampleDiagnosticRuntimeForSession(sessionId);
       }, (): number => this.diagnosticRuntimeIntervalMs());
-    DiagnosticCaptureRuntime.getInstance().onBoundary((boundary): void => {
+    this.removeDiagnosticBoundaryListener = DiagnosticCaptureRuntime.getInstance().onBoundary((boundary): void => {
       // A capture can start between two five-second timer ticks.  Sample
       // immediately so a short capture still contains live session state.
       // Clear the dedup gate before the stop boundary to force one final
@@ -439,6 +487,7 @@ export class ExtensionLoader implements RustDeskClipboardNative {
       // dirty-rect BGRA bytes, i.e. local presentation volume. Export it as
       // callbackBytes only; receivedBytes is the observed RDPGFX wire payload
       // and no network bitrate is derived from local copies.
+      facts.rdpTransport = stats.udp;
       facts.rdpGraphics = rdpGraphicsFactsFromRenderStats(stats);
       facts.protocol.callbackBytes = Math.max(facts.protocol.callbackBytes,
         facts.protocol.receivedBytes);
@@ -488,14 +537,14 @@ export class ExtensionLoader implements RustDeskClipboardNative {
   private recordDiagnosticConnection(moduleId: DiagnosticConnectionModule | null,
     kind: DiagnosticConnectionEventKind, outcome: DiagnosticOutcome,
     sessionId: number = 0, generation: number = 0, code: number = 0,
-    network?: DiagnosticNetworkFacts): void {
+    network?: DiagnosticNetworkFacts, count: number = 0, bytes: number = 0): void {
     try {
       if (moduleId === null) { return; }
       const safeNetwork: DiagnosticNetworkFacts | undefined = network ??
         (sessionId > 0 ? this.diagnosticSessionNetworks.get(sessionId) : undefined);
       recordDiagnosticEvent(moduleId, diagnosticConnectionEventCode(moduleId, kind), outcome,
         sessionId > 0 ? sessionId : 0, generation > 0 ? generation : 0, code,
-        0, 0, 0, undefined, safeNetwork);
+        0, count > 0 ? count : 0, bytes > 0 ? bytes : 0, undefined, safeNetwork);
     } catch (_err) {
       // Diagnostic side effects can never participate in a business transaction.
     }
@@ -644,6 +693,30 @@ export class ExtensionLoader implements RustDeskClipboardNative {
         (!submission.accepted ? -1 : (submission.terminal ? -2 : 1));
       this.recordDiagnosticConnection(moduleId, 'disconnect', outcome,
         sessionId, generation, code);
+      if (outcome === 'started' && moduleId !== null && submission.requestId > 0) {
+        // Close this event when the asynchronous teardown is observed terminal
+        // (getDisconnectState), so a capture shows whether teardown finished.
+        if (this.pendingDiagnosticDisconnects.size >= 32) { this.pendingDiagnosticDisconnects.clear(); }
+        this.pendingDiagnosticDisconnects.set(submission.requestId, {
+          moduleId, sessionId, generation, startedAtMs: Date.now()
+        });
+      }
+    } catch (_err) {
+      // Best effort only.
+    }
+  }
+
+  private recordDiagnosticDisconnectCompletion(requestId: number, state: number): void {
+    try {
+      const pending: PendingDiagnosticDisconnect | undefined = this.pendingDiagnosticDisconnects.get(requestId);
+      if (pending === undefined) { return; }
+      const successful: boolean = nativeDisconnectStateIsSuccessful(state);
+      if (!successful && !nativeDisconnectStateIsFailed(state)) { return; }
+      this.pendingDiagnosticDisconnects.delete(requestId);
+      recordDiagnosticEvent(pending.moduleId, diagnosticConnectionEventCode(pending.moduleId, 'disconnect'),
+        successful ? 'succeeded' : 'failed', pending.sessionId > 0 ? pending.sessionId : 0,
+        pending.generation > 0 ? pending.generation : 0, successful ? 0 : -2,
+        Math.max(0, Date.now() - pending.startedAtMs));
     } catch (_err) {
       // Best effort only.
     }
@@ -707,7 +780,18 @@ export class ExtensionLoader implements RustDeskClipboardNative {
     try { deviceType = deviceInfo.deviceType; } catch (_err) { deviceType = ''; }
     // A tablet in PC mode (freeform windows) gets the desktop allowance.
     if (AppStorage.get<boolean>('isDesktopDevice') === true) { deviceType = '2in1'; }
-    return remotePictureSessionLimit(deviceType);
+    return Math.max(remotePictureSessionLimit(deviceType), ExtensionLoader.workspacePictureCapacity);
+  }
+
+  /** How many picture sessions 运行中 may keep connected; 0 while it is off and the device's own limit stands. */
+  private static workspacePictureCapacity: number = 0;
+
+  /**
+   * With 运行中 on, sessions out of sight neither decode nor draw, so it is memory that limits their number and not the
+   * device's shape: what is on screen at once stays two on a Pad, what runs behind it does not.
+   */
+  static setWorkspacePictureCapacity(count: number): void {
+    ExtensionLoader.workspacePictureCapacity = Number.isSafeInteger(count) && count > 0 ? count : 0;
   }
 
   /** Live RDP, RustDesk and VNC sessions in this process, every window included. */
@@ -721,6 +805,25 @@ export class ExtensionLoader implements RustDeskClipboardNative {
     }
   }
 
+  /** Asynchronous teardowns whose 'started' diagnostic event still waits for its terminal event. */
+  private pendingDiagnosticDisconnects: Map<number, PendingDiagnosticDisconnect> =
+    new Map<number, PendingDiagnosticDisconnect>();
+
+  /** The picture session this loader's last connect() started, while the facade still points at it. */
+  private pictureFacadeSessionId: number = -1;
+
+  private pictureFacadeHoldsLiveSession(): boolean {
+    const held: number = this.currentSessionId;
+    if (held <= 0 || held !== this.pictureFacadeSessionId) { return false; }
+    let state: number = 0;
+    let message: string = '';
+    try {
+      state = rdpnapi.getConnectionState(held) as number;
+      message = state === 0 ? (rdpnapi.getConnectionLastMessage(held) as string) : '';
+    } catch (_err) { state = 0; }
+    return remotePictureFacadeBusy(true, this.readNativeSessionOwner(held) !== null, state, message ?? '');
+  }
+
   // ====== 协议连接 ======
 
   connect(config: SessionConfig): number {
@@ -728,13 +831,19 @@ export class ExtensionLoader implements RustDeskClipboardNative {
       diagnosticConnectionModule(config.protocol);
     const diagnosticNetwork: DiagnosticNetworkFacts =
       diagnosticNetworkFactsForConfig(config);
+    const isRdpRequest: boolean = diagnosticModule === 'connection.rdp';
+    const rdpIdentityCode: number = isRdpRequest ?
+      rdpAuthIdentityDiagnosticCode(config.rdpAuthIdentityMode) : 0;
+    const rdpAuthFlags: number = isRdpRequest ? rdpConnectionRequestAuthFlags(
+      config.rdpAuthMode, config.rdpTlsWithoutNla, config.rdpAllowLegacyTls,
+      config.rdpAllowStandardSecurityOnce) : 0;
     if (!RemoteSessionTransitionGate.getInstance()
       .newSessionAllowed()) {
       // The transition gate rejects before native admission, so there is no
       // normal request-start event to close. Preserve the rejection in the
       // selected protocol module with the stable gate code.
       this.recordDiagnosticConnection(
-        diagnosticModule, 'request', 'skipped', 0, 0, -90, diagnosticNetwork);
+        diagnosticModule, 'request', 'skipped', 0, 0, -90, diagnosticNetwork, rdpIdentityCode, rdpAuthFlags);
       this.recordDiagnosticRoutes(config, 'skipped', 0, 0, -90);
       return -90;
     }
@@ -742,22 +851,35 @@ export class ExtensionLoader implements RustDeskClipboardNative {
       !remotePictureSessionAllowed(this.livePictureSessionCount(), ExtensionLoader.pictureSessionLimit())) {
       // Several picture sessions may be open at once, up to the device's limit (every window counts).
       this.recordDiagnosticConnection(diagnosticModule, 'request', 'skipped', 0, 0,
-        REMOTE_PICTURE_SESSION_LIMIT_CODE, diagnosticNetwork);
+        REMOTE_PICTURE_SESSION_LIMIT_CODE, diagnosticNetwork, rdpIdentityCode, rdpAuthFlags);
       this.recordDiagnosticRoutes(config, 'skipped', 0, 0, REMOTE_PICTURE_SESSION_LIMIT_CODE);
       return REMOTE_PICTURE_SESSION_LIMIT_CODE;
     }
+    const pictureProtocol: boolean = isRemotePictureProtocolName(config.protocol);
+    if (pictureProtocol && this.pictureFacadeHoldsLiveSession()) {
+      // A second page connecting through the same loader (a doubled route, a
+      // replayed preflight) would overwrite the facade and orphan the live
+      // session: its page could no longer disconnect it.
+      hilog.warn(DOMAIN, TAG, '[ExtensionLoader] connect refused: facade still holds live session ' +
+        this.currentSessionId.toString());
+      this.recordDiagnosticConnection(diagnosticModule, 'request', 'skipped', 0, 0,
+        REMOTE_PICTURE_FACADE_BUSY_CODE, diagnosticNetwork, rdpIdentityCode, rdpAuthFlags);
+      this.recordDiagnosticRoutes(config, 'skipped', 0, 0, REMOTE_PICTURE_FACADE_BUSY_CODE);
+      return REMOTE_PICTURE_FACADE_BUSY_CODE;
+    }
     this.recordDiagnosticConnection(
-      diagnosticModule, 'request', 'started', 0, 0, 0, diagnosticNetwork);
+      diagnosticModule, 'request', 'started', 0, 0, 0, diagnosticNetwork, rdpIdentityCode, rdpAuthFlags);
     this.recordDiagnosticRoutes(config, 'started');
     this.sshConnectGeneration++;
     try {
       const sessionId: number = rdpnapi.connect(config) as number;
       this.currentSessionId = sessionId;
+      this.pictureFacadeSessionId = pictureProtocol && sessionId > 0 ? sessionId : -1;
       this.facadeGeneration = sessionId > 0 ? this.allocateFacadeGeneration() : 0;
       this.trackDiagnosticSession(sessionId, diagnosticModule, diagnosticNetwork);
       this.recordDiagnosticConnection(diagnosticModule, 'request',
         sessionId > 0 ? 'succeeded' : 'failed', sessionId,
-        this.facadeGeneration, sessionId > 0 ? 0 : sessionId, diagnosticNetwork);
+        this.facadeGeneration, sessionId > 0 ? 0 : sessionId, diagnosticNetwork, rdpIdentityCode, rdpAuthFlags);
       this.recordDiagnosticRoutes(config, sessionId > 0 ? 'succeeded' : 'failed',
         sessionId, this.facadeGeneration, sessionId > 0 ? 0 : sessionId);
       return this.currentSessionId;
@@ -765,7 +887,7 @@ export class ExtensionLoader implements RustDeskClipboardNative {
       this.currentSessionId = -1;
       this.facadeGeneration = 0;
       this.recordDiagnosticConnection(
-        diagnosticModule, 'request', 'failed', 0, 0, -1, diagnosticNetwork);
+        diagnosticModule, 'request', 'failed', 0, 0, -1, diagnosticNetwork, rdpIdentityCode, rdpAuthFlags);
       this.recordDiagnosticRoutes(config, 'failed', 0, 0, -1);
       hilog.error(DOMAIN, TAG, '[ExtensionLoader] connect: code=' + ((err as Record<string, Object>)['code'] || 'ERR') + ' msg=' + JSON.stringify(err));
       return -1;
@@ -930,6 +1052,25 @@ export class ExtensionLoader implements RustDeskClipboardNative {
     return -1;
   }
 
+  /** Move a detached, authenticated SSH socket without replacing the source facade's current session. */
+  transferDetachedSshSessionTo(target: ExtensionLoader, hostId: string, sessionId: number,
+    generation: number): boolean {
+    if (target === this || sessionId <= 0 || generation <= 0 || target.currentSessionId > 0 ||
+      target.rendererHandle > 0 || target.decoderHandle > 0 || target.audioPlayerHandle > 0) { return false; }
+    const index: number = this.detachedSshSessions.findIndex((record: DetachedSshSession): boolean =>
+      record.sessionId === sessionId && record.hostId === hostId);
+    const owner: NativeDisconnectIdentity | null = this.captureExplicitDisconnectIdentity(sessionId, generation);
+    if (index < 0 || owner === null || this.getConnectionState(sessionId) !== 2) { return false; }
+    try {
+      if (!rdpnapi.isolateDetachedSshSession(sessionId, generation, owner.ownerToken)) { return false; }
+    } catch (_err) { return false; }
+    this.detachedSshSessions.splice(index, 1);
+    target.currentSessionId = sessionId;
+    target.facadeGeneration = target.allocateFacadeGeneration();
+    this.transferDiagnosticSessionTo(target, sessionId);
+    return true;
+  }
+
   /**
    * Inspect a retained SSH session without adopting it or changing the
    * foreground facade owner. The terminal tab bar uses this to reconcile a
@@ -1003,6 +1144,7 @@ export class ExtensionLoader implements RustDeskClipboardNative {
     if (!submission.accepted) {
       return submission;
     }
+    this.publishDisconnectSubmission(expected, submission);
     this.pendingSshConnects.delete(sessionId);
     this.detachedSshSessions = this.detachedSshSessions.filter(
       (candidate: DetachedSshSession): boolean => candidate.sessionId !== sessionId);
@@ -1051,11 +1193,20 @@ export class ExtensionLoader implements RustDeskClipboardNative {
       return rejected;
     }
     let submission: NativeDisconnectSubmission;
+    const targetRendererHandle: number = expected.sessionId > 0
+      ? (this.rendererHandle > 0 ? this.rendererHandle : expected.rendererHandle)
+      : expected.rendererHandle;
+    const targetDecoderHandle: number = expected.sessionId > 0
+      ? (this.decoderHandle > 0 ? this.decoderHandle : expected.decoderHandle)
+      : expected.decoderHandle;
+    const targetAudioHandle: number = expected.sessionId > 0
+      ? (this.audioPlayerHandle > 0 ? this.audioPlayerHandle : expected.audioPlayerHandle)
+      : expected.audioPlayerHandle;
     try {
       const receipt: NativeDisconnectReceipt = rdpnapi.beginDisconnectWithReceipt(
         expected.sessionId, expected.generation, expected.ownerToken,
-        this.rendererHandle, this.decoderHandle,
-        this.audioPlayerHandle) as NativeDisconnectReceipt;
+        targetRendererHandle, targetDecoderHandle,
+        targetAudioHandle) as NativeDisconnectReceipt;
       submission = this.disconnectSubmissionFromNativeReceipt(receipt);
     } catch (err) {
       hilog.error(DOMAIN, TAG, '[ExtensionLoader] disconnect: ' + JSON.stringify(err));
@@ -1079,6 +1230,7 @@ export class ExtensionLoader implements RustDeskClipboardNative {
     if (!submission.accepted) {
       return submission;
     }
+    this.publishDisconnectSubmission(expected, submission);
     if (expected.sessionId > 0) {
       this.pendingSshConnects.delete(expected.sessionId);
     }
@@ -1124,9 +1276,15 @@ export class ExtensionLoader implements RustDeskClipboardNative {
     return requestId;
   }
 
+  getPublishedSessionDisconnectRequest(sessionId: number): number {
+    try { return rdpnapi.getPublishedSessionDisconnectRequest(sessionId); } catch (_err) { return 0; }
+  }
+
   getDisconnectState(requestId: number): number {
     try {
-      return rdpnapi.getDisconnectState(requestId) as number;
+      const state: number = rdpnapi.getDisconnectState(requestId) as number;
+      this.recordDiagnosticDisconnectCompletion(requestId, state);
+      return state;
     } catch (_err) {
       // Keep a NAPI query failure distinct from native Unknown(0). Neither is
       // proof that the exact request completed successfully.
@@ -1262,6 +1420,27 @@ export class ExtensionLoader implements RustDeskClipboardNative {
     try { return rdpnapi.disableSessionRdpDrive(sessionId, generation) === true; }
     catch (_err) { return false; }
   }
+  async disableSessionRdpDriveAsync(sessionId: number, generation: number): Promise<boolean> {
+    try {
+      if (typeof rdpnapi.disableSessionRdpDriveAsync !== 'function') {
+        return this.disableSessionRdpDrive(sessionId, generation);
+      }
+      return await rdpnapi.disableSessionRdpDriveAsync(sessionId, generation) === true;
+    } catch (_error) { return false; }
+  }
+
+  enableSessionRdpDrive(sessionId: number, generation: number, path: string, name: string): boolean {
+    try { return rdpnapi.enableSessionRdpDrive(sessionId, generation, path, name) === true; }
+    catch (_err) { return false; }
+  }
+
+  /** RDP-20: the main folder plus further folders (`extras`: name, path, name, path ...) in one hot mount. */
+  enableSessionRdpDrives(sessionId: number, generation: number, path: string, name: string,
+    extras: string[]): boolean {
+    if (extras.length === 0) { return this.enableSessionRdpDrive(sessionId, generation, path, name); }
+    try { return rdpnapi.enableSessionRdpDrives(sessionId, generation, path, name, extras) === true; }
+    catch (_err) { return false; }
+  }
 
   openExclusiveTransferDirectory(parentFd: number, leaf: string): number {
     try { return rdpnapi.openExclusiveTransferDirectory(parentFd, leaf); } catch (_error) { return -1; }
@@ -1345,6 +1524,11 @@ export class ExtensionLoader implements RustDeskClipboardNative {
     try { return rdpnapi.downloadSessionFileToFd(sessionId, generation, path, fd, size, modifiedTime); }
     catch (_err) { return -1; }
   }
+  /** RustDesk file resume (RDK-03): records of one account scope only; an empty scope removes every record. */
+  configureRustDeskFileResume(root: string, scope: string): boolean {
+    try { return rdpnapi.configureRustDeskFileResume(root, scope); }
+    catch (_err) { return false; }
+  }
 
   getSessionTransferPermissions(sessionId: number, generation: number): SessionTransferPermissions {
     try { return rdpnapi.getSessionTransferPermissions(sessionId, generation) as SessionTransferPermissions; }
@@ -1386,6 +1570,41 @@ export class ExtensionLoader implements RustDeskClipboardNative {
   }
 
   getSessionId(): number { return this.currentSessionId; }
+
+  observeDisconnectSubmissions(identities: NativeDisconnectIdentity[]): NativeDisconnectObservation {
+    // The key set is frozen: unrelated closes and connection history cannot grow this cache.
+    const keys: Set<string> = new Set<string>(identities.map((identity: NativeDisconnectIdentity): string =>
+      this.disconnectObservationKey(identity)));
+    const receipts: Map<string, NativeDisconnectSubmission> = new Map<string, NativeDisconnectSubmission>();
+    const observer = (identity: RemoteSessionExactDisconnectIdentity, submission: NativeDisconnectSubmission): void => {
+      const key: string = this.disconnectObservationKey(identity);
+      if (keys.has(key) && submission.accepted && !receipts.has(key)) { receipts.set(key, submission); }
+    };
+    this.disconnectObservers.push(observer);
+    let active: boolean = true;
+    return {
+      get: (identity: NativeDisconnectIdentity): NativeDisconnectSubmission | null =>
+        receipts.get(this.disconnectObservationKey(identity)) ?? null,
+      release: (): void => {
+        if (!active) { return; }
+        active = false;
+        const index: number = this.disconnectObservers.indexOf(observer);
+        if (index >= 0) { this.disconnectObservers.splice(index, 1); }
+      }
+    };
+  }
+
+  private disconnectObservationKey(identity: RemoteSessionExactDisconnectIdentity): string {
+    const native: string = identity.sessionId.toString() + ':' + identity.generation.toString() + ':' + identity.ownerToken.toString();
+    return identity.sessionId > 0 ? native : native + ':' + identity.facadeGeneration.toString() + ':' +
+      identity.rendererHandle.toString() + ':' + identity.decoderHandle.toString() + ':' + identity.audioPlayerHandle.toString();
+  }
+
+  private publishDisconnectSubmission(identity: RemoteSessionExactDisconnectIdentity, submission: NativeDisconnectSubmission): void {
+    for (const observer of this.disconnectObservers.slice()) {
+      try { observer(identity, submission); } catch (_error) { /* observers cannot interrupt native ownership transfer */ }
+    }
+  }
 
   /** Capture the exact facade/native owner for a later asynchronous teardown. */
   captureDisconnectIdentity(
@@ -1467,6 +1686,7 @@ export class ExtensionLoader implements RustDeskClipboardNative {
     }
     target.currentSessionId = this.currentSessionId;
     target.facadeGeneration = this.facadeGeneration;
+    target.pictureFacadeSessionId = this.pictureFacadeSessionId;
     target.rendererHandle = this.rendererHandle;
     target.decoderHandle = this.decoderHandle;
     target.audioPlayerHandle = this.audioPlayerHandle;
@@ -1483,10 +1703,24 @@ export class ExtensionLoader implements RustDeskClipboardNative {
     this.rendererHandle = -1;
     this.decoderHandle = -1;
     this.audioPlayerHandle = -1;
+    this.pictureFacadeSessionId = -1;
     this.transferDiagnosticSessionTo(target, expectedSessionId);
     hilog.info(DOMAIN, TAG, '[ExtensionLoader] session facade transferred session=' +
       expectedSessionId.toString());
     return true;
+  }
+
+  setExactAudioFocusRequirement(identity: NativeDisconnectIdentity, required: boolean): number {
+    try {
+      return rdpnapi.setSessionAudioFocusRequired(
+        identity.sessionId, identity.generation, identity.ownerToken, required);
+    } catch (_err) { return -1; }
+  }
+
+  setExactVncWorkspaceDemand(identity: NativeDisconnectIdentity, enabled: boolean): boolean {
+    try {
+      return rdpnapi.setWorkspaceVncFrameDemand(identity.sessionId, identity.generation, identity.ownerToken, enabled);
+    } catch (_err) { return false; }
   }
 
   remoteTextProtocolSession(sessionId: number, generation: number): string {
@@ -1600,16 +1834,19 @@ export class ExtensionLoader implements RustDeskClipboardNative {
     };
   }
 
-  probeRdpCertificate(host: string, port: number, serverName: string): RdpCertificateInfo {
+  probeRdpCertificate(host: string, port: number, serverName: string,
+    identity?: RdpProbeIdentity): RdpCertificateInfo {
     const network: DiagnosticNetworkFacts = diagnosticNetworkFactsForEndpoints(host, port);
     recordDiagnosticEvent('connection.rdp', 'rdp_preflight', 'started',
       0, 0, 0, 0, 0, 0, undefined, network);
     try {
       const result: RdpCertificateInfo =
-        rdpnapi.probeRdpCertificate(host, port, serverName) as RdpCertificateInfo;
+        (identity === undefined ? rdpnapi.probeRdpCertificate(host, port, serverName) :
+          rdpnapi.probeRdpCertificate(host, port, serverName, identity)) as RdpCertificateInfo;
       recordDiagnosticEvent('connection.rdp', 'rdp_preflight',
         result.ok ? 'succeeded' : 'failed', 0, 0, result.errorCode,
         0, rdpPreflightLegacyTlsCount(result.riskFlags), 0, undefined, network);
+      recordRdpTlsProbeEvidence(rdpTlsProbeFacts(result));
       return result;
     } catch (err) {
       recordDiagnosticEvent('connection.rdp', 'rdp_preflight', 'failed',
@@ -1630,23 +1867,29 @@ export class ExtensionLoader implements RustDeskClipboardNative {
         rootTrusted: false,
         hostMismatch: false,
         errorCode: -1,
-        errorMessage: 'RDP 证书探测异常',
+        errorMessage: t('common.extensionloader.8e902f', undefined, 'RDP 证书检查出错'),
         preflightStatus: 'unavailable',
         riskFlags: []
       };
     }
   }
 
-  async probeRdpCertificateAsync(host: string, port: number, serverName: string): Promise<RdpCertificateInfo> {
+  /**
+   * identity: the user name the real connection will use, so the probe sends the same mstshash
+   * cookie (bastion hosts may answer by it). Never a password.
+   */
+  async probeRdpCertificateAsync(host: string, port: number, serverName: string,
+    identity?: RdpProbeIdentity, groupId: number = 0): Promise<RdpCertificateInfo> {
     const network: DiagnosticNetworkFacts = diagnosticNetworkFactsForEndpoints(host, port);
     recordDiagnosticEvent('connection.rdp', 'rdp_preflight', 'started',
       0, 0, 0, 0, 0, 0, undefined, network);
     try {
       const result: RdpCertificateInfo =
-        await rdpnapi.probeRdpCertificateAsync(host, port, serverName) as RdpCertificateInfo;
+        await rdpnapi.probeRdpCertificateAsync(host, port, serverName, identity, groupId) as RdpCertificateInfo;
       recordDiagnosticEvent('connection.rdp', 'rdp_preflight',
-        result.ok ? 'succeeded' : 'failed', 0, 0, result.errorCode,
+        groupId > 0 && result.errorCode === -40 ? 'cancelled' : result.ok ? 'succeeded' : 'failed', 0, 0, result.errorCode,
         0, rdpPreflightLegacyTlsCount(result.riskFlags), 0, undefined, network);
+      recordRdpTlsProbeEvidence(rdpTlsProbeFacts(result));
       return result;
     } catch (err) {
       recordDiagnosticEvent('connection.rdp', 'rdp_preflight', 'failed',
@@ -1667,7 +1910,7 @@ export class ExtensionLoader implements RustDeskClipboardNative {
         rootTrusted: false,
         hostMismatch: false,
         errorCode: -1,
-        errorMessage: 'RDP 证书探测异常 [E-RDP-CERT-ASYNC]',
+        errorMessage: t('common.extensionloader.44acc9', undefined, 'RDP 证书检查出错（E-RDP-CERT-ASYNC）'),
         preflightStatus: 'unavailable',
         riskFlags: []
       };
@@ -1746,7 +1989,7 @@ export class ExtensionLoader implements RustDeskClipboardNative {
         requestId: request.requestId ?? '',
         stage: 'endpoint',
         errorCode: 'E-RDP-PREFLIGHT-NAPI',
-        errorMessage: 'RDP 路由证书预检异常',
+        errorMessage: t('common.extensionloader.5dd938', undefined, 'RDP 路由证书预检出错'),
         gatewayTransportRequested: route.gatewayTransport ?? 'auto',
         gatewayTransportNegotiated: 'unknown',
         gatewayTransportSelected: route.gatewayTransport ?? 'auto',
@@ -1762,6 +2005,16 @@ export class ExtensionLoader implements RustDeskClipboardNative {
         },
         targetCertificate: emptyCertificate
       } as RdpPreflightResult;
+    }
+  }
+
+  beginRdpCertificateProbeGroup(): number {
+    try { return rdpnapi.beginRdpCertificateProbeGroup() as number; } catch (_unavailable) { return 0; }
+  }
+
+  cancelRdpCertificateProbeGroup(groupId: number): void {
+    if (groupId > 0) {
+      try { rdpnapi.cancelRdpCertificateProbeGroup(groupId); } catch (_closing) {}
     }
   }
 
@@ -1824,6 +2077,81 @@ export class ExtensionLoader implements RustDeskClipboardNative {
     return false;
   }
 
+  /**
+   * What the RustDesk tunnel/terminal channel layer offers in this build. offeredMask is 0 in a release
+   * build; effectiveMask (offered and served by the library) is the only value a screen may act on. Opens no
+   * connection. Any failure reads as "nothing usable".
+   */
+  rustDeskChannelCapabilities(): RustDeskChannelCapabilities {
+    try {
+      return rdpnapi.getRustDeskChannelCapabilities();
+    } catch (_err) {
+      hilog.error(DOMAIN, TAG, '[ExtensionLoader] getRustDeskChannelCapabilities unavailable');
+      const none: RustDeskChannelCapabilities = {
+        abiVersion: 0, offeredMask: 0, implementedMask: 0, effectiveMask: 0, maxPerDevice: 0, maxTotal: 0
+      };
+      return none;
+    }
+  }
+
+  /**
+   * The native terminal (N-2). Nothing here decides whether the terminal may be used: the screen asks
+   * rustDeskChannelCapabilities() and the build's Debug flag first, and the native layer refuses an open in a build
+   * that does not offer it. A failure to call reads as channel_unavailable (-2).
+   */
+  rustDeskTerminalOpen(config: RustDeskTerminalOpenConfig, onEvent: (event: RustDeskTerminalEvent) => void): number {
+    try {
+      return rdpnapi.rustDeskTerminalOpen(config, onEvent);
+    } catch (_err) {
+      hilog.error(DOMAIN, TAG, '[ExtensionLoader] rustDeskTerminalOpen unavailable');
+      return -2;
+    }
+  }
+
+  rustDeskTerminalSubmitAuth(sessionId: number, challengeId: number, kind: number, value: string): boolean {
+    try {
+      return rdpnapi.rustDeskTerminalSubmitAuth(sessionId, challengeId, kind, value);
+    } catch (_err) {
+      return false;
+    }
+  }
+
+  rustDeskTerminalWrite(sessionId: number, text: string): number {
+    try {
+      return rdpnapi.rustDeskTerminalWrite(sessionId, text);
+    } catch (_err) {
+      return -27;
+    }
+  }
+
+  rustDeskTerminalResize(sessionId: number, rows: number, cols: number): number {
+    try {
+      return rdpnapi.rustDeskTerminalResize(sessionId, rows, cols);
+    } catch (_err) {
+      return -27;
+    }
+  }
+
+  rustDeskTerminalExists(sessionId: number): boolean | null {
+    try { return rdpnapi.rustDeskTerminalExists(sessionId); } catch (_err) { return null; }
+  }
+
+  rustDeskTerminalClose(sessionId: number): boolean {
+    try {
+      return rdpnapi.rustDeskTerminalClose(sessionId);
+    } catch (_err) {
+      return false;
+    }
+  }
+
+  rustDeskTerminalCloseAll(): number {
+    try {
+      return rdpnapi.rustDeskTerminalCloseAll();
+    } catch (_err) {
+      return 0;
+    }
+  }
+
   probeRustDeskPresenceAsync(host: string, port: number, serverKey: string,
     peerId: string, token: string, direct: boolean, keyMode: number,
     timeoutMs: number = 5000): RustDeskPresenceProbePromise {
@@ -1881,16 +2209,22 @@ export class ExtensionLoader implements RustDeskClipboardNative {
     try {
       const probe: VncCertificateProbePromise =
         rdpnapi.probeVncCertificateAsync(host, port, serverName, timeoutMs) as VncCertificateProbePromise;
-      void probe.then((result): void => {
+      const wrapped: VncCertificateProbePromise = probe.then((result): VncCertificateInfo => {
         recordDiagnosticEvent('connection.vnc', 'vnc_preflight',
           result.ok ? 'succeeded' : 'failed', probe.requestId > 0 ? probe.requestId : 0,
           0, result.errorCode, 0, 0, 0, undefined, network);
-      }, (): void => {
+        if (result && typeof result.errorMessage === 'string' && result.errorMessage.length > 0) {
+          result.errorMessage = localizeNativeMessage(result.errorMessage);
+        }
+        return result;
+      }, (err: Object): never => {
         recordDiagnosticEvent('connection.vnc', 'vnc_preflight', 'failed',
           probe.requestId > 0 ? probe.requestId : 0, 0, -1,
           0, 0, 0, undefined, network);
-      });
-      return probe;
+        throw err instanceof Error ? err : new Error(String(err));
+      }) as VncCertificateProbePromise;
+      wrapped.requestId = probe.requestId;
+      return wrapped;
     } catch (err) {
       recordDiagnosticEvent('connection.vnc', 'vnc_preflight', 'failed',
         0, 0, -1, 0, 0, 0, undefined, network);
@@ -1926,24 +2260,30 @@ export class ExtensionLoader implements RustDeskClipboardNative {
         tls, expectedFingerprint, timeoutMs, ownerType, ownerId, userId,
         storeIdentityFingerprint, endpointBindingFingerprint, accountGeneration,
         enabled) as VncGatewayDeepHealthPromise;
-      void probe.then((result): void => {
+      const wrapped: VncGatewayDeepHealthPromise = probe.then((result): VncGatewayDeepHealthResult => {
         recordDiagnosticEvent('network.routing', 'routing_vnc_gateway',
           result.protocolReady ? 'succeeded' : 'failed',
           probe.requestId > 0 ? probe.requestId : 0, accountGeneration,
           result.protocolReady ? diagnosticRouteTypeCode(transport) : -1,
           0, 0, 0, undefined, network);
-      }, (): void => {
+        if (result && typeof result.message === 'string' && result.message.length > 0) {
+          result.message = localizeNativeMessage(result.message);
+        }
+        return result;
+      }, (err: Object): never => {
         recordDiagnosticEvent('network.routing', 'routing_vnc_gateway', 'failed',
           probe.requestId > 0 ? probe.requestId : 0, accountGeneration, -1,
           0, 0, 0, undefined, network);
-      });
-      return probe;
+        throw err instanceof Error ? err : new Error(String(err));
+      }) as VncGatewayDeepHealthPromise;
+      wrapped.requestId = probe.requestId;
+      return wrapped;
     } catch (err) {
       recordDiagnosticEvent('network.routing', 'routing_vnc_gateway', 'failed',
         0, accountGeneration, -1, 0, 0, 0, undefined, network);
       hilog.error(DOMAIN, TAG, '[ExtensionLoader] probeVncGatewayDeepAsync: ' + JSON.stringify(err));
       const failure: VncGatewayDeepHealthResult = {
-        stage: 'FAILED', code: 'E-VNC-GATEWAY-DEEP', message: 'Gateway 深度检查失败', protocolReady: false,
+        stage: 'FAILED', code: 'E-VNC-GATEWAY-DEEP', message: t('common.extensionloader.0dd266', undefined, '网关深度检查失败'), protocolReady: false,
         certificateFingerprintSha256: '', ownerType: '', ownerId: '', userId: '',
         storeIdentityFingerprint: '', endpointBindingFingerprint: '', accountGeneration: 0
       };
@@ -1959,6 +2299,23 @@ export class ExtensionLoader implements RustDeskClipboardNative {
     } catch (err) {
       hilog.error(DOMAIN, TAG, '[ExtensionLoader] cancelVncGatewayDeep: ' + JSON.stringify(err));
       return false;
+    }
+  }
+
+  getRdpLastRejectedCertificate(sessionId: number): RdpCertificateInfo | null {
+    if (sessionId <= 0) {
+      return null;
+    }
+    try {
+      const cert: RdpCertificateInfo | null =
+        rdpnapi.getRdpLastRejectedCertificate(sessionId) as RdpCertificateInfo | null;
+      if (cert === null || cert === undefined || cert.fingerprintSha256.length === 0) {
+        return null;
+      }
+      return cert;
+    } catch (err) {
+      hilog.error(DOMAIN, TAG, '[ExtensionLoader] getRdpLastRejectedCertificate: ' + JSON.stringify(err));
+      return null;
     }
   }
 
@@ -2077,6 +2434,15 @@ export class ExtensionLoader implements RustDeskClipboardNative {
     }
   }
 
+  getRdpRemoteMonitorRects(sessionId: number): RdpRemoteMonitorRect[] {
+    if (!Number.isSafeInteger(sessionId) || sessionId <= 0) { return []; }
+    try {
+      return rdpnapi.getRdpRemoteMonitorRects(sessionId) as RdpRemoteMonitorRect[];
+    } catch (_error) {
+      return [];
+    }
+  }
+
   requestRdpDisplayLayout(sessionId: number,
     request: RdpDisplayLayoutRequest): RdpDisplayLayoutResult {
     try {
@@ -2093,7 +2459,18 @@ export class ExtensionLoader implements RustDeskClipboardNative {
       recordDiagnosticEvent('connection.rdp', 'rdp_display_layout', 'failed',
         sessionId, 0, -2, 0, request.width, request.height,
         undefined, this.diagnosticSessionNetworks.get(sessionId));
-      return { accepted: false, code: 'bridge_error', message: '动态分辨率请求失败' };
+      return { accepted: false, code: 'bridge_error', message: t('common.extensionloader.b11f67', undefined, '动态分辨率请求失败') };
+    }
+  }
+
+  /** Mac 高性能 dynamic resolution: hands the view's pixel size to the session (the engine settles and applies it). */
+  requestVncViewSize(sessionId: number, widthPx: number, heightPx: number, retina: boolean): VncViewSizeResult {
+    try {
+      return rdpnapi.requestVncViewSize(sessionId, Math.round(widthPx), Math.round(heightPx), retina) as
+        VncViewSizeResult;
+    } catch (err) {
+      hilog.error(DOMAIN, TAG, '[ExtensionLoader] requestVncViewSize: ' + JSON.stringify(err));
+      return { accepted: false, code: 'bridge_error' };
     }
   }
 
@@ -2119,7 +2496,11 @@ export class ExtensionLoader implements RustDeskClipboardNative {
     try {
       const snapshot: RustDeskDiagnosticsSnapshot =
         rdpnapi.getSessionDiagnostics(sessionId) as RustDeskDiagnosticsSnapshot;
+      // Record telemetry BEFORE localizing decoderBackend so diagnostic logs always capture raw wire codes.
       this.recordDiagnosticDesktopRuntime(sessionId, snapshot);
+      if (snapshot && typeof snapshot.decoderBackend === 'string') {
+        snapshot.decoderBackend = localizeVncEncoding(snapshot.decoderBackend);
+      }
       return snapshot;
     } catch (err) {
       const nowMs: number = Date.now();
@@ -2224,10 +2605,10 @@ export class ExtensionLoader implements RustDeskClipboardNative {
 
   initDecoder(w: number, h: number, c: number, rendererHandle: number = -1,
     desktopSurfaceCompatibility: boolean = false,
-    ownerSessionId: number = this.nativeOwnerSessionArg()): number {
+    ownerSessionId: number = this.nativeOwnerSessionArg(), rustDeskBootstrap: boolean = false): number {
     try {
       this.decoderHandle = rdpnapi.initDecoder(
-        w, h, c, rendererHandle, desktopSurfaceCompatibility, ownerSessionId) as number;
+        w, h, c, rendererHandle, desktopSurfaceCompatibility, ownerSessionId, rustDeskBootstrap) as number;
     } catch (err) {
       hilog.error(DOMAIN, TAG, '[ExtensionLoader] initDecoder: ' + JSON.stringify(err));
       this.decoderHandle = -1;
@@ -2437,10 +2818,32 @@ export class ExtensionLoader implements RustDeskClipboardNative {
     }
   }
 
-  /** Live RustDesk privacy mode; the peer's answer shows up as privacyState in getSessionDiagnostics. */
-  toggleRustDeskPrivacyMode(sessionId: number, on: boolean): boolean {
+  /** Text form of PeerInfo.windows_sessions (see RustDeskWindowsSessionPolicy); empty when the peer asks nothing. */
+  getRustDeskWindowsSessions(sessionId: number): string {
     try {
-      return rdpnapi.toggleRustDeskPrivacyMode(sessionId, on) as boolean;
+      return rdpnapi.getRustDeskWindowsSessions(sessionId) as string;
+    } catch (err) {
+      hilog.warn(DOMAIN, TAG, 'getRustDeskWindowsSessions unavailable: ' + JSON.stringify(err));
+      return '';
+    }
+  }
+
+  selectRustDeskWindowsSession(sessionId: number, sid: number): boolean {
+    try {
+      return rdpnapi.selectRustDeskWindowsSession(sessionId, sid) as boolean;
+    } catch (err) {
+      hilog.warn(DOMAIN, TAG, 'selectRustDeskWindowsSession unavailable: ' + JSON.stringify(err));
+      return false;
+    }
+  }
+
+  /**
+   * Live RustDesk privacy mode for one implementation (0 the peer's default; see rustDeskPrivacyImplChoices); the
+   * peer's answer shows up as privacyState in getSessionDiagnostics.
+   */
+  toggleRustDeskPrivacyMode(sessionId: number, on: boolean, impl: number = 0): boolean {
+    try {
+      return rdpnapi.toggleRustDeskPrivacyMode(sessionId, on, impl) as boolean;
     } catch (err) {
       hilog.warn(DOMAIN, TAG, '[ExtensionLoader] toggleRustDeskPrivacyMode unavailable: ' + JSON.stringify(err));
       return false;
@@ -2453,6 +2856,114 @@ export class ExtensionLoader implements RustDeskClipboardNative {
       return rdpnapi.toggleRustDeskVirtualDisplay(sessionId, display, on) as boolean;
     } catch (err) {
       hilog.warn(DOMAIN, TAG, '[ExtensionLoader] toggleRustDeskVirtualDisplay unavailable: ' + JSON.stringify(err));
+      return false;
+    }
+  }
+
+  /** Mutes or unmutes the session's microphone uplink (stops or restarts the platform capture). */
+  setSessionMicMuted(sessionId: number, muted: boolean, onlyConfigured: boolean = false): boolean {
+    try {
+      return rdpnapi.setSessionMicMuted(sessionId, muted, onlyConfigured) as boolean;
+    } catch (err) {
+      hilog.warn(DOMAIN, TAG, '[ExtensionLoader] setSessionMicMuted unavailable: ' + JSON.stringify(err));
+      return false;
+    }
+  }
+
+  /** The session's microphone uplink: whether the remote opened it, capture is running, muted, refused. */
+  getSessionMicState(sessionId: number): SessionMicState {
+    try {
+      const raw = rdpnapi.getSessionMicState(sessionId);
+      const state: SessionMicState = {
+        open: raw.open === true, capturing: raw.capturing === true, muted: raw.muted === true, failed: raw.failed === true
+      };
+      return state;
+    } catch (err) {
+      const none: SessionMicState = { open: false, capturing: false, muted: false, failed: false };
+      return none;
+    }
+  }
+
+  forgetSessionMic(sessionId: number): void {
+    try {
+      rdpnapi.forgetSessionMic(sessionId);
+    } catch (err) {
+      hilog.warn(DOMAIN, TAG, '[ExtensionLoader] forgetSessionMic unavailable: ' + JSON.stringify(err));
+    }
+  }
+
+  /** RustDesk 语音对讲: request (true) or hang up (false). */
+  rustDeskVoiceCall(sessionId: number, connect: boolean): boolean {
+    try {
+      return rdpnapi.rustDeskVoiceCall(sessionId, connect) as boolean;
+    } catch (err) {
+      hilog.warn(DOMAIN, TAG, '[ExtensionLoader] rustDeskVoiceCall unavailable: ' + JSON.stringify(err));
+      return false;
+    }
+  }
+
+  /** 0 idle, 1 requesting, 2 active, 3 rejected, 4 ended by peer, 5 failed. */
+  getRustDeskVoiceCallState(sessionId: number): number {
+    try {
+      return rdpnapi.getRustDeskVoiceCallState(sessionId) as number;
+    } catch (err) {
+      hilog.warn(DOMAIN, TAG, '[ExtensionLoader] getRustDeskVoiceCallState unavailable: ' + JSON.stringify(err));
+      return 0;
+    }
+  }
+
+  /** Peer-initiated RustDesk voice call: its request timestamp (ms), 0 when none. Polling marks it seen. */
+  getRustDeskIncomingVoiceCall(sessionId: number): number {
+    try {
+      return rdpnapi.getRustDeskIncomingVoiceCall(sessionId) as number;
+    } catch (err) {
+      hilog.warn(DOMAIN, TAG, '[ExtensionLoader] getRustDeskIncomingVoiceCall unavailable: ' + JSON.stringify(err));
+      return 0;
+    }
+  }
+
+  answerRustDeskVoiceCall(sessionId: number, accept: boolean, reqTimestamp: number): boolean {
+    try {
+      return rdpnapi.answerRustDeskVoiceCall(sessionId, accept, reqTimestamp) as boolean;
+    } catch (err) {
+      hilog.warn(DOMAIN, TAG, '[ExtensionLoader] answerRustDeskVoiceCall unavailable: ' + JSON.stringify(err));
+      return false;
+    }
+  }
+
+  sendRustDeskChatMessage(sessionId: number, text: string): boolean {
+    try {
+      return rdpnapi.sendRustDeskChatMessage(sessionId, text) as boolean;
+    } catch (err) {
+      hilog.warn(DOMAIN, TAG, '[ExtensionLoader] sendRustDeskChatMessage unavailable: ' + JSON.stringify(err));
+      return false;
+    }
+  }
+
+  /** Oldest chat text from the peer; '' when none. */
+  takeRustDeskChatMessage(sessionId: number): string {
+    try {
+      return rdpnapi.takeRustDeskChatMessage(sessionId) as string;
+    } catch (err) {
+      hilog.warn(DOMAIN, TAG, '[ExtensionLoader] takeRustDeskChatMessage unavailable: ' + JSON.stringify(err));
+      return '';
+    }
+  }
+
+  restartRustDeskRemote(sessionId: number): boolean {
+    try {
+      return rdpnapi.restartRustDeskRemote(sessionId) as boolean;
+    } catch (err) {
+      hilog.warn(DOMAIN, TAG, '[ExtensionLoader] restartRustDeskRemote unavailable: ' + JSON.stringify(err));
+      return false;
+    }
+  }
+
+  toggleRustDeskBlockInput(sessionId: number, on: boolean): boolean {
+    try {
+      return rdpnapi.toggleRustDeskBlockInput(sessionId, on) as boolean;
+    } catch (err) {
+      hilog.warn(DOMAIN, TAG, '[ExtensionLoader] toggleRustDeskBlockInput unavailable: ' + JSON.stringify(err));
       return false;
     }
   }
@@ -2529,11 +3040,11 @@ export class ExtensionLoader implements RustDeskClipboardNative {
   attachRustDeskMultiCanvasPreview(sessionId: number, display: number, surfaceId: string,
     surfaceWidth: number, surfaceHeight: number, sourceWidth: number, sourceHeight: number,
     codec: number, visualFlipX: boolean = false,
-    visualFlipY: boolean = false): RustDeskMultiCanvasPreviewSnapshot {
+    visualFlipY: boolean = false, keepOtherPreviews: boolean = false): RustDeskMultiCanvasPreviewSnapshot {
     try {
       return rdpnapi.attachRustDeskMultiCanvasPreview(sessionId, display, surfaceId,
         surfaceWidth, surfaceHeight, sourceWidth, sourceHeight, codec,
-        visualFlipX, visualFlipY) as
+        visualFlipX, visualFlipY, keepOtherPreviews) as
         RustDeskMultiCanvasPreviewSnapshot;
     } catch (err) {
       hilog.warn(DOMAIN, TAG,
@@ -2688,34 +3199,6 @@ export class ExtensionLoader implements RustDeskClipboardNative {
     }
   }
 
-  // ====== 统一输入处理 ======
-
-  handleKeyEvent(scancode: number, pressed: boolean, keyCode: number, modifiers: number): void {
-    try {
-      rdpnapi.handleKeyEvent(scancode, pressed, keyCode, modifiers);
-    } catch (err) {
-      hilog.error(DOMAIN, TAG, '[ExtensionLoader] handleKeyEvent: ' + JSON.stringify(err));
-    }
-  }
-
-  handleMouseEvent(x: number, y: number, button: number, pressed: boolean, wheelDelta: number): void {
-    try {
-      rdpnapi.handleMouseEvent(x, y, button, pressed, wheelDelta);
-    } catch (err) {
-      hilog.error(DOMAIN, TAG, '[ExtensionLoader] handleMouseEvent: ' + JSON.stringify(err));
-    }
-  }
-
-  handleTouchEvent(data: object): void {
-    try {
-      rdpnapi.handleTouchEvent(data);
-    } catch (err) {
-      hilog.error(DOMAIN, TAG, '[ExtensionLoader] handleTouchEvent: ' + JSON.stringify(err));
-    }
-  }
-
-  // ====== 音频 ======
-
   sendKey(sessionId: number, scancode: number, pressed: boolean): void {
     try {
       rdpnapi.sendKey(sessionId, scancode, pressed);
@@ -2724,13 +3207,38 @@ export class ExtensionLoader implements RustDeskClipboardNative {
     }
   }
 
-  /** RDP toggle-key state (SCROLL 1, NUM 2, CAPS 4): remote NumLock/CapsLock follow the local keyboard. */
+  /** RDP/RustDesk toggle-key state (SCROLL 1, NUM 2, CAPS 4): remote NumLock/CapsLock follow the local keyboard. */
   sendLockState(sessionId: number, flags: number): boolean {
     try {
       return rdpnapi.sendLockState(sessionId, flags) as boolean;
     } catch (err) {
       hilog.warn(DOMAIN, TAG, '[ExtensionLoader] sendLockState unavailable: ' + JSON.stringify(err));
       return false;
+    }
+  }
+
+  /** Query HarmonyOS CapsLock/NumLock/ScrollLock switch states via OH_Input_GetKeyState (API 12+). */
+  querySystemLockKeys(): SystemLockKeySnapshot {
+    try {
+      const snap = rdpnapi.querySystemLockKeys();
+      return {
+        capsLockKnown: snap.capsLockKnown === true,
+        capsLock: snap.capsLock === true,
+        numLockKnown: snap.numLockKnown === true,
+        numLock: snap.numLock === true,
+        scrollLockKnown: snap.scrollLockKnown === true,
+        scrollLock: snap.scrollLock === true
+      };
+    } catch (err) {
+      hilog.warn(DOMAIN, TAG, '[ExtensionLoader] querySystemLockKeys unavailable: ' + JSON.stringify(err));
+      return {
+        capsLockKnown: false,
+        capsLock: false,
+        numLockKnown: false,
+        numLock: true,
+        scrollLockKnown: false,
+        scrollLock: false
+      };
     }
   }
 
@@ -2765,6 +3273,43 @@ export class ExtensionLoader implements RustDeskClipboardNative {
       rdpnapi.sendMouseWheel(sessionId, x, y, delta);
     } catch (err) {
       hilog.error(DOMAIN, TAG, '[ExtensionLoader] sendMouseWheel: ' + JSON.stringify(err));
+    }
+  }
+
+  /** Horizontal scroll, positive scrolls right (RDP WHEEL_DELTA units, VNC clicks); false when unsupported. */
+  sendMouseHorizontalWheel(sessionId: number, x: number, y: number, amount: number): boolean {
+    try {
+      return rdpnapi.sendMouseHorizontalWheel(sessionId, x, y, amount) as boolean;
+    } catch (err) {
+      hilog.warn(DOMAIN, TAG, '[ExtensionLoader] sendMouseHorizontalWheel unavailable: ' + JSON.stringify(err));
+      return false;
+    }
+  }
+
+  /** Smooth 2D scroll with phase for HarmonyOS Link (0=begin, 1=update, 2=end, 3=discrete). */
+  sendMouseWheelEx(sessionId: number, x: number, y: number, dx: number, dy: number, phase: number): boolean {
+    try {
+      return rdpnapi.sendMouseWheelEx(sessionId, x, y, dx, dy, phase) as boolean;
+    } catch (_err) {
+      return false;
+    }
+  }
+
+  /** Touch point forwarding for HarmonyOS Link direct touch mode. */
+  sendTouch(sessionId: number, pointerId: number, phase: number, x: number, y: number, pressure: number = 1.0): boolean {
+    try {
+      return rdpnapi.sendTouch(sessionId, pointerId, phase, x, y, pressure) as boolean;
+    } catch (_err) {
+      return false;
+    }
+  }
+
+  /** Forward Int32 records in the order produced by the touch coordinator. */
+  sendTouchesBatch(sessionId: number, packedInt32: Int32Array): boolean {
+    try {
+      return rdpnapi.sendTouchesBatch(sessionId, packedInt32) as boolean;
+    } catch (_unavailable) {
+      return false;
     }
   }
 
@@ -2820,6 +3365,17 @@ export class ExtensionLoader implements RustDeskClipboardNative {
     this.audioPlayerHandle = -1;
   }
 
+  /** Release an unadmitted attempt's audio without clearing a newer facade handle. */
+  destroyAudioPlayerHandle(handle: number): void {
+    if (handle <= 0) { return; }
+    try {
+      rdpnapi.destroyAudioPlayer(handle);
+      if (this.audioPlayerHandle === handle) { this.audioPlayerHandle = -1; }
+    } catch (err) {
+      hilog.error(DOMAIN, TAG, '[ExtensionLoader] destroyAudioPlayerHandle: ' + JSON.stringify(err));
+    }
+  }
+
   /**
    * 获取当前音频播放器句柄。
    * @returns audioPlayerHandle, 未初始化时返回 -1
@@ -2849,6 +3405,10 @@ export class ExtensionLoader implements RustDeskClipboardNative {
   }
 
   /** Only the focused window's picture session plays sound while several are live; 0 lets every session play. */
+  clearAudioFocusSession(sessionId: number): void {
+    try { rdpnapi.clearAudioFocusSession(sessionId); } catch (_err) {}
+  }
+
   setAudioFocusSession(sessionId: number): void {
     try {
       rdpnapi.setAudioFocusSession(sessionId > 0 ? sessionId : 0);
@@ -2893,24 +3453,21 @@ export class ExtensionLoader implements RustDeskClipboardNative {
 
   // ====== 剪贴板 ======
 
-  getClipboardText(): string {
-    try { return rdpnapi.getClipboardText() as string; } catch (err) {
-      hilog.error(DOMAIN, TAG, '[ExtensionLoader] getClipboardText: ' + JSON.stringify(err));
-      return '';
-    }
-  }
-
-  setClipboardText(text: string): void {
-    try { rdpnapi.setClipboardText(text); } catch (err) {
-      hilog.error(DOMAIN, TAG, '[ExtensionLoader] setClipboardText: ' + JSON.stringify(err));
-    }
-  }
-
   getSessionClipboardText(sessionId: number): string {
     try { return rdpnapi.getSessionClipboardText(sessionId) as string; } catch (_err) { return ''; }
   }
   isSessionClipboardReady(sessionId: number): boolean {
     try { return rdpnapi.isSessionClipboardReady(sessionId) as boolean; } catch (_err) { return false; }
+  }
+
+  /** Whether this build lets the user turn reliable RDP-UDP on; false when the native side cannot answer. */
+  rdpUdpBuildAllowed(): boolean {
+    try { return rdpnapi.rdpUdpBuildAllowed() as boolean; } catch (_err) { return false; }
+  }
+
+  /** Whether this build honours the per-host RDP graphics mode; false when the native side cannot answer. */
+  rdpGraphicsModeBuildAllowed(): boolean {
+    try { return rdpnapi.rdpGraphicsModeBuildAllowed() as boolean; } catch (_err) { return false; }
   }
 
   // ====== SSH 终端专用 ======
@@ -2979,6 +3536,105 @@ export class ExtensionLoader implements RustDeskClipboardNative {
     } catch (err) {
       hilog.error(DOMAIN, TAG, '[ExtensionLoader] writeRemoteFileChunkAsync: ' + JSON.stringify(err));
       return { errorCode: -1, bytesWritten: -1 };
+    }
+  }
+
+  /** 0=自动（SFTP→SCP→shell）1=仅 SFTP 2=SCP 优先 */
+  setSshFileChannelPreference(sessionId: number, preference: number): boolean {
+    try {
+      return rdpnapi.setSshFileChannelPreference(sessionId, preference) === true;
+    } catch (err) {
+      hilog.error(DOMAIN, TAG, '[ExtensionLoader] setSshFileChannelPreference: ' + JSON.stringify(err));
+      return false;
+    }
+  }
+
+  async getSshFileChannelAsync(sessionId: number,
+    expectedGeneration: number = 0): Promise<SshFileChannelAsyncResult> {
+    try {
+      return await (rdpnapi.getSshFileChannelAsync(
+        sessionId, expectedGeneration) as Promise<SshFileChannelAsyncResult>);
+    } catch (err) {
+      hilog.error(DOMAIN, TAG, '[ExtensionLoader] getSshFileChannelAsync: ' + JSON.stringify(err));
+      return { errorCode: -1, fileChannel: 0 };
+    }
+  }
+
+  async statRemotePathAsync(sessionId: number, remotePath: string,
+    expectedGeneration: number = 0): Promise<SftpStatAsyncResult> {
+    try {
+      return await rdpnapi.statRemotePathAsync(sessionId, remotePath, expectedGeneration);
+    } catch (_err) {
+      return { entry: null, errorCode: -51 };
+    }
+  }
+
+  async setRemotePermissionsAsync(sessionId: number, remotePath: string, mode: number,
+    expectedGeneration: number): Promise<SftpMutationAsyncResult> {
+    try {
+      return await rdpnapi.setRemotePermissionsAsync(sessionId, remotePath, mode, expectedGeneration);
+    } catch (_error) { return { errorCode: -52 }; }
+  }
+
+  async readRemoteSymlinkAsync(sessionId: number, remotePath: string,
+    expectedGeneration: number): Promise<SftpSymlinkAsyncResult> {
+    try {
+      return await rdpnapi.readRemoteSymlinkAsync(sessionId, remotePath, expectedGeneration);
+    } catch (_error) { return { errorCode: -51, target: '' }; }
+  }
+
+  async openSftpTransferStreamAsync(sessionId: number, remotePath: string, upload: boolean,
+    size: number, offset: number, expectedGeneration: number, verifiedTransportGeneration: number = 0,
+    verifiedPartialMtime: number = -1): Promise<RemoteStreamOpenAsyncResult> {
+    try {
+      return await rdpnapi.openSftpTransferStreamAsync(sessionId, remotePath, upload, size, offset, expectedGeneration,
+        verifiedTransportGeneration, verifiedPartialMtime);
+    } catch (_err) {
+      return { streamId: 0, remoteSize: -1, errorCode: upload ? -52 : -51 };
+    }
+  }
+
+  async openRemoteStreamAsync(sessionId: number, remotePath: string, upload: boolean,
+    size: number, expectedGeneration: number = 0): Promise<RemoteStreamOpenAsyncResult> {
+    try {
+      return await (rdpnapi.openRemoteStreamAsync(
+        sessionId, remotePath, upload, size, expectedGeneration) as Promise<RemoteStreamOpenAsyncResult>);
+    } catch (err) {
+      hilog.error(DOMAIN, TAG, '[ExtensionLoader] openRemoteStreamAsync: ' + JSON.stringify(err));
+      return { errorCode: -1, streamId: 0, remoteSize: -1 };
+    }
+  }
+
+  async writeRemoteStreamAsync(sessionId: number, streamId: number, data: ArrayBuffer,
+    expectedGeneration: number = 0): Promise<SftpWriteAsyncResult> {
+    try {
+      return await (rdpnapi.writeRemoteStreamAsync(
+        sessionId, streamId, data, expectedGeneration) as Promise<SftpWriteAsyncResult>);
+    } catch (err) {
+      hilog.error(DOMAIN, TAG, '[ExtensionLoader] writeRemoteStreamAsync: ' + JSON.stringify(err));
+      return { errorCode: -1, bytesWritten: -1 };
+    }
+  }
+
+  async readRemoteStreamAsync(sessionId: number, streamId: number, maxLen: number,
+    expectedGeneration: number = 0): Promise<SftpReadAsyncResult> {
+    try {
+      return await (rdpnapi.readRemoteStreamAsync(
+        sessionId, streamId, maxLen, expectedGeneration) as Promise<SftpReadAsyncResult>);
+    } catch (err) {
+      hilog.error(DOMAIN, TAG, '[ExtensionLoader] readRemoteStreamAsync: ' + JSON.stringify(err));
+      return { errorCode: -1, data: new ArrayBuffer(0) };
+    }
+  }
+
+  async closeRemoteStreamAsync(sessionId: number, streamId: number, commit: boolean,
+    expectedGeneration: number = 0): Promise<SftpMutationAsyncResult> {
+    try {
+      return await (rdpnapi.closeRemoteStreamAsync(
+        sessionId, streamId, commit, expectedGeneration) as Promise<SftpMutationAsyncResult>);
+    } catch (err) {
+      hilog.error(DOMAIN, TAG, '[ExtensionLoader] closeRemoteStreamAsync: ' + JSON.stringify(err));
+      return { errorCode: -1 };
     }
   }
 
@@ -3519,7 +4175,7 @@ export class ExtensionLoader implements RustDeskClipboardNative {
   getConnectionLastMessage(sessionId: number): string {
     try {
       const result: string = rdpnapi.getConnectionLastMessage(sessionId) as string;
-      return result || '';
+      return localizeNativeMessage(result || '');
     } catch (err) {
       hilog.error(DOMAIN, TAG, '[ExtensionLoader] getConnectionLastMessage: ' + JSON.stringify(err));
       return '';
@@ -3544,7 +4200,7 @@ export class ExtensionLoader implements RustDeskClipboardNative {
   getRustDeskLastError(): string {
     try {
       const result: string = rdpnapi.getRustDeskLastError() as string;
-      return result || '';
+      return localizeNativeMessage(result || '');
     } catch (err) {
       hilog.error(DOMAIN, TAG, '[ExtensionLoader] getRustDeskLastError: ' + JSON.stringify(err));
       return '';
@@ -3568,6 +4224,16 @@ export class ExtensionLoader implements RustDeskClipboardNative {
     }
   }
 
+  /** BGW-13: active TCP liveness of a live session (1 alive, 0 unknown, -1 half-open, -2 dead, -3 unsupported). */
+  async probeSessionLiveness(sessionId: number, budgetMs: number, retireHalfOpen: boolean): Promise<number> {
+    try {
+      return await rdpnapi.probeSessionLivenessAsync(sessionId, budgetMs, retireHalfOpen) as number;
+    } catch (err) {
+      hilog.warn(DOMAIN, TAG, '[ExtensionLoader] probeSessionLiveness: ' + JSON.stringify(err));
+      return -3;
+    }
+  }
+
   async measureSshLatencyAsync(sessionId: number): Promise<number> {
     try {
       return await rdpnapi.measureSshLatencyAsync(sessionId) as number;
@@ -3587,6 +4253,15 @@ export class ExtensionLoader implements RustDeskClipboardNative {
       rdpnapi.setOnDataCallback(sessionId, cb);
     } catch (err) {
       hilog.error(DOMAIN, TAG, '[ExtensionLoader] setOnDataCallback: ' + JSON.stringify(err));
+    }
+  }
+
+  /** Slow the server down while the page's renderer catches up. */
+  setSshOutputPaused(sessionId: number, paused: boolean): void {
+    try {
+      rdpnapi.setSshOutputPaused(sessionId, paused);
+    } catch (err) {
+      hilog.error(DOMAIN, TAG, '[ExtensionLoader] setSshOutputPaused: ' + JSON.stringify(err));
     }
   }
 
@@ -3624,6 +4299,25 @@ export class ExtensionLoader implements RustDeskClipboardNative {
     }
   }
 
+  async generateSshKeyPairAsync(keyType: string, bits: number, comment: string,
+    passphrase: string): Promise<GeneratedSshKeyPair> {
+    if (typeof rdpnapi.generateSshKeyPairAsync !== 'function') {
+      return this.generateSshKeyPair(keyType, bits, comment, passphrase);
+    }
+    recordDiagnosticEvent('security.ssh_key', 'ssh_key_generate', 'started');
+    try {
+      const result: GeneratedSshKeyPair = await rdpnapi.generateSshKeyPairAsync(keyType, bits, comment, passphrase);
+      recordDiagnosticEvent('security.ssh_key', 'ssh_key_generate',
+        result.ok ? 'succeeded' : 'failed', 0, 0, result.ok ? 0 : -1,
+        0, result.keyBits > 0 ? result.keyBits : 0);
+      return result;
+    } catch (_error) {
+      recordDiagnosticEvent('security.ssh_key', 'ssh_key_generate', 'failed', 0, 0, -1);
+      return { ok: false, privateKeyPem: '', publicKeyOpenSsh: '', fingerprintSha256: '',
+        keyType: '', keyBits: 0, error: '[CC-SSHKEYTOOL-01]' };
+    }
+  }
+
   /**
    * 解析/检测 OpenSSH 私钥
    * @param privateKeyPem PEM 格式私钥
@@ -3646,9 +4340,26 @@ export class ExtensionLoader implements RustDeskClipboardNative {
     }
   }
 
+  async inspectSshPrivateKeyAsync(privateKeyPem: string, passphrase: string): Promise<SshPrivateKeyInfo> {
+    if (typeof rdpnapi.inspectSshPrivateKeyAsync !== 'function') {
+      return this.inspectSshPrivateKey(privateKeyPem, passphrase);
+    }
+    recordDiagnosticEvent('security.ssh_key', 'ssh_key_inspect', 'started');
+    try {
+      const result: SshPrivateKeyInfo = await rdpnapi.inspectSshPrivateKeyAsync(privateKeyPem, passphrase);
+      recordDiagnosticEvent('security.ssh_key', 'ssh_key_inspect',
+        result.ok || result.encrypted ? 'succeeded' : 'failed', 0, 0, result.encrypted ? 1 : 0);
+      return result;
+    } catch (_error) {
+      recordDiagnosticEvent('security.ssh_key', 'ssh_key_inspect', 'failed', 0, 0, -1);
+      return { ok: false, keyType: '', publicKeyOpenSsh: '', fingerprintSha256: '',
+        encrypted: false, error: '[CC-SSHKEYTOOL-02]' };
+    }
+  }
+
   /**
-   * 修改或移除私钥 passphrase
-   * @return 新 PEM; 失败返回 ""
+   * 修改或移除私钥 passphrase；结果统一为 OpenSSH 原生格式
+   * @return 新私钥文本; 失败返回 ""
    */
   changeSshPrivateKeyPassphrase(privateKeyPem: string, oldPassphrase: string, newPassphrase: string): string {
     recordDiagnosticEvent('security.ssh_key', 'ssh_key_passphrase', 'started');
@@ -3661,6 +4372,36 @@ export class ExtensionLoader implements RustDeskClipboardNative {
     } catch (err) {
       recordDiagnosticEvent('security.ssh_key', 'ssh_key_passphrase', 'failed', 0, 0, -1);
       hilog.error(DOMAIN, TAG, '[ExtensionLoader] changeSshPrivateKeyPassphrase: ' + JSON.stringify(err));
+      return '';
+    }
+  }
+
+  async changeSshPrivateKeyPassphraseAsync(privateKeyPem: string, oldPassphrase: string,
+    newPassphrase: string): Promise<string> {
+    if (typeof rdpnapi.changeSshPrivateKeyPassphraseAsync !== 'function') {
+      return this.changeSshPrivateKeyPassphrase(privateKeyPem, oldPassphrase, newPassphrase);
+    }
+    recordDiagnosticEvent('security.ssh_key', 'ssh_key_passphrase', 'started');
+    try {
+      const result: string = await rdpnapi.changeSshPrivateKeyPassphraseAsync(privateKeyPem, oldPassphrase, newPassphrase);
+      recordDiagnosticEvent('security.ssh_key', 'ssh_key_passphrase',
+        result.length > 0 ? 'succeeded' : 'failed', 0, 0, result.length > 0 ? 0 : -1);
+      return result;
+    } catch (_error) {
+      recordDiagnosticEvent('security.ssh_key', 'ssh_key_passphrase', 'failed', 0, 0, -1);
+      return '';
+    }
+  }
+
+  /**
+   * 把未加密的 PKCS#8/传统 PEM 私钥转换为未加密 OpenSSH 原生格式 (导出用)。
+   * 复用 changeSshPrivateKeyPassphrase 的 native 路径；失败返回 ""。
+   */
+  convertSshPrivateKeyToOpenSsh(privateKeyPem: string): string {
+    try {
+      return rdpnapi.changeSshPrivateKeyPassphrase(privateKeyPem, '', '') as string;
+    } catch (err) {
+      hilog.error(DOMAIN, TAG, '[ExtensionLoader] convertSshPrivateKeyToOpenSsh: ' + JSON.stringify(err));
       return '';
     }
   }
@@ -3821,6 +4562,32 @@ export class ExtensionLoader implements RustDeskClipboardNative {
     }
   }
 
+  /** Wake-on-LAN through a saved SSH host in the target LAN. Never rejects. */
+  sendWakeOnLanRelayOperationAsync(config: SessionConfig, mac: string, commandTemplate: string,
+    timeoutMs: number = 30000): SshNativeOperationPromise<SshWakeRelayResult> {
+    const operationId: number = this.allocateSshOperationId();
+    const failure: (err: Object) => SshWakeRelayResult = (err: Object): SshWakeRelayResult => {
+      hilog.error(DOMAIN, TAG, '[ExtensionLoader] sendWakeOnLanRelayOperationAsync: ' + JSON.stringify(err));
+      const result: SshWakeRelayResult = { ok: false, tool: '', code: -99, message: 'wake relay NAPI error' };
+      return result;
+    };
+    try {
+      const nativePromise: SshNativeOperationPromise<SshWakeRelayResult> =
+        rdpnapi.sendWakeOnLanRelayOperationAsync(config, mac, commandTemplate, operationId, timeoutMs) as
+          SshNativeOperationPromise<SshWakeRelayResult>;
+      const settled: SshNativeOperationPromise<SshWakeRelayResult> = nativePromise.then(
+        (result: SshWakeRelayResult): SshWakeRelayResult => result, failure) as
+        SshNativeOperationPromise<SshWakeRelayResult>;
+      settled.operationId = operationId;
+      return settled;
+    } catch (err) {
+      const failed: SshNativeOperationPromise<SshWakeRelayResult> = Promise.resolve(failure(err as Object)) as
+        SshNativeOperationPromise<SshWakeRelayResult>;
+      failed.operationId = operationId;
+      return failed;
+    }
+  }
+
   cancelSshOperation(operationId: number): boolean {
     if (!Number.isSafeInteger(operationId) || operationId <= 0) { return false; }
     try {
@@ -3839,7 +4606,7 @@ export class ExtensionLoader implements RustDeskClipboardNative {
    */
   getSessionSnapshot(): ExtensionResult<NativeSessionSnapshot> {
     if (this.currentSessionId <= 0) {
-      return errResult(ExtensionErrorCode.ERR_NO_ACTIVE_SESSION, '无活跃会话');
+      return errResult(ExtensionErrorCode.ERR_NO_ACTIVE_SESSION, t('common.extensionloader.509ada', undefined, '没有正在进行的会话'));
     }
     const snapshot: NativeSessionSnapshot = {
       sessionId: this.currentSessionId,
@@ -3853,7 +4620,8 @@ export class ExtensionLoader implements RustDeskClipboardNative {
     // 尝试获取 native 侧额外状态 (best-effort)
     try {
       snapshot.connectionState = rdpnapi.getConnectionState(this.currentSessionId) as number;
-      snapshot.lastMessage = rdpnapi.getConnectionLastMessage(this.currentSessionId) as string;
+      snapshot.lastMessage = localizeNativeMessage(
+        (rdpnapi.getConnectionLastMessage(this.currentSessionId) as string) || '');
     } catch (_e) {
       // native 状态查询失败不影响主结果
     }
@@ -3867,7 +4635,7 @@ export class ExtensionLoader implements RustDeskClipboardNative {
   detachRenderForBackground(): ExtensionResult<void> {
     if (this.rendererHandle <= 0) {
       return errResult(ExtensionErrorCode.ERR_RENDER_NOT_ATTACHED,
-        '渲染器未附加, 无法脱附', 'rendererHandle=' + this.rendererHandle.toString());
+        t('common.extensionloader.970181', undefined, '渲染器未附加, 无法脱附'), 'rendererHandle=' + this.rendererHandle.toString());
     }
     try {
       rdpnapi.destroyRenderer(this.rendererHandle);
@@ -3877,7 +4645,7 @@ export class ExtensionLoader implements RustDeskClipboardNative {
     } catch (err) {
       hilog.error(DOMAIN, TAG, '[ExtensionLoader] detachRenderForBackground: ' + JSON.stringify(err));
       return errResult(ExtensionErrorCode.ERR_NATIVE_CALL_FAILED,
-        '脱附渲染失败', JSON.stringify(err));
+        t('common.extensionloader.b94760', undefined, '脱附渲染失败'), JSON.stringify(err));
     }
   }
 
@@ -3891,19 +4659,19 @@ export class ExtensionLoader implements RustDeskClipboardNative {
     try {
       if (!shouldBindSurfaceBeforeForegroundRenderer(surfaceId, width, height)) {
         return errResult(ExtensionErrorCode.ERR_SURFACE_INVALID,
-          '前台恢复 Surface 无效', 'surfaceId=' + surfaceId + ' size=' + width.toString() + 'x' + height.toString());
+          t('common.extensionloader.6f2194', undefined, '前台恢复 Surface 无效'), 'surfaceId=' + surfaceId + ' size=' + width.toString() + 'x' + height.toString());
       }
       // A concurrent picture session (its page does not own the process surface) renders to its own surface only,
       // so it needs a real SurfaceId: a component id would draw to the other page's process surface.
       if (!bindProcessSurface && !/^[0-9]+$/.test(surfaceId.trim())) {
         return errResult(ExtensionErrorCode.ERR_SURFACE_INVALID,
-          '独立画面需要 SurfaceId', 'surfaceId=' + surfaceId);
+          t('common.extensionloader.5175f1', undefined, '独立画面需要 SurfaceId'), 'surfaceId=' + surfaceId);
       }
       if (bindProcessSurface) {
         const surfaceBound = rdpnapi.setXComponentSurfaceId(surfaceId, width, height) as boolean;
         if (!surfaceBound) {
           return errResult(ExtensionErrorCode.ERR_SURFACE_INVALID,
-            'setXComponentSurfaceId 失败', 'surfaceId=' + surfaceId);
+            t('common.extensionloader.36571e', undefined, 'setXComponentSurfaceId 失败'), 'surfaceId=' + surfaceId);
         }
         hilog.info(DOMAIN, TAG, '[ExtensionLoader] reattachRenderForForeground: surface rebound id=' + surfaceId);
       }
@@ -3911,14 +4679,14 @@ export class ExtensionLoader implements RustDeskClipboardNative {
         sessionId > 0 ? sessionId : -1) as number;
       if (rendererHandle <= 0) {
         return errResult(ExtensionErrorCode.ERR_SURFACE_INVALID,
-          'initRenderer 失败', 'surfaceId=' + surfaceId);
+          t('common.extensionloader.345ec2', undefined, 'initRenderer 失败'), 'surfaceId=' + surfaceId);
       }
       if (sessionId > 0 && !this.bindRendererToSession(rendererHandle, sessionId)) {
         // The protocol session is still alive, so a renderer that could not be
         // admitted to its owner must not remain as an unowned active target.
         try { rdpnapi.destroyRenderer(rendererHandle); } catch (_e) { /* best effort */ }
         return errResult(ExtensionErrorCode.ERR_NATIVE_CALL_FAILED,
-          'renderer owner 绑定失败', 'renderer=' + rendererHandle.toString() +
+          t('common.extensionloader.39c1df', undefined, 'renderer owner 绑定失败'), 'renderer=' + rendererHandle.toString() +
           ' session=' + sessionId.toString());
       }
       this.rendererHandle = rendererHandle;
@@ -3929,7 +4697,7 @@ export class ExtensionLoader implements RustDeskClipboardNative {
       hilog.error(DOMAIN, TAG, '[ExtensionLoader] reattachRenderForForeground: ' + JSON.stringify(err));
       this.rendererHandle = -1;
       return errResult(ExtensionErrorCode.ERR_NATIVE_CALL_FAILED,
-        'reattachRenderForForeground 失败', JSON.stringify(err));
+        t('common.extensionloader.3b0729', undefined, 'reattachRenderForForeground 失败'), JSON.stringify(err));
     }
   }
 
@@ -4028,7 +4796,7 @@ export class ExtensionLoader implements RustDeskClipboardNative {
 
   isVideoActive(): boolean {
     try {
-      return rdpnapi.isVideoPlaybackActive() as boolean;
+      return rdpnapi.isVideoPlaybackActive(this.nativeOwnerSessionArg()) as boolean;
     } catch (err) {
       hilog.warn(DOMAIN, TAG, '[ExtensionLoader] isVideoActive fallback: ' + JSON.stringify(err));
       return false;

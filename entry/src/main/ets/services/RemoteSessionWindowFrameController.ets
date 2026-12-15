@@ -1,6 +1,12 @@
 /** Per-ability PC window state. Maximized and immersive fullscreen are explicit. */
 import { display, window } from '@kit.ArkUI';
+import { ConfigurationConstant } from '@kit.AbilityKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
+import {
+  SessionWindowStatusDecision, SessionWindowStatusMemory, WINDOW_STATUS_FLOATING, WINDOW_STATUS_SPLIT_SCREEN,
+  decideSessionWindowStatus, initialSessionWindowStatusMemory
+} from './RemoteSessionWindowStatusPolicy';
+import { SessionWindowDecor } from './SessionWindowChromeMode';
 
 const DOMAIN: number = 0x0025;
 const TAG: string = 'SessionWindowFrame';
@@ -19,40 +25,39 @@ export class RemoteSessionWindowFrameController {
   private mainWindow: window.Window | null = null;
   private fullscreen: boolean = false;
   private transitioning: boolean = false;
+  // The page holds the window's chrome; what the system still shows comes from the two decors below.
+  private customTitle: boolean = false;
+  /** What the window shows while windowed and while fullscreen, as the page's chosen chrome mode asks. */
+  private windowedDecor: SessionWindowDecor = { decorHidden: false, buttonsVisible: true };
+  private fullscreenDecor: SessionWindowDecor = { decorHidden: false, buttonsVisible: true };
+  private buttonsHidden: boolean = false;
+  /** The page brought out buttons its mode keeps hidden (仅系统三键, pointer in the top-right corner). */
+  private buttonsRevealed: boolean = false;
   private systemMaximizePromotionTimer: number = -1;
   private onFullscreenChange: ((fullscreen: boolean) => void) | null = null;
+  private chromeListener: ((fullscreen: boolean) => void) | null = null;
+  private statusMemory: SessionWindowStatusMemory = initialSessionWindowStatusMemory();
   private readonly statusCallback = (status: window.WindowStatusType): void => {
     hilog.info(DOMAIN, TAG, 'window status=%{public}d transitioning=%{public}s',
       status, this.transitioning ? 'true' : 'false');
-    if (status === window.WindowStatusType.FULL_SCREEN) {
-      this.cancelSystemMaximizePromotion();
-      this.publishFullscreen(true);
-      this.applyHoverPolicy(true, false);
-    } else if (status === window.WindowStatusType.MAXIMIZE) {
-      // API24 PC can ignore the app immersive preference for the system title
-      // button and settle at work-area MAXIMIZE with ContainerModal still
-      // visible. Promote only after that animation has settled; calling
-      // maximize() from this callback synchronously causes an expand/shrink
-      // race. Repeated MAXIMIZE callbacks share one delayed transaction.
-      const immersive: boolean = this.readImmersiveLayout(false);
-      this.publishFullscreen(immersive);
-      this.applyHoverPolicy(true, !immersive);
-      if (!immersive && !this.transitioning) { this.scheduleSystemMaximizePromotion(); }
-    } else if (status === window.WindowStatusType.FLOATING) {
-      this.cancelSystemMaximizePromotion();
-      const leavingFullscreen: boolean = this.fullscreen;
-      this.publishFullscreen(false);
-      this.applyHoverPolicy(true, true);
-      if (leavingFullscreen && !this.transitioning) { this.restoreWindowedPresentation(); }
-    } else if (status === window.WindowStatusType.SPLIT_SCREEN) {
-      this.cancelSystemMaximizePromotion();
-      // Split geometry belongs to the system window manager. Restore only
-      // decor/insets; never call recover() or apply floating geometry here.
-      const leavingFullscreen: boolean = this.fullscreen;
-      this.publishFullscreen(false);
-      this.applyHoverPolicy(true, true);
-      if (leavingFullscreen && !this.transitioning) { this.restoreWindowedPresentation(); }
+    // API24 PC can ignore the app immersive preference for the system title button and settle at work-area MAXIMIZE
+    // with ContainerModal still visible; the policy then asks for a promotion once that animation has settled
+    // (calling maximize() from this callback synchronously causes an expand/shrink race, and repeated MAXIMIZE
+    // callbacks share one delayed transaction). Split geometry belongs to the system window manager: restore only
+    // decor/insets there, never recover() or floating geometry.
+    const decision: SessionWindowStatusDecision = decideSessionWindowStatus(this.statusMemory, status as number,
+      status === window.WindowStatusType.MAXIMIZE ? this.readImmersiveLayout(false) : false, this.transitioning);
+    this.statusMemory = decision.memory;
+    if (status !== window.WindowStatusType.MAXIMIZE) { this.cancelSystemMaximizePromotion(); }
+    if (!decision.publish) { return; }
+    if (decision.restoredFromMinimize) {
+      hilog.info(DOMAIN, TAG, 'restored from minimize fullscreen=%{public}s',
+        decision.memory.fullscreen ? 'true' : 'false');
     }
+    this.publishFullscreen(decision.memory.fullscreen);
+    this.applyStatusPresentation();
+    if (decision.schedulePromotion) { this.scheduleSystemMaximizePromotion(); }
+    if (decision.restoreWindowed) { this.restoreWindowedPresentation(); }
   };
 
   attach(mainWindow: window.Window,
@@ -88,7 +93,131 @@ export class RemoteSessionWindowFrameController {
     this.onFullscreenChange = null;
     this.fullscreen = false;
     this.transitioning = false;
+    this.customTitle = false;
+    this.windowedDecor = { decorHidden: false, buttonsVisible: true };
+    this.fullscreenDecor = { decorHidden: false, buttonsVisible: true };
+    this.buttonsHidden = false;
+    this.chromeListener = null;
+    this.statusMemory = initialSessionWindowStatusMemory();
     this.cancelSystemMaximizePromotion();
+  }
+
+  /** The page that draws the title bar hears each fullscreen change, and the current state at once. */
+  setChromeListener(listener: ((fullscreen: boolean) => void) | null): void {
+    this.chromeListener = listener;
+    if (listener !== null) { listener(this.fullscreen); }
+  }
+
+  /**
+   * Hands the title bar to the page (true) or back to the system (false). While windowed the system keeps only its
+   * three buttons, which float over the page's bar; while fullscreen nothing of the system's shows at the top edge,
+   * so the page must offer its own way out. Returns whether the window is now in the requested mode.
+   */
+  setCustomTitle(enabled: boolean): boolean {
+    const decor: SessionWindowDecor = { decorHidden: enabled, buttonsVisible: true };
+    this.setChromeDecor(decor, decor);
+    return this.customTitle === enabled;
+  }
+
+  /**
+   * Hands the window's chrome to the page with what the system keeps in each state: its title bar or not, and its
+   * three buttons or not while windowed. Applies at once to the state the window is in, and to the other one when
+   * the window gets there. Returns whether the page now holds the chrome; a window that refuses to hide its title
+   * bar keeps the system's chrome in both states.
+   */
+  setChromeDecor(windowed: SessionWindowDecor, fullscreen: SessionWindowDecor): boolean {
+    const mainWindow: window.Window | null = this.mainWindow;
+    if (mainWindow === null) { return false; }
+    this.buttonsRevealed = false;
+    this.windowedDecor = { decorHidden: windowed.decorHidden, buttonsVisible: windowed.buttonsVisible };
+    this.fullscreenDecor = { decorHidden: fullscreen.decorHidden, buttonsVisible: true };
+    this.customTitle = windowed.decorHidden || fullscreen.decorHidden;
+    if (!this.applyDecor()) {
+      this.windowedDecor = { decorHidden: false, buttonsVisible: true };
+      this.fullscreenDecor = { decorHidden: false, buttonsVisible: true };
+      this.customTitle = false;
+      this.applyDecor();
+    }
+    this.applyDecorTheme();
+    this.applyStatusPresentation();
+    hilog.info(DOMAIN, TAG, 'chrome decor windowed=%{public}s/%{public}s fullscreen=%{public}s held=%{public}s',
+      windowed.decorHidden ? 'hidden' : 'system', windowed.buttonsVisible ? 'buttons' : 'nobuttons',
+      fullscreen.decorHidden ? 'hidden' : 'system', this.customTitle ? 'true' : 'false');
+    return this.customTitle || (!windowed.decorHidden && !fullscreen.decorHidden);
+  }
+
+  /** Brings out, or puts back, the three buttons the windowed mode keeps hidden. */
+  setTitleButtonsRevealed(revealed: boolean): void {
+    if (revealed === this.buttonsRevealed) { return; }
+    this.buttonsRevealed = revealed;
+    if (this.customTitle) { this.applyDecor(); }
+  }
+
+  /** Whether the page holds the window's chrome (some state hides the system's title bar for it). */
+  holdsChrome(): boolean { return this.customTitle; }
+
+  private currentDecor(): SessionWindowDecor {
+    return this.fullscreen ? this.fullscreenDecor : this.windowedDecor;
+  }
+
+  /** The system's title bar and buttons for the state the window is in. False when the window refuses. */
+  private applyDecor(): boolean {
+    const mainWindow: window.Window | null = this.mainWindow;
+    if (mainWindow === null) { return false; }
+    const decor: SessionWindowDecor = this.currentDecor();
+    try {
+      mainWindow.setWindowDecorVisible(!decor.decorHidden);
+    } catch (err) {
+      hilog.warn(DOMAIN, TAG, 'window decor failed: %{public}s', JSON.stringify(err));
+      return false;
+    }
+    const hideButtons: boolean = decor.decorHidden && !decor.buttonsVisible && !this.buttonsRevealed;
+    if (hideButtons !== this.buttonsHidden) {
+      try {
+        mainWindow.setWindowTitleButtonVisible(!hideButtons, !hideButtons, !hideButtons);
+        this.buttonsHidden = hideButtons;
+      } catch (err) {
+        // The buttons stay; the page's bar still offers its own.
+        hilog.warn(DOMAIN, TAG, 'title buttons failed: %{public}s', JSON.stringify(err));
+      }
+    }
+    return true;
+  }
+
+  /**
+   * The three buttons' glyphs match the page's bar, which follows the app theme (AppStorage 'currentTheme'); the
+   * system's own choice while the system draws the title bar. Called again when the theme changes.
+   */
+  applyDecorTheme(): void {
+    const mainWindow: window.Window | null = this.mainWindow;
+    if (mainWindow === null) { return; }
+    const dark: boolean = AppStorage.get<string>('currentTheme') === 'dark';
+    try {
+      mainWindow.setDecorButtonStyle({
+        colorMode: !this.currentDecor().decorHidden ? ConfigurationConstant.ColorMode.COLOR_MODE_NOT_SET :
+          dark ? ConfigurationConstant.ColorMode.COLOR_MODE_DARK : ConfigurationConstant.ColorMode.COLOR_MODE_LIGHT
+      });
+    } catch (_err) {}
+  }
+
+  /** Width in vp of the system's three buttons at the top right; 0 when it shows none (fullscreen). */
+  titleButtonsWidth(): number {
+    const mainWindow: window.Window | null = this.mainWindow;
+    if (mainWindow === null) { return 0; }
+    try { return Math.max(0, mainWindow.getTitleButtonRect().width); } catch (_err) { return 0; }
+  }
+
+  /** Drags the window; only takes effect when called from a press on the page's bar. */
+  startMoving(): void {
+    const mainWindow: window.Window | null = this.mainWindow;
+    if (mainWindow === null || this.fullscreen) { return; }
+    void mainWindow.startMoving().catch((_err: Error): void => {});
+  }
+
+  minimize(): void {
+    const mainWindow: window.Window | null = this.mainWindow;
+    if (mainWindow === null) { return; }
+    void mainWindow.minimize().catch((_err: Error): void => {});
   }
 
   isFullscreen(): boolean { return this.fullscreen; }
@@ -117,6 +246,26 @@ export class RemoteSessionWindowFrameController {
     }
   }
 
+  isWindowFocused(): boolean {
+    const mainWindow: window.Window | null = this.mainWindow;
+    if (mainWindow === null) { return false; }
+    try { return mainWindow.isFocused(); } catch (_err) { return false; }
+  }
+
+  /** Activation changes of the attached window (true = active); null when no window or no event support. */
+  watchActivation(listener: (active: boolean) => void): (() => void) | null {
+    const mainWindow: window.Window | null = this.mainWindow;
+    if (mainWindow === null) { return null; }
+    const callback = (event: window.WindowEventType): void => {
+      if (event === window.WindowEventType.WINDOW_ACTIVE) { listener(true); }
+      else if (event === window.WindowEventType.WINDOW_INACTIVE) { listener(false); }
+    };
+    try { mainWindow.on('windowEvent', callback); } catch (_err) { return null; }
+    return (): void => {
+      try { mainWindow.off('windowEvent', callback); } catch (_err) { /* The window is already gone. */ }
+    };
+  }
+
   async toggle(): Promise<boolean> {
     if (this.transitioning) { return false; }
     return this.fullscreen ? await this.exitFullscreen() : await this.enterFullscreen();
@@ -135,10 +284,11 @@ export class RemoteSessionWindowFrameController {
       mainWindow.setImmersiveModeEnabledState(true);
       // maximize(ENTER_IMMERSIVE) is the platform's single system-level
       // transition. Keep decor enabled so the title hot zone remains the
-      // official mouse escape path; F11 provides the keyboard path.
-      mainWindow.setWindowDecorVisible(true);
+      // official mouse escape path; F11 provides the keyboard path. A page that
+      // draws its own title bar provides its own escape instead.
+      mainWindow.setWindowDecorVisible(!this.fullscreenDecor.decorHidden);
       await mainWindow.maximize(window.MaximizePresentation.ENTER_IMMERSIVE);
-      try { await mainWindow.setTitleAndDockHoverShown(true, false); } catch (_err) {}
+      try { await mainWindow.setTitleAndDockHoverShown(!this.fullscreenDecor.decorHidden, false); } catch (_err) {}
       const verified: boolean = await this.waitForFullDisplayGeometry(mainWindow);
       this.publishFullscreen(verified);
       hilog.info(DOMAIN, TAG,
@@ -239,7 +389,7 @@ export class RemoteSessionWindowFrameController {
 
   private async restoreFloatingPresentationAsync(mainWindow: window.Window): Promise<void> {
     try { await mainWindow.setWindowLayoutFullScreen(false); } catch (_err) {}
-    try { mainWindow.setWindowDecorVisible(true); } catch (_err) {}
+    try { mainWindow.setWindowDecorVisible(!this.windowedDecor.decorHidden); } catch (_err) {}
     try { await mainWindow.setTitleAndDockHoverShown(true, true); } catch (_err) {}
     // Keep the next system maximize immersive; this preference has no visual
     // effect while the window is floating.
@@ -247,8 +397,34 @@ export class RemoteSessionWindowFrameController {
   }
 
   private publishFullscreen(fullscreen: boolean): void {
+    const changed: boolean = fullscreen !== this.fullscreen;
     this.fullscreen = fullscreen;
+    if (changed) { this.buttonsRevealed = false; }
+    if (changed && this.customTitle) {
+      // Windowed and fullscreen may each keep a different part of the system's chrome.
+      this.applyDecor();
+      this.applyDecorTheme();
+    }
+    // An explicit enter/exit is what the next repeated status callback must keep.
+    this.statusMemory = {
+      status: this.statusMemory.status, fullscreen: fullscreen,
+      minimizedFromFullscreen: this.statusMemory.minimizedFromFullscreen
+    };
     if (this.onFullscreenChange !== null) { this.onFullscreenChange(fullscreen); }
+    if (this.chromeListener !== null) { this.chromeListener(fullscreen); }
+  }
+
+  /**
+   * The system's hover title and dock for the status the window is in: a floating or split window has neither to
+   * hide; maximized or fullscreen, the system's title stays away while the page draws its own.
+   */
+  private applyStatusPresentation(): void {
+    const status: number = this.statusMemory.status;
+    if (status === WINDOW_STATUS_FLOATING || status === WINDOW_STATUS_SPLIT_SCREEN) {
+      this.applyHoverPolicy(true, true);
+      return;
+    }
+    this.applyHoverPolicy(!this.currentDecor().decorHidden, !this.fullscreen);
   }
 
   private applyHoverPolicy(titleShown: boolean, dockShown: boolean): void {

@@ -12,10 +12,17 @@
 #define GL_RENDERER_H
 
 #include "rdp/rdp_presentation_metrics.h"
+#include "rdp/rdp_graphics_lifecycle.h"
 #include "native_image_context_policy.h"
+#include "presentation_geometry_policy.h"
 #include "video_perf_counters.h"
+#include "frame_motion_policy.h"
+#include "frame_motion_clock.h"
 
+#include <array>
+#include <memory>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <functional>
@@ -28,11 +35,20 @@
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
 
+namespace Render { class PlanarVideoFrame; }
+
 #if defined(__GNUC__) || defined(__clang__)
 #define REMOTEDESK_RENDER_INTERNAL __attribute__((visibility("hidden")))
 #else
 #define REMOTEDESK_RENDER_INTERNAL
 #endif
+
+struct RendererPresentedOutput {
+    int width = 0;
+    int height = 0;
+    double scalePercent = 0;
+    Render::PresentationGeometrySize decodedSize {0, 0};
+};
 
 struct RendererCanvasTransformSnapshot {
     bool valid = false;
@@ -61,7 +77,7 @@ public:
      * @param height        初始高度
      * @return 0=成功, 负数=错误码
      */
-    int Init(const std::string& xcomponentId, int width, int height);
+    int Init(const std::string& xcomponentId, int width, int height, bool offscreen = false);
 
     /**
      * 渲染一帧 (OES 外部纹理路径 — 硬解输出)
@@ -74,7 +90,8 @@ public:
     /** Present one OES frame and return the actual EGL swap result. */
     REMOTEDESK_RENDER_INTERNAL RdpPresentMetrics PresentFrame(
         GLuint textureId,
-        const Render::NativeImageTransform& textureTransform);
+        const Render::NativeImageTransform& textureTransform,
+        Render::PresentationGeometrySize picture = {0, 0});
 
     /**
      * 渲染原始 BGRA 像素帧 (RDP GDI 直出路径 — 无需硬解)
@@ -87,7 +104,11 @@ public:
     void RenderRawBGRARect(const uint8_t* bgraData, int width, int height, int stride,
                            int dirtyX, int dirtyY, int dirtyWidth, int dirtyHeight);
     RdpPresentMetrics PresentRawBGRA(const uint8_t* bgraData, int width, int height,
-                                     int stride, uint64_t generation);
+                                     int stride, uint64_t generation,
+                                     Render::PresentationGeometrySize decodedSize = {0, 0});
+    // An 8-bit 4:2:0 or 4:4:4 SDR frame, converted to the raw BGRA texture on the
+    // GPU and drawn like PresentRawBGRA. Unsupported: the caller converts it.
+    RdpPresentMetrics PresentPlanarYuv(const Render::PlanarVideoFrame& frame, uint64_t generation);
     RdpPresentMetrics PresentRawBGRARect(const uint8_t* bgraData, int width, int height,
                                          int stride, int dirtyX, int dirtyY,
                                          int dirtyWidth, int dirtyHeight, uint64_t generation);
@@ -106,6 +127,7 @@ public:
      */
     void Resize(int width, int height);
     void SetSourceSize(int width, int height);
+    RdpSourceSizeResult TrySetRdpSourceSize(const RdpRendererGeometryRequest& size);
     void SetOesSourceSize(int width, int height);
     /** Apply a local canvas transform. Pan uses a top-left surface origin.
      *  Returns the published transform version, or zero for invalid input. */
@@ -117,10 +139,10 @@ public:
     /** Register the active RDP session wake callback independently of decoder ownership. */
     void SetSessionRedrawCallback(std::function<void()> callback);
     /**
-     * 截屏: ask for the next presented frame, read back at the remote picture's own size (at most 4096 on
+     * 截屏 (Pro): ask for the next presented frame, read back at the remote picture's own size (at most 4096 on
      * the long edge) without the local zoom, pan, rotation or flips. Asks for a redraw so a still desktop answers.
      */
-    uint64_t RequestFrameCapture();
+    uint64_t RequestFrameCapture(int maxEdge = 4096);
     /** Waits for that capture off the UI and GL threads: RGBA, top row first. False on timeout or failure. */
     bool WaitFrameCapture(uint64_t token, int timeoutMs, std::vector<uint8_t>& rgba, int& width, int& height);
     /** Redraw the retained raw frame on the caller's renderer-owner thread. */
@@ -130,6 +152,24 @@ public:
 
     /** 最近一秒的实际 swap/presentation 统计；读取不会清零计数。 */
     RdpPresentationMetricsSnapshot GetPresentationStats();
+
+    /**
+     * Picture transitions drawn over the presented frame (frame_motion_policy.h). Display only: viewport snapshots,
+     * input geometry and 截屏 never see them.
+     */
+    bool HoldFrameReveal();
+    bool StartFrameReveal(float originX, float originY, bool depth);
+    bool ArmResolutionReveal(float originX, float originY);
+    bool ArmCrossfadeMotion();
+    void CancelFrameMotion();
+
+    enum class ActivePresentationPath : uint8_t {
+        Auto = 0,
+        RawBgra = 1,
+        Oes = 2,
+    };
+    void SetActivePresentationPath(ActivePresentationPath path);
+    ActivePresentationPath GetActivePresentationPath() const;
 
     /** Keep the drawing window's buffers at the rendered size (a window made from a SurfaceId keeps its first size). */
     void ApplyBufferGeometryLocked(int width, int height);
@@ -151,11 +191,14 @@ public:
     // restore and PIP). A renderer on another SurfaceId (a concurrent picture session's own window, which never binds
     // the process surface) follows only its own surface.
     bool FollowsProcessSurface() const { return usesProcessSurface_ || followsProcessSurface_; }
-    // A concurrent session's page lost its own surface: stop presenting to it.
+    // Any renderer whose surface was destroyed must stop presenting and skip EGL window teardown,
+    // even if another page later rebinds the process surface and clears global g_surfaceDetached.
     void MarkOwnSurfaceDestroyed() { ownSurfaceDetached_.store(true, std::memory_order_release); }
     bool OwnSurfaceDetached() const {
-        return !FollowsProcessSurface() && ownSurfaceDetached_.load(std::memory_order_acquire);
+        return ownSurfaceDetached_.load(std::memory_order_acquire);
     }
+    bool IsProcessSurfaceSuperseded() const;
+    bool IsSurfaceUnavailableLocked(bool followsProcessSurface) const;
 
     /** 获取当前宽度 */
     int GetWidth() const { return snapshotSurfaceWidth_.load(std::memory_order_acquire); }
@@ -178,7 +221,8 @@ public:
                              int& sourceWidth, int& sourceHeight,
                              int& surfaceWidth, int& surfaceHeight,
                              uint64_t& transformVersion,
-                             uint64_t* presentedTransformVersion = nullptr) const;
+                             uint64_t* presentedTransformVersion = nullptr,
+                             RendererPresentedOutput* output = nullptr) const;
     RendererCanvasTransformSnapshot GetCanvasTransformSnapshot() const;
 
     // R1: NapiTestRender 使用的 accessor
@@ -204,10 +248,15 @@ private:
     GLint  canvasFlipYLocation_; // uniform uCanvasFlipY 位置
     // The OES texture the current OES program was linked for (0: none sampled yet).
     GLuint oesProgramTexture_ = 0;
+    // The last presented OES frame, for a retained redraw while the hardware decoder owns the picture
+    // (retained_present_policy.h). 0: nothing to redraw on the OES path.
+    GLuint oesRetainedTexture_ = 0;
+    Render::NativeImageTransform oesRetainedTransform_ {};
     std::mutex captureMutex_;
     std::condition_variable captureCv_;
     uint64_t captureNextToken_ = 0;
     uint64_t captureRequestToken_ = 0;
+    int captureMaxEdge_ = 4096;
     uint64_t captureDoneToken_ = 0;
     std::vector<uint8_t> capturePixels_;
     int captureWidth_ = 0;
@@ -232,6 +281,22 @@ private:
     // so a previous software frame cannot size a later session.
     int rawPresentationWidth_;
     int rawPresentationHeight_;
+    Render::PresentationGeometrySize rawDecodedSize_ {0, 0};
+    // Planar YUV path: Y, U and V integer textures drawn into rawTexture_.
+    GLuint planarProgram_ = 0;
+    GLuint planarFbo_ = 0;
+    std::array<GLuint, 3> planarTextures_ {0, 0, 0};
+    std::array<int, 3> planarTextureWidth_ {0, 0, 0};
+    std::array<int, 3> planarTextureHeight_ {0, 0, 0};
+    // Internal format of each plane texture (R8UI, R16UI, RG16UI): an 8-bit and a 10-bit stream of the same size
+    // must not share a texture allocation.
+    std::array<GLenum, 3> planarTextureFormat_ {0, 0, 0};
+    GLint planarSubLocation_ = -1;
+    GLint planarScaleLocation_ = -1;
+    GLint planarMatrixLocation_ = -1;
+    GLint planarShiftLocation_ = -1;
+    GLint planarInterleavedLocation_ = -1;
+    GLint planarTransferLocation_ = -1;
 
     // 共享 GL 几何体
     GLuint vbo_;             // 全屏四边形顶点缓冲
@@ -246,6 +311,7 @@ private:
     // rewrite the software path.
     int  sourceWidth_;
     int  sourceHeight_;
+    RdpRendererGeometryRequest lastRdpSourceSize_;
     int  oesSourceWidth_;
     int  oesSourceHeight_;
     enum class PresentationPath : uint8_t {
@@ -287,6 +353,10 @@ private:
     std::atomic<uint64_t> snapshotTransformVersion_;
     // Success receipt for this exact coherent geometry, published after EGL swap.
     std::atomic<uint64_t> snapshotPresentedTransformVersion_;
+    std::atomic<int> snapshotOutputWidth_ {0};
+    std::atomic<int> snapshotOutputHeight_ {0};
+    std::atomic<int> snapshotDecodedWidth_ {0};
+    std::atomic<int> snapshotDecodedHeight_ {0};
     std::atomic<int> snapshotRotationQuarterTurns_;
     std::atomic<bool> snapshotFlipX_;
     std::atomic<bool> snapshotFlipY_;
@@ -296,8 +366,11 @@ private:
     void* explicitNativeWindow_;
     bool usesProcessSurface_;
     bool followsProcessSurface_ = false;
+    // Draws into a pbuffer: there is no window, and none is missing.
+    bool offscreen_ = false;
     // The native window this renderer's EGL surface draws into (explicit or the process one at init).
     void* eglNativeWindow_ = nullptr;
+    uint64_t boundProcessSurfaceGeneration_ = 0;
     std::atomic<bool> ownSurfaceDetached_ {false};
     bool initialized_;
     bool destroying_;
@@ -305,10 +378,47 @@ private:
     std::mutex redrawCallbackMutex_;
     std::function<void()> redrawCallback_;
     std::function<void()> sessionRedrawCallback_;
+    std::atomic<uint8_t> activePresentationPath_{static_cast<uint8_t>(ActivePresentationPath::Auto)};
     RdpPresentationMetrics presentationMetrics_;
 
+    // Picture transitions. motionMutex_ is never held while presenting GL work or calling a redraw callback.
+    std::mutex motionMutex_;
+    Render::FrameMotionState motion_;
+    std::unique_ptr<Render::FrameMotionClock> motionClock_;
+    // The vsync tick reaches the renderer only through this link, which Destroy() clears under its mutex.
+    struct MotionLink;
+    std::shared_ptr<MotionLink> motionLink_;
+    GLuint motionProgram_ = 0;
+    GLint motionSizeLocation_ = -1;
+    GLint motionCenterLocation_ = -1;
+    GLint motionRadiusLocation_ = -1;
+    GLint motionFeatherLocation_ = -1;
+    GLint motionRingLocation_ = -1;
+    GLint motionDotRadiusLocation_ = -1;
+    GLint motionDotAlphaLocation_ = -1;
+    GLint motionBlurLocation_ = -1;
+    GLint motionBlurTexelLocation_ = -1;
+    GLint motionOutsideSnapshotLocation_ = -1;
+    GLint motionCrossfadeAlphaLocation_ = -1;
+    GLint motionSnapshotMapLocation_ = -1;
+    GLint motionSnapshotSamplerLocation_ = -1;
+    GLint motionBlurSamplerLocation_ = -1;
+    GLuint motionSnapshotTexture_ = 0;
+    GLuint motionSnapshotFbo_ = 0;
+    int motionSnapshotWidth_ = 0;
+    int motionSnapshotHeight_ = 0;
+    // The picture viewport (top-left origin) when the snapshot was taken; a crossfade remaps it after a resize.
+    Render::FrameMotionRect motionSnapshotViewport_ {};
+    GLuint motionBlurTexture_ = 0;
+    GLuint motionBlurFbo_ = 0;
+    int motionBlurWidth_ = 0;
+    int motionBlurHeight_ = 0;
+    bool motionProgramFailed_ = false;
+
     // 内部方法
-    bool InitEGL(const std::string& xcomponentId);
+    static constexpr int kWindowSurfaceUnavailable = -3;
+    int InitEGL(const std::string& xcomponentId, bool offscreen);
+    int CreateEglSurface(bool offscreen, EGLNativeWindowType window);
     bool InitGL();
     GLuint CompileShader(GLenum type, const char* source);
     GLuint CreateShaderProgram();
@@ -322,18 +432,40 @@ private:
     bool   UploadRawPixelsWithPbo(const uint8_t* uploadData, int uploadW, int uploadH,
                                   int sourceStride, int uploadX, int uploadY);
     void   DestroyUploadPbosLocked();
+    void   SetSourceSizeLocked(int width, int height);
     void   ApplyPendingCanvasTransformLocked();
     void   RequestRedraw();
     void   CalculateViewport(int sourceWidth, int sourceHeight,
                              int& vpX, int& vpY, int& vpW, int& vpH) const;
     void   CalculateActiveViewport(int& vpX, int& vpY, int& vpW, int& vpH) const;
-    void   PublishViewportSnapshot(int vpX, int vpY, int vpW, int vpH, bool presented = false);
+    void   PublishViewportSnapshot(int vpX, int vpY, int vpW, int vpH,
+                                   bool presented = false, int outputWidth = 0, int outputHeight = 0,
+                                   Render::PresentationGeometrySize decodedSize = {0, 0});
+    RdpPresentMetrics DrawRawTextureLocked(RdpPresentMetrics metrics,
+                                           std::chrono::steady_clock::time_point uploadBeginAt,
+                                           int width, int height);
+    bool   ConvertPlanarLocked(const Render::PlanarVideoFrame& frame);
+    void   DestroyPlanarLocked(bool hasCurrent);
     RdpPresentMetrics RenderRawBGRAInternal(const uint8_t* bgraData, int width, int height,
                                             int stride, bool useDirtyRect, int dirtyX,
                                             int dirtyY, int dirtyWidth, int dirtyHeight,
                                             uint64_t generation, size_t dataSize = 0,
-                                            bool compactDirtyBuffer = false);
+                                            bool compactDirtyBuffer = false,
+                                            Render::PresentationGeometrySize decodedSize = {0, 0});
     RdpPresentMetrics RenderRetainedFrameLocked(uint64_t expectedGeneration);
+    RdpPresentMetrics PresentOesFrameLocked(GLuint textureId, const Render::NativeImageTransform& textureTransform,
+                                            Render::PresentationGeometrySize picture);
+
+    // Picture transitions, on the presenting thread with lifecycleMutex_ held and the context current.
+    Render::FrameMotionFrame BeginMotionFrameLocked(int contentWidth, int contentHeight);
+    static void ApplyMotionViewport(const Render::FrameMotionFrame& frame, int& vpX, int& vpY, int& vpW, int& vpH);
+    void FinishMotionFrameLocked(const Render::FrameMotionFrame& frame, int contentWidth, int contentHeight);
+    bool EnsureMotionProgramLocked();
+    bool CopySurfaceToMotionTargetLocked(GLuint& texture, GLuint& fbo, int& targetWidth, int& targetHeight,
+                                         int width, int height, bool linear);
+    void ReleaseMotionTargetsLocked();
+    void DestroyMotionResourcesLocked(bool hasCurrent);
+    void StartMotionClock();
 };
 
 // ============================================================
@@ -348,6 +480,8 @@ private:
 bool AcquireSharedEglDisplayLease(EGLDisplay& display);
 /** Release a lease taken with AcquireSharedEglDisplayLease, after the caller's contexts are gone. */
 void ReleaseSharedEglDisplayLease(EGLDisplay display);
+/** Defer process-display termination if private context cleanup could not be confirmed. */
+void ReleaseSharedEglDisplayLease(EGLDisplay display,bool safeToTerminate);
 
 namespace RendererNapi {
     struct OwnedRendererCreationResult {
@@ -356,8 +490,8 @@ namespace RendererNapi {
         uint64_t rendererGeneration = 0;
     };
     napi_value Init(napi_env env, napi_value exports);
-    void MakeCurrent(int64_t handle);
-    void MakeCurrent(int64_t handle, const Render::DecoderSessionIdentity& owner);
+    bool MakeCurrent(int64_t handle);
+    bool MakeCurrent(int64_t handle, const Render::DecoderSessionIdentity& owner);
     void ReleaseCurrent(int64_t handle);
     void ReleaseCurrent(int64_t handle, const Render::DecoderSessionIdentity& owner);
     void SetRendererSourceSize(int64_t handle, int width, int height);
@@ -372,9 +506,18 @@ namespace RendererNapi {
     REMOTEDESK_RENDER_INTERNAL RdpPresentMetrics PresentNative(
         int64_t handle, const Render::DecoderSessionIdentity& owner,
         GLuint textureId,
-        const Render::NativeImageTransform& textureTransform);
+        const Render::NativeImageTransform& textureTransform,
+        Render::PresentationGeometrySize picture = {0, 0},
+        uint64_t expectedGeneration = 0);
     void SetActiveSourceSize(int width, int height);
     void SetActiveSourceSize(const Render::DecoderSessionIdentity& owner, int width, int height);
+    // The RDP producer only needs a bound generation. The worker validates
+    // renderer readiness when it presents, outside the FreeRDP callbacks.
+    RdpPresentationTarget GetRdpFrameSubmissionTarget(const Render::DecoderSessionIdentity& owner);
+    RdpPresentationTarget GetRdpFrameSubmissionTargetUnderOwnerLease(
+        const Render::DecoderSessionIdentity& owner);
+    RdpSourceSizeResult TrySetActiveRdpSourceSize(const Render::DecoderSessionIdentity& owner,
+                                                 const RdpRendererGeometryRequest& size);
     RdpPresentationTarget GetActivePresentationTarget();
     RdpPresentationTarget GetActivePresentationTarget(const Render::DecoderSessionIdentity& owner);
     // The caller must already hold the shared session sink lease. This is used
@@ -388,6 +531,9 @@ namespace RendererNapi {
     RdpPresentMetrics PresentRawBgraActive(const Render::DecoderSessionIdentity& owner,
                                            const uint8_t* data, size_t size, int width,
                                            int height, int stride, uint64_t generation);
+    // Unsupported when the renderer cannot convert this frame itself.
+    RdpPresentMetrics PresentPlanarYuvActive(const Render::DecoderSessionIdentity& owner,
+                                             const Render::PlanarVideoFrame& frame, uint64_t generation);
     RdpPresentMetrics PresentRawBgraRectActive(const uint8_t* data, size_t size, int width,
                                                int height, int stride, int dirtyX, int dirtyY,
                                                int dirtyWidth, int dirtyHeight,
@@ -411,9 +557,11 @@ namespace RendererNapi {
     int RenderRawBgraRectActive(const uint8_t* data, size_t size, int width, int height, int stride,
                                 int dirtyX, int dirtyY, int dirtyWidth, int dirtyHeight);
     int RenderRawBgraActive(const Render::DecoderSessionIdentity& owner,
-                            const uint8_t* data, size_t size, int width, int height, int stride);
+                            const uint8_t* data, size_t size, int width, int height, int stride,
+                            Render::PresentationGeometrySize decodedSize = {0, 0});
     void RenderRetained(int64_t handle, const Render::DecoderSessionIdentity& owner);
     bool SetActiveRenderer(int64_t handle, const Render::DecoderSessionIdentity& owner);
+    int64_t CreateOffscreenRenderer(const Render::DecoderSessionIdentity& owner);
     void SetActiveRenderer(int64_t handle);
     // The caller must already hold the shared session sink lease. This is a
     // validation-only boundary for two-phase bind/init paths which cannot
@@ -444,7 +592,7 @@ namespace RendererNapi {
         int64_t handle, const Render::DecoderSessionIdentity& owner);
     /** Return the live renderer token for an exact session owner, or zero. */
     int64_t GetActiveRendererHandle(const Render::DecoderSessionIdentity& owner);
-    void SetActiveSessionOwner(const Render::DecoderSessionIdentity& owner);
+    void SetActiveSessionOwner(const Render::DecoderSessionIdentity& owner, bool adoptPending = true);
     void ClearActiveSessionOwner(const Render::DecoderSessionIdentity& owner);
     void SetRendererRedrawCallback(int64_t handle, std::function<void()> callback);
     void SetRendererRedrawCallback(int64_t handle, const Render::DecoderSessionIdentity& owner,
@@ -464,6 +612,9 @@ namespace RendererNapi {
     void InvalidateActivePresentation(const Render::DecoderSessionIdentity& owner);
     bool ReenableActivePresentation();
     bool ReenableActivePresentation(const Render::DecoderSessionIdentity& owner);
+    void SetActivePresentationPath(const Render::DecoderSessionIdentity& owner,
+                                   GLRenderer::ActivePresentationPath path);
+    bool ArmActiveCrossfadeMotion(const Render::DecoderSessionIdentity& owner);
     void DeactivateRenderer(int64_t handle);
     void DeactivateRenderer(int64_t handle, const Render::DecoderSessionIdentity& owner);
     void DestroyRendererHandle(int64_t handle);

@@ -1,26 +1,39 @@
 import { http } from '@kit.NetworkKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
-import { RustDeskProAccountState, RustDeskProAddressBook } from '../model/RustDeskProModels';
+import { RustDeskProAccountState, RustDeskProAddressBook, RustDeskProHttpIdentity } from '../model/RustDeskProModels';
 import { CURRENT_RELEASE_VERSION } from './ReleaseNotesRegistry';
 import { rustDeskRelayIdFingerprint } from './RustDeskRelaySavePolicy';
 import {
   buildRustDeskProLoginRequest,
   buildRustDeskProMinimalLoginRequest,
+  buildRustDeskProVerificationRequest,
   normalizeRustDeskProServerUrl,
   parseRustDeskProAddressBookPage,
+  rustDeskProPageTotal,
   parseRustDeskProAddressBookResponse,
   parseRustDeskProLoginResponse,
   parseRustDeskProPersonalAddressBookResponse,
   parseRustDeskProSharedAddressBookProfiles,
+  parseRustDeskProVerificationResponse,
   rustDeskProApiRouteId,
+  rustDeskProReadRouteUnavailable,
   RustDeskProApiError,
-  RustDeskProLoginResult
+  RustDeskProLoginChallenge,
+  RustDeskProLoginResult,
+  RustDeskProOidcProvider, RustDeskProOidcAuthorization,
+  RustDeskProOidcRequest,
+  parseRustDeskProOidcProviders, parseRustDeskProOidcAuthorization, parseRustDeskProOidcQuery
 } from './RustDeskProApiPolicy';
+import { t } from './i18n/I18nService';
 
 const HTTP_TIMEOUT_MS: number = 15000;
 const APP_VERSION: string = CURRENT_RELEASE_VERSION;
 const LOG_DOMAIN: number = 0x0001;
 const LOG_TAG: string = 'RustDeskProApi';
+const MAX_ADDRESS_BOOK_PAGES: number = 100;
+const MAX_ADDRESS_BOOKS: number = 100;
+const MAX_ADDRESS_BOOK_PEERS: number = 10000;
+const ADDRESS_BOOK_DEADLINE_MS: number = 60000;
 
 interface RustDeskProHttpResponse {
   status: number
@@ -72,7 +85,7 @@ export class RustDeskProApiService {
     return RustDeskProApiService.instance;
   }
 
-  private async request(account: RustDeskProAccountState, path: string, method: http.RequestMethod,
+  private async request(account: RustDeskProHttpIdentity, path: string, method: http.RequestMethod,
     body: Object | null): Promise<RustDeskProHttpResponse> {
     const client: http.HttpRequest = http.createHttp();
     try {
@@ -110,10 +123,13 @@ export class RustDeskProApiService {
       } catch (_err) {
         throw new RustDeskProApiError(
           'network_error',
-          'Pro API 网络请求失败（请求 ' + routeId +
-          '，端点编号 ' + endpointId + '）');
+          t('rustdesk.rustdeskproapiservice.f56511', undefined, '账号 API 无法访问，请检查 API 地址、网络和服务器证书后重试（请求 ') + routeId +
+          t('rustdesk.rustdeskproapiservice.da6a94', undefined, '，地址编号 ') + endpointId + t('common.punct.close_paren', undefined, '）'));
       }
       const rawResult: Object = response.result as Object;
+      if (typeof rawResult === 'string' && (rawResult as string).length > 8 * 1024 * 1024) {
+        throw new RustDeskProApiError('response_limit', t('rustdesk.rustdeskproapiservice.9142e8', undefined, '账号 API 响应超过读取上限，请联系管理员检查接口或缩小地址簿范围'));
+      }
       let responseBytes: number = 0;
       if (typeof rawResult === 'string') {
         responseBytes = (rawResult as string).length;
@@ -147,9 +163,9 @@ export class RustDeskProApiService {
           // actual HTTP failure; successful responses must remain strict JSON.
           if (response.responseCode >= 200 && response.responseCode < 300) {
             throw new RustDeskProApiError('invalid_response',
-              'Pro 服务器返回了无效 JSON（HTTP ' +
-              response.responseCode.toString() + '，请求 ' +
-              routeId + '）',
+              t('rustdesk.rustdeskproapiservice.600c85', undefined, 'API 返回了网页或无法解析的内容，请核对 API 根地址及反向代理配置（HTTP ') +
+              response.responseCode.toString() + t('rustdesk.rustdeskproapiservice.294046', undefined, '，请求 ') +
+              routeId + t('common.punct.close_paren', undefined, '）'),
               response.responseCode as number);
           }
           const errorPayload: RustDeskProErrorPayload = {
@@ -159,6 +175,12 @@ export class RustDeskProApiService {
         }
       } else if (response.result && typeof response.result === 'object') {
         payload = response.result as Object;
+      }
+      if (response.responseCode >= 200 && response.responseCode < 300 &&
+        (!payload || typeof payload !== 'object')) {
+        // A bare JSON array is a valid body (some panels return the device list without a wrapper); each parser
+        // decides whether it fits its route.
+        throw new RustDeskProApiError('invalid_response', t('rustdesk.rustdeskproapiservice.7ffe7d', undefined, 'API 响应格式不兼容，请核对 API 根地址'), response.responseCode);
       }
       if (response.responseCode < 200 ||
         response.responseCode >= 300) {
@@ -182,7 +204,8 @@ export class RustDeskProApiService {
     const attempt = async (payload: Object): Promise<RustDeskProLoginResult> => {
       const response: RustDeskProHttpResponse =
         await this.request(account, '/api/login', http.RequestMethod.POST, payload);
-      return parseRustDeskProLoginResponse(response.payload, response.status);
+      return parseRustDeskProLoginResponse(response.payload, response.status,
+        username, account.deviceId, account.deviceUuid);
     };
     try {
       return await attempt(body as Object);
@@ -192,7 +215,7 @@ export class RustDeskProApiService {
       // Retry once with the official minimal username/password login body.
       // Any other failure propagates unchanged.
       const apiError: RustDeskProApiError =
-        err instanceof RustDeskProApiError ? err : new RustDeskProApiError('login_failed', 'Pro 登录失败');
+        err instanceof RustDeskProApiError ? err : new RustDeskProApiError('login_failed', t('rustdesk.rustdeskproapiservice.3afc3b', undefined, 'Pro 登录失败'));
       if (apiError.code !== 'http_error' || apiError.status !== 400) {
         throw apiError;
       }
@@ -201,82 +224,170 @@ export class RustDeskProApiService {
     }
   }
 
-  async getAddressBook(account: RustDeskProAccountState): Promise<RustDeskProAddressBook> {
+  /**
+   * Second login step after `verification_required`.  The account must carry
+   * the challenge's device id/uuid; the code itself is never logged.
+   */
+  async verifyLogin(account: RustDeskProAccountState, challenge: RustDeskProLoginChallenge,
+    code: string): Promise<RustDeskProLoginResult> {
+    const body = buildRustDeskProVerificationRequest(challenge, code, APP_VERSION);
+    const response: RustDeskProHttpResponse =
+      await this.request(account, '/api/login', http.RequestMethod.POST, body as Object);
+    return parseRustDeskProVerificationResponse(response.payload, response.status, challenge);
+  }
+
+  async getOidcProviders(serverUrl: string): Promise<RustDeskProOidcProvider[]> {
+    // No bearer token is needed to discover the API's advertised login methods.
+    const identity: RustDeskProHttpIdentity = { serverUrl, accessToken: '' };
+    const response = await this.request(identity,
+      '/api/login-options', http.RequestMethod.GET, null);
+    return parseRustDeskProOidcProviders(response.payload, response.status);
+  }
+
+  async beginOidc(account: RustDeskProAccountState, provider: string): Promise<RustDeskProOidcAuthorization> {
+    const device = buildRustDeskProLoginRequest('', '', account.deviceId, account.deviceUuid, APP_VERSION);
+    const body: RustDeskProOidcRequest = { op: provider, id: account.deviceId, uuid: account.deviceUuid,
+      apiDomain: normalizeRustDeskProServerUrl(account.serverUrl), deviceInfo: device.deviceInfo };
+    const response = await this.request(account, '/api/oidc/auth', http.RequestMethod.POST, body);
+    return parseRustDeskProOidcAuthorization(response.payload, response.status);
+  }
+
+  async queryOidc(account: RustDeskProAccountState, code: string): Promise<RustDeskProLoginResult | null> {
+    const path: string = '/api/oidc/auth-query?code=' + encodeURIComponent(code) +
+      '&id=' + encodeURIComponent(account.deviceId) + '&uuid=' + encodeURIComponent(account.deviceUuid);
+    const response = await this.request(account, path, http.RequestMethod.GET, null);
+    return parseRustDeskProOidcQuery(response.payload, response.status, account.deviceId, account.deviceUuid);
+  }
+
+  private async readAddressBook(account: RustDeskProAccountState, path: string,
+    method: http.RequestMethod, body: Object | null, requireCurrent: () => void): Promise<RustDeskProHttpResponse> {
+    requireCurrent();
+    try {
+      const response = await this.request(account, path, method, body);
+      requireCurrent();
+      return response;
+    } catch (err) {
+      requireCurrent();
+      throw err instanceof Error ? err : new Error(t('rustdesk.rustdeskproapiservice.ae6621', undefined, '地址簿读取失败'));
+    }
+  }
+
+  /**
+   * Whether to read another page. Maximum compatibility, as 1.2.0 paged: a total that changes, does not match or
+   * is missing never fails the sync. Paging stops on an empty page, on a page that brought nothing new (a panel
+   * that ignores `current` and returns everything on every page), once the known total is reached, or, without a
+   * total, on a short page.
+   * MAX_ADDRESS_BOOK_PAGES and the read deadline still bound the loop.
+   */
+  private pageHasMore(total: number, count: number, newItems: number, received: number, pageSize: number): boolean {
+    if (count === 0 || newItems === 0) { return false; }
+    // A known total wins: some servers choose a page size smaller than the one asked for.
+    if (total >= 0) { return received < total; }
+    return count >= pageSize;
+  }
+
+  async getAddressBook(account: RustDeskProAccountState,
+    requireCurrent: () => void = (): void => {}): Promise<RustDeskProAddressBook> {
+    requireCurrent();
+    const deadline = Date.now() + ADDRESS_BOOK_DEADLINE_MS;
+    const requireOperation = requireCurrent;
+    requireCurrent = (): void => {
+      requireOperation();
+      if (Date.now() >= deadline) {
+        throw new RustDeskProApiError('sync_timeout', t('rustdesk.rustdeskproapiservice.75deaa', undefined, '地址簿读取超过一分钟，已保留旧设备，请稍后重试同步或联系管理员缩小共享范围'));
+      }
+    };
     if (account.accessToken.length === 0) {
-      throw new RustDeskProApiError('not_logged_in', 'Pro 账号尚未登录');
+      throw new RustDeskProApiError('not_logged_in', t('rustdesk.rustdeskproapiservice.3116c1', undefined, 'Pro 账号尚未登录'));
     }
-    // Current RustDesk servers expose the personal address book and peers as
-    // separate paginated endpoints. Older deployments use the legacy /api/ab/get
-    // payload. Some hosted panels reject the modern endpoint shape with 400/405
-    // instead of 404; treat those the same as "not supported" and fall back to
-    // the legacy payload. 401/403 and transport failures stay authoritative.
-    const personal: RustDeskProHttpResponse =
-      await this.request(account, '/api/ab/personal', http.RequestMethod.POST, null);
-    const personalGuid: string =
-      personal.status === 400 || personal.status === 404 || personal.status === 405
-        ? '' : parseRustDeskProPersonalAddressBookResponse(personal.payload, personal.status);
-    if (personalGuid.length === 0) {
-      const legacy = await this.request(account, '/api/ab/get', http.RequestMethod.POST,
-        JSON.parse('{}') as Object);
-      return parseRustDeskProAddressBookResponse(legacy.payload, legacy.status);
-    }
+    const personal = await this.readAddressBook(account, '/api/ab/personal', http.RequestMethod.POST, null, requireCurrent);
+    const personalGuid: string = rustDeskProReadRouteUnavailable(personal.status)
+      ? '' : parseRustDeskProPersonalAddressBookResponse(personal.payload, personal.status);
+    if (personalGuid.length === 0) { return await this.getLegacyAddressBook(account, requireCurrent); }
 
     const result = new RustDeskProAddressBook();
+    const resultIds: Set<string> = new Set<string>();
     const addressBookGuids: string[] = [personalGuid];
-    let sharedPage = 1;
-    const sharedPageSize = 100;
-    let sharedTotal = 0;
-    do {
-      const profilesPath = '/api/ab/shared/profiles?current=' + sharedPage.toString() +
-        '&pageSize=' + sharedPageSize.toString();
-      const profilesResponse = await this.request(account, profilesPath, http.RequestMethod.POST, null);
-      const profiles = parseRustDeskProSharedAddressBookProfiles(profilesResponse.payload, profilesResponse.status);
-      for (const guid of profiles) {
-        if (addressBookGuids.indexOf(guid) < 0) { addressBookGuids.push(guid); }
-      }
-      const profilesRoot = profilesResponse.payload as Record<string, Object>;
-      const rawTotal: Object | undefined = profilesRoot['total'];
-      sharedTotal = typeof rawTotal === 'number' ? rawTotal as number : 0;
-      sharedPage += 1;
-    } while (sharedTotal > 0 && (sharedPage - 1) * sharedPageSize < sharedTotal);
-
+    const sharedGuids: string[] = [];
     const pageSize = 100;
-    for (const addressBookGuid of addressBookGuids) {
-      let page = 1;
-      let total = 0;
-      do {
+    let more = true;
+    for (let page = 1; more && page <= MAX_ADDRESS_BOOK_PAGES; page++) {
+      const path = '/api/ab/shared/profiles?current=' + page.toString() + '&pageSize=' + pageSize.toString();
+      const response = await this.readAddressBook(account, path, http.RequestMethod.POST, null, requireCurrent);
+      const profiles = parseRustDeskProSharedAddressBookProfiles(response.payload, response.status);
+      const total: number = rustDeskProPageTotal((response.payload as Record<string, Object>)['total']);
+      let newProfiles: number = 0;
+      for (const guid of profiles) {
+        // A repeated book (an earlier page served again) is skipped, never an error.
+        if (sharedGuids.indexOf(guid) >= 0) { continue; }
+        sharedGuids.push(guid);
+        newProfiles++;
+        if (addressBookGuids.indexOf(guid) < 0 && addressBookGuids.length < MAX_ADDRESS_BOOKS) {
+          addressBookGuids.push(guid);
+        }
+      }
+      more = addressBookGuids.length < MAX_ADDRESS_BOOKS &&
+        this.pageHasMore(total, profiles.length, newProfiles, sharedGuids.length, pageSize);
+    }
+
+    let reportedPeers: number = 0;
+    for (const guid of addressBookGuids) {
+      const seenIds: Set<string> = new Set<string>();
+      more = true;
+      for (let page = 1; more && page <= MAX_ADDRESS_BOOK_PAGES; page++) {
         const path = '/api/ab/peers?current=' + page.toString() + '&pageSize=' + pageSize.toString() +
-          '&ab=' + encodeURIComponent(addressBookGuid);
-        const response = await this.request(account, path, http.RequestMethod.POST, null);
+          '&ab=' + encodeURIComponent(guid);
+        const response = await this.readAddressBook(account, path, http.RequestMethod.POST, null, requireCurrent);
         const parsed = parseRustDeskProAddressBookPage(response.payload, response.status);
-        total = parsed.total;
+        reportedPeers = Math.max(reportedPeers, parsed.total);
+        let newPeers: number = 0;
         for (const peer of parsed.addressBook.peers) {
-          if (result.peers.every((existing) => existing.id !== peer.id)) { result.peers.push(peer); }
+          // Duplicates across pages or books are merged silently (first one wins), as 1.2.0 did.
+          if (seenIds.has(peer.id)) { continue; }
+          seenIds.add(peer.id);
+          newPeers++;
+          if (!resultIds.has(peer.id) && resultIds.size < MAX_ADDRESS_BOOK_PEERS) {
+            result.peers.push(peer);
+            resultIds.add(peer.id);
+          }
         }
         for (const tag of parsed.addressBook.tags) {
           if (result.tags.indexOf(tag) < 0) { result.tags.push(tag); }
         }
-        page += 1;
-      } while (total > 0 && (page - 1) * pageSize < total);
-    }
-    // Some compatible servers expose an older cached address book alongside
-    // the modern personal/shared APIs. Use it only when the modern result is
-    // empty; this also covers migrations where desktop clients still show the
-    // legacy list.
-    if (result.peers.length === 0) {
-      const legacyResponse = await this.request(account, '/api/ab', http.RequestMethod.GET, null);
-      if (legacyResponse.status === 200) {
-        const legacy = parseRustDeskProAddressBookResponse(legacyResponse.payload, legacyResponse.status);
-        for (const peer of legacy.peers) {
-          if (result.peers.every((existing) => existing.id !== peer.id)) { result.peers.push(peer); }
-        }
-        for (const tag of legacy.tags) {
-          if (result.tags.indexOf(tag) < 0) { result.tags.push(tag); }
-        }
+        more = resultIds.size < MAX_ADDRESS_BOOK_PEERS &&
+          this.pageHasMore(parsed.total, parsed.addressBook.peers.length, newPeers, seenIds.size, pageSize);
       }
     }
+    if (result.peers.length === 0) {
+      const response = await this.readAddressBook(account, '/api/ab', http.RequestMethod.GET, null, requireCurrent);
+      if (!rustDeskProReadRouteUnavailable(response.status)) {
+        const legacy = parseRustDeskProAddressBookResponse(response.payload, response.status);
+        result.peers = legacy.peers;
+        result.tags = legacy.tags;
+      }
+    }
+    if (result.peers.length === 0 && reportedPeers > 0) {
+      // The server says it has devices but sent none: never sync that as an empty book.
+      throw new RustDeskProApiError('invalid_response', t('rustdesk.rustdeskproapiservice.a688e4', undefined, '地址簿报告有设备但未返回任何设备，未更新本地设备，请重新同步'));
+    }
+    requireCurrent();
     result.updatedAt = Date.now();
     return result;
+  }
+
+  private async getLegacyAddressBook(account: RustDeskProAccountState,
+    requireCurrent: () => void): Promise<RustDeskProAddressBook> {
+    const legacy = await this.readAddressBook(account, '/api/ab/get', http.RequestMethod.POST,
+      JSON.parse('{}') as Object, requireCurrent);
+    if (!rustDeskProReadRouteUnavailable(legacy.status)) {
+      return parseRustDeskProAddressBookResponse(legacy.payload, legacy.status);
+    }
+    // POST /api/ab writes old panels: compatibility probing only uses GET.
+    const fallback = await this.readAddressBook(account, '/api/ab', http.RequestMethod.GET, null, requireCurrent);
+    if (rustDeskProReadRouteUnavailable(fallback.status)) {
+      throw new RustDeskProApiError('api_not_supported', t('rustdesk.rustdeskproapiservice.52bb7c', undefined, '服务器未提供兼容的地址簿读取接口，请核对 API 地址或手动添加远端 ID'), fallback.status);
+    }
+    return parseRustDeskProAddressBookResponse(fallback.payload, fallback.status);
   }
 
   async logout(account: RustDeskProAccountState): Promise<void> {

@@ -21,7 +21,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 ASSET_ROOT = ROOT / "entry/src/main/resources/rawfile/totp-brands"
-MANIFEST_PATH = ROOT / "entry/src/main/resources/rawfile/totp_brand_manifest.json"
+MANIFEST_PATH = ROOT / "docs/compliance/totp_brand_manifest.json"
 VERSION = "16.21.0"
 REPOSITORY = "https://github.com/simple-icons/simple-icons"
 LICENSE_URL = f"{REPOSITORY}/blob/{VERSION}/LICENSE.md"

@@ -1,5 +1,6 @@
+import { SessionRailScroll } from '../SessionRailScroll';
 import { curves } from '@kit.ArkUI';
-import { Palette, buildDark } from '../../common/Theme';
+import { Palette, themePalette } from '../../common/Theme';
 import {
   MoonlightToolbarLayout,
   moonlightToolbarAutoHideDelayMs,
@@ -21,11 +22,14 @@ import {
 } from '../../services/RemoteSessionTopBarPolicy';
 import {
   RDP_SESSION_CONTROL_ACCENT,
-  RDP_SESSION_CONTROL_ACCENT_SOFT
+  RDP_SESSION_CONTROL_ACCENT_SOFT,
+  rdpToolbarFoldsForShortcuts
 } from '../../services/RdpSessionSidebarPolicy';
+import { t, I18N_STORAGE_REVISION_KEY } from '../../services/i18n/I18nService';
 
-export type RdpToolbarAction = 'control' | 'fileTransfer' | 'keyboard' | 'shortcuts' |
-  'ctrlAltDel' | 'resetCanvas' | 'refresh' | 'diagnostics' | 'portrait' | 'disconnect' |
+/** 'keyboard' opens the keyboard used last, 'keyboardPanel' (long press) the 键盘 panel; 'closeKeyboard' (folded handle) closes the IME or the soft keyboard. */
+export type RdpToolbarAction = 'control' | 'fileTransfer' | 'keyboard' | 'keyboardPanel' | 'closeKeyboard' | 'shortcuts' |
+  'ctrlAltDel' | 'resetCanvas' | 'refresh' | 'diagnostics' | 'portrait' | 'disconnect' | 'screenshot' |
   'monitor';
 
 interface RdpToolbarItem {
@@ -36,20 +40,26 @@ interface RdpToolbarItem {
 
 @Component
 export struct RdpSessionToolbar {
+  @StorageProp(I18N_STORAGE_REVISION_KEY) i18nRevision: number = 0;
   @StorageLink('accentColor') accentColor: string = '#007DFF';
   @StorageProp('currentBreakpoint') @Watch('onLayoutChange') breakpoint: string = 'sm';
   @StorageProp('isDesktopDevice') isDesktopDevice: boolean = false;
   @StorageProp('isPadDevice') isPadDevice: boolean = false;
   @Prop @Watch('onMenuStateChange') keyboardOpen: boolean = false;
+  @Prop @Watch('onMenuStateChange') softKeyboardOpen: boolean = false;
+  /** The 键盘 panel (system keyboard / Windows keyboard / settings) is up. */
+  @Prop @Watch('onMenuStateChange') keyboardCenterOpen: boolean = false;
   @Prop @Watch('onMenuStateChange') shortcutsOpen: boolean = false;
   @Prop @Watch('onMenuStateChange') controlCenterOpen: boolean = false;
   @Prop diagnosticsVisible: boolean = false;
   @Prop canvasResetAvailable: boolean = false;
-  @Prop qualityLabel: string = '实时';
+  @Prop qualityLabel: string = t('rdp.rdpcontrolcenter.bd1ab1', undefined, '实时');
   @Prop qualityColor: string = RDP_SESSION_CONTROL_ACCENT;
   @Prop portraitDisplayEnabled: boolean = false;
   @Prop portraitDisplayActive: boolean = false;
-  /** 多显示器: the monitor in view ('全部屏幕', '屏幕 1', …); '' hides the switch. A tap shows the next one. */
+  /** Pro 截屏: its button sits right before 刷新. */
+  @Prop screenshotVisible: boolean = false;
+  /** Pro 多显示器: the monitor in view ('全部屏幕', '屏幕 1', …); '' hides the switch. A tap shows the next one. */
   @Prop monitorLabel: string = '';
   @Prop @Watch('onAvailableHeightChange') availableHeight: number = 640;
   /** The session window's width (vp); 0 while unknown. */
@@ -58,9 +68,13 @@ export struct RdpSessionToolbar {
   @State private pinned: boolean = false;
   @State private railSwipeX: number = 0;
   private hideTimer: number = -1;
+  /** shortcutsOpen as last seen, so only its opening folds the rail. */
+  private shortcutsWereOpen: boolean = false;
+  /** softKeyboardOpen as last seen: opening the Windows keyboard folds the rail too. */
+  private softKeyboardWasOpen: boolean = false;
   onAction: (action: RdpToolbarAction) => void = (_action: RdpToolbarAction): void => {};
 
-  private pal(): Palette { return buildDark(this.accentColor); }
+  private pal(): Palette { return themePalette('dark', this.accentColor); }
 
   private layout(): MoonlightToolbarLayout {
     return moonlightToolbarLayout(this.isDesktopDevice, this.breakpoint, this.isPadDevice);
@@ -68,25 +82,29 @@ export struct RdpSessionToolbar {
 
   private items(): Array<RdpToolbarItem> {
     const items: Array<RdpToolbarItem> = [
-      { action: 'control', label: 'RDP 控制', dangerous: false },
-      { action: 'fileTransfer', label: '文件', dangerous: false },
-      { action: 'keyboard', label: '键盘', dangerous: false },
-      { action: 'shortcuts', label: '组合键', dangerous: false },
-      { action: 'ctrlAltDel', label: '安全键', dangerous: false },
-      { action: 'refresh', label: '刷新', dangerous: false },
-      { action: 'diagnostics', label: '性能', dangerous: false },
-      { action: 'disconnect', label: '断开', dangerous: true }
+      { action: 'control', label: t('rdp.rdpsessiontoolbar.171067', undefined, 'RDP 控制', this.i18nRevision), dangerous: false },
+      { action: 'fileTransfer', label: t('rdp.remotedesktop.49deaf', undefined, '文件', this.i18nRevision), dangerous: false },
+      { action: 'keyboard', label: t('rdp.rdpcontrolcenter.e2766f', undefined, '键盘', this.i18nRevision), dangerous: false },
+      { action: 'shortcuts', label: t('rdp.remotedesktop.e86638', undefined, '组合键', this.i18nRevision), dangerous: false },
+      { action: 'ctrlAltDel', label: t('rdp.remotedesktop.7f7249', undefined, 'Ctrl+Alt+Del', this.i18nRevision), dangerous: false },
+      { action: 'refresh', label: t('rdp.rdpsecuritykeyprompt.38108e', undefined, '刷新', this.i18nRevision), dangerous: false },
+      { action: 'diagnostics', label: t('rdp.remotedesktop.cb1df6', undefined, '性能', this.i18nRevision), dangerous: false },
+      { action: 'disconnect', label: t('rdp.rdpsessiontoolbar.28fb7c', undefined, '断开', this.i18nRevision), dangerous: true }
     ];
     if (this.monitorLabel !== '') {
       items.splice(1, 0, { action: 'monitor', label: this.monitorLabel, dangerous: false });
     }
+    if (this.screenshotVisible) {
+      const refresh: number = items.findIndex((item: RdpToolbarItem): boolean => item.action === 'refresh');
+      items.splice(refresh, 0, { action: 'screenshot', label: t('rdp.rdpcontrolcenter.9bed17', undefined, '截屏', this.i18nRevision), dangerous: false });
+    }
     if (this.portraitDisplayEnabled) {
       items.splice(items.length - 1, 0, {
-        action: 'portrait', label: '竖屏显示', dangerous: false
+        action: 'portrait', label: t('rdp.rdpcontrolcenter.3837a3', undefined, '竖屏显示', this.i18nRevision), dangerous: false
       });
     }
     if (this.canvasResetAvailable) {
-      items.splice(1, 0, { action: 'resetCanvas', label: '复位', dangerous: false });
+      items.splice(1, 0, { action: 'resetCanvas', label: t('rdp.rdpsessiontoolbar.52a5c3', undefined, '复位', this.i18nRevision), dangerous: false });
     }
     return items;
   }
@@ -96,7 +114,7 @@ export struct RdpSessionToolbar {
   }
 
   private disconnectItem(): RdpToolbarItem {
-    return { action: 'disconnect', label: '断开', dangerous: true };
+    return { action: 'disconnect', label: t('rdp.rdpsessiontoolbar.28fb7c', undefined, '断开', this.i18nRevision), dangerous: true };
   }
 
   private icon(action: RdpToolbarAction): Resource {
@@ -108,13 +126,14 @@ export struct RdpSessionToolbar {
     if (action === 'refresh') { return $r('sys.symbol.bolt_fill'); }
     if (action === 'diagnostics') { return $r('sys.symbol.info_circle'); }
     if (action === 'portrait') { return $r('sys.symbol.rectangle_rotate'); }
+    if (action === 'screenshot') { return $r('sys.symbol.camera_fill'); }
     if (action === 'monitor') { return $r('sys.symbol.rectangle_on_rectangle'); }
     return $r('sys.symbol.xmark_circle_fill');
   }
 
   private active(action: RdpToolbarAction): boolean {
     if (action === 'control') { return this.controlCenterOpen; }
-    if (action === 'keyboard') { return this.keyboardOpen; }
+    if (action === 'keyboard') { return this.keyboardOpen || this.softKeyboardOpen || this.keyboardCenterOpen; }
     if (action === 'shortcuts') { return this.shortcutsOpen; }
     if (action === 'resetCanvas') { return this.canvasResetAvailable; }
     if (action === 'portrait') { return this.portraitDisplayActive; }
@@ -128,10 +147,13 @@ export struct RdpSessionToolbar {
   private scheduleHide(): void {
     this.clearTimer();
     const delay: number = moonlightToolbarAutoHideDelayMs(
-      this.layout(), this.pinned, this.controlCenterOpen || this.shortcutsOpen || this.keyboardOpen);
+      this.layout(), this.pinned,
+      this.controlCenterOpen || this.shortcutsOpen || this.keyboardOpen || this.softKeyboardOpen ||
+        this.keyboardCenterOpen);
     if (!this.expanded || delay <= 0) { return; }
     this.hideTimer = setTimeout((): void => {
-      if (!this.pinned && !this.controlCenterOpen && !this.shortcutsOpen && !this.keyboardOpen) {
+      if (!this.pinned && !this.controlCenterOpen && !this.shortcutsOpen && !this.keyboardOpen &&
+        !this.softKeyboardOpen && !this.keyboardCenterOpen) {
         this.expanded = false;
       }
       this.clearTimer();
@@ -140,7 +162,22 @@ export struct RdpSessionToolbar {
 
   private onLayoutChange(): void { this.scheduleHide(); }
 
-  private onMenuStateChange(): void { this.scheduleHide(); }
+  private onMenuStateChange(): void {
+    const shortcutsJustOpened: boolean = (this.shortcutsOpen && !this.shortcutsWereOpen) ||
+      (this.softKeyboardOpen && !this.softKeyboardWasOpen);
+    this.shortcutsWereOpen = this.shortcutsOpen;
+    this.softKeyboardWasOpen = this.softKeyboardOpen;
+    // The rail is drawn above the floating 组合键 panels: fold it so nothing of them is hidden behind it.
+    if (rdpToolbarFoldsForShortcuts(shortcutsJustOpened, this.expanded)) {
+      this.clearTimer();
+      this.railSwipeX = 0;
+      animateTo({ duration: 180, curve: curves.responsiveSpringMotion() }, (): void => {
+        this.expanded = false;
+      });
+      return;
+    }
+    this.scheduleHide();
+  }
 
   private onAvailableHeightChange(): void {
     if (this.layout().edgeRail && this.availableHeight < 194) {
@@ -161,8 +198,7 @@ export struct RdpSessionToolbar {
   }
 
   private railScrollMaxHeight(layout: MoonlightToolbarLayout): number {
-    return Math.max(1, Math.min(Math.max(1, layout.maxHeight - 120),
-      Math.max(1, this.availableHeight - 116)));
+    return Math.max(1, this.availableHeight - 116);
   }
 
   private invoke(action: RdpToolbarAction): void {
@@ -170,14 +206,15 @@ export struct RdpSessionToolbar {
     this.scheduleHide();
   }
 
-  /** A long press: the same as a tap. */
+  /** A long press: on 键盘, its panel; on any other, the same as a tap. */
   private longPress(action: RdpToolbarAction): void {
+    if (action === 'keyboard') { this.invoke('keyboardPanel'); return; }
     this.invoke(action);
   }
 
   private closeActiveKeyboardSurface(): boolean {
-    if (this.keyboardOpen) {
-      this.invoke('keyboard');
+    if (this.keyboardOpen || this.softKeyboardOpen) {
+      this.invoke('closeKeyboard');
       return true;
     }
     if (this.shortcutsOpen) {
@@ -210,8 +247,8 @@ export struct RdpSessionToolbar {
   }
 
   aboutToAppear(): void {
-    this.scheduleHide();
-  }
+    this.shortcutsWereOpen = this.shortcutsOpen;
+    this.scheduleHide(); }
 
   aboutToDisappear(): void { this.clearTimer(); }
 
@@ -224,18 +261,19 @@ export struct RdpSessionToolbar {
         Text(item.label).fontSize(9)
           .fontColor(item.dangerous ? this.pal().danger :
             (this.active(item.action) ? RDP_SESSION_CONTROL_ACCENT : this.pal().text))
-          .maxLines(1)
+          .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
       }
     }
     .width(layout.edgeRail ? layout.iconSize + 18 : 52)
     .height(layout.edgeRail ? 44 : 50)
     .padding(0).borderRadius(14)
-    .backgroundColor(item.dangerous ? this.pal().danger + '20' :
+    // ArkUI reads eight hex digits as #AARRGGBB, so appending an alpha to the theme's red gave an opaque olive.
+    .backgroundColor(item.dangerous ? 'rgba(255,138,128,0.13)' :
       (this.active(item.action) ? RDP_SESSION_CONTROL_ACCENT_SOFT : this.pal().surface))
     .focusable(false).focusOnTouch(false)
     .onClick((): void => { this.invoke(item.action); })
     .gesture(LongPressGesture({ duration: 500 }).onAction((): void => { this.longPress(item.action); }))
-    .accessibilityText(item.label + (this.active(item.action) ? '，已打开' : ''))
+    .accessibilityText(item.label + (this.active(item.action) ? t('rdp.rdpsessiontoolbar.a9e128', undefined, '，已打开', this.i18nRevision) : ''))
   }
 
   @Builder private collapseItem(layout: MoonlightToolbarLayout) {
@@ -247,7 +285,7 @@ export struct RdpSessionToolbar {
       .backgroundColor(this.pal().surface)
       .focusable(false).focusOnTouch(false)
       .onClick((): void => { this.clearTimer(); this.expanded = false; })
-      .accessibilityText('收起 RDP 会话工具栏')
+      .accessibilityText(t('rdp.rdpsessiontoolbar.5b90f3', undefined, '收起 RDP 会话工具栏', this.i18nRevision))
   }
 
   @Builder private pinItem(layout: MoonlightToolbarLayout) {
@@ -258,7 +296,7 @@ export struct RdpSessionToolbar {
       .backgroundColor(this.pal().surface)
       .focusable(false).focusOnTouch(false)
       .onClick((): void => { this.pinned = !this.pinned; this.scheduleHide(); })
-      .accessibilityText(this.pinned ? '取消固定 RDP 工具栏' : '固定 RDP 工具栏')
+      .accessibilityText(this.pinned ? t('rdp.rdpsessiontoolbar.119677', undefined, '取消固定 RDP 工具栏', this.i18nRevision) : t('rdp.rdpsessiontoolbar.99e667', undefined, '固定 RDP 工具栏', this.i18nRevision))
   }
 
   @Builder private collapsedHandle(layout: MoonlightToolbarLayout) {
@@ -285,8 +323,8 @@ export struct RdpSessionToolbar {
         if (this.closeActiveKeyboardSurface()) { return; }
         if (this.canExpand()) { this.expanded = true; this.scheduleHide(); }
       })
-      .accessibilityText((this.keyboardOpen || this.shortcutsOpen) ? '关闭键盘界面' :
-        '展开 RDP 会话工具栏，性能状态' + this.qualityLabel)
+      .accessibilityText((this.keyboardOpen || this.softKeyboardOpen || this.shortcutsOpen) ? t('rdp.rdpsessiontoolbar.07f976', undefined, '关闭键盘界面', this.i18nRevision) :
+        t('rdp.rdpsessiontoolbar.expand_rail_a11y', [{ key: 'status', value: this.qualityLabel }], '展开 RDP 会话工具栏，性能状态：{status}', this.i18nRevision))
     } else {
       Stack() {
         Row() {
@@ -311,27 +349,29 @@ export struct RdpSessionToolbar {
         this.expanded = true;
         this.scheduleHide();
       })
-      .accessibilityText((this.keyboardOpen || this.shortcutsOpen) ? '关闭键盘界面' :
-        '展开 RDP 会话顶栏，性能状态' + this.qualityLabel)
+      .accessibilityText((this.keyboardOpen || this.softKeyboardOpen || this.shortcutsOpen) ? t('rdp.rdpsessiontoolbar.07f976', undefined, '关闭键盘界面', this.i18nRevision) :
+        t('rdp.rdpsessiontoolbar.expand_topbar_a11y', [{ key: 'status', value: this.qualityLabel }], '展开 RDP 会话顶栏，性能状态：{status}', this.i18nRevision))
     }
   }
 
   @Builder private expandedTools(layout: MoonlightToolbarLayout) {
     if (layout.edgeRail) {
       Column({ space: layout.itemGap }) {
-        Scroll() {
-          Column({ space: layout.itemGap }) {
-            ForEach(this.railItems(), (item: RdpToolbarItem): void => {
-              this.toolItem(item, layout);
-            }, (item: RdpToolbarItem): string => item.action)
+        Column() {
+          SessionRailScroll({ arrowColor: this.pal().text2,
+            maxHeight: this.railScrollMaxHeight(layout) }) {
+            Column({ space: layout.itemGap }) {
+              ForEach(this.railItems(), (item: RdpToolbarItem): void => {
+                this.toolItem(item, layout);
+              }, (item: RdpToolbarItem): string => item.action)
+            }
           }
-        }.width(layout.iconSize + 32)
-          .constraintSize({ maxHeight: this.railScrollMaxHeight(layout) })
-          .scrollBar(BarState.Auto).edgeEffect(EdgeEffect.Spring)
+        }.width(layout.iconSize + 18)
         this.toolItem(this.disconnectItem(), layout)
         this.collapseItem(layout)
       }
-      .padding(7).backgroundColor(this.pal().floatBg).backdropBlur(18).borderRadius(18)
+      .padding(7).backgroundColor(this.pal().floatBg).backdropBlur(18)
+      .borderRadius({ topLeft: 18, bottomLeft: 18, topRight: 0, bottomRight: 0 })
       .border({ width: 1, color: this.pal().floatBorder })
       .shadow({ radius: 18, color: this.pal().fabShadow, offsetY: 5 })
       .translate({ x: this.railSwipeX })

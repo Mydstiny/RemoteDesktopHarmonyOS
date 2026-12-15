@@ -1,12 +1,14 @@
 import { common } from '@kit.AbilityKit';
 import { AccountSessionCoordinator } from './AccountSessionCoordinator';
+import { AccountSessionLease } from './AccountScopePolicy';
 import { CloudStore } from './CloudStore';
 import { VncRecord } from '../model/VncRecord';
 import {
   VncHostValues, VncTransport, VncRepeaterMode, VncScalingMode, VncSecurityPolicy,
   defaultVncSettings, validateVncHost, vncHostPayload, finalizeVncRecord,
-  vncHostRequiresLocalStorage
+  vncHostRequiresLocalStorage, vncConnectionModeFromPayload
 } from './VncModelPolicy';
+import { normalizeMeshLinkKind, normalizeMeshRoutePreference } from '../model/RemoteHost';
 import { VncCloudSyncService } from './VncCloudSyncService';
 import { VncSecretLoadResult, VncSecretSaveResult, VncSecretService } from './VncSecretService';
 import { VncTrustService } from './VncTrustService';
@@ -14,10 +16,13 @@ import { vncHostTrustEndpointChanged } from './VncTrustInvalidationPolicy';
 import { SecretEditMutationKind } from './SecretEditMutationPolicy';
 import { vncSecretBindingUnchanged } from './VncSecretEditPolicy';
 import {
+  copyVncHostValues,
   applyVncHostLocalPersonalization,
   vncHostCloudValuesForSave,
   vncHostLocalPersonalizationPayload
 } from './HostLocalPersonalizationPolicy';
+import { t } from './i18n/I18nService';
+import { notifyVncHostDeleted } from './HostDeletionCascadeHooks';
 
 export interface VncHostView extends VncHostValues {
   id: string;
@@ -26,6 +31,7 @@ export interface VncHostView extends VncHostValues {
   updatedAt: number;
   syncVersion: number;
   passwordConfigured: boolean;
+  passwordRevision?: string;
 }
 
 export interface VncHostSaveResult {
@@ -41,6 +47,7 @@ export class VncHostService {
   private readonly secrets: VncSecretService = VncSecretService.getInstance();
   private readonly trust: VncTrustService = VncTrustService.getInstance();
   private userId: string = 'device-local';
+  private context: common.Context | null = null;
   private initialized: boolean = false;
   private listenerBound: boolean = false;
   private listeners: Array<() => void> = [];
@@ -51,6 +58,7 @@ export class VncHostService {
   }
 
   init(context: common.Context): void {
+    this.context = context;
     this.userId = this.currentUserId();
     VncCloudSyncService.getInstance().init(context);
     this.secrets.init(context);
@@ -83,10 +91,15 @@ export class VncHostService {
 
   list(): VncHostView[] {
     const result: VncHostView[] = [];
-    const records: VncRecord[] = this.cloud.loadVncRecords(this.getUserId());
+    const userId: string = this.getUserId();
+    const records: VncRecord[] = this.cloud.loadVncRecords(userId);
+    let passwordRevision: ((ownerId: string) => string | null) | null = null;
     for (let i = 0; i < records.length; i++) {
       if (records[i].recordType === 'host' && records[i].deletedAt <= 0) {
-        result.push(this.toView(records[i]));
+        if (passwordRevision === null && records[i].userId === userId) {
+          passwordRevision = this.secrets.configuredRevisionLookup(userId, 'vnc_password');
+        }
+        result.push(this.toView(records[i], true, records[i].userId === userId ? passwordRevision : null));
       }
     }
     return result;
@@ -98,9 +111,16 @@ export class VncHostService {
     return null;
   }
 
-  save(values: VncHostValues, id: string = '', password: string = '',
+  /** Connection metadata for system continuation, without password or display settings. */
+  findRouteView(id: string): VncHostView | null {
+    const record: VncRecord | null = this.cloud.findVncRouteRecord(this.getUserId(), id);
+    return record !== null && record.recordType === 'host' ? this.toView(record, false) : null;
+  }
+
+  save(input: VncHostValues, id: string = '', password: string = '',
     allowPlaintext: boolean = false,
     passwordMutation: SecretEditMutationKind = 'keep'): VncHostSaveResult {
+    const values: VncHostValues = copyVncHostValues(input);
     const result: VncHostSaveResult = { ok: false, message: '', id };
     const errors: string[] = validateVncHost(values);
     if (errors.length > 0) { result.message = errors[0]; return result; }
@@ -108,11 +128,27 @@ export class VncHostService {
     const current: VncHostView | null = currentRecord === null ? null : this.toView(currentRecord);
     const previousCloudValues: VncHostValues | null = currentRecord === null ? null :
       this.parsePayload(currentRecord.payload);
+    if (current !== null && values.meshLinkKind === undefined) {
+      // Editors that do not carry the 虚拟组网 link keep the stored one.
+      values.meshLinkKind = current.meshLinkKind;
+      values.meshPeerId = current.meshPeerId;
+      values.meshAddress = current.meshAddress;
+      values.meshPeerName = current.meshPeerName;
+      values.meshRoutePreference = current.meshRoutePreference;
+      values.meshProfileHint = current.meshProfileHint;
+      values.meshTargetMode = current.meshTargetMode;
+      values.meshSubnetCidr = current.meshSubnetCidr;
+      values.proxyProfileId = current.proxyProfileId;
+    }
+    if (current !== null && values.wakeOnLan === undefined) {
+      // Editors that do not carry Wake-on-LAN keep the stored settings.
+      values.wakeOnLan = current.wakeOnLan;
+    }
     const localOnly: boolean = vncHostRequiresLocalStorage(values);
     const previousLocalOnly: boolean = previousCloudValues !== null &&
       vncHostRequiresLocalStorage(previousCloudValues);
     if (currentRecord !== null && localOnly !== previousLocalOnly) {
-      result.message = 'VNC 主机不能用同一 ID 在云同步地址与本机网卡作用域地址之间转换，请新建主机';
+      result.message = t('vnc.vnchostservice.fe7625', undefined, 'VNC 主机不能在可同步的地址与仅本机网卡有效的地址之间切换，请新建主机');
       return result;
     }
     const record: VncRecord = new VncRecord();
@@ -132,14 +168,14 @@ export class VncHostService {
       this.cloud.loadVncHostLocalPersonalization(record.id);
     if (!this.cloud.saveVncHostLocalPersonalization(
       record.id, vncHostLocalPersonalizationPayload(values))) {
-      result.message = 'VNC 本机个性化设置保存失败';
+      result.message = t('vnc.vnchostservice.24c4cd', undefined, 'VNC 本机个性化设置保存失败');
       return result;
     }
     const cloudBaseChanged: boolean = currentRecord === null ||
       currentRecord.payload !== record.payload;
     if (cloudBaseChanged && !this.cloud.upsertVncRecord(record, localOnly)) {
       this.restoreLocalPersonalization(record.id, previousLocalPayload);
-      result.message = this.cloud.getLastMutationResult().message || 'VNC 主机保存失败';
+      result.message = this.cloud.getLastMutationResult().message || t('vnc.vncsettingspage.a9b624', undefined, 'VNC 主机保存失败');
       return result;
     }
     result.id = record.id;
@@ -153,8 +189,8 @@ export class VncHostService {
           : this.cloud.upsertVncRecord(currentRecord, previousLocalOnly);
         this.restoreLocalPersonalization(record.id, previousLocalPayload);
         result.message = rolledBack
-          ? invalidation.message + '；主机配置已回滚'
-          : invalidation.message + '；主机配置回滚失败，请检查 VNC 数据状态';
+          ? invalidation.message + t('vnc.vnchostservice.dec659', undefined, '；主机配置已回滚')
+          : invalidation.message + t('vnc.vnchostservice.8836ee', undefined, '；主机配置回滚失败，请检查 VNC 数据状态');
         return result;
       }
     }
@@ -175,8 +211,8 @@ export class VncHostService {
           : this.cloud.upsertVncRecord(currentRecord, previousLocalOnly);
         this.restoreLocalPersonalization(record.id, previousLocalPayload);
         result.message = rolledBack
-          ? secretResult.message + '；主机配置已回滚'
-          : secretResult.message + '；主机配置回滚失败，请检查 VNC 数据状态';
+          ? secretResult.message + t('vnc.vnchostservice.dec659', undefined, '；主机配置已回滚')
+          : secretResult.message + t('vnc.vnchostservice.8836ee', undefined, '；主机配置回滚失败，请检查 VNC 数据状态');
         return result;
       }
     } else if ((effectivePasswordMutation === 'clear' ||
@@ -186,8 +222,8 @@ export class VncHostService {
           ? this.cloud.deleteVncRecord(record.userId, record.id, localOnly)
           : this.cloud.upsertVncRecord(currentRecord, previousLocalOnly);
         this.restoreLocalPersonalization(record.id, previousLocalPayload);
-        result.message = rolledBack ? 'VNC 密码删除失败，主机配置已回滚' :
-          'VNC 密码删除失败且主机配置回滚失败，请检查 VNC 数据状态';
+        result.message = rolledBack ? t('vnc.vnchostservice.fd88cc', undefined, 'VNC 密码删除失败，主机配置已回滚') :
+          t('vnc.vnchostservice.8ec228', undefined, 'VNC 密码删除失败且主机配置回滚失败，请检查 VNC 数据状态');
         return result;
       }
     }
@@ -197,24 +233,32 @@ export class VncHostService {
   }
 
   remove(id: string): boolean {
-    const previousRecord: VncRecord | null = this.findActiveRecord(id);
+    const lease: AccountSessionLease | null = this.cloud.currentAccountLease();
+    if (id.trim() === '' || lease === null || !this.cloud.isLeaseCurrent(lease) ||
+      lease.ownerScopeId !== this.getUserId()) { return false; }
+    const owner: string = lease.ownerScopeId;
+    const current = (): boolean => this.cloud.isLeaseCurrent(lease);
+    const previousRecord: VncRecord | null = this.findActiveRecord(id, owner);
+    if (!current() || (previousRecord !== null && previousRecord.userId !== owner)) { return false; }
+    if (!current()) { return false; }
     const previousLocalOnly: boolean = previousRecord !== null &&
       vncHostRequiresLocalStorage(this.parsePayload(previousRecord.payload));
-    const removed: boolean = this.cloud.deleteVncRecord(
-      this.getUserId(), id, previousLocalOnly);
-    if (removed) {
-      const invalidation = this.trust.invalidateOwner('host', id);
-      if (!invalidation.ok) {
-        if (previousRecord !== null) {
-          this.cloud.upsertVncRecord(previousRecord, previousLocalOnly);
-        }
-        return false;
-      }
-      this.secrets.remove(this.getUserId(), id, 'vnc_password', previousLocalOnly);
-      this.cloud.deleteVncHostLocalPersonalization(id);
-      this.emitChange();
+    if (!current() || !this.cloud.deleteVncRecord(owner, id, previousLocalOnly)) { return false; }
+    if (!current()) { return true; }
+
+    const invalidation = this.trust.invalidateOwner('host', id);
+    if (!current()) { return true; }
+    if (!invalidation.ok) {
+      if (previousRecord !== null) { this.cloud.upsertVncRecord(previousRecord, previousLocalOnly); }
+      return false;
     }
-    return removed;
+    this.secrets.remove(owner, id, 'vnc_password', previousLocalOnly);
+    if (!current()) { return true; }
+    this.cloud.deleteVncHostLocalPersonalization(id);
+    if (!current()) { return true; }
+    notifyVncHostDeleted(id, this.context, lease);
+    if (current()) { this.emitChange(); }
+    return true;
   }
 
   passwordFor(id: string): string {
@@ -233,7 +277,7 @@ export class VncHostService {
       const removed: boolean = this.secrets.remove(this.getUserId(), id, 'vnc_password', localOnly);
       return {
         ok: removed, recordId: 'vncsecret_vnc_password_' + id, code: removed ? 'none' : 'remove_failed',
-        message: removed ? '' : (this.cloud.getLastMutationResult().message || 'VNC 密码删除失败')
+        message: removed ? '' : (this.cloud.getLastMutationResult().message || t('vnc.vnchostservice.2e84c0', undefined, 'VNC 密码删除失败'))
       };
     }
     return this.secrets.save(
@@ -244,15 +288,16 @@ export class VncHostService {
     return this.secrets.grantPlaintextConsent(this.getUserId(), id, 'vnc_password');
   }
 
-  private toView(record: VncRecord): VncHostView {
+  private toView(record: VncRecord, includeLocalState: boolean = true,
+    passwordRevisionOf: ((ownerId: string) => string | null) | null = null): VncHostView {
     const cloudValues: VncHostValues = this.parsePayload(record.payload);
-    const localPayload: string = this.cloud.loadVncHostLocalPersonalization(record.id);
-    if (localPayload === '') {
-      // Old installations inherit legacy presentation without any migration
-      // write. Password intent is always derived from this device's secret.
-      cloudValues.rememberPassword =
-        this.secrets.has(record.userId, record.id, 'vnc_password');
-    }
+    const localPayload: string = includeLocalState ? this.cloud.loadVncHostLocalPersonalization(record.id) : '';
+    // Presence is independent from decryption readiness. Use the same fact
+    // for the legacy password intent and for the current editor view.
+    const passwordRevision: string | null = !includeLocalState ? null : passwordRevisionOf !== null ?
+      passwordRevisionOf(record.id) : this.secrets.configuredRevision(record.userId, record.id, 'vnc_password');
+    const passwordConfigured: boolean = passwordRevision !== null;
+    if (localPayload === '') { cloudValues.rememberPassword = passwordConfigured; }
     const values: VncHostValues =
       applyVncHostLocalPersonalization(cloudValues, localPayload);
     const view: VncHostView = {
@@ -265,7 +310,7 @@ export class VncHostService {
       gatewayId: values.gatewayId,
       transport: values.transport,
       repeaterMode: values.repeaterMode,
-      rememberPassword: values.rememberPassword || this.secrets.has(record.userId, record.id, 'vnc_password'),
+      rememberPassword: values.rememberPassword || passwordConfigured,
       viewOnly: values.viewOnly,
       displayOverrideEnabled: values.displayOverrideEnabled,
       scalingMode: values.scalingMode,
@@ -274,14 +319,25 @@ export class VncHostService {
       tls: values.tls,
       locked: values.locked,
       lockType: values.lockType,
+      connectionMode: values.connectionMode === 'apple_hp' ? 'apple_hp' : 'standard',
+      appleHevc444: values.connectionMode === 'apple_hp' && values.appleHevc444 === true,
+      appleAudioMuted: values.connectionMode === 'apple_hp' && values.appleAudioMuted === true,
+      appleFixedResolution: values.connectionMode === 'apple_hp' && values.appleFixedResolution === true,
+      meshLinkKind: values.meshLinkKind,
+      meshPeerId: values.meshPeerId,
+      meshAddress: values.meshAddress,
+      meshPeerName: values.meshPeerName,
+      meshRoutePreference: values.meshRoutePreference,
+      meshProfileHint: values.meshProfileHint === undefined ? '' : values.meshProfileHint,
+      meshTargetMode: values.meshTargetMode === 'subnet' ? 'subnet' : 'peer',
+      meshSubnetCidr: values.meshSubnetCidr === undefined ? '' : values.meshSubnetCidr,
+      wakeOnLan: values.wakeOnLan === undefined ? '' : values.wakeOnLan,
+      proxyProfileId: values.proxyProfileId === undefined ? '' : values.proxyProfileId,
       createdAt: record.createdAt,
       updatedAt: record.updatedAt,
       syncVersion: record.syncVersion,
-      // Presence is deliberately independent from decryption readiness.  An
-      // encrypted secret can be present while the app key is locked; the
-      // editor must still report that the host has a saved password instead
-      // of presenting it as missing and tempting the user to overwrite it.
-      passwordConfigured: this.secrets.has(record.userId, record.id, 'vnc_password')
+      passwordConfigured: passwordConfigured,
+      passwordRevision: passwordRevision ?? ''
     };
     return view;
   }
@@ -297,7 +353,9 @@ export class VncHostService {
       displayOverrideEnabled: true, scalingMode: defaults.scalingMode,
       clipboardEnabled: defaults.clipboardEnabled,
       securityPolicy: defaults.securityPolicy, tls: false,
-      locked: false, lockType: 0
+      locked: false, lockType: 0, connectionMode: 'standard',
+      meshLinkKind: 'direct', meshPeerId: '', meshAddress: '', meshPeerName: '', meshRoutePreference: 'auto',
+      proxyProfileId: ''
     };
     try {
       const parsed: Object = JSON.parse(payload) as Object;
@@ -325,6 +383,22 @@ export class VncHostService {
         (values['lockType'] as number) >= 0 && (values['lockType'] as number) <= 3) {
         result.lockType = values['lockType'] as number;
       }
+      result.connectionMode = vncConnectionModeFromPayload(values['connectionMode']);
+      result.appleHevc444 = result.connectionMode === 'apple_hp' && values['appleHevc444'] === true;
+      result.appleAudioMuted = result.connectionMode === 'apple_hp' && values['appleAudioMuted'] === true;
+      result.appleFixedResolution = result.connectionMode === 'apple_hp' && values['appleFixedResolution'] === true;
+      result.meshLinkKind = normalizeMeshLinkKind(
+        typeof values['meshLinkKind'] === 'string' ? values['meshLinkKind'] as string : '');
+      result.meshPeerId = typeof values['meshPeerId'] === 'string' ? values['meshPeerId'] as string : '';
+      result.meshAddress = typeof values['meshAddress'] === 'string' ? values['meshAddress'] as string : '';
+      result.meshPeerName = typeof values['meshPeerName'] === 'string' ? values['meshPeerName'] as string : '';
+      result.meshRoutePreference = normalizeMeshRoutePreference(
+        typeof values['meshRoutePreference'] === 'string' ? values['meshRoutePreference'] as string : '');
+      result.meshTargetMode = values['meshTargetMode'] === 'subnet' ? 'subnet' : 'peer';
+      result.meshSubnetCidr = typeof values['meshSubnetCidr'] === 'string' ? values['meshSubnetCidr'] as string : '';
+      result.wakeOnLan = typeof values['wakeOnLan'] === 'string' && (values['wakeOnLan'] as string).length <= 2048 ?
+        values['wakeOnLan'] as string : '';
+      result.proxyProfileId = typeof values['proxyProfileId'] === 'string' ? values['proxyProfileId'] as string : '';
     } catch (_e) {}
     return result;
   }
@@ -340,16 +414,60 @@ export class VncHostService {
       displayOverrideEnabled: current.displayOverrideEnabled,
       scalingMode: current.scalingMode, clipboardEnabled: current.clipboardEnabled,
       securityPolicy: current.securityPolicy, tls: current.tls,
-      locked, lockType: locked ? lockType : 0
+      locked, lockType: locked ? lockType : 0,
+      connectionMode: current.connectionMode === 'apple_hp' ? 'apple_hp' : 'standard',
+      appleHevc444: current.appleHevc444 === true,
+      appleAudioMuted: current.appleAudioMuted === true,
+      appleFixedResolution: current.appleFixedResolution === true,
+      meshLinkKind: current.meshLinkKind,
+      meshPeerId: current.meshPeerId,
+      meshAddress: current.meshAddress,
+      meshPeerName: current.meshPeerName,
+      meshRoutePreference: current.meshRoutePreference,
+      meshProfileHint: current.meshProfileHint,
+      proxyProfileId: current.proxyProfileId,
+      meshTargetMode: current.meshTargetMode,
+      meshSubnetCidr: current.meshSubnetCidr,
+      wakeOnLan: current.wakeOnLan
     };
     return this.save(values, id, '', false).ok;
   }
 
-  private findActiveRecord(id: string): VncRecord | null {
-    const records: VncRecord[] = this.cloud.loadVncRecords(this.getUserId(), true);
+  /** Mac 高性能 only: H.264 or HEVC 4:4:4 (文字优先), switched from the running session. */
+  updateAppleHevc444(id: string, on: boolean): boolean {
+    const current: VncHostView | null = this.find(id);
+    if (current === null || current.connectionMode !== 'apple_hp') { return false; }
+    const values: VncHostValues = {
+      label: current.label, host: current.host, port: current.port, username: current.username,
+      gatewayId: current.gatewayId, transport: current.transport, repeaterMode: current.repeaterMode,
+      rememberPassword: current.rememberPassword, viewOnly: current.viewOnly,
+      displayOverrideEnabled: current.displayOverrideEnabled,
+      scalingMode: current.scalingMode, clipboardEnabled: current.clipboardEnabled,
+      securityPolicy: current.securityPolicy, tls: current.tls,
+      locked: current.locked, lockType: current.lockType,
+      connectionMode: current.connectionMode === 'apple_hp' ? 'apple_hp' : 'standard',
+      appleHevc444: on,
+      appleAudioMuted: current.appleAudioMuted === true,
+      appleFixedResolution: current.appleFixedResolution === true,
+      meshLinkKind: current.meshLinkKind,
+      meshPeerId: current.meshPeerId,
+      meshAddress: current.meshAddress,
+      meshPeerName: current.meshPeerName,
+      meshRoutePreference: current.meshRoutePreference,
+      meshProfileHint: current.meshProfileHint,
+      proxyProfileId: current.proxyProfileId,
+      meshTargetMode: current.meshTargetMode,
+      meshSubnetCidr: current.meshSubnetCidr,
+      wakeOnLan: current.wakeOnLan
+    };
+    return this.save(values, id, '', false).ok;
+  }
+
+  private findActiveRecord(id: string, owner: string = this.getUserId()): VncRecord | null {
+    const records: VncRecord[] = this.cloud.loadVncRecords(owner, true);
     for (let i = 0; i < records.length; i++) {
       if (records[i].id === id && records[i].recordType === 'host' && records[i].deletedAt <= 0) {
-        return records[i];
+        return VncRecord.fromJSON(records[i].toJSON());
       }
     }
     return null;

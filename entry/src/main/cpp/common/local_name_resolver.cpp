@@ -1,4 +1,5 @@
 #include "local_name_resolver.h"
+#include "system_random.h"
 
 #include <algorithm>
 #include <arpa/inet.h>
@@ -10,7 +11,6 @@
 #include <net/if.h>
 #include <netinet/in.h>
 #include <poll.h>
-#include <random>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -179,11 +179,6 @@ std::vector<in_addr_t> BroadcastAddresses() {
     }
     ::freeifaddrs(list);
     return out;
-}
-
-uint16_t RandomId() {
-    std::random_device device;
-    return static_cast<uint16_t>(device() & 0xffff);
 }
 
 } // namespace
@@ -365,14 +360,16 @@ LocalNameResolution ResolveLocalHostName(const std::string& rawName, std::chrono
     const std::string label = kind == LocalNameKind::SingleLabel ? name : std::string();
     const std::string mdnsName = kind == LocalNameKind::SingleLabel ? name + ".local" : name;
 
+    uint16_t ids[3];
+    if (!remotedesk::net::ReadSystemRandom(ids, sizeof(ids))) return result;
+    const uint16_t mdnsId = ids[0];
+    const uint16_t llmnrIdA = ids[1];
+    const uint16_t llmnrIdAaaa = static_cast<uint16_t>(llmnrIdA + 1);
+    const uint16_t netbiosId20 = ids[2];
+    const uint16_t netbiosId00 = static_cast<uint16_t>(netbiosId20 + 1);
     const int mdns = OpenUdp(false, 255);
     const int llmnr = label.empty() ? -1 : OpenUdp(false, 1);
     const int netbios = label.empty() || label.size() > 15 ? -1 : OpenUdp(true, 0);
-    const uint16_t mdnsId = RandomId();
-    const uint16_t llmnrIdA = RandomId();
-    const uint16_t llmnrIdAaaa = static_cast<uint16_t>(llmnrIdA + 1);
-    const uint16_t netbiosId20 = RandomId();
-    const uint16_t netbiosId00 = static_cast<uint16_t>(netbiosId20 + 1);
 
     const in_addr_t mdnsGroup = inet_addr("224.0.0.251");
     const in_addr_t llmnrGroup = inet_addr("224.0.0.252");

@@ -313,16 +313,34 @@ impl TransferRegistry {
 }
 
 /// Pump only bounded blocks; offset is source position, progress is actual newly sent bytes.
+#[cfg(test)]
 pub(crate) fn pump_upload(
     source: &UploadSource,
     job: &TransferJob,
-    mut send: impl FnMut(u32, &[u8]) -> io::Result<()>,
+    send: impl FnMut(u32, &mut Vec<u8>) -> io::Result<()>,
 ) -> io::Result<()> {
-    let mut buffer = [0u8; 65536];
-    let mut offset = 0u64;
+    pump_upload_from(source, job, 0, send)
+}
+
+/// As `pump_upload`, starting at a 64 KiB block the receiver confirmed it already holds.
+pub(crate) fn pump_upload_from(
+    source: &UploadSource,
+    job: &TransferJob,
+    start_block: u64,
+    mut send: impl FnMut(u32, &mut Vec<u8>) -> io::Result<()>,
+) -> io::Result<()> {
+    let mut buffer = Vec::with_capacity(65536);
+    let mut offset = start_block.saturating_mul(65536);
+    if offset > source.size() || (offset == source.size() && offset != 0) {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "resume offset beyond source"));
+    }
+    if offset > 0 {
+        job.progress(offset);
+    }
     while offset < source.size() {
         job.check()?;
-        let wanted = (source.size() - offset).min(buffer.len() as u64) as usize;
+        let wanted = (source.size() - offset).min(65536) as usize;
+        buffer.resize(wanted, 0);
         let mut read = 0;
         while read < wanted {
             job.check()?;
@@ -338,7 +356,7 @@ pub(crate) fn pump_upload(
         let block = u32::try_from(offset / 65536).map_err(|_| {
             io::Error::new(io::ErrorKind::InvalidInput, "file exceeds wire block range")
         })?;
-        send(block, &buffer[..read])?;
+        send(block, &mut buffer)?;
         offset += read as u64;
         job.progress(offset);
     }
@@ -359,6 +377,15 @@ pub(crate) struct DownloadSink {
     pub expected_size: u64,
     pub modified: u64,
     written: u64,
+    /// Block offset confirmed to the peer for a resumed attempt (0 = whole file).
+    resume_offset: u64,
+    /// A resumed attempt has not yet seen the peer's first block at the confirmed offset.
+    resume_pending: bool,
+    /// Every block so far carried the next 64 KiB index and a whole 64 KiB (the last may be short): the stage
+    /// holds an indexed prefix a later attempt may continue from.
+    aligned: bool,
+    /// The peer's blocks contradicted the confirmed offset; the stage must not be continued.
+    identity_failed: bool,
 }
 impl DownloadSink {
     pub fn new(file: File, expected_size: u64, modified: u64) -> io::Result<Self> {
@@ -387,40 +414,135 @@ impl DownloadSink {
             expected_size,
             modified,
             written: 0,
+            resume_offset: 0,
+            resume_pending: false,
+            aligned: true,
+            identity_failed: false,
         })
     }
-    pub fn write_block(
+
+    /// Copies a verified prefix of the same remote file into the empty stage and returns the block offset to
+    /// confirm to the peer (0: transfer the whole file).
+    pub fn restore(
         &mut self,
+        store: &crate::file_resume::ResumeStore,
+        identity: &crate::file_resume::ResumeIdentity,
+        job: &TransferJob,
+    ) -> io::Result<u64> {
+        if self.written != 0 || identity.size != self.expected_size || identity.modified != self.modified {
+            return Ok(0);
+        }
+        let blocks = store.restore_download(identity, &self.file)?;
+        if blocks > 0 {
+            self.written = blocks * crate::file_resume::RESUME_BLOCK;
+            self.resume_offset = blocks;
+            self.resume_pending = true;
+            job.progress(self.written);
+        }
+        Ok(blocks)
+    }
+
+    /// Whole indexed blocks in the stage that a later attempt may continue from.
+    pub fn verified_blocks(&self) -> u64 {
+        if self.aligned && !self.identity_failed && !self.resume_pending {
+            self.written / crate::file_resume::RESUME_BLOCK
+        } else {
+            0
+        }
+    }
+    pub fn identity_failed(&self) -> bool {
+        self.identity_failed
+    }
+    pub fn stage(&self) -> &File {
+        &self.file
+    }
+
+    fn identity_error(&mut self) -> io::Error {
+        self.identity_failed = true;
+        io::Error::new(io::ErrorKind::InvalidData, "resume block identity mismatch")
+    }
+
+    /// Writes one wire block, checking it against the 64 KiB block index. After a resumed confirmation the
+    /// peer's first block must carry the confirmed index; a peer that starts over at block 0 continues as a whole
+    /// file transfer from an emptied stage, and any other index fails the attempt without splicing.
+    pub fn write_wire_block(
+        &mut self,
+        blk_id: u32,
         data: &[u8],
         compressed: bool,
         job: &TransferJob,
-    ) -> io::Result<()> {
+    ) -> io::Result<usize> {
+        const BLOCK: u64 = crate::file_resume::RESUME_BLOCK;
+        if data.is_empty() {
+            return self.write_block(data, compressed, job);
+        }
+        if self.resume_pending {
+            if u64::from(blk_id) == self.resume_offset {
+                self.resume_pending = false;
+            } else if blk_id == 0 {
+                job.check()?;
+                self.file.set_len(0)?;
+                self.written = 0;
+                self.resume_offset = 0;
+                self.resume_pending = false;
+                self.aligned = true;
+                job.progress(0);
+            } else {
+                return Err(self.identity_error());
+            }
+        }
+        let decoded = Self::decode(data, compressed)?;
+        let whole = decoded.len() as u64 == BLOCK
+            || self.written + decoded.len() as u64 == self.expected_size;
+        let indexed = self.written % BLOCK == 0 && u64::from(blk_id) == self.written / BLOCK;
+        if !(whole && indexed) {
+            if self.resume_offset > 0 {
+                // A resumed position is only trusted while every block proves it.
+                return Err(self.identity_error());
+            }
+            self.aligned = false;
+        }
+        self.write_decoded(&decoded, job)
+    }
+
+    fn decode(data: &[u8], compressed: bool) -> io::Result<std::borrow::Cow<'_, [u8]>> {
         const MAX_BLOCK: usize = 128 * 1024;
-        job.check()?;
         if data.len() > MAX_BLOCK {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "download block exceeds limit",
             ));
         }
-        let decoded;
-        let bytes = if compressed {
-            let mut decoder = zstd::stream::read::Decoder::new(data)?;
-            decoder.window_log_max(19)?;
-            let mut bounded = decoder.take((MAX_BLOCK + 1) as u64);
-            let mut result = Vec::new();
-            bounded.read_to_end(&mut result)?;
-            if result.len() > MAX_BLOCK {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "download decompression exceeds limit",
-                ));
-            }
-            decoded = result;
-            decoded.as_slice()
-        } else {
-            data
-        };
+        if !compressed {
+            return Ok(std::borrow::Cow::Borrowed(data));
+        }
+        let mut decoder = zstd::stream::read::Decoder::new(data)?;
+        decoder.window_log_max(19)?;
+        let mut bounded = decoder.take((MAX_BLOCK + 1) as u64);
+        let mut result = Vec::new();
+        bounded.read_to_end(&mut result)?;
+        if result.len() > MAX_BLOCK {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "download decompression exceeds limit",
+            ));
+        }
+        Ok(std::borrow::Cow::Owned(result))
+    }
+
+    pub fn write_block(
+        &mut self,
+        data: &[u8],
+        compressed: bool,
+        job: &TransferJob,
+    ) -> io::Result<usize> {
+        job.check()?;
+        let decoded = Self::decode(data, compressed)?;
+        self.write_decoded(&decoded, job)
+    }
+
+    fn write_decoded(&mut self, bytes: &[u8], job: &TransferJob) -> io::Result<usize> {
+        job.check()?;
         if bytes.len() as u64 > self.expected_size.saturating_sub(self.written) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -441,7 +563,7 @@ impl DownloadSink {
             self.written += n as u64;
             job.progress(self.written);
         }
-        Ok(())
+        Ok(offset)
     }
     pub fn complete(&self, job: &TransferJob) -> io::Result<()> {
         job.check()?;

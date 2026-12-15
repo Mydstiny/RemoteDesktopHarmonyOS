@@ -1,6 +1,9 @@
 /**
  * Theme.ets v5 — 全局主题色系统 + HarmonyOS Sans 粗体 + Pantone 色系预设
  */
+import { curves } from '@kit.ArkUI';
+import { appUiAccentFillOnDark, appUiOnAccentText, appUiTint } from './AppUiColorPolicy';
+import { twinScaleDuration, twinScaleSpringResponse } from './TwinClock';
 import {
   HALO_COLOR_DARK_KEY,
   HALO_COLOR_LEGACY_KEY,
@@ -89,6 +92,23 @@ export interface Palette {
   tabLightColor: string;
   lockOverlay: string; lockCardBg: string;
   terminalBg: string; terminalBar: string; terminalGreen: string; terminalFg: string;
+  // ---- Semantic roles (AppTokens 层) ----
+  /** Caution text and icons; `editColor` stays for the edit affordance it was made for. */
+  warning: string; info: string;
+  /** Text and icons on a `primary` fill: white, or black on a light accent (Sunflower, Pure White…). */
+  onPrimary: string;
+  /** Tinted backgrounds behind a status: selected rows, badges, banners. */
+  primarySoft: string; successSoft: string; warningSoft: string; dangerSoft: string; infoSoft: string;
+  /** The dim layer behind a dialog or sheet. */
+  scrim: string;
+  /** Separators and outlines one step quieter than `cardBorder`. */
+  hairline: string;
+  /** Overlays laid on a control while it is pressed or under the pointer. */
+  pressedOverlay: string; hoverOverlay: string;
+  /** Keyboard focus outline. */
+  focusRing: string;
+  /** Text and icons of a control that cannot be used right now. */
+  disabledText: string;
 }
 
 // ==================== 壁纸亮度检测 ====================
@@ -144,14 +164,22 @@ export function buildDark(accent: string): Palette {
     searchBg:'rgba(255,255,255,0.10)', searchBorder:'rgba(255,255,255,0.14)',
     floatBg:'rgba(10,10,14,0.94)', floatBorder:'rgba(255,255,255,0.12)',
     // danger 提亮为 #FF8A80 (dark/color.json 对应值), 避免 #FF6B6B 在深色上刺眼
-    primary:accent, success:'#66DD7A', danger:'#FF8A80', editColor:'#FFB366',
-    fabGlow: accent + '59', fabShadow:'rgba(0,0,0,0.40)',
+    // A navy or deep purple accent is lifted to 3:1 on the dark surfaces; others stay the accent itself.
+    primary:appUiAccentFillOnDark(accent), success:'#66DD7A', danger:'#FF8A80', editColor:'#FFB366',
+    fabGlow: appUiTint(accent, '59'), fabShadow:'rgba(0,0,0,0.40)',
     tabGradientMask:'#00FFFFFF', tabGradientMaskDark:'#AA000000',
     tabLightColor:halo,
     lockOverlay:'rgba(0,0,0,0.72)', lockCardBg:'rgba(20,20,24,0.96)',
     // SSH 终端专用色
     terminalBg:'#0D0D0D', terminalBar:'#1A1A1E', terminalGreen:'#33FF33',
-    terminalFg: getTerminalFgColor()
+    terminalFg: getTerminalFgColor(),
+    warning:'#FFC24D', info:'#6CB8FF',
+    onPrimary: appUiOnAccentText(accent),
+    primarySoft: appUiTint(accent, '33'), successSoft:'rgba(102,221,122,0.18)',
+    warningSoft:'rgba(255,194,77,0.18)', dangerSoft:'rgba(255,138,128,0.18)', infoSoft:'rgba(108,184,255,0.18)',
+    scrim:'rgba(0,0,0,0.56)', hairline:'rgba(255,255,255,0.08)',
+    pressedOverlay:'rgba(255,255,255,0.10)', hoverOverlay:'rgba(255,255,255,0.05)',
+    focusRing: appUiTint(accent, 'B3'), disabledText:'rgba(230,230,230,0.32)'
   };
 }
 /** 纯浅色模式 (不检查壁纸) */
@@ -160,17 +188,25 @@ export function buildLight(accent: string): Palette {
   return {
     bg:'#FFFFFF', card:'#FFFFFF', sheetBg:'#FFFFFF', cardBorder:'rgba(0,0,0,0.06)',
     surface:'#F2F3F5', divider:'rgba(0,0,0,0.06)',
-    text:'#1C1C1C', text2:'rgba(0,0,0,0.55)', text3:'rgba(0,0,0,0.30)',
+    // text3 0.45 ≈ 3.3:1 on white (WCAG 1.4.11 UI minimum); 0.30 was 2.3:1 and unreadable at 11–12fp
+    text:'#1C1C1C', text2:'rgba(0,0,0,0.55)', text3:'rgba(0,0,0,0.45)',
     searchBg:'#F2F3F5', searchBorder:'rgba(0,0,0,0.08)',
     floatBg:'rgba(255,255,255,0.94)', floatBorder:'rgba(0,0,0,0.08)',
     primary:accent, success:'#51CF66', danger:'#FF5C5C', editColor:'#FF9500',
-    fabGlow: accent + '40', fabShadow:'rgba(0,0,0,0.12)',
+    fabGlow: appUiTint(accent, '40'), fabShadow:'rgba(0,0,0,0.12)',
     tabGradientMask:'#00FFFFFF', tabGradientMaskDark:'#99FFFFFF',
     tabLightColor:halo,
     lockOverlay:'rgba(0,0,0,0.20)', lockCardBg:'rgba(255,255,255,0.97)',
     // SSH 终端专用色 (浅色模式下终端仍用深色背景)
     terminalBg:'#0D0D0D', terminalBar:'#1A1A1E', terminalGreen:'#33FF33',
-    terminalFg: getTerminalFgColor()
+    terminalFg: getTerminalFgColor(),
+    warning:'#C27400', info:'#1677E0',
+    onPrimary: appUiOnAccentText(accent),
+    primarySoft: appUiTint(accent, '1F'), successSoft:'rgba(81,207,102,0.14)',
+    warningSoft:'rgba(255,149,0,0.14)', dangerSoft:'rgba(255,92,92,0.12)', infoSoft:'rgba(22,119,224,0.12)',
+    scrim:'rgba(0,0,0,0.32)', hairline:'rgba(0,0,0,0.05)',
+    pressedOverlay:'rgba(0,0,0,0.06)', hoverOverlay:'rgba(0,0,0,0.03)',
+    focusRing: appUiTint(accent, 'B3'), disabledText:'rgba(0,0,0,0.26)'
   };
 }
 
@@ -191,8 +227,43 @@ export function getHaloColor(): string {
 }
 
 export function currentPalette(): Palette {
-  const accent: string = getAccentColor();
-  return AppStorage.get<string>('currentTheme') === 'light' ? buildLight(accent) : buildDark(accent);
+  return themePalette(AppStorage.get<string>('currentTheme') ?? 'dark', getAccentColor());
+}
+
+// ==================== 调色板缓存 ====================
+let cachedPaletteKey: string = '';
+let cachedPaletteValue: Palette | undefined = undefined;
+let cachedOtherKey: string = '';
+let cachedOtherValue: Palette | undefined = undefined;
+
+/** The key a palette depends on: theme, accent, and the two stored colours buildDark/buildLight read. */
+export function themePaletteKey(theme: string, accent: string, halo: string, terminalFg: string): string {
+  return (theme === 'light' ? 'light' : 'dark') + '|' + accent + '|' + halo + '|' + terminalFg;
+}
+
+/**
+ * The palette for a theme ('light', anything else is dark) and accent, shared instead of rebuilt on every `pal()`
+ * call. It keeps the last two palettes, so a page that draws both a light and a dark surface still hits the cache.
+ * The returned object is shared: never write to it. Use buildDark/buildLight for a palette to modify.
+ */
+export function themePalette(theme: string, accent: string): Palette {
+  const light: boolean = theme === 'light';
+  const key: string = themePaletteKey(theme, accent, getHaloColorForTheme(light ? 'light' : 'dark'), getTerminalFgColor());
+  if (cachedPaletteValue !== undefined && key === cachedPaletteKey) { return cachedPaletteValue; }
+  if (cachedOtherValue !== undefined && key === cachedOtherKey) {
+    const hit: Palette = cachedOtherValue;
+    cachedOtherKey = cachedPaletteKey;
+    cachedOtherValue = cachedPaletteValue;
+    cachedPaletteKey = key;
+    cachedPaletteValue = hit;
+    return hit;
+  }
+  const built: Palette = light ? buildLight(accent) : buildDark(accent);
+  cachedOtherKey = cachedPaletteKey;
+  cachedOtherValue = cachedPaletteValue;
+  cachedPaletteKey = key;
+  cachedPaletteValue = built;
+  return built;
 }
 
 // ==================== 尺寸系统 (加大加粗) ====================
@@ -218,11 +289,102 @@ export class AppTheme {
   static readonly spinnerLg: number = 40;
 }
 
+// ==================== 动效 ====================
+/** AppStorage key: true while the system's 减少动画 (accessibility animation reduction) is on. */
+export const APP_REDUCE_MOTION_KEY: string = 'appSystemReduceMotion';
+
+/** A duration under reduced motion: 0, so the change lands at once instead of animating. */
+export function reducedMotionDuration(ms: number, reduced: boolean): number {
+  return reduced ? 0 : Math.max(0, ms);
+}
+
+/**
+ * The motion scale. Durations:
+ * - instant 100: press feedback, a colour change
+ * - quick 180: a toggle, a chip, a small state change, fading something out
+ * - standard 250: expand/collapse, content swap, fading something in
+ * - emphasized 350: a sheet or panel arriving
+ * - long 500: a large surface or a hero moment
+ * Springs: `springStandard` is the app's usual feel (0.42/0.86, already used in 40+ places).
+ * Everything that animates should go through `duration()` / `ease()` / `spring()` / `loopAllowed()`, so the system's
+ * 减少动画 setting stops it.
+ */
 export class AppMotion {
+  /** @deprecated use instant/standard/long. Kept for existing callers. */
   static readonly fast: number = 100;
+  /** @deprecated use standard. */
   static readonly normal: number = 300;
+  /** @deprecated use long. */
   static readonly slow: number = 500;
-  static staggerDelay(index: number): number { return index * 30 + 100; }
+
+  static readonly instant: number = 100;
+  static readonly quick: number = 180;
+  static readonly standard: number = 250;
+  static readonly emphasized: number = 350;
+  static readonly long: number = 500;
+  /** Delay between two items of a list that enter one after another. */
+  static readonly staggerStep: number = 30;
+
+  /** Moves within the screen. */
+  static readonly easeStandard: Curve = Curve.FastOutSlowIn;
+  /** Things arriving: fast start, soft landing. */
+  static readonly easeEnter: Curve = Curve.LinearOutSlowIn;
+  /** Things leaving. */
+  static readonly easeExit: Curve = Curve.FastOutLinearIn;
+
+  static springSnappy(): ICurve { return AppMotion.springOf(0.32, 0.86); }
+  static springStandard(): ICurve { return AppMotion.springOf(0.42, 0.86); }
+  /** Floating panels and menus: a little give at the end. */
+  static springPanel(): ICurve { return AppMotion.springOf(0.42, 0.8); }
+  static springGentle(): ICurve { return AppMotion.springOf(0.5, 0.82); }
+  /** A spring by (response, damping fraction); Debug TwinClock slow motion stretches the response. */
+  static springOf(response: number, damping: number): ICurve {
+    return curves.springMotion(twinScaleSpringResponse(response), damping);
+  }
+
+  static staggerDelay(index: number): number {
+    return AppMotion.reduced() ? 0 : twinScaleDuration(index * AppMotion.staggerStep + 100);
+  }
+
+  /** True while the system asks for reduced motion. */
+  static reduced(): boolean { return AppStorage.get<boolean>(APP_REDUCE_MOTION_KEY) === true; }
+
+  /** A duration, or 0 under reduced motion. */
+  static duration(ms: number): number { return twinScaleDuration(reducedMotionDuration(ms, AppMotion.reduced())); }
+  /** A delay, stretched by Debug TwinClock slow motion like every duration. */
+  static delay(ms: number): number { return AppMotion.reduced() ? 0 : twinScaleDuration(ms); }
+
+  /** animateTo/.animation parameters for a timed change. */
+  static ease(ms: number, curve: Curve = AppMotion.easeStandard): AnimateParam {
+    return { duration: AppMotion.duration(ms), curve: curve };
+  }
+
+  /** animateTo/.animation parameters for a spring; under reduced motion the change lands at once. */
+  static spring(curve: ICurve = AppMotion.springStandard()): AnimateParam {
+    return AppMotion.reduced() ? { duration: 0, curve: Curve.Linear } : { curve: curve };
+  }
+
+  /** Whether a looping decoration (shimmer, breathing glow, rays) may run. */
+  static loopAllowed(): boolean { return !AppMotion.reduced(); }
+
+  /** A dialog or popover: fades and grows from 0.94. */
+  static fadeScaleTransition(): TransitionEffect {
+    if (AppMotion.reduced()) { return TransitionEffect.OPACITY.animation({ duration: 0 }); }
+    return TransitionEffect.OPACITY.animation({ duration: AppMotion.duration(AppMotion.quick), curve: AppMotion.easeEnter })
+      .combine(TransitionEffect.scale({ x: 0.94, y: 0.94 }).animation({ curve: AppMotion.springPanel() }));
+  }
+
+  /** A panel coming up from the bottom edge by `distance` vp. */
+  static slideUpTransition(distance: number = 24): TransitionEffect {
+    if (AppMotion.reduced()) { return TransitionEffect.OPACITY.animation({ duration: 0 }); }
+    return TransitionEffect.OPACITY.animation({ duration: AppMotion.duration(AppMotion.quick), curve: AppMotion.easeEnter })
+      .combine(TransitionEffect.translate({ y: distance }).animation({ curve: AppMotion.springStandard() }));
+  }
+
+  /** Content swapping in place. */
+  static fadeTransition(): TransitionEffect {
+    return TransitionEffect.OPACITY.animation({ duration: AppMotion.duration(AppMotion.standard), curve: AppMotion.easeStandard });
+  }
 }
 
 export class AppConfig {

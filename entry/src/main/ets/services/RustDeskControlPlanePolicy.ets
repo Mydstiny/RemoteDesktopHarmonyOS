@@ -1,3 +1,4 @@
+import { t } from './i18n/I18nService';
 /**
  * RustDeskControlPlanePolicy — keeps transport keys, address-book HTTP
  * credentials and rendezvous control-plane credentials in distinct profiles.
@@ -78,12 +79,12 @@ export function rustDeskControlPlaneProfileLabel(
   profile: RustDeskControlPlaneProfile
 ): string {
   switch (normalizeRustDeskControlPlaneProfile(profile)) {
-    case 'oss_shared_access_key': return '开源版 · 共享密钥';
-    case 'official_server_pro_token': return '官方 Server Pro';
-    case 'third_party_api_only': return '第三方地址簿';
-    case 'third_party_control_plane': return '第三方服务';
-    case 'direct_ip': return 'IP 直连';
-    default: return '开源版 · 服务器公钥';
+    case 'oss_shared_access_key': return t('rustdesk.rustdeskcontrolplanepolicy.04fda8', undefined, '不使用 · 共享密钥');
+    case 'official_server_pro_token': return 'Server Pro';
+    case 'third_party_api_only': return t('rustdesk.rustdeskrelaypage.40933f', undefined, '同步地址簿');
+    case 'third_party_control_plane': return t('rustdesk.rustdeskcontrolplanepolicy.f2eaee', undefined, '同步地址簿 · 附带令牌');
+    case 'direct_ip': return t('rustdesk.rustdeskcontrolplanepolicy.feda9e', undefined, 'IP 直连');
+    default: return t('rustdesk.rustdeskrelaypage.c3f69f', undefined, '不使用');
   }
 }
 
@@ -92,17 +93,17 @@ export function rustDeskControlPlaneProfileDescription(
 ): string {
   switch (normalizeRustDeskControlPlaneProfile(profile)) {
     case 'oss_shared_access_key':
-      return '连接时只发送共享密钥（服务器 -k 参数的值），不发送地址簿登录凭证。';
+      return t('rustdesk.rustdeskcontrolplanepolicy.fe52a1', undefined, '连接只发送共享密钥（服务器 -k 参数的值），不登录任何账号。');
     case 'official_server_pro_token':
-      return '连接时使用这个中继下官方 Server Pro 账户的登录凭证。';
+      return t('rustdesk.rustdeskcontrolplanepolicy.ca2b40', undefined, '登录后同步地址簿，连接时附带这个中继下 Server Pro 账号的令牌。');
     case 'third_party_api_only':
-      return '登录凭证只用于同步第三方地址簿；连接按开源版方式进行。';
+      return t('rustdesk.rustdeskcontrolplanepolicy.046e23', undefined, '登录只用于同步设备列表；连接只使用中继 Key，不发送账号令牌。');
     case 'third_party_control_plane':
-      return '只有本机确认第三方服务支持后，连接时才会使用登录凭证。';
+      return t('rustdesk.rustdeskcontrolplanepolicy.985a41', undefined, '登录后同步设备列表；只有账号、地址和 Key 与登录时一致，连接时才附带账号令牌。');
     case 'direct_ip':
-      return '直接连接目标 IP，不使用地址簿或登录凭证。';
+      return t('rustdesk.rustdeskcontrolplanepolicy.d5eb74', undefined, '直接连接目标 IP，不使用地址簿或登录凭证。');
     default:
-      return '用服务器公钥验证服务器身份，不发送地址簿登录凭证。';
+      return t('rustdesk.rustdeskcontrolplanepolicy.811e49', undefined, '只用 ID 服务器和 Key 连接，不登录任何账号。');
   }
 }
 
@@ -146,4 +147,58 @@ export function rustDeskControlPlaneRequiresAccount(
     normalizeRustDeskControlPlaneProfile(profile);
   return normalized === 'official_server_pro_token' ||
     normalized === 'third_party_control_plane';
+}
+
+/**
+ * What the relay form shows as one choice. Most self-hosters only want their
+ * device list from an address-book server (official Server Pro or a
+ * compatible open-source API such as rustdesk-api); only Server Pro also needs
+ * the account token on the connection.
+ */
+export type RustDeskAddressBookMode = 'none' | 'sync' | 'server_pro';
+
+export function rustDeskAddressBookModeFor(
+  profile: RustDeskControlPlaneProfile,
+  apiServer: string
+): RustDeskAddressBookMode {
+  const normalized: RustDeskControlPlaneProfile =
+    normalizeRustDeskControlPlaneProfile(profile);
+  if (normalized === 'official_server_pro_token') { return 'server_pro'; }
+  if (normalized === 'third_party_api_only' ||
+    normalized === 'third_party_control_plane') {
+    return 'sync';
+  }
+  // A key-only relay that later signed in to an address book got its API
+  // address backfilled: it is an address-book relay in all but name.
+  return apiServer.trim() !== '' ? 'sync' : 'none';
+}
+
+export function rustDeskProfileForAddressBookMode(
+  mode: RustDeskAddressBookMode,
+  keyMode: string,
+  current: RustDeskControlPlaneProfile
+): RustDeskControlPlaneProfile {
+  if (mode === 'server_pro') { return 'official_server_pro_token'; }
+  if (mode === 'sync') {
+    // Keep an explicit third-party token choice made in advanced settings.
+    return normalizeRustDeskControlPlaneProfile(current) === 'third_party_control_plane'
+      ? 'third_party_control_plane' : 'third_party_api_only';
+  }
+  return keyMode === 'shared_access_key' ? 'oss_shared_access_key' : 'oss_key_only';
+}
+
+/** Default API origin of both Server Pro and the open-source address-book servers. */
+export function rustDeskDefaultAddressBookApi(idServer: string): string {
+  const host: string = idServer.trim();
+  if (host === '') { return ''; }
+  // Two or more colons can only be an IPv6 literal (stored without brackets).
+  if (host.indexOf('[') < 0 && host.indexOf(':') !== host.lastIndexOf(':')) {
+    return 'http://[' + host + ']:21114';
+  }
+  return 'http://' + host + ':21114';
+}
+
+export function rustDeskAddressBookTitle(profile: RustDeskControlPlaneProfile): string {
+  return normalizeRustDeskControlPlaneProfile(profile) === 'official_server_pro_token'
+    ? 'Server Pro' : t('rustdesk.rustdeskrelaypage.b53b0d', undefined, '地址簿');
 }

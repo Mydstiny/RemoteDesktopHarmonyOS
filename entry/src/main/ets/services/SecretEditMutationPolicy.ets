@@ -1,3 +1,4 @@
+import { t } from './i18n/I18nService';
 export type SecretEditMutationKind = 'keep' | 'replace' | 'clear';
 
 export interface SecretEditMutation {
@@ -62,6 +63,6 @@ export function secretSubmissionValue(existing: string, draft: string,
 
 export function secretEditPlaceholder(existingConfigured: boolean,
   hidden: boolean, emptyPlaceholder: string): string {
-  if (existingConfigured && hidden) { return '已保存（不回显；输入新值以替换）'; }
+  if (existingConfigured && hidden) { return t('common.secreteditmutationpolicy.4659a9', undefined, '已保存（不回显；输入新值以替换）'); }
   return emptyPlaceholder;
 }

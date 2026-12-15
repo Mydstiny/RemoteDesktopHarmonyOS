@@ -1,5 +1,6 @@
 import { DiagnosticNetworkFacts, DiagnosticOutcome } from './DiagnosticCapturePolicy';
 import { recordDiagnosticEvent } from './DiagnosticCaptureRuntime';
+import { ConnectionJournal } from './ConnectionJournal';
 import { classifyRustDeskProNativeError, parseRustDeskNativeError,
   RustDeskProNativeErrorKind } from './RustDeskProConnectionPreflightPolicy';
 
@@ -25,16 +26,26 @@ export const RUSTDESK_FAILURE_CANCELLED: number = 12;
 export const RUSTDESK_FAILURE_TIMEOUT: number = 13;
 export const RUSTDESK_FAILURE_MODE: number = 14;
 export const RUSTDESK_FAILURE_CONFIG: number = 15;
+/** The local canvas or decoder could not attach to an already authenticated session. */
+export const RUSTDESK_FAILURE_LOCAL_PIPELINE: number = 16;
 
 function categoryForKind(kind: RustDeskProNativeErrorKind): number {
   switch (kind) {
     case 'network': return RUSTDESK_FAILURE_NETWORK;
     case 'peer_missing': return RUSTDESK_FAILURE_PEER_MISSING;
+    // hbbs forwarded the request; the controlled device never answered.
+    case 'peer_no_response': return RUSTDESK_FAILURE_PEER_MISSING;
     case 'device_password': return RUSTDESK_FAILURE_PASSWORD;
     case 'peer_password_required': return RUSTDESK_FAILURE_APPROVAL_REQUIRED;
     case 'approval_timeout': return RUSTDESK_FAILURE_APPROVAL_TIMEOUT;
     case 'relay_auth': return RUSTDESK_FAILURE_RELAY_AUTH;
+    // Server Pro seat limit: a server-side licence state, not a wrong key.
+    case 'relay_license_overuse': return RUSTDESK_FAILURE_CONTROL_PLANE;
+    // A server's own refusal of the relay request: mostly a login demand.
+    case 'relay_server_refused': return RUSTDESK_FAILURE_CONTROL_PLANE;
     case 'relay_transport': return RUSTDESK_FAILURE_NETWORK;
+    case 'websocket_tls': return RUSTDESK_FAILURE_CONFIG;
+    case 'websocket_upgrade': return RUSTDESK_FAILURE_CONFIG;
     case 'pro_session_expired': return RUSTDESK_FAILURE_CONTROL_PLANE;
     case 'control_plane_incompatible': return RUSTDESK_FAILURE_CONTROL_PLANE;
     default: return RUSTDESK_FAILURE_UNCLASSIFIED;
@@ -60,8 +71,13 @@ export function rustDeskFailureClassification(message: string): number[] {
   const stage: number = stageCode(message);
   const text: string = message.toUpperCase();
   if (text.indexOf('FIRST-FRAME') >= 0) { return [RUSTDESK_FAILURE_FIRST_FRAME, stage]; }
+  if (text.indexOf('E-DECODER-RESTORE') >= 0 || text.indexOf('E-RUSTDESK-PREFLIGHT-RENDERER') >= 0) {
+    return [RUSTDESK_FAILURE_LOCAL_PIPELINE, stage];
+  }
   if (text.indexOf('APPROVAL-TIMEOUT') >= 0) { return [RUSTDESK_FAILURE_APPROVAL_TIMEOUT, stage]; }
-  if (text.indexOf('E-RUSTDESK-CANCELLED') >= 0) { return [RUSTDESK_FAILURE_CANCELLED, stage]; }
+  if (text.indexOf('E-RUSTDESK-CANCELLED') >= 0 || text.indexOf('E-RUSTDESK-WINDOWS-SESSION-CANCELLED') >= 0) {
+    return [RUSTDESK_FAILURE_CANCELLED, stage];
+  }
   if (text.indexOf('DIRECT-APPROVAL') >= 0 || text.indexOf('APPROVAL-UNSUPPORTED') >= 0) {
     return [RUSTDESK_FAILURE_MODE, stage];
   }
@@ -89,16 +105,35 @@ export function rustDeskFailureClassification(message: string): number[] {
 }
 
 /** A RustDesk connection failed (generation 1 while connecting, 2 in the session). */
+const RUSTDESK_FAILURE_WORDS: string[] = ['连接失败', '服务器不可达', '对端 ID 不存在或离线', '设备密码错误', '需要对方批准',
+  '等待批准超时', '中继鉴权失败', 'Server Pro 登录失败', '二次验证失败', '连上但没有画面', '握手失败或中断', '本机核心未运行', '已取消',
+  '握手超时', '连接方式不支持', '连接配置无效', '本机画布或解码器初始化失败'];
+
 export function recordRustDeskFailure(message: string, stage: number, elapsedMs: number): void {
   const classified: number[] = rustDeskFailureClassification(message);
+  if (classified[0] !== RUSTDESK_FAILURE_CANCELLED) {
+    ConnectionJournal.failed('rustdesk', (stage === 2 ? '会话中断：' : '') + (RUSTDESK_FAILURE_WORDS[classified[0]] ?? '连接失败'));
+  }
   recordDiagnosticEvent('connection.rustdesk', 'rustdesk_failure', 'failed', 0, stage, classified[1],
     Math.max(0, Math.round(elapsedMs)), classified[0]);
 }
 
-/** Connected → first picture: how long it took and how many decoder recoveries / keyframe requests it needed. */
-export function recordRustDeskFirstFrame(outcome: DiagnosticOutcome, elapsedMs: number, recoveries: number): void {
-  recordDiagnosticEvent('connection.rustdesk', 'rustdesk_first_frame', outcome, 0, 0, 0,
+/**
+ * Connected → first picture: how long it took and how many decoder recoveries / keyframe requests it needed. Received
+ * versus presented frames separates a peer or network that sent nothing from a local decoder that could not show it.
+ */
+export function recordRustDeskFirstFrame(outcome: DiagnosticOutcome, elapsedMs: number, recoveries: number,
+  receivedFrames: number, presentedFrames: number): void {
+  recordDiagnosticEvent('connection.rustdesk', 'rustdesk_first_frame', outcome, 0, presentedFrames, receivedFrames,
     Math.max(0, Math.round(elapsedMs)), recoveries);
+}
+
+/**
+ * The peer asked which Windows session to use (RDP session sharing): code is how it was answered (see
+ * RustDeskWindowsSessionPolicy), count the number of sessions listed. Session names hold user names and stay out.
+ */
+export function recordRustDeskWindowsSession(outcome: DiagnosticOutcome, code: number, sessions: number): void {
+  recordDiagnosticEvent('connection.rustdesk', 'rustdesk_windows_session', outcome, 0, 0, code, 0, sessions);
 }
 
 /** rustdesk_quality_result code: closed verdict of a live image-quality change. */
@@ -229,7 +264,8 @@ export function recordRustDeskDisplayLayout(sessionId: number, input: RustDeskDi
   if (signature === previousSignature) {
     return previousSignature;
   }
-  recordDiagnosticEvent('connection.rustdesk', 'rustdesk_display_layout', 'state', sessionId, evidence[1],
-    evidence[0], 0, evidence[2], evidence[3]);
+  // generation is the confirmed display + 1 (0 = not confirmed): diagnostics keep it non-negative.
+  recordDiagnosticEvent('connection.rustdesk', 'rustdesk_display_layout', 'state', sessionId,
+    Math.max(0, evidence[1] + 1), evidence[0], 0, evidence[2], evidence[3]);
   return signature;
 }

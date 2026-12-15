@@ -1,4 +1,5 @@
 import { SshTerminalTabState } from '../../SshTerminalTabStore';
+import { t } from '../../i18n/I18nService';
 
 export type SshWorkspaceStatusTone = 'normal' | 'positive' | 'warning' | 'danger';
 
@@ -31,18 +32,18 @@ export interface SshWorkspaceStatusView {
 function connectionStatus(input: SshWorkspaceStatusInput): SshWorkspaceStatusItem {
   if (input.connectionState === 'connected') {
     const latency: string = input.latencyMs >= 0 ? ' · ' + input.latencyMs.toString() + ' ms' : '';
-    return { id: 'connection', label: '已连接' + latency, tone: 'positive' };
+    return { id: 'connection', label: t('ssh.sshbrowsertabstrip.65fe35', undefined, '已连接') + latency, tone: 'positive' };
   }
   if (input.connectionState === 'connecting') {
-    return { id: 'connection', label: '连接中', tone: 'warning' };
+    return { id: 'connection', label: t('ssh.sshbrowsertabstrip.699ade', undefined, '连接中'), tone: 'warning' };
   }
   if (input.connectionState === 'reconnecting') {
-    return { id: 'connection', label: '正在恢复', tone: 'warning' };
+    return { id: 'connection', label: t('ssh.sshworkspacestatuspolicy.1ab72a', undefined, '正在恢复'), tone: 'warning' };
   }
   if (input.connectionState === 'error') {
-    return { id: 'connection', label: '连接异常', tone: 'danger' };
+    return { id: 'connection', label: t('ssh.sshworkspacestatuspolicy.cf539e', undefined, '连接异常'), tone: 'danger' };
   }
-  return { id: 'connection', label: '未连接', tone: 'normal' };
+  return { id: 'connection', label: t('ssh.sshbrowsertabstrip.f2f3e9', undefined, '未连接'), tone: 'normal' };
 }
 
 function append(items: Array<SshWorkspaceStatusItem>, id: string, label: string,
@@ -59,13 +60,13 @@ export function resolveSshWorkspaceStatus(input: SshWorkspaceStatusInput): SshWo
 
   const items: Array<SshWorkspaceStatusItem> = [connectionStatus(input)];
   if (input.persistenceError) {
-    append(items, 'persistence', '工作区未保存', 'danger');
+    append(items, 'persistence', t('ssh.sshworkspacestatuspolicy.8470c2', undefined, '工作区未保存'), 'danger');
   }
   if (input.transferAttentionCount > 0) {
-    append(items, 'transfer', '传输 ' + input.transferAttentionCount.toString(), 'warning');
+    append(items, 'transfer', t('ssh.sshworkspacestatuspolicy.6d0642', undefined, '传输 ') + input.transferAttentionCount.toString(), 'warning');
   }
   if (input.forwardingCount > 0) {
-    append(items, 'forwarding', '隧道 ' + input.forwardingCount.toString(), 'positive');
+    append(items, 'forwarding', t('ssh.sshworkspacestatuspolicy.a4699c', undefined, '转发 ') + input.forwardingCount.toString(), 'positive');
   }
   if (input.cols > 0 && input.rows > 0) {
     append(items, 'grid', input.cols.toString() + '×' + input.rows.toString());
@@ -75,7 +76,7 @@ export function resolveSshWorkspaceStatus(input: SshWorkspaceStatusInput): SshWo
       input.visiblePaneCount.toString());
   }
   if (input.tabCount > 0) {
-    append(items, 'tabs', input.tabCount.toString() + ' 个标签');
+    append(items, 'tabs', input.tabCount.toString() + t('ssh.sshworkspacestatuspolicy.679e76', undefined, ' 个标签'));
   }
   append(items, 'encoding', 'UTF-8');
 

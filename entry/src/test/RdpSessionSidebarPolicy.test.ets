@@ -6,7 +6,9 @@ import {
   normalizeRdpSessionColorDepth,
   normalizeRdpSessionControlMode,
   normalizeRdpSessionDriveName,
+  rdpFloatingPanelRightInset,
   rdpSessionPerformanceSummary,
+  rdpToolbarFoldsForShortcuts,
   rdpSessionSettingActivation
 } from '../main/ets/services/RdpSessionSidebarPolicy';
 
@@ -17,8 +19,8 @@ export default function rdpSessionSidebarPolicyTest(): void {
       expect(normalizeRdpSessionControlMode(8)).assertEqual(0);
       expect(normalizeRdpSessionColorDepth(16)).assertEqual(16);
       expect(normalizeRdpSessionColorDepth(15)).assertEqual(32);
-      expect(normalizeRdpSessionDriveName('My Drive/2026')).assertEqual('My_Drive_2026');
-      expect(normalizeRdpSessionDriveName('***')).assertEqual('RemoteDesktop');
+      expect(normalizeRdpSessionDriveName('My Drive/2026')).assertEqual('My_Driv');
+      expect(normalizeRdpSessionDriveName('***')).assertEqual('RemoteD');
     });
 
     it('distinguishes_live_changes_from_reconnect_preferences', 0, (): void => {
@@ -27,7 +29,18 @@ export default function rdpSessionSidebarPolicyTest(): void {
       expect(rdpSessionSettingActivation('rdpDesktopResolutionId')).assertEqual('reconnect');
       expect(rdpSessionSettingActivation('rdpRemoteUiScale')).assertEqual('reconnect');
       expect(rdpSessionSettingActivation('rdpAudioEnabled')).assertEqual('reconnect');
-      expect(rdpSessionSettingActivation('rdpDriveEnabled')).assertEqual('reconnect');
+      expect(rdpSessionSettingActivation('rdpDriveEnabled')).assertEqual('live');
+      expect(rdpSessionSettingActivation('rdpDriveName')).assertEqual('live');
+    });
+
+    it('folds_the_rail_for_shortcut_panels_and_keeps_its_handle_free', 0, (): void => {
+      expect(rdpToolbarFoldsForShortcuts(true, true)).assertTrue();
+      expect(rdpToolbarFoldsForShortcuts(true, false)).assertFalse();
+      expect(rdpToolbarFoldsForShortcuts(false, true)).assertFalse();
+      expect(rdpFloatingPanelRightInset(true, 'pad')).assertEqual(40);
+      expect(rdpFloatingPanelRightInset(true, 'phone')).assertEqual(40);
+      expect(rdpFloatingPanelRightInset(true, 'pc')).assertEqual(0);
+      expect(rdpFloatingPanelRightInset(false, 'pad')).assertEqual(0);
     });
 
     it('summarizes_live_transport_health_for_toolbar_and_panel', 0, (): void => {

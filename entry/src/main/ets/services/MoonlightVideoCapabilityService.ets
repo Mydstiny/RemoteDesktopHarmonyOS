@@ -4,6 +4,7 @@ import {
   MoonlightProductDecoderCapabilities,
   MoonlightProductDecoderCapability
 } from './MoonlightSettingsPolicy';
+import { t } from './i18n/I18nService';
 
 export interface MoonlightHardwareDecoderCapability extends MoonlightProductDecoderCapability {
   name: string;
@@ -100,7 +101,7 @@ export function moonlightDecoderDisplayName(
   codec: MoonlightCodecPreference,
   capability: MoonlightHardwareDecoderCapability): string {
   const format: string = codec === 'hevc' ? 'H.265 / HEVC' : codec === 'av1' ? 'AV1' : 'H.264';
-  if (!capability.available) { return format + ' · 不可用'; }
-  const implementation: string = capability.name.trim() === '' ? 'HarmonyOS 硬件' : capability.name;
+  if (!capability.available) { return format + t('moonlight.moonlightvideocapabilityserv.55e7cc', undefined, ' · 不可用'); }
+  const implementation: string = capability.name.trim() === '' ? t('moonlight.moonlightvideocapabilityserv.65dc90', undefined, 'HarmonyOS 硬件') : capability.name;
   return format + ' · ' + implementation;
 }

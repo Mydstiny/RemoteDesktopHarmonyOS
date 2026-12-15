@@ -12,13 +12,81 @@ function containsPage(pages: ReleaseNotePage[], id: string): boolean {
 
 export default function releaseNotesRegistryTest(): void {
   describe('ReleaseNotesRegistry', (): void => {
-    it('lists_the_1_2_1_open_source_notes', 0, (): void => {
-      expect(CURRENT_RELEASE_VERSION).assertEqual('1.2.1');
+    it('leads_1_3_4_with_two_pictured_headlines_and_ends_with_the_bug_fixes', 0, (): void => {
+      expect(CURRENT_RELEASE_VERSION).assertEqual('1.3.4');
       const pages: ReleaseNotePage[] = pagesForReleasedVersion(CURRENT_RELEASE_VERSION);
-      expect(pages.length).assertEqual(1);
-      expect(currentReleasePageCount()).assertEqual(1);
-      expect(pages[0].id).assertEqual('release-open-source');
+      expect(pages.length).assertEqual(6);
+      expect(currentReleasePageCount()).assertEqual(6);
+      expect(pages[0].id).assertEqual('release-1-3-4-lite');
+      expect(pages[1].id).assertEqual('release-1-3-4-look');
+      expect(pages.filter((page: ReleaseNotePage): boolean => page.image !== undefined).length).assertEqual(2);
+      expect(pages[pages.length - 1].id).assertEqual('release-bug-fixes');
+      expect(pages[pages.length - 1].tag).assertEqual('修复');
+      expect(containsPage(pages, 'release-pro-purchase')).assertFalse();
       pages.forEach((page: ReleaseNotePage): void => { expect((page.tag ?? '').length > 0).assertTrue(); });
+    });
+
+    it('keeps_the_shipped_1_3_3_notes_as_history', 0, (): void => {
+      const pages: ReleaseNotePage[] = pagesForReleasedVersion('1.3.3');
+      expect(pages.length).assertEqual(4);
+      expect(pages[0].id).assertEqual('release-1-3-3-wake');
+      expect(pages[1].id).assertEqual('release-1-3-3-input');
+      expect(pages[2].id).assertEqual('release-1-3-3-session');
+      expect(pages.filter((page: ReleaseNotePage): boolean => page.image !== undefined).length).assertEqual(2);
+      expect(pages[pages.length - 1].id).assertEqual('release-bug-fixes');
+      expect(pages[pages.length - 1].tag).assertEqual('修复');
+      pages.forEach((page: ReleaseNotePage): void => { expect((page.tag ?? '').length > 0).assertTrue(); });
+    });
+
+    it('keeps_the_shipped_1_3_2_notes_as_history', 0, (): void => {
+      const pages: ReleaseNotePage[] = pagesForReleasedVersion('1.3.2');
+      expect(pages.length).assertEqual(6);
+      expect(pages[0].id).assertEqual('release-1-3-2-ssh');
+      expect(pages[1].id).assertEqual('release-1-3-2-hosts');
+      expect(pages[2].id).assertEqual('release-1-3-2-language');
+      expect(pages.filter((page: ReleaseNotePage): boolean => page.image !== undefined).length).assertEqual(3);
+      expect(pages[pages.length - 1].id).assertEqual('release-bug-fixes');
+      expect(pages[pages.length - 1].tag).assertEqual('修复');
+      pages.forEach((page: ReleaseNotePage): void => { expect((page.tag ?? '').length > 0).assertTrue(); });
+    });
+
+    it('keeps_the_shipped_1_3_1_notes_as_history', 0, (): void => {
+      const pages: ReleaseNotePage[] = pagesForReleasedVersion('1.3.1');
+      expect(pages.length).assertEqual(6);
+      expect(pages[0].id).assertEqual('release-1-3-1-mic');
+      expect(pages.filter((page: ReleaseNotePage): boolean => page.image !== undefined).length).assertEqual(3);
+      expect(pages[pages.length - 1].id).assertEqual('release-bug-fixes');
+      expect(pages[pages.length - 1].tag).assertEqual('修复');
+      pages.forEach((page: ReleaseNotePage): void => { expect((page.tag ?? '').length > 0).assertTrue(); });
+    });
+
+    it('keeps_the_shipped_1_3_0_notes_as_history', 0, (): void => {
+      const pages: ReleaseNotePage[] = pagesForReleasedVersion('1.3.0');
+      expect(pages.length).assertEqual(5);
+      expect(pages[0].id).assertEqual('release-1-3-0-session');
+      expect(pages[2].id).assertEqual('release-1-3-0-remotefx');
+      expect(pages.filter((page: ReleaseNotePage): boolean => page.image !== undefined).length).assertEqual(3);
+      expect(pages[pages.length - 1].id).assertEqual('release-bug-fixes');
+      expect(pages[pages.length - 1].tag).assertEqual('修复');
+      pages.forEach((page: ReleaseNotePage): void => { expect((page.tag ?? '').length > 0).assertTrue(); });
+    });
+
+    it('keeps_the_shipped_1_2_6_notes_as_history', 0, (): void => {
+      const pages: ReleaseNotePage[] = pagesForReleasedVersion('1.2.6');
+      expect(pages.length).assertEqual(9);
+      expect(pages[pages.length - 4].id).assertEqual('release-1-2-6-features');
+      expect(pages[pages.length - 3].id).assertEqual('release-1-2-6-rustdesk-ssh');
+      expect(pages[pages.length - 2].id).assertEqual('release-1-2-6-improvements');
+      const shipped125: ReleaseNotePage[] = pagesForReleasedVersion('1.2.5');
+      expect(shipped125.length).assertEqual(9);
+      expect(shipped125[shipped125.length - 4].id).assertEqual('release-1-2-5-features');
+      expect(pagesForReleasedVersion('1.2.4').length).assertEqual(8);
+      expect(pagesForReleasedVersion('1.2.3').length).assertEqual(7);
+      expect(pagesForReleasedVersion('1.2.2').length).assertEqual(6);
+      expect(pages[pages.length - 1].id).assertEqual('release-bug-fixes');
+      expect(pagesForReleasedVersion('1.2.1').length).assertEqual(5);
+      expect(containsPage(pagesForReleasedVersion('1.2.1'), 'release-bug-fixes')).assertFalse();
+      expect(pages[0].id).assertEqual('release-windows-keyboard');
     });
 
     it('keeps_the_shipped_1_2_0_notes_as_history', 0, (): void => {
@@ -35,6 +103,7 @@ export default function releaseNotesRegistryTest(): void {
       expect(containsPage(pages, 'release-portrait-sidebar')).assertTrue();
       expect(containsPage(pages, 'release-tap-keyboard')).assertTrue();
       expect(containsPage(pages, 'release-rdp-cert-preflight')).assertTrue();
+      expect(pages[pages.length - 1].id).assertEqual('release-onboarding');
       expect(containsPage(pages, 'release-rdp-file-transfer')).assertTrue();
       expect(containsPage(pages, 'release-vnc-monitors')).assertTrue();
       pages.forEach((page: ReleaseNotePage): void => { expect((page.tag ?? '').length > 0).assertTrue(); });

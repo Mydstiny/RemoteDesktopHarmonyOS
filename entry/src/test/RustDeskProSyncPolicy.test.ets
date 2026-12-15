@@ -75,7 +75,7 @@ export default function rustDeskProSyncPolicyTest() {
       expect(result.hosts[0].sourceType).assertEqual('rustdesk_pro');
       expect(result.hosts[0].rustdeskProManaged).assertTrue();
       expect(result.hosts[0].rustdeskProPlatform).assertEqual('Windows');
-      expect(result.hosts[0].label).assertEqual('RustDesk Pro 设备');
+      expect(result.hosts[0].label).assertEqual('Office');
     });
 
     it('stores_relay_endpoint_for_imported_hosts', 0, () => {

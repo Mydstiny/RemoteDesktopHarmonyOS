@@ -244,21 +244,34 @@ if ($entryPackage -notmatch '"license"\s*:\s*"AGPL-3.0-or-later"') {
 }
 $gitmodules = Get-Content -Raw (Join-Path $root '.gitmodules')
 if ($gitmodules -notmatch 'https://github.com/Mydstiny/RemoteDesktopHarmonyOS.git' -or
-    $gitmodules -notmatch 'branch\s*=\s*freerdp-ohos') {
+    $gitmodules -notmatch 'branch\s*=\s*freerdp-ohos-3\.33') {
   Add-Failure 'FreeRDP OHOS submodule does not have a public reproducible source.'
 }
-$freerdpBaseRevision = 'dae8276ac7361b8d14f7b87d41163fe03dbb944e'
-$freerdpPatchedTree = '24a880d801892e3d6f1b8c78534e51eaeca8b0d8'
+$freerdpBaseRevision = '5a10d7b6b79a2fbc62e8eba77085cd356dc303a6'
+$freerdpPatchedTree = '35b8832f69e7a3d7a24ffcc8520a178bc9b9985c'
 $freerdpGitlink = (& git -C $root ls-files --stage -- freerdp).Trim()
 if (-not $freerdpGitlink.StartsWith("160000 $freerdpBaseRevision ")) {
   Add-Failure 'FreeRDP gitlink is not locked to the public patch base.'
 }
 $freerdpPatchExpectations = @{
-  'patches/freerdp-ohos/0001-fix-omit-TLS-SNI-for-IP-literals.patch' = '31b34d9da81d30faf223a9e919264ab2638e2c0f102a92fc976263d0a0fb6812'
-  'patches/freerdp-ohos/0002-Add-bounded-dual-stack-TCP-racing.patch' = '577df010d9c75307f79fe7055b97ee41c8f91a25b42dbc3fdd0b97cb21a8948e'
-  'patches/freerdp-ohos/0003-Add-gateway-safe-dual-stack-routing.patch' = '0b232174a4ff599bc0d5feff81d56c776ee9a2a1752c64b7badd64c272fa2c86'
-  'patches/freerdp-ohos/0004-Fix-thread-termination-on-OHOS.patch' = '4f082d9358e0c11599977f24eacf092d2305f11825006061b13411213277c157'
-  'patches/freerdp-ohos/0005-Add-deterministic-IPv6-gateway-and-resolver-tests.patch' = '17c5a149ac1feed76f0ae26fb09248472fdc9b2ab2d543ddb69e7d23d1ddc23c'
+  'patches/freerdp-ohos/0001-fix-omit-TLS-SNI-for-IP-literals.patch' = '6ef7d1489b04c813ed6667b680e81b63356c063d7efbdc419a417f32d9f7c7ad'
+  'patches/freerdp-ohos/0002-Add-bounded-dual-stack-TCP-racing.patch' = 'ffa466989cad70273f1bc4f42bd1280bb1c552fe0164db5c6ba89937cfe48eb2'
+  'patches/freerdp-ohos/0003-Add-gateway-safe-dual-stack-routing.patch' = 'fe0cb43faa369179532a75f2e4c8e123a6d4ec970f8d5ecf856c356872b2dbf0'
+  'patches/freerdp-ohos/0004-Fix-thread-termination-on-OHOS.patch' = 'f4550ce49c122808726bece75c26608850aef21a3de7d97fbc124941411764c1'
+  'patches/freerdp-ohos/0005-Add-deterministic-IPv6-gateway-and-resolver-tests.patch' = 'a69ad66b8e494a936d52f5a6069a7432a52227a49851990dcfe6c20c83053f67'
+  'patches/freerdp-ohos/0006-Add-legacy-TLS-compatibility-and-handshake-evidence.patch' = '83d4a586fb5a07e6b552cafd8bcefde31365ac0a549ec82304d82cc6c843718d'
+  'patches/freerdp-ohos/0007-Accept-servers-that-skip-licensing-or-omit-the-licensing-flag.patch' = 'eefdd7e0663583edae7e7e63e16345a07adecdcfc919bae0787fc05d092d0512'
+  'patches/freerdp-ohos/0008-Harden-upstream-reliable-UDP-multitransport.patch' = 'e81f622d5f7dd0c8314314c19d0e5cc1d0e36daee5e0e9f6e24a355fc3de02f7'
+  'patches/freerdp-ohos/0009-Route-OHOS-rdpsnd-fake-backend-and-avoid-duplicate-channels.patch' = '68093e4d67b8cd084d5f8ae8a37c8554f2cf2517e0b28b57a5729fd681a796e4'
+  'patches/freerdp-ohos/0010-Log-transport-failures-to-hilog-on-OHOS.patch' = '4f858ab24cf7b7fbe3f4560fcdccd6ae0f9e662768d7207dc4755eb1ff02eca5'
+  'patches/freerdp-ohos/0011-Refuse-RDPGFX-AVC-surface-commands-that-were-not-negotiated.patch' = 'd136edfd3cc94166f24bf8235197def5edc3237aace4cf94442df29c28d69bd4'
+  'patches/freerdp-ohos/0012-Keep-gateway-channels-on-one-peer-and-fall-back-to-NetBIOS.patch' = 'a56d5f3a7534da71bdb6a0cf251ddc860137e0dd8257125716ae35ab4c713dbf'
+  'patches/freerdp-ohos/0013-Report-UDP-channel-classes-and-silence-and-bound-tunnel-input.patch' = '7c78f955b1b7541c8ba8964833827390bb4527b58a439732e2417227fd7bb0fa'
+  'patches/freerdp-ohos/0014-Keep-the-UDP-tunnel-end-reason-past-the-failed-connect-and-skip-the-UDP-reconnect.patch' = 'baa75852e7eb41ce782e3f16b64da04fa3cd5ce84d19ca0731364911429ad46a'
+  'patches/freerdp-ohos/0015-Accept-a-bitmap-wider-than-its-rectangle.patch' = '828629b6455023f5c783f882a9269cd01aaac73b6b5526626b93d416e0264a97'
+  'patches/freerdp-ohos/0016-Serialize-DISP-writes-with-DVC-channel-retirement.patch' = '1736c4c9c08ad63894f18ab09b3dacb03eae53f8001c17c96aaef858d91f21f6'
+  'patches/freerdp-ohos/0017-Dispatch-RDPDR-device-work-on-its-channel-worker.patch' = '576e58f424d6a7d605c559760062676ec5be83036fbe19825d60da77310a8530'
+  'patches/freerdp-ohos/0018-Drain-AUDIN-capture-before-publishing-format-changes.patch' = '807ecb449ef8fbdf0cce9f62df179dd9ff2b906a3b658b373c0303526e16ba2c'
 }
 foreach ($relative in $freerdpPatchExpectations.Keys) {
   $path = Join-Path $root $relative
@@ -404,14 +417,37 @@ if (-not $pythonCommand) {
   Add-Failure 'Moonlight vendored-source verifier is missing.'
 }
 
-$fidoVerifier = Join-Path $root 'scripts/verify_fido2_dependencies.py'
-if (-not $pythonCommand -or -not (Test-Path $fidoVerifier)) {
-  Add-Failure 'Python and the FIDO dependency verifier are required.'
+$jpegVerifier = Join-Path $root 'scripts/verify_vnc_jpeg.py'
+if (-not $pythonCommand -or -not (Test-Path $jpegVerifier)) {
+  Add-Failure 'Python and the VNC JPEG dependency verifier are required.'
 } else {
-  $fidoOutput = @(& $pythonCommand.Source $fidoVerifier --repository-root $root 2>&1)
+  $jpegOutput = @(& $pythonCommand.Source $jpegVerifier --repository-root $root 2>&1)
   if ($LASTEXITCODE -ne 0) {
-    Add-Failure ('FIDO dependency gate failed: ' + ($fidoOutput -join '; '))
+    Add-Failure ('VNC JPEG dependency gate failed: ' + ($jpegOutput -join '; '))
   }
+}
+
+# The OHOS C++ runtime cannot use std::random_device reliably (D-016).
+$unsafeEntropy = @(& git -C $root grep -n -E 'std[[:space:]]*::[[:space:]]*random_device' -- 'entry/src/main/cpp/*.cpp' 'entry/src/main/cpp/*.h' ':(exclude)entry/src/main/cpp/moonlight/upstream/**')
+if ($LASTEXITCODE -eq 0) {
+  Add-Failure ('Use the system entropy source for native random data: ' + ($unsafeEntropy -join ', '))
+} elseif ($LASTEXITCODE -ne 1) {
+  Add-Failure 'Failed to scan native sources for unsupported random_device use.'
+}
+
+if ($pythonCommand) {
+  $routeOutput = @(& $pythonCommand.Source (Join-Path $root 'scripts/tests/check_hap_page_routes.py') --self-test 2>&1)
+  if ($LASTEXITCODE -ne 0) { Add-Failure ('Page profile check failed: ' + ($routeOutput -join '; ')) }
+}
+
+$contractsChecker = Join-Path $root 'scripts/tests/check_obfuscation_rules.cjs'
+try {
+  $contractOutput = @(& node $contractsChecker --self-test 2>&1)
+  if ($LASTEXITCODE -ne 0) {
+    Add-Failure ('Obfuscation contract check failed: ' + ($contractOutput -join '; '))
+  }
+} catch {
+  Add-Failure ('Obfuscation contract check failed: ' + $_.Exception.Message)
 }
 
 $previousErrorAction = $ErrorActionPreference
@@ -438,10 +474,10 @@ if ($Mode -eq 'Release') {
   try {
     $moonlightBuildOutput = @(& $moonlightBuildScript -RepositoryRoot $root 2>&1)
     if ($LASTEXITCODE -ne 0) {
-      Add-Failure ('Release blocked: Moonlight dual-ABI build gate failed: ' + ($moonlightBuildOutput -join '; '))
+      Add-Failure ('Release blocked: Moonlight ARM64 build gate failed: ' + ($moonlightBuildOutput -join '; '))
     }
   } catch {
-    Add-Failure ('Release blocked: Moonlight dual-ABI build gate failed: ' + $_.Exception.Message)
+    Add-Failure ('Release blocked: Moonlight ARM64 build gate failed: ' + $_.Exception.Message)
   }
   $approvalPath = Join-Path $root 'docs/compliance/RELEASE_APPROVAL.json'
   $approval = Get-Content -Raw $approvalPath | ConvertFrom-Json

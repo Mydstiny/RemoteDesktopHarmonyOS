@@ -13,7 +13,10 @@ import {
   shouldRenderCircleCursor,
   shouldRenderRemoteCursorArrow,
   shouldRenderRemoteCursorFallbackIndicator,
+  shouldRenderRemoteCursorLocalArrowFallback,
   shouldRenderVncLocalPointerFallback,
+  remoteCursorStylesSummary,
+  resolveVncRemoteCursorStyle,
   shouldRefreshRemoteCursorBitmap,
   shouldRenderVirtualTouchpadCursor,
   resolveRemoteCursorRenderMode
@@ -49,6 +52,22 @@ export default function remoteCursorStylePolicyTest() {
       expect(shouldRenderRemoteCursorFallbackIndicator(true, true, false, true)).assertFalse();
       expect(shouldRenderRemoteCursorFallbackIndicator(true, true, true, false)).assertFalse();
     });
+    it('vnc_auto_follows_the_protocol_choice_and_an_explicit_vnc_mode_wins', 0, (): void => {
+      // A server cursor shape must not override 圆环 in 自动.
+      expect(resolveVncRemoteCursorStyle('auto', 'circle', true)).assertEqual('circle');
+      expect(resolveVncRemoteCursorStyle('auto', 'arrow', false)).assertEqual('arrow');
+      expect(resolveVncRemoteCursorStyle('arrow', 'circle', false)).assertEqual('arrow');
+      expect(resolveVncRemoteCursorStyle('circle', 'arrow', true)).assertEqual('circle');
+      expect(resolveVncRemoteCursorStyle('hidden', 'circle', true)).assertEqual('arrow');
+      expect(resolveVncRemoteCursorStyle('hidden', 'arrow', false)).assertEqual('circle');
+    });
+
+    it('summarises_the_protocol_choices', 0, (): void => {
+      expect(remoteCursorStylesSummary('circle', 'circle', 'circle', 'circle')).assertEqual('圆环');
+      expect(remoteCursorStylesSummary('arrow', 'arrow', 'arrow', 'arrow')).assertEqual('真实鼠标');
+      expect(remoteCursorStylesSummary('circle', 'arrow', 'circle', 'circle')).assertEqual('按协议设置');
+    });
+
     it('keeps a local pointer visible when VNC has no cursor pseudo-encoding', 0, (): void => {
       expect(shouldRenderVncLocalPointerFallback(true, true, true, true, false)).assertTrue();
       expect(shouldRenderVncLocalPointerFallback(true, true, true, true, true)).assertFalse();
@@ -83,6 +102,22 @@ export default function remoteCursorStylePolicyTest() {
         REMOTE_CURSOR_MAX_EDGE_VP / 16);
       expect(resolveRemoteCursorVisualScale(384, 16, 1, false)).assertEqual(
         REMOTE_CURSOR_MAX_EDGE_VP / 384);
+    });
+    it('draws the local arrow when the arrow style has no drawable protocol shape', 0, (): void => {
+      // No PixelMap (never loaded / rejected) and no bootstrap: previously nothing was drawn.
+      expect(shouldRenderRemoteCursorLocalArrowFallback('arrow', true, true, true, true, false, false)).assertTrue();
+      expect(shouldRenderRemoteCursorLocalArrowFallback('arrow', true, true, true, false, true, false)).assertTrue();
+      // A drawable protocol shape wins; the bootstrap shape keeps its circle.
+      expect(shouldRenderRemoteCursorLocalArrowFallback('arrow', true, true, true, true, true, false)).assertFalse();
+      expect(shouldRenderRemoteCursorLocalArrowFallback('arrow', true, true, true, true, false, true)).assertFalse();
+      // Circle style, keyboard-mouse mode, disconnected or no position: unchanged.
+      expect(shouldRenderRemoteCursorLocalArrowFallback('circle', true, true, true, true, false, false)).assertFalse();
+      expect(shouldRenderRemoteCursorLocalArrowFallback('arrow', true, false, true, true, false, false)).assertFalse();
+      expect(shouldRenderRemoteCursorLocalArrowFallback('arrow', false, true, true, true, false, false)).assertFalse();
+      expect(shouldRenderRemoteCursorLocalArrowFallback('arrow', true, true, false, true, false, false)).assertFalse();
+      // Never both the protocol arrow and the local arrow for one state.
+      expect(shouldRenderRemoteCursorArrow('arrow', true, true, true, true, true, false) &&
+        shouldRenderRemoteCursorLocalArrowFallback('arrow', true, true, true, true, true, false)).assertFalse();
     });
     it('enlarges small native pointers without shrinking large cursors', 0, (): void => {
       expect(resolveRemoteNativePointerScale(23, 22)).assertEqual(REMOTE_NATIVE_POINTER_SCALE);

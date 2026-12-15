@@ -1,4 +1,5 @@
 import { ConnectionHealth, RemoteHost } from '../model/RemoteHost';
+import { t } from './i18n/I18nService';
 
 export type HostGroupType = 'rdp' | 'rustdesk' | 'ssh' | 'vnc';
 export type HostPresenceState = 'online' | 'recently_online' | 'offline' | 'unknown' | 'checking';
@@ -27,6 +28,12 @@ export const HOST_PRESENCE_PROBE_UNKNOWN: string = 'probe_unknown';
 
 const HOST_GROUP_TYPES: HostGroupType[] = ['rdp', 'rustdesk', 'ssh', 'vnc'];
 
+export function hostPresenceProbeSupported(host: RemoteHost): boolean {
+  // An SSH-over-RustDesk host is never probed: every probe would be a full RustDesk login (D13, Q03).
+  if (host.id.startsWith('rdssh:')) { return false; }
+  return !(host.protocol === 'rustdesk' && host.rustdeskDirectEnabled);
+}
+
 export function hostGroupTypes(): HostGroupType[] {
   return HOST_GROUP_TYPES.slice();
 }
@@ -37,17 +44,17 @@ export function hostGroupTitle(type: HostGroupType): string {
     case 'rustdesk': return 'RustDesk';
     case 'ssh': return 'SSH';
     case 'vnc': return 'VNC';
-    default: return '远程主机';
+    default: return t('rdp.hostgroupcardpolicy.4275c1', undefined, '远程主机');
   }
 }
 
 export function hostGroupSubtitle(type: HostGroupType): string {
   switch (type) {
-    case 'rdp': return 'Windows 远程桌面';
-    case 'rustdesk': return '跨平台远程控制';
-    case 'ssh': return '终端与服务器';
-    case 'vnc': return '屏幕共享主机';
-    default: return '远程主机';
+    case 'rdp': return t('rdp.hostgroupcardpolicy.dc328a', undefined, 'Windows 远程桌面');
+    case 'rustdesk': return t('rdp.hostgroupcardpolicy.13cd44', undefined, '跨平台远程控制');
+    case 'ssh': return t('rdp.hostgroupcardpolicy.261483', undefined, '终端与服务器');
+    case 'vnc': return t('rdp.hostgroupcardpolicy.d8aec2', undefined, '屏幕共享主机');
+    default: return t('rdp.hostgroupcardpolicy.4275c1', undefined, '远程主机');
   }
 }
 
@@ -86,17 +93,17 @@ export function formatRustDeskId(rawValue: string): string {
 }
 
 export function hostIdentifierLabel(host: RemoteHost): string {
-  return host.protocol === 'rustdesk' ? 'ID' : '端点';
+  return host.protocol === 'rustdesk' ? 'ID' : t('rdp.hostgroupcardpolicy.2a1cad', undefined, '地址');
 }
 
 export function hostIdentifier(host: RemoteHost): string {
   if (host.protocol === 'rustdesk') {
     const peerId: string = rustDeskHostId(host);
-    return peerId.length > 0 ? peerId : 'ID 未获取';
+    return peerId.length > 0 ? peerId : t('rdp.hostgroupcardpolicy.e7439a', undefined, 'ID 未获取');
   }
   const address: string = host.host.trim();
   if (address.length === 0) {
-    return '地址未获取';
+    return t('rdp.hostgroupcardpolicy.34cd20', undefined, '地址未获取');
   }
   return host.port > 0 ? address + ':' + host.port.toString() : address;
 }
@@ -154,12 +161,12 @@ export function hostPresenceState(host: RemoteHost, nowMs: number = Date.now(), 
 
 export function hostPresenceLabel(state: HostPresenceState): string {
   switch (state) {
-    case 'online': return '在线';
-    case 'recently_online': return '最近在线';
-    case 'offline': return '离线';
-    case 'checking': return '检测中';
-    case 'unknown': return '未知';
-    default: return '未知';
+    case 'online': return t('rdp.hostgroupcardpolicy.0373ff', undefined, '在线');
+    case 'recently_online': return t('rdp.hostgroupcardpolicy.714e30', undefined, '最近在线');
+    case 'offline': return t('rdp.hostgroupcardpolicy.211357', undefined, '离线');
+    case 'checking': return t('rdp.hostgroupcardpolicy.769ff6', undefined, '检测中');
+    case 'unknown': return t('rdp.remotedesktop.d9c32a', undefined, '未知');
+    default: return t('rdp.remotedesktop.d9c32a', undefined, '未知');
   }
 }
 

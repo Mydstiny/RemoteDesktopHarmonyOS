@@ -350,7 +350,11 @@ RDP_TEST_CASE(vnc_carried_network_state_cannot_overtake_explicit_disconnect) {
         [releaseEngine, workerEntered, mutex, condition](
             VncRfbEngine& engine) {
             engine.setStopObserverForTesting(
-                [releaseEngine, condition]() {
+                [releaseEngine, mutex, condition]() {
+                    // Pair predicate publication with the waiter's mutex:
+                    // otherwise notify may race between its predicate read
+                    // and entry into condition_variable::wait.
+                    std::lock_guard<std::mutex> lock(*mutex);
                     releaseEngine->store(true, std::memory_order_release);
                     condition->notify_all();
                 });

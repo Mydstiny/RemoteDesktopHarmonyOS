@@ -2,6 +2,7 @@
 #include "extensions/session_clipboard_authority.h"
 
 #include <atomic>
+#include <future>
 #include <stdexcept>
 #include <thread>
 #include <vector>
@@ -221,4 +222,78 @@ RDP_TEST_CASE(clipboard_authority_commit_serializes_cross_runtime_handoff_until_
     RDP_ASSERT(next > token);
     RDP_ASSERT(owner.owns(8, 12, next, Alive));
     RDP_ASSERT(!owner.withAuthority(7, 11, token, Alive, [] { return true; }));
+}
+
+
+RDP_TEST_CASE(clipboard_authority_deferred_grant_follows_the_exact_publication_lease) {
+    SessionClipboardAuthority owner;
+    const auto first = owner.claim(7, 11, false, Alive);
+    SessionClipboardAuthority::DeferredGrant delayed;
+    RDP_ASSERT(!owner.captureDeferredGrant(7, 11, Alive).current());
+    RDP_ASSERT(owner.withAuthority(7, 11, first, Alive, [&] {
+        RDP_ASSERT(!owner.captureDeferredGrant(7, 12, Alive).current());
+        RDP_ASSERT(!owner.captureDeferredGrant(8, 11, Alive).current());
+        delayed = owner.captureDeferredGrant(7, 11, Alive);
+        return delayed.current();
+    }));
+    const auto second = owner.claim(7, 11, true, Alive);
+    RDP_ASSERT(second > first);
+    RDP_ASSERT(!delayed.current());
+    SessionClipboardAuthority::DeferredGrant replacement;
+    RDP_ASSERT(owner.withAuthority(7, 11, second, Alive, [&] {
+        replacement = owner.captureDeferredGrant(7, 11, Alive);
+        return replacement.current();
+    }));
+    RDP_ASSERT(!delayed.current());
+    RDP_ASSERT(replacement.current());
+    RDP_ASSERT(owner.revoke(7, 11, second, Alive));
+    RDP_ASSERT(!replacement.current());
+}
+
+RDP_TEST_CASE(clipboard_authority_deferred_grant_fails_closed_at_session_or_owner_end) {
+    SessionClipboardAuthority::DeferredGrant delayed;
+    {
+        SessionClipboardAuthority owner;
+        bool living = true;
+        const auto alive = [&](int32_t, uint64_t) { return living; };
+        const auto token = owner.claim(7, 11, false, alive);
+        RDP_ASSERT(!owner.withAuthority(7, 11, token, alive, [&] {
+            delayed = owner.captureDeferredGrant(7, 11, alive);
+            living = false;
+            return delayed.current();
+        }));
+        RDP_ASSERT(!delayed.current());
+        living = true;
+        const auto replacement = owner.claim(7, 12, false, alive);
+        RDP_ASSERT(owner.withAuthority(7, 12, replacement, alive, [&] {
+            delayed = owner.captureDeferredGrant(7, 12, alive);
+            return delayed.current();
+        }));
+    }
+    RDP_ASSERT(!delayed.current());
+}
+
+RDP_TEST_CASE(clipboard_authority_network_reader_observes_revocation_without_reclaiming_ownership) {
+    SessionClipboardAuthority owner;
+    const auto token = owner.claim(7, 11, false, Alive);
+    SessionClipboardAuthority::DeferredGrant grant;
+    RDP_ASSERT(owner.withAuthority(7, 11, token, Alive, [&] {
+        grant = owner.captureDeferredGrant(7, 11, Alive);
+        return grant.current();
+    }));
+
+    std::promise<bool> observedActive;
+    std::promise<void> lookAgain;
+    auto active = observedActive.get_future();
+    auto revoked = lookAgain.get_future();
+    auto reader = std::async(std::launch::async, [&] {
+        observedActive.set_value(grant.current());
+        revoked.wait();
+        return grant.current();
+    });
+    const bool observed = active.get();
+    const auto replacement = owner.claim(8, 12, true, Alive);
+    lookAgain.set_value();
+    RDP_ASSERT(observed && replacement > token);
+    RDP_ASSERT(!reader.get());
 }

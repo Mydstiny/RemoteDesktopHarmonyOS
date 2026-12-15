@@ -9,7 +9,14 @@ import {
 import { HostSyncService } from './HostSyncService';
 import { RustDeskProApiService } from './RustDeskProApiService';
 import { RustDeskProCredentialStore } from './RustDeskProCredentialStore';
-import { normalizeRustDeskProServerUrl, RustDeskProApiError } from './RustDeskProApiPolicy';
+import {
+  normalizeRustDeskProServerUrl,
+  rustDeskProSyncWarning,
+  RustDeskProApiError,
+  RustDeskProLoginChallenge,
+  RustDeskProLoginResult,
+  RustDeskProOidcProvider
+} from './RustDeskProApiPolicy';
 import { RustDeskProReconcileResult } from './RustDeskProSyncPolicy';
 import { LegacyRustDeskAccountCloudAdapter } from './LegacyRustDeskAccountCloudAdapter';
 import { RustDeskAccount } from '../model/RustDeskAccount';
@@ -34,6 +41,7 @@ import {
 import {
   cloneRustDeskControlPlaneCapabilityProof
 } from '../model/RustDeskControlPlaneCapabilityModels';
+import { t } from './i18n/I18nService';
 
 export interface RustDeskProLoginInput {
   id: string
@@ -41,11 +49,19 @@ export interface RustDeskProLoginInput {
   serverUrl: string
   username: string
   password: string
+  /** Present on the second step: the challenge from `verification_required` and the typed code. */
+  challenge?: RustDeskProLoginChallenge
+  verificationCode?: string
+  /** UI cancellation is checked with the account lease before every commit. */
+  isCurrent?: () => boolean
+  oidcProvider?: string
+  openAuthorization?: (url: string) => Promise<void>
 }
 
 interface RustDeskProOperation {
   generation: number;
   lease: AccountSessionLease;
+  isCurrent?: () => boolean;
 }
 
 /**
@@ -111,17 +127,18 @@ export class RustDeskProSyncService {
     return this.activeOperations === 0;
   }
 
-  private beginOperation(): RustDeskProOperation {
+  private beginOperation(isCurrent?: () => boolean): RustDeskProOperation {
     const lease: AccountSessionLease | null =
       CloudStore.getInstance().currentAccountLease();
     if (lease === null) {
       throw new RustDeskProApiError('account_scope_unavailable',
-        '账号数据域尚未就绪');
+        t('rustdesk.rustdeskprosyncservice.96e4ed', undefined, '账号数据还没准备好'));
     }
     this.activeOperations++;
     return {
       generation: this.operationGeneration,
-      lease: cloneAccountSessionLease(lease)
+      lease: cloneAccountSessionLease(lease),
+      isCurrent
     };
   }
 
@@ -130,7 +147,8 @@ export class RustDeskProSyncService {
   }
 
   private operationIsCurrent(operation: RustDeskProOperation): boolean {
-    return operation.generation === this.operationGeneration &&
+    return (operation.isCurrent === undefined || operation.isCurrent()) &&
+      operation.generation === this.operationGeneration &&
       accountSessionLeaseEquals(
         CloudStore.getInstance().currentAccountLease(), operation.lease);
   }
@@ -138,7 +156,7 @@ export class RustDeskProSyncService {
   private requireCurrentOperation(operation: RustDeskProOperation): void {
     if (!this.operationIsCurrent(operation)) {
       throw new RustDeskProApiError('account_scope_changed',
-        '账号已切换，已丢弃旧账号网络结果');
+        t('rustdesk.rustdeskprosyncservice.728090', undefined, '操作已取消或账号已切换，迟到的结果没有采用'));
     }
   }
 
@@ -212,7 +230,7 @@ export class RustDeskProSyncService {
    * explicitly configured API address.
    */
   private backfillRelayApiServerIfMissing(
-    account: RustDeskProAccountState
+    account: RustDeskProAccountState, attempt: number = 0
   ): void {
     const relay: RustDeskRelayConfig | undefined =
       this.hosts.getAllRelays().find(
@@ -232,7 +250,11 @@ export class RustDeskProSyncService {
       hilog.warn(0x0001, 'RustDeskProSync',
         'relay apiServer backfill failed relay=' +
         rustDeskRelayIdFingerprint(relay.id) +
-        ' code=' + result.code);
+        ' code=' + result.code + ' attempt=' + attempt.toString());
+      // A cloud restore holds relay saves for a few seconds; try again after it instead of dropping the backfill.
+      if (result.code === 'restore_in_progress' && attempt < 10) {
+        setTimeout((): void => { this.backfillRelayApiServerIfMissing(account, attempt + 1); }, 3000);
+      }
     }
   }
 
@@ -266,7 +288,7 @@ export class RustDeskProSyncService {
     if (!this.credentials.save(account)) {
       throw new RustDeskProApiError(
         'credential_store_failed',
-        'Pro 登录凭据未能写入系统安全资产');
+        t('rustdesk.rustdeskprosyncservice.e632e0', undefined, 'Pro 登录凭据未能写入系统安全存储'));
     }
   }
 
@@ -292,8 +314,18 @@ export class RustDeskProSyncService {
       lastSyncError: '',
       controlPlaneCapabilityProof: undefined
     };
+    const challenge: RustDeskProLoginChallenge | undefined = input.challenge;
+    if (challenge !== undefined && challenge.deviceId.length > 0 && challenge.deviceUuid.length > 0) {
+      // The server pairs the challenge secret with the first request's device.
+      account.deviceId = challenge.deviceId;
+      account.deviceUuid = challenge.deviceUuid;
+    }
     this.credentials.ensureDeviceIdentity(account);
-    const result = await this.api.login(account, input.username, input.password);
+    const result: RustDeskProLoginResult = input.oidcProvider !== undefined
+      ? await this.authenticateOidc(account, input, operation)
+      : (challenge !== undefined
+        ? await this.api.verifyLogin(account, challenge, input.verificationCode ?? '')
+        : await this.api.login(account, input.username, input.password));
     this.requireCurrentOperation(operation);
     account.accessToken = result.accessToken;
     account.accessTokenFingerprint = rustDeskProAccessTokenFingerprint(result.accessToken);
@@ -307,6 +339,53 @@ export class RustDeskProSyncService {
     return account;
   }
 
+  async getOidcProviders(serverUrl: string): Promise<RustDeskProOidcProvider[]> {
+    return await this.api.getOidcProviders(serverUrl);
+  }
+
+  private async authenticateOidc(account: RustDeskProAccountState, input: RustDeskProLoginInput,
+    operation: RustDeskProOperation): Promise<RustDeskProLoginResult> {
+    if (input.openAuthorization === undefined || input.oidcProvider === undefined || input.oidcProvider.trim() === '') {
+      throw new RustDeskProApiError('oidc_unavailable', t('rustdesk.rustdeskprosyncservice.7181f8', undefined, '请选择服务器提供的网页登录方式'));
+    }
+    const deadline: number = Date.now() + 180000;
+    const authorization = await this.api.beginOidc(account, input.oidcProvider);
+    this.requireCurrentOperation(operation);
+    this.requireOidcDeadline(deadline);
+    await input.openAuthorization(authorization.url);
+    this.requireCurrentOperation(operation);
+    this.requireOidcDeadline(deadline);
+    let networkFailures: number = 0;
+    while (Date.now() < deadline) {
+      this.requireCurrentOperation(operation);
+      try {
+        const result = await this.api.queryOidc(account, authorization.code);
+        this.requireCurrentOperation(operation);
+        this.requireOidcDeadline(deadline);
+        networkFailures = 0;
+        if (result !== null) { return result; }
+      } catch (err) {
+        this.requireCurrentOperation(operation);
+        if (!(err instanceof RustDeskProApiError) || err.code !== 'network_error' || ++networkFailures >= 3) {
+          throw err instanceof Error ? err : new Error(t('rustdesk.rustdeskprosyncservice.bc84f1', undefined, '网页授权查询失败'));
+        }
+      }
+      // Bounded, cancellable polling; sleep is not an extension of the deadline.
+      for (let i = 0; i < 4; i++) {
+        await new Promise<void>((resolve: () => void): void => { setTimeout(resolve, 250); });
+        this.requireCurrentOperation(operation);
+        if (Date.now() >= deadline) { break; }
+      }
+    }
+    throw new RustDeskProApiError('oidc_timeout', t('rustdesk.rustdeskprosyncservice.09346e', undefined, '等待网页授权超时，请重新选择登录方式；也可以返回使用账号密码'));
+  }
+
+  private requireOidcDeadline(deadline: number): void {
+    if (Date.now() >= deadline) {
+      throw new RustDeskProApiError('oidc_timeout', t('rustdesk.rustdeskprosyncservice.09346e', undefined, '等待网页授权超时，请重新选择登录方式；也可以返回使用账号密码'));
+    }
+  }
+
   private async syncAccount(account: RustDeskProAccountState,
     operation: RustDeskProOperation): Promise<RustDeskProReconcileResult> {
     this.requireCurrentOperation(operation);
@@ -316,13 +395,15 @@ export class RustDeskProSyncService {
     }
     await this.hosts.whenReady();
     this.requireCurrentOperation(operation);
-    const addressBook = await this.api.getAddressBook(account);
+    const addressBook = await this.api.getAddressBook(account,
+      (): void => { this.requireCurrentOperation(operation); });
     this.requireCurrentOperation(operation);
     const relay = this.hosts.getAllRelays().find((item) => item.id === account.relayId);
     this.requireCurrentOperation(operation);
     const result = this.hosts.reconcileRustDeskProHosts(account.relayId, account.id, addressBook.peers,
       addressBook.updatedAt > 0 ? addressBook.updatedAt : Date.now(),
-      relay ? relay.idServer : '', relay ? relay.idServerPort : 21116);
+      relay ? relay.idServer : '', relay ? relay.idServerPort : 21116,
+      (_hostId: string): boolean => false);
     account.loginStatus = 'logged_in';
     account.lastSyncAt = Date.now();
     account.lastSyncError = '';
@@ -392,14 +473,17 @@ export class RustDeskProSyncService {
     unavailable.code = relay === undefined
       ? 'relay_missing' : 'capability_attestation_unavailable';
     unavailable.message =
-      '地址簿已同步；当前构建没有可验证的官方／第三方控制面能力证明，连接将按 API-only 模式且不发送地址簿令牌。';
+      t('rustdesk.rustdeskprosyncservice.94f7f5', undefined, '没有得到服务器的支持证明；连接是否携带账号由当前中继模式及账号绑定检查决定。');
     return unavailable;
   }
 
   async login(input: RustDeskProLoginInput): Promise<RustDeskProAccountState> {
-    const operation: RustDeskProOperation = this.beginOperation();
+    const operation: RustDeskProOperation = this.beginOperation(input.isCurrent);
     try {
       const account = await this.authenticate(input, operation);
+      this.requireCurrentOperation(operation);
+      this.bindAuthenticatedControlPlaneCapability(account, operation);
+      this.backfillRelayApiServerIfMissing(account);
       this.requireCurrentOperation(operation);
       this.saveCredentialOrThrow(account);
       this.persistCloudAccountMetadata(account);
@@ -410,15 +494,34 @@ export class RustDeskProSyncService {
   }
 
   async loginAndSync(input: RustDeskProLoginInput): Promise<RustDeskProReconcileResult> {
-    // Keep login + first address-book pull atomic. A successful login followed
-    // by a failed address-book request must not leave a half-created account.
-    const operation: RustDeskProOperation = this.beginOperation();
+    // Authentication is useful even when a panel has no address-book API.
+    // Commit it independently; only a definitive 401 may revoke this token.
+    const operation: RustDeskProOperation = this.beginOperation(input.isCurrent);
     try {
       const account = await this.authenticate(input, operation);
-      const result = await this.syncAccount(account, operation);
       this.requireCurrentOperation(operation);
       this.bindAuthenticatedControlPlaneCapability(account, operation);
       this.backfillRelayApiServerIfMissing(account);
+      this.requireCurrentOperation(operation);
+      this.saveCredentialOrThrow(account);
+      this.persistCloudAccountMetadata(account);
+      let result: RustDeskProReconcileResult;
+      try {
+        result = await this.syncAccount(account, operation);
+      } catch (err) {
+        this.requireCurrentOperation(operation);
+        const code: string = err instanceof RustDeskProApiError ? err.code : 'sync_error';
+        if (code === 'credential_store_failed') { throw err instanceof Error ? err : new Error(t('rustdesk.rustdeskprosyncservice.7308be', undefined, '登录凭据保存失败')); }
+        this.applySyncFailure(account, code);
+        this.requireCurrentOperation(operation);
+        this.saveCredentialOrThrow(account);
+        this.persistCloudAccountMetadata(account);
+        if (code === 'token_expired') { throw err instanceof Error ? err : new Error(t('rustdesk.rustdeskprosyncservice.3c3735', undefined, '账号登录已失效')); }
+        // No reconcile ran for a failed fetch: preserve every existing host.
+        return { hosts: [], addedIds: [], updatedIds: [], missingIds: [], adoptedIds: [], removedIds: [], mergedIntoIds: [],
+          syncWarningCode: code, syncWarning: rustDeskProSyncWarning(code) };
+      }
+      this.requireCurrentOperation(operation);
       this.saveCredentialOrThrow(account);
       this.persistCloudAccountMetadata(account);
       return result;
@@ -432,7 +535,7 @@ export class RustDeskProSyncService {
     const account = this.credentials.get(accountId);
     if (!account) {
       this.endOperation();
-      throw new RustDeskProApiError('account_missing', 'Pro 账号不存在');
+      throw new RustDeskProApiError('account_missing', t('rustdesk.rustdeskprosyncservice.1a6db2', undefined, 'Pro 账号不存在'));
     }
     try {
       const result = await this.syncAccount(account, operation);
@@ -443,20 +546,24 @@ export class RustDeskProSyncService {
       return result;
     } catch (err) {
       if (!this.operationIsCurrent(operation)) {
-        throw err instanceof Error ? err : new Error('账号已切换');
+        throw err instanceof Error ? err : new Error(t('rustdesk.rustdeskprosyncservice.ab8457', undefined, '账号已切换'));
       }
       const code = err instanceof RustDeskProApiError ? err.code : 'sync_error';
-      account.lastSyncError = code;
-      if (code === 'token_expired') {
-        account.loginStatus = 'expired';
-        account.accessToken = '';
-        account.accessTokenFingerprint = rustDeskProAccessTokenFingerprint('');
-        account.controlPlaneCapabilityProof = undefined;
-      }
+      this.applySyncFailure(account, code);
       this.saveCredentialOrThrow(account);
-      throw err instanceof Error ? err : new Error('Pro 同步失败');
+      throw err instanceof Error ? err : new Error(t('rustdesk.rustdeskprosyncservice.e41847', undefined, 'Pro 同步失败'));
     } finally {
       this.endOperation();
+    }
+  }
+
+  private applySyncFailure(account: RustDeskProAccountState, code: string): void {
+    account.lastSyncError = code;
+    if (code === 'token_expired') {
+      account.loginStatus = 'expired';
+      account.accessToken = '';
+      account.accessTokenFingerprint = rustDeskProAccessTokenFingerprint('');
+      account.controlPlaneCapabilityProof = undefined;
     }
   }
 
@@ -499,7 +606,7 @@ export class RustDeskProSyncService {
       if (!this.credentials.clear(accountId)) {
         throw new RustDeskProApiError(
           'credential_store_failed',
-          'Pro 登录凭据未能从系统安全资产删除');
+          t('rustdesk.rustdeskprosyncservice.68ec1a', undefined, 'Pro 登录凭据未能从系统安全存储中删除'));
       }
       const relay = this.hosts.getAllRelays().find(
         (item: RustDeskRelayConfig): boolean => item.id === account.relayId);

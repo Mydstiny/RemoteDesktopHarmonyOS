@@ -57,6 +57,9 @@ rand = "0.8"                         # 随机数 (keypair, nonce)
 kcp-sys = { git = "https://github.com/rustdesk-org/kcp-sys", rev = "32a6c09fc6223f54aea83981a6aa8995931d29be" }
 bytes = "1"
 tokio = { version = "1", features = ["io-util", "net", "rt", "sync", "time"] }
+tokio-tungstenite = { version = "=0.30.0", default-features = false, features = ["connect", "handshake", "rustls-tls-webpki-roots"] }
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 
 base64 = "0.22"
 ed25519-dalek = "2"

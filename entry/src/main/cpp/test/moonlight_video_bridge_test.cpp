@@ -264,6 +264,37 @@ RDP_TEST_CASE(moonlight_video_bridge_accepts_locked_hevc_and_av1_fragment_shapes
                   static_cast<std::uint64_t>(1U));
 }
 
+RDP_TEST_CASE(moonlight_video_bridge_accepts_a_4k_keyframe_split_into_packets) {
+    auto sink = std::make_shared<RecordingVideoSink>();
+    auto bridge = MoonlightVideoBridge::createForTesting(sink);
+    const MoonlightSessionKey key {11U, 6U, 205U};
+    RDP_ASSERT_EQ(bridge->start(key, h264()).status,
+                  MoonlightVideoStartStatus::Started);
+    H264Fixture fixture;
+    auto unit = fixture.idr(key);
+    // SPS and PPS, then the picture as about 2.8 MB of 1.4 KB packets.
+    const std::vector<std::uint8_t> packet(1400U, 0x55U);
+    std::vector<MoonlightVideoFragmentView> fragments;
+    std::size_t total = 0U;
+    for (const auto* entry = unit.bufferList; entry != nullptr; entry = entry->next) {
+        if (entry->type != MoonlightVideoBufferType::PictureData) {
+            fragments.push_back(*entry);
+        }
+    }
+    for (std::size_t index = 0U; index < 2000U; ++index) {
+        fragments.push_back({packet.data(), packet.size(),
+                             MoonlightVideoBufferType::PictureData, nullptr});
+    }
+    for (std::size_t index = 0U; index < fragments.size(); ++index) {
+        fragments[index].next = index + 1U < fragments.size() ? &fragments[index + 1U] : nullptr;
+        total += fragments[index].length;
+    }
+    unit.bufferList = fragments.data();
+    unit.fullLength = total;
+    RDP_ASSERT_EQ(bridge->submit(unit).status, MoonlightVideoSubmitStatus::Accepted);
+    RDP_ASSERT_EQ(sink->submitted(0U)->bytes.size(), total);
+}
+
 RDP_TEST_CASE(moonlight_video_bridge_rejects_malformed_boundary_corpus_before_sink) {
     MoonlightVideoLimits limits;
     limits.maximumFragments = 4U;

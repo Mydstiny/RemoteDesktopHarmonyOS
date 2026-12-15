@@ -22,6 +22,7 @@ export class CloudSyncSelectionStore {
   private scopeId: string = 'device-local';
   private runtimeUnavailable: string[] = [];
   private moonlightExplicitlyDisabled: boolean = false;
+  private selectionRevision: number = 0;
 
   static getInstance(): CloudSyncSelectionStore {
     if (!CloudSyncSelectionStore.instance) { CloudSyncSelectionStore.instance = new CloudSyncSelectionStore(); }
@@ -29,6 +30,7 @@ export class CloudSyncSelectionStore {
   }
 
   init(context: common.Context, scopeId: string = 'device-local'): void {
+    this.selectionRevision++;
     this.scopeId = scopeId.trim().length > 0 ? scopeId.trim() : 'device-local';
     this.selected = CLOUD_SYNC_SELECTION_DEFAULT.slice();
     this.runtimeUnavailable = [];
@@ -68,6 +70,8 @@ export class CloudSyncSelectionStore {
     } catch (_e) { this.selected = CLOUD_SYNC_SELECTION_DEFAULT.slice(); }
   }
 
+  revision(): number { return this.selectionRevision; }
+
   /** Selection visible to the transfer coordinator after runtime admission. */
   selectedBusinessTables(): string[] {
     return runtimeAdmittedCloudSyncSelection(
@@ -89,8 +93,13 @@ export class CloudSyncSelectionStore {
     const normalized: string = table.trim();
     if (normalized === '') { return; }
     const index: number = this.runtimeUnavailable.indexOf(normalized);
-    if (available && index >= 0) { this.runtimeUnavailable.splice(index, 1); }
-    else if (!available && index < 0) { this.runtimeUnavailable.push(normalized); }
+    if (available && index >= 0) {
+      this.runtimeUnavailable.splice(index, 1);
+      this.selectionRevision++;
+    } else if (!available && index < 0) {
+      this.runtimeUnavailable.push(normalized);
+      this.selectionRevision++;
+    }
   }
 
   replaceSelectedBusinessTables(
@@ -140,6 +149,10 @@ export class CloudSyncSelectionStore {
       prefs.putSync(this.moonlightExplicitDisableKey(),
         this.moonlightExplicitlyDisabled ? '1' : '0');
       prefs.flushSync();
+      if (previous.join(',') !== this.selected.join(',') ||
+          previousExplicitlyDisabled !== this.moonlightExplicitlyDisabled) {
+        this.selectionRevision++;
+      }
       return true;
     } catch (_e) {
       // A lifecycle transition must never observe a selection that was not

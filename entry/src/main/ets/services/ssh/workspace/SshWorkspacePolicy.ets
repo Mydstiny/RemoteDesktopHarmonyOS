@@ -1,3 +1,4 @@
+import { t } from '../../i18n/I18nService';
 export type SshWorkspaceTabKind = 'terminal' | 'sftp';
 export type SshPaneDirection = 'horizontal' | 'vertical';
 export type SshWorkspaceReconnectPolicy = 'never' | 'ask';
@@ -180,7 +181,7 @@ export function createEmptySshWorkspace(workspaceId: string, name: string,
     schemaVersion: SSH_WORKSPACE_SCHEMA_VERSION,
     revision: 0,
     workspaceId: validId(normalizedId) ? normalizedId : 'workspace-local',
-    name: normalizedName.length > 0 ? normalizedName : 'SSH 工作区',
+    name: normalizedName.length > 0 ? normalizedName : t('ssh.sshworkspacesidebar.84d0bd', undefined, 'SSH 工作区'),
     tabs: [],
     tabOrder: [],
     paneRoot: null,
@@ -390,34 +391,34 @@ function normalizedTab(tab: SshWorkspaceTabV1): SshWorkspaceTabV1 | null {
 export function reduceSshWorkspace(snapshot: SshWorkspaceSnapshotV1,
   action: SshWorkspaceAction): SshWorkspaceReduceResult {
   if (snapshot.schemaVersion !== SSH_WORKSPACE_SCHEMA_VERSION) {
-    return errorResult(snapshot, action, 'unsupported_schema', '工作区版本不受支持');
+    return errorResult(snapshot, action, 'unsupported_schema', t('ssh.sshworkspacepolicy.b71b6a', undefined, '工作区版本不受支持'));
   }
   if (validateSshWorkspaceSnapshot(snapshot).length > 0) {
-    return errorResult(snapshot, action, 'invalid_snapshot', '工作区状态无效');
+    return errorResult(snapshot, action, 'invalid_snapshot', t('ssh.sshworkspacepolicy.7191f2', undefined, '工作区状态无效'));
   }
   const next: SshWorkspaceSnapshotV1 = cloneSshWorkspaceSnapshot(snapshot);
   if (action.kind === 'rename_workspace') {
     const name: string = normalizedText(action.name === undefined ? '' : action.name, 120);
-    if (name.length === 0) { return errorResult(snapshot, action, 'invalid_action', '工作区名称不能为空'); }
+    if (name.length === 0) { return errorResult(snapshot, action, 'invalid_action', t('ssh.sshworkspacepolicy.403c46', undefined, '工作区名称不能为空')); }
     if (name === snapshot.name) { return { changed: false, snapshot, error: null }; }
     next.name = name;
     return successResult(snapshot, action, next);
   }
   if (action.kind === 'open_tab') {
-    if (action.tab === undefined) { return errorResult(snapshot, action, 'invalid_action', '缺少标签'); }
+    if (action.tab === undefined) { return errorResult(snapshot, action, 'invalid_action', t('ssh.sshworkspacepolicy.6a0284', undefined, '缺少标签')); }
     const tab: SshWorkspaceTabV1 | null = normalizedTab(action.tab);
-    if (tab === null) { return errorResult(snapshot, action, 'invalid_id', '标签字段无效'); }
+    if (tab === null) { return errorResult(snapshot, action, 'invalid_id', t('ssh.sshworkspacepolicy.97e468', undefined, '标签字段无效')); }
     if (tabIndex(snapshot, tab.tabId) >= 0) {
-      return errorResult(snapshot, action, 'duplicate_id', '标签 ID 已存在');
+      return errorResult(snapshot, action, 'duplicate_id', t('ssh.sshworkspacepolicy.22248b', undefined, '标签 ID 已存在'));
     }
     if (snapshot.tabs.length >= SSH_WORKSPACE_MAX_TABS) {
-      return errorResult(snapshot, action, 'limit_reached', '工作区标签数量已达上限');
+      return errorResult(snapshot, action, 'limit_reached', t('ssh.sshworkspacepolicy.08cd9c', undefined, '工作区标签数量已达上限'));
     }
     next.tabs.push(tab);
     next.tabOrder.push(tab.tabId);
     if (next.paneRoot === null) {
       const paneId: string = normalizedText(action.paneId === undefined ? '' : action.paneId, 96);
-      if (!validId(paneId)) { return errorResult(snapshot, action, 'invalid_id', '首个 Pane ID 无效'); }
+      if (!validId(paneId)) { return errorResult(snapshot, action, 'invalid_id', t('ssh.sshworkspacepolicy.afc65c', undefined, '第一个分屏的 ID 无效')); }
       next.paneRoot = {
         nodeId: paneId,
         kind: 'leaf',
@@ -436,7 +437,7 @@ export function reduceSshWorkspace(snapshot: SshWorkspaceSnapshotV1,
   }
   const tabId: string = normalizedText(action.tabId === undefined ? '' : action.tabId, 96);
   if (action.kind === 'activate_tab') {
-    if (tabIndex(snapshot, tabId) < 0) { return errorResult(snapshot, action, 'not_found', '标签不存在'); }
+    if (tabIndex(snapshot, tabId) < 0) { return errorResult(snapshot, action, 'not_found', t('ssh.sshworkspacepolicy.df8170', undefined, '标签不存在')); }
     next.activeTabId = tabId;
     if (next.activePaneId !== '') {
       next.paneRoot = replaceLeafTab(next.paneRoot, next.activePaneId, tabId);
@@ -445,7 +446,7 @@ export function reduceSshWorkspace(snapshot: SshWorkspaceSnapshotV1,
   }
   if (action.kind === 'close_tab') {
     const index: number = tabIndex(snapshot, tabId);
-    if (index < 0) { return errorResult(snapshot, action, 'not_found', '标签不存在'); }
+    if (index < 0) { return errorResult(snapshot, action, 'not_found', t('ssh.sshworkspacepolicy.df8170', undefined, '标签不存在')); }
     next.tabs.splice(index, 1);
     const orderIndex: number = next.tabOrder.indexOf(tabId);
     if (orderIndex >= 0) { next.tabOrder.splice(orderIndex, 1); }
@@ -475,7 +476,7 @@ export function reduceSshWorkspace(snapshot: SshWorkspaceSnapshotV1,
   }
   if (action.kind === 'reorder_tab') {
     const index: number = next.tabOrder.indexOf(tabId);
-    if (index < 0) { return errorResult(snapshot, action, 'not_found', '标签不存在'); }
+    if (index < 0) { return errorResult(snapshot, action, 'not_found', t('ssh.sshworkspacepolicy.df8170', undefined, '标签不存在')); }
     const beforeTabId: string = normalizedText(action.beforeTabId === undefined ? '' : action.beforeTabId, 96);
     if (beforeTabId === tabId) { return { changed: false, snapshot, error: null }; }
     next.tabOrder.splice(index, 1);
@@ -483,7 +484,7 @@ export function reduceSshWorkspace(snapshot: SshWorkspaceSnapshotV1,
       next.tabOrder.push(tabId);
     } else {
       const beforeIndex: number = next.tabOrder.indexOf(beforeTabId);
-      if (beforeIndex < 0) { return errorResult(snapshot, action, 'not_found', '目标标签不存在'); }
+      if (beforeIndex < 0) { return errorResult(snapshot, action, 'not_found', t('ssh.sshworkspacepolicy.546ce5', undefined, '目标标签不存在')); }
       next.tabOrder.splice(beforeIndex, 0, tabId);
     }
     return successResult(snapshot, action, next);
@@ -491,7 +492,7 @@ export function reduceSshWorkspace(snapshot: SshWorkspaceSnapshotV1,
   if (action.kind === 'set_tab_pinned') {
     const index: number = tabIndex(snapshot, tabId);
     if (index < 0 || action.pinned === undefined) {
-      return errorResult(snapshot, action, 'invalid_action', '固定标签参数无效');
+      return errorResult(snapshot, action, 'invalid_action', t('ssh.sshworkspacepolicy.87516c', undefined, '固定标签参数无效'));
     }
     if (next.tabs[index].pinned === action.pinned) { return { changed: false, snapshot, error: null }; }
     next.tabs[index].pinned = action.pinned;
@@ -500,7 +501,7 @@ export function reduceSshWorkspace(snapshot: SshWorkspaceSnapshotV1,
   if (action.kind === 'rename_tab') {
     const index: number = tabIndex(snapshot, tabId);
     if (index < 0 || action.title === undefined) {
-      return errorResult(snapshot, action, 'invalid_action', '标签标题参数无效');
+      return errorResult(snapshot, action, 'invalid_action', t('ssh.sshworkspacepolicy.e2b3b5', undefined, '标签标题参数无效'));
     }
     const title: string = normalizedText(action.title, 160);
     if (next.tabs[index].titleOverride === title) {
@@ -516,20 +517,20 @@ export function reduceSshWorkspace(snapshot: SshWorkspaceSnapshotV1,
     if (!validId(paneId) || !validId(splitNodeId) || !validId(newLeafId) ||
       !validId(tabId) || (action.direction !== 'horizontal' && action.direction !== 'vertical') ||
       action.ratio === undefined || !Number.isFinite(action.ratio)) {
-      return errorResult(snapshot, action, 'invalid_action', '分屏参数不完整');
+      return errorResult(snapshot, action, 'invalid_action', t('ssh.sshworkspacepolicy.dabbec', undefined, '分屏参数不完整'));
     }
     if (leafById(snapshot.paneRoot, paneId) === null || tabIndex(snapshot, tabId) < 0) {
-      return errorResult(snapshot, action, 'not_found', 'Pane 或标签不存在');
+      return errorResult(snapshot, action, 'not_found', t('ssh.sshworkspacepolicy.3b711b', undefined, '分屏或标签不存在'));
     }
     if (paneById(snapshot.paneRoot, splitNodeId) !== null || paneById(snapshot.paneRoot, newLeafId) !== null ||
       splitNodeId === newLeafId) {
-      return errorResult(snapshot, action, 'duplicate_id', 'Pane ID 已存在');
+      return errorResult(snapshot, action, 'duplicate_id', t('ssh.sshworkspacepolicy.7876e4', undefined, '分屏 ID 已存在'));
     }
     if (paneContainsTab(snapshot.paneRoot, tabId)) {
-      return errorResult(snapshot, action, 'duplicate_id', '同一标签不能同时显示在多个 Pane');
+      return errorResult(snapshot, action, 'duplicate_id', t('ssh.sshworkspacepolicy.1f9787', undefined, '同一标签不能同时显示在多个分屏中'));
     }
     if (sshWorkspaceVisiblePaneCount(snapshot.paneRoot) >= SSH_WORKSPACE_MAX_VISIBLE_PANES) {
-      return errorResult(snapshot, action, 'limit_reached', '可见 Pane 数量已达上限');
+      return errorResult(snapshot, action, 'limit_reached', t('ssh.sshworkspacepolicy.123237', undefined, '可见分屏数量已达上限'));
     }
     const ratio: number = Math.max(0.2, Math.min(0.8, action.ratio));
     next.paneRoot = replaceLeafWithSplit(next.paneRoot, paneId, splitNodeId, newLeafId,
@@ -540,10 +541,10 @@ export function reduceSshWorkspace(snapshot: SshWorkspaceSnapshotV1,
   }
   if (action.kind === 'merge_pane') {
     if (leafById(snapshot.paneRoot, paneId) === null) {
-      return errorResult(snapshot, action, 'not_found', 'Pane 不存在');
+      return errorResult(snapshot, action, 'not_found', t('ssh.sshworkspacepolicy.2208df', undefined, '分屏不存在'));
     }
     if (sshWorkspaceVisiblePaneCount(snapshot.paneRoot) <= 1) {
-      return errorResult(snapshot, action, 'invalid_action', '最后一个 Pane 不能合并');
+      return errorResult(snapshot, action, 'invalid_action', t('ssh.sshworkspacepolicy.e66e3e', undefined, '最后一个分屏不能合并'));
     }
     next.paneRoot = removeLeafById(next.paneRoot, paneId);
     const activeLeaf: SshPaneNodeV1 | null = firstLeaf(next.paneRoot);
@@ -554,7 +555,7 @@ export function reduceSshWorkspace(snapshot: SshWorkspaceSnapshotV1,
   if (action.kind === 'move_tab') {
     const target: SshPaneNodeV1 | null = leafById(snapshot.paneRoot, paneId);
     if (target === null || tabIndex(snapshot, tabId) < 0) {
-      return errorResult(snapshot, action, 'not_found', 'Pane 或标签不存在');
+      return errorResult(snapshot, action, 'not_found', t('ssh.sshworkspacepolicy.3b711b', undefined, '分屏或标签不存在'));
     }
     let sourcePaneId: string = '';
     const findSource = (node: SshPaneNodeV1 | null): void => {
@@ -575,7 +576,7 @@ export function reduceSshWorkspace(snapshot: SshWorkspaceSnapshotV1,
   }
   if (action.kind === 'focus_pane') {
     const target: SshPaneNodeV1 | null = leafById(snapshot.paneRoot, paneId);
-    if (target === null) { return errorResult(snapshot, action, 'not_found', 'Pane 不存在'); }
+    if (target === null) { return errorResult(snapshot, action, 'not_found', t('ssh.sshworkspacepolicy.2208df', undefined, '分屏不存在')); }
     next.activePaneId = paneId;
     next.activeTabId = target.tabId;
     return successResult(snapshot, action, next);
@@ -584,7 +585,7 @@ export function reduceSshWorkspace(snapshot: SshWorkspaceSnapshotV1,
     const target: SshPaneNodeV1 | null = paneById(snapshot.paneRoot, paneId);
     if (target === null || target.kind !== 'split' || action.ratio === undefined ||
       !Number.isFinite(action.ratio)) {
-      return errorResult(snapshot, action, 'invalid_action', '分屏比例参数无效');
+      return errorResult(snapshot, action, 'invalid_action', t('ssh.sshworkspacepolicy.95e3a4', undefined, '分屏比例参数无效'));
     }
     next.paneRoot = updateSplitRatio(next.paneRoot, paneId,
       Math.max(0.2, Math.min(0.8, action.ratio)));
@@ -592,20 +593,20 @@ export function reduceSshWorkspace(snapshot: SshWorkspaceSnapshotV1,
   }
   if (action.kind === 'set_reconnect_policy') {
     if (action.reconnectPolicy !== 'never' && action.reconnectPolicy !== 'ask') {
-      return errorResult(snapshot, action, 'invalid_action', '恢复策略无效');
+      return errorResult(snapshot, action, 'invalid_action', t('ssh.sshworkspacepolicy.4ff1a7', undefined, '恢复策略无效'));
     }
     next.reconnectPolicy = action.reconnectPolicy;
     return successResult(snapshot, action, next);
   }
   if (action.kind === 'set_sidebar_visible' || action.kind === 'set_inspector_visible') {
     if (action.visible === undefined) {
-      return errorResult(snapshot, action, 'invalid_action', '可见性参数无效');
+      return errorResult(snapshot, action, 'invalid_action', t('ssh.sshworkspacepolicy.7739c0', undefined, '可见性参数无效'));
     }
     if (action.kind === 'set_sidebar_visible') { next.sidebarVisible = action.visible; }
     else { next.inspectorVisible = action.visible; }
     return successResult(snapshot, action, next);
   }
-  return errorResult(snapshot, action, 'invalid_action', '未知工作区动作');
+  return errorResult(snapshot, action, 'invalid_action', t('ssh.sshworkspacepolicy.aa5373', undefined, '未知工作区动作'));
 }
 
 function collectPaneValidation(node: SshPaneNodeV1 | null, tabIds: Set<string>,

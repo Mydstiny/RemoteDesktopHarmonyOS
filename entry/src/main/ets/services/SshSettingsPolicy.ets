@@ -1,3 +1,4 @@
+import { t } from './i18n/I18nService';
 export const SSH_SETTINGS_SCHEMA_VERSION: number = 3;
 export const SSH_SETTINGS_SCHEMA_VERSION_KEY: string = 'sshSettingsSchemaVersion';
 export const SSH_TERMINAL_FOREGROUND_COLOR_KEY: string = 'sshTerminalForegroundColor';
@@ -11,9 +12,15 @@ export const SSH_LEGACY_FOREGROUND_COLOR_KEY: string = 'terminalFgColor';
 export const SSH_LEGACY_FONT_SIZE_KEY: string = 'terminalFontSize';
 export const SSH_LEGACY_LINE_SPACING_KEY: string = 'terminalLineSpacing';
 
-export const SSH_DEFAULT_TERMINAL_FOREGROUND_COLOR: string = '#33FF33';
+export const SSH_DEFAULT_TERMINAL_FOREGROUND_COLOR: string = '#E4E8EE';
+export const SSH_DEFAULT_TERMINAL_BACKGROUND_COLOR: string = '#12161F';
+/** The colour every build before the new look stored on its own, without the user choosing it. */
+/** Whether a screen that is not full yet starts at the bottom, next to the keyboard (AppStorage and preferences key). */
+export const SSH_PROMPT_AT_BOTTOM_KEY: string = 'sshPromptAtBottom';
+export const SSH_FORMER_DEFAULT_FOREGROUND_COLOR: string = '#33FF33';
 export const SSH_DEFAULT_TERMINAL_FONT_SIZE: number = 18;
-export const SSH_DEFAULT_TERMINAL_LINE_SPACING: number = 1.12;
+export const SSH_DEFAULT_TERMINAL_LINE_SPACING: number = 1.2;
+export const SSH_FORMER_DEFAULT_LINE_SPACING: number = 1.12;
 export const SSH_TERMINAL_FONT_SIZE_MIN: number = 12;
 
 /** First-run terminal font size by device: phones need more columns than a PC window. */
@@ -46,33 +53,33 @@ export function sshSessionLocaleOptions(): SshSessionLocaleOption[] {
   return [
     {
       value: '',
-      label: '服务器默认',
-      shortLabel: '默认',
-      description: '不发送 LANG，沿用服务器为该账户配置的地区语言'
+      label: t('ssh.sshsettingspolicy.aac541', undefined, '服务器默认'),
+      shortLabel: t('ssh.sshsettingspolicy.c8d09c', undefined, '默认'),
+      description: t('ssh.sshsettingspolicy.0fc114', undefined, '不发送 LANG，沿用服务器为该账户配置的地区语言')
     },
     {
       value: 'C.UTF-8',
-      label: '通用 UTF-8',
+      label: t('ssh.sshsettingspolicy.bdf826', undefined, '通用 UTF-8'),
       shortLabel: 'UTF-8',
-      description: '发送 LANG=C.UTF-8；适合没有中文 locale、但需要正确显示中文的服务器'
+      description: t('ssh.sshsettingspolicy.b787e1', undefined, '发送 LANG=C.UTF-8；适合没有中文语言环境、但需要正确显示中文的服务器')
     },
     {
       value: 'zh_CN.UTF-8',
-      label: '简体中文',
-      shortLabel: '简中',
-      description: '发送 LANG=zh_CN.UTF-8；需要服务器已安装该 locale'
+      label: t('ssh.sshsettingspolicy.936591', undefined, '简体中文'),
+      shortLabel: t('ssh.sshsettingspolicy.5489ec', undefined, '简中'),
+      description: t('ssh.sshsettingspolicy.cf8f7b', undefined, '发送 LANG=zh_CN.UTF-8；需要服务器已安装对应的语言环境')
     },
     {
       value: 'zh_TW.UTF-8',
-      label: '繁体中文',
-      shortLabel: '繁中',
-      description: '发送 LANG=zh_TW.UTF-8；需要服务器已安装该 locale'
+      label: t('ssh.sshsettingspolicy.49adf2', undefined, '繁体中文'),
+      shortLabel: t('ssh.sshsettingspolicy.7e84c4', undefined, '繁中'),
+      description: t('ssh.sshsettingspolicy.493ce4', undefined, '发送 LANG=zh_TW.UTF-8；需要服务器已安装对应的语言环境')
     },
     {
       value: 'en_US.UTF-8',
       label: 'English (US)',
       shortLabel: 'EN',
-      description: '发送 LANG=en_US.UTF-8；需要服务器已安装该 locale'
+      description: t('ssh.sshsettingspolicy.e11bd2', undefined, '发送 LANG=en_US.UTF-8；需要服务器已安装对应的语言环境')
     }
   ];
 }
@@ -101,7 +108,7 @@ export function sshSessionLocaleLabel(value: string, short: boolean = false): st
       return short ? options[index].shortLabel : options[index].label;
     }
   }
-  return short ? '默认' : '服务器默认';
+  return short ? t('ssh.sshsettingspolicy.c8d09c', undefined, '默认') : t('ssh.sshsettingspolicy.aac541', undefined, '服务器默认');
 }
 
 function isHexDigit(value: string): boolean {

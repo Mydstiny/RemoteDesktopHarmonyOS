@@ -3,6 +3,9 @@ import { common } from '@kit.AbilityKit';
 import { deviceInfo, pasteboard } from '@kit.BasicServicesKit';
 import { fileUri } from '@kit.CoreFileKit';
 import { ClipboardLease, RemoteClipboardSnapshot } from './ClipboardCoordinator';
+import { DiagnosticOutcome } from './DiagnosticCapturePolicy';
+import { recordDiagnosticEvent } from './DiagnosticCaptureRuntime';
+import { rdpFilesOfferFailureCode, rdpFilesReceiveFailureCode } from './RdpClipboardReceivePolicy';
 import { ManagedTransferTaskService, ManagedTransferControl } from './ManagedTransferTaskService';
 import { ManagedTransferOutcome, ManagedTransferProgress } from './ManagedTransferTaskPolicy';
 import { TransferArtifact, TransferArtifactBatch, TransferNativeReceiveDirectory, TransferNativeReceivedEntry,
@@ -11,8 +14,17 @@ import { TransferArtifactPublicationService } from './TransferArtifactPublicatio
 import { RustDeskClipboardClient, RustDeskClipboardReceiveResult } from './RustDeskClipboardClient';
 import { SessionRdpClipboardFiles, SessionRdpClipboardFileEntry, SessionRdpClipboardReceive,
   SessionRdpClipboardArtifact, RustDeskClipboardEntry } from '../types/rdpnapi';
+import { t } from './i18n/I18nService';
 
 class PcRdpReceiveSlot { value: TransferNativeReceiveDirectory | null = null; }
+const RDP_AUTO_OFFER_TIMEOUT_MS: number = 16000;
+const RDP_AUTO_OFFER_MAX_REQUESTS: number = 3;
+enum RdpAutoFileStage {
+  Offer = 300, Retry = 301, OfferReady = 302, OfferRejected = 303, OfferTimeout = 304, Unsupported = 305,
+  ReceiveStarted = 310, ReceiveVerified = 311, ReceiveFailed = 312, ReceiveUnavailable = 313,
+  PublishStarted = 320, Published = 321, PublishFailed = 322, DirectoryCached = 323,
+  ManualReceiveRequired = 324, SourceChanged = 325
+}
 export type PcRemoteClipboardFilePhase = 'idle' | 'preparing' | 'receiving' | 'verifying' | 'publishing' |
   'ready' | 'cached' | 'cancelled' | 'failed';
 export type PcRemoteClipboardFileError = 'none' | 'unavailable' | 'invalid_offer' | 'source_changed' |
@@ -39,8 +51,8 @@ export class PcRemoteClipboardFileService {
   private epoch: number = 0;
   private disposed: boolean = false;
   private deliveredSequence: number = 0;
-  // Native receive failures are terminal for that source snapshot. A later
-  // sequence is required; only a retained completed batch can retry locally.
+  // Only descriptor acquisition retries before admission. Once a native
+  // receive starts, the same sequence can only retry a completed local publication.
   private attemptedSequence: number = 0;
   private processingSequence: number = 0;
   private retrySequence: number = 0;
@@ -78,11 +90,29 @@ export class PcRemoteClipboardFileService {
   private retainRetryBatch(batch: TransferArtifactBatch): boolean {
     try { batch.retain('publish-retry'); return true; } catch (_error) { return false; }
   }
+  private recordRdpFile(outcome: DiagnosticOutcome, stage: RdpAutoFileStage, count: number = 0,
+    bytes: number = 0, detail: number = 0): void {
+    if (this.lease.protocol !== 'rdp') { return; }
+    recordDiagnosticEvent('connection.rdp', 'rdp_clipboard', outcome, this.lease.sessionId,
+      detail, stage, 0, count, bytes);
+  }
   private report(epoch: number, phase: PcRemoteClipboardFilePhase, written: number = 0,
     total: number = 0, error: PcRemoteClipboardFileError = 'none'): void {
     if (epoch !== this.epoch || this.disposed) { return; }
+    const changed: boolean = this.status.phase !== phase || this.status.error !== error;
     this.status = { phase, writtenBytes: Number.isSafeInteger(written) && written >= 0 ? written : 0,
       totalBytes: Number.isSafeInteger(total) && total >= 0 ? total : 0, error };
+    if (changed) {
+      const bytes: number = this.status.writtenBytes;
+      if (phase === 'publishing') { this.recordRdpFile('started', RdpAutoFileStage.PublishStarted, 0, bytes); }
+      if (phase === 'ready') { this.recordRdpFile('succeeded', RdpAutoFileStage.Published, 0, bytes); }
+      if (phase === 'cached') { this.recordRdpFile('succeeded', RdpAutoFileStage.DirectoryCached, 0, bytes); }
+      if (error === 'publication_failed') { this.recordRdpFile('failed', RdpAutoFileStage.PublishFailed, 0, bytes); }
+      if (error === 'too_large_for_automatic') {
+        this.recordRdpFile('skipped', RdpAutoFileStage.ManualReceiveRequired, 0, this.status.totalBytes);
+      }
+      if (error === 'source_changed') { this.recordRdpFile('cancelled', RdpAutoFileStage.SourceChanged, 0, bytes); }
+    }
     try { this.listener?.(this.getStatus()); } catch (_error) { /* UI observer isolation. */ }
   }
   private current(epoch: number, sequence: number, guard: () => boolean): boolean {
@@ -134,18 +164,49 @@ export class PcRemoteClipboardFileService {
   private async rdpOffer(sequence: number, current: () => boolean): Promise<SessionRdpClipboardFiles | null> {
     if (!current()) { return null; }
     const sid: number = this.lease.sessionId; const generation: number = this.lease.nativeGeneration;
-    let offer: SessionRdpClipboardFiles = this.loader.getSessionRdpClipboardFiles(sid, generation);
-    if (this.validRdpOffer(offer, sequence) && current()) { return offer; }
-    if (!current() || !this.loader.requestSessionRdpClipboardFiles(sid, generation, sequence)) { return null; }
-    // Native descriptor acquisition expires after 15 seconds. Allow a final
-    // polling interval rather than abandoning a still-valid native request.
-    const deadline: number = Date.now() + 16000;
+    const deadline: number = Date.now() + RDP_AUTO_OFFER_TIMEOUT_MS;
+    let requests: number = 0;
+    let reason: number = 0;
+    let refused: boolean = false;
+    this.recordRdpFile('started', RdpAutoFileStage.Offer);
     while (current() && Date.now() < deadline) {
-      offer = this.loader.getSessionRdpClipboardFiles(sid, generation);
-      if (offer.sequence === sequence && offer.state === 'ready') { return this.validRdpOffer(offer, sequence) ? offer : null; }
-      if (offer.sequence === sequence && offer.state === 'failed') { return null; }
+      const offer: SessionRdpClipboardFiles = this.loader.getSessionRdpClipboardFiles(sid, generation);
+      if (offer.sequence === sequence && offer.state === 'ready') {
+        if (!this.validRdpOffer(offer, sequence)) {
+          this.recordRdpFile('failed', RdpAutoFileStage.OfferRejected);
+          return null;
+        }
+        this.recordRdpFile('succeeded', RdpAutoFileStage.OfferReady, offer.entries.length, offer.totalBytes);
+        return offer;
+      }
+      if (offer.sequence === sequence && offer.state === 'unavailable' && !offer.streamSupported) {
+        this.recordRdpFile('failed', RdpAutoFileStage.Unsupported);
+        return null;
+      }
+      if (offer.sequence === sequence && offer.state === 'failed') {
+        const token: string = offer.diagnosticCode;
+        reason = rdpFilesOfferFailureCode(token);
+        if (token !== 'descriptor_request_send_failed' && token !== 'remote_descriptor_failed' &&
+          token !== 'clipboard_offer_expired') {
+          this.recordRdpFile('failed', RdpAutoFileStage.OfferRejected, requests, 0, reason);
+          return null;
+        }
+        refused = true;
+      }
+      // Loading is owned by the native request. Never submit a second request
+      // while it is pending, including a request made from the manual panel.
+      if (offer.sequence !== sequence || offer.state !== 'loading') {
+        if (requests >= RDP_AUTO_OFFER_MAX_REQUESTS) {
+          this.recordRdpFile('failed', RdpAutoFileStage.OfferRejected, requests, 0, reason);
+          return null;
+        }
+        if (refused) { this.recordRdpFile('started', RdpAutoFileStage.Retry, requests, 0, reason); }
+        requests++;
+        refused = !this.loader.requestSessionRdpClipboardFiles(sid, generation, sequence);
+      }
       await this.wait();
     }
+    if (current()) { this.recordRdpFile('timeout', RdpAutoFileStage.OfferTimeout, requests, 0, reason); }
     return null;
   }
   private rdpCompleted(status: SessionRdpClipboardReceive, offer: SessionRdpClipboardFiles, id: number): boolean {
@@ -185,7 +246,8 @@ export class PcRemoteClipboardFileService {
       if (!alive()) { return { stage: 'cancelled', evidence: 'none' }; }
       id = this.loader.startSessionRdpClipboardReceive(this.lease.sessionId, this.lease.nativeGeneration,
         offer.sequence, offer.entries.map((entry: SessionRdpClipboardFileEntry): number => entry.index), slot.value.fd);
-      if (id <= 0) { return { stage: 'failed', evidence: 'none' }; }
+      if (id <= 0) { return { stage: 'failed', evidence: 'none', diagnosticCode: 'receive_rejected' }; }
+      this.recordRdpFile('started', RdpAutoFileStage.ReceiveStarted, offer.entries.length, offer.totalBytes);
       drained = false;
       control.onCancel((): void => { this.loader.cancelSessionRdpClipboardReceive(this.lease.sessionId, this.lease.nativeGeneration, id); });
       control.update({ stage: 'transferring' });
@@ -198,7 +260,10 @@ export class PcRemoteClipboardFileService {
         this.report(epoch, 'receiving', status.transferredBytes, status.totalKnown ? status.totalBytes : 0);
         if (['completed', 'failed', 'cancelled'].indexOf(status.phase) >= 0) {
           drained = true;
-          if (status.phase !== 'completed' || !this.rdpCompleted(status, offer, id)) { return { stage: 'failed', evidence: 'none' }; }
+          if (status.phase !== 'completed' || !this.rdpCompleted(status, offer, id)) {
+            return { stage: status.phase === 'cancelled' ? 'cancelled' : 'failed', evidence: 'none',
+              diagnosticCode: status.diagnosticCode || 'receive_incomplete' };
+          }
           if (!alive()) { return { stage: 'cancelled', evidence: 'none' }; }
           this.report(epoch, 'verifying', status.transferredBytes, status.totalBytes);
           control.update({ stage: 'verifying' });
@@ -219,6 +284,14 @@ export class PcRemoteClipboardFileService {
       if (id > 0 && !drained) { try { drained = await this.drainRdp(id); } catch (_error) { drained = false; } }
       if (id > 0 && drained) { this.loader.releaseSessionRdpClipboardReceive(this.lease.sessionId, this.lease.nativeGeneration, id); }
       if (slot.value !== null && !committed) { if (drained) { await slot.value.abort(); } else { await slot.value.retainPartial(); } }
+    }
+    if (outcome.stage === 'completed' && drained) {
+      this.recordRdpFile('succeeded', RdpAutoFileStage.ReceiveVerified, offer.entries.length, this.status.writtenBytes);
+    } else if (outcome.stage === 'failed' || !drained) {
+      this.recordRdpFile('failed', RdpAutoFileStage.ReceiveFailed, offer.entries.length, this.status.writtenBytes,
+        rdpFilesReceiveFailureCode(drained ? outcome.diagnosticCode ?? '' : 'receive_retired'));
+    } else if (outcome.stage === 'cancelled') {
+      this.recordRdpFile('cancelled', RdpAutoFileStage.ReceiveFailed, offer.entries.length, this.status.writtenBytes);
     }
     return drained ? outcome : { stage: 'paused', evidence: 'none', diagnosticCode: 'receive_retired' };
   }
@@ -304,7 +377,14 @@ export class PcRemoteClipboardFileService {
       if (publicationId.length > 0 && !writeAttempted) { publications.releaseSystemClipboard(publicationId, true); }
     }
   }
-  async receiveRemote(snapshot: RemoteClipboardSnapshot, guard: () => boolean, remoteTag: string): Promise<boolean> {
+  /** The user asked for this copy again after it failed: let its sequence be received once more. */
+  allowRetry(sequence: number): void {
+    if (this.processingSequence !== sequence && this.attemptedSequence === sequence &&
+      this.deliveredSequence !== sequence) { this.attemptedSequence = sequence - 1; }
+  }
+  /** explicit: the user asked for this copy, so the automatic size limit does not apply. */
+  async receiveRemote(snapshot: RemoteClipboardSnapshot, guard: () => boolean, remoteTag: string,
+    explicit: boolean = false): Promise<boolean> {
     // A tablet in PC (freeform window) mode publishes isDesktopDevice and gets the PC behaviour too.
     if (this.disposed || (deviceInfo.deviceType !== '2in1' && AppStorage.get<boolean>('isDesktopDevice') !== true) ||
       ['rdp', 'rustdesk'].indexOf(this.lease.protocol) < 0 ||
@@ -368,11 +448,15 @@ export class PcRemoteClipboardFileService {
       const total: number = offer !== null ? offer.totalKnown ? offer.totalBytes : 0 :
         entries.reduce((sum: number, entry: RustDeskClipboardEntry): number => sum + entry.size, 0);
       // A large or unknown-size copy is not pulled automatically; it stays offered for an explicit receive.
-      if (total > PC_AUTOMATIC_RECEIVE_LIMIT_BYTES || (offer !== null && !offer.totalKnown)) {
+      if (!explicit && (total > PC_AUTOMATIC_RECEIVE_LIMIT_BYTES || (offer !== null && !offer.totalKnown))) {
         this.report(epoch, 'cancelled', 0, total, 'too_large_for_automatic'); return false;
       }
       const service: ManagedTransferTaskService = ManagedTransferTaskService.getInstance();
-      if (!service.init(this.context) || !current()) { this.report(epoch, 'failed', 0, total, 'unavailable'); return false; }
+      if (!service.init(this.context)) {
+        this.recordRdpFile('failed', RdpAutoFileStage.ReceiveUnavailable, 0, total);
+        this.report(epoch, 'failed', 0, total, 'unavailable'); return false;
+      }
+      if (!current()) { this.report(epoch, 'cancelled', 0, total, 'source_changed'); return false; }
       const ownedBatch: TransferArtifactBatch = new TransferArtifactBatch(this.context.filesDir,
         transferScopeKey(this.lease.accountScopeId, this.lease.hostId + ':' + this.lease.routeIdentity), 'received');
       batch = ownedBatch;
@@ -380,7 +464,7 @@ export class PcRemoteClipboardFileService {
         queueKey: this.lease.windowId + ':' + this.lease.sessionId.toString() + ':' + this.lease.nativeGeneration.toString(),
         windowId: this.lease.windowId,
         leaseId: this.lease.nativeGeneration.toString(), protocol: rdp ? 'rdp' : 'rustdesk', direction: 'download',
-        fileName: '远端剪贴板文件', totalBytes: total, batchId: ownedBatch.id, sourceKind: 'remote-clipboard',
+        fileName: t('common.pcremoteclipboardfileservice.570923', undefined, '远端剪贴板文件'), totalBytes: total, batchId: ownedBatch.id, sourceKind: 'remote-clipboard',
         isCurrent: current, onFinalize: (): void => { ownedBatch.release(); } },
         async (control: ManagedTransferControl): Promise<ManagedTransferOutcome> => {
           const alive = (): boolean => current() && control.isCurrent();
@@ -405,6 +489,7 @@ export class PcRemoteClipboardFileService {
             { stage: 'failed', evidence: 'none', diagnosticCode: 'publication_failed' };
         });
       admitted = handle.accepted;
+      if (!admitted) { this.recordRdpFile('failed', RdpAutoFileStage.ReceiveUnavailable, 0, total); }
       const result: ManagedTransferOutcome = await handle.result;
       if (!current()) {
         if (this.retrySequence === sequence) { this.clearRetryBatch(); }

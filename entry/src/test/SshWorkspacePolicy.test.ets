@@ -1,5 +1,4 @@
 import { describe, it, expect } from '@ohos/hypium';
-import { common } from '@kit.AbilityKit';
 import {
   createEmptySshWorkspace,
   decodeSshWorkspaceSnapshots,
@@ -17,8 +16,7 @@ import {
   resolveSshWorkspaceCapabilities,
   sshPersistentPaneWorkspaceEnabled,
   SshWorkspaceCapabilities,
-  SshWorkspacePlatformFacts,
-  SSH_WORKBENCH_V2_DEFAULT_ENABLED
+  SshWorkspacePlatformFacts
 } from '../main/ets/services/ssh/workspace/SshWorkspaceCapabilityPolicy';
 import {
   defaultSshWorkspacePlatformDeclarations,
@@ -26,12 +24,6 @@ import {
 } from '../main/ets/services/ssh/workspace/SshWorkspacePlatformProbe';
 import { sshTerminalSessionProfileScopeKey } from
   '../main/ets/services/ssh/profile/SshTerminalProfilePolicy';
-import {
-  setSshWorkspaceCapabilityPreferenceAdapterForTest,
-  SshWorkspaceCapabilityPreferenceAdapter,
-  SshWorkspaceCapabilityPreferenceRead,
-  SshWorkspaceCapabilityStore
-} from '../main/ets/services/ssh/workspace/SshWorkspaceCapabilityStore';
 import {
   nextSshWorkspaceFocusRegion,
   resolveSshLayout,
@@ -59,7 +51,10 @@ import {
   SshWorkspaceRuntimeTabProjection
 } from '../main/ets/services/ssh/workspace/SshWorkspaceProjectionPolicy';
 import {
+  resolveSshWorkspacePaneDividers,
   resolveSshWorkspacePaneLayout,
+  sshPaneRatioAt,
+  SshWorkspacePaneDivider,
   sshWorkspaceHiddenTabIds,
   sshWorkspaceParentSplit,
   SshWorkspacePaneLayoutResult
@@ -69,34 +64,6 @@ import {
   SshWorkspaceStatusItem,
   SshWorkspaceStatusView
 } from '../main/ets/services/ssh/workspace/SshWorkspaceStatusPolicy';
-
-class MemorySshWorkspaceCapabilityPreferences
-  implements SshWorkspaceCapabilityPreferenceAdapter {
-  exists: boolean = false;
-  value: Object = false;
-  writeSucceeded: boolean = true;
-
-  read(_context: common.Context): SshWorkspaceCapabilityPreferenceRead {
-    return { ok: true, exists: this.exists, value: this.value };
-  }
-
-  write(_context: common.Context, enabled: boolean): boolean {
-    if (!this.writeSucceeded) { return false; }
-    this.exists = true;
-    this.value = enabled;
-    return true;
-  }
-
-  pcApplied: boolean = false;
-
-  pcDefaultApplied(_context: common.Context): boolean {
-    return this.pcApplied;
-  }
-
-  markPcDefaultApplied(_context: common.Context): void {
-    this.pcApplied = true;
-  }
-}
 
 class MemorySshWorkspacePersistence implements SshWorkspacePersistencePort {
   rows: Array<SshWorkspaceStoredRow> = [];
@@ -202,11 +169,10 @@ function layoutInput(engine: 'static' | 'dynamic_layout', widthVp: number): SshL
 
 export default function sshWorkspacePolicyTest(): void {
   describe('SshWorkspacePolicy', (): void => {
-    it('feature_flag_should_default_to_legacy_page', 0, (): void => {
+    it('the_workbench_is_always_on_for_ssh', 0, (): void => {
       const facts: SshWorkspacePlatformFacts = defaultSshWorkspacePlatformFacts();
       const capabilities: SshWorkspaceCapabilities = resolveSshWorkspaceCapabilities(facts);
-      expect(SSH_WORKBENCH_V2_DEFAULT_ENABLED).assertFalse();
-      expect(capabilities.workbenchEnabled).assertFalse();
+      expect(capabilities.workbenchEnabled).assertTrue();
       expect(capabilities.layoutEngine).assertEqual('static');
       expect(capabilities.chromeTreatment).assertEqual('solid');
     });
@@ -251,37 +217,6 @@ export default function sshWorkspacePolicyTest(): void {
       expect(capabilities.layoutEngine).assertEqual('static');
       expect(capabilities.containerEngine).assertEqual('window_breakpoint');
       expect(capabilities.chromeTreatment).assertEqual('solid');
-    });
-
-    it('cold_direct_ssh_should_restore_durable_workbench_flag', 0, (): void => {
-      const adapter: MemorySshWorkspaceCapabilityPreferences =
-        new MemorySshWorkspaceCapabilityPreferences();
-      adapter.exists = true;
-      adapter.value = true;
-      setSshWorkspaceCapabilityPreferenceAdapterForTest(adapter);
-      const store: SshWorkspaceCapabilityStore = new SshWorkspaceCapabilityStore();
-      const context: common.Context = {} as common.Context;
-      expect(store.load(context)).assertTrue();
-      adapter.value = 'not-a-boolean';
-      expect(store.load(context)).assertFalse();
-      expect(store.save(context, true)).assertTrue();
-      expect(adapter.value as boolean).assertTrue();
-      setSshWorkspaceCapabilityPreferenceAdapterForTest(null);
-    });
-
-    it('pc_turns_the_workbench_on_once_then_keeps_the_users_choice', 0, (): void => {
-      const adapter: MemorySshWorkspaceCapabilityPreferences =
-        new MemorySshWorkspaceCapabilityPreferences();
-      adapter.exists = true;
-      adapter.value = false;
-      setSshWorkspaceCapabilityPreferenceAdapterForTest(adapter);
-      const store: SshWorkspaceCapabilityStore = new SshWorkspaceCapabilityStore();
-      const context: common.Context = {} as common.Context;
-      expect(store.load(context, false)).assertFalse();
-      expect(store.load(context, true)).assertTrue();
-      expect(store.save(context, false)).assertTrue();
-      expect(store.load(context, true)).assertFalse();
-      setSshWorkspaceCapabilityPreferenceAdapterForTest(null);
     });
 
     it('session_profile_scope_should_change_with_session_generation', 0, (): void => {
@@ -921,6 +856,22 @@ export default function sshWorkspacePolicyTest(): void {
       expect(sshWorkspaceHiddenTabIds(workspace).length).assertEqual(0);
       expect(sshWorkspaceParentSplit(workspace.paneRoot, workspace.activePaneId) !== null)
         .assertTrue();
+      // Each split of the tree has one line to drag; a zoomed pane has none.
+      const dividers: Array<SshWorkspacePaneDivider> = resolveSshWorkspacePaneDividers(workspace, wide, 1600, 900);
+      expect(dividers.length).assertEqual(wide.frames.length - 1);
+      expect(resolveSshWorkspacePaneDividers(workspace, focused, 1600, 900).length).assertEqual(0);
+      const first: SshWorkspacePaneDivider = dividers[0];
+      expect(sshPaneRatioAt(first, first.originVp)).assertEqual(0.2);
+      expect(sshPaneRatioAt(first, first.originVp + first.spanVp)).assertEqual(0.8);
+      expect(sshPaneRatioAt(first, first.originVp + first.spanVp / 2)).assertEqual(0.5);
+      // While dragging, the frames and the line follow the ratio without touching the saved tree.
+      const dragged: SshWorkspacePaneLayoutResult = resolveSshWorkspacePaneLayout(workspace, '', 4, 1600, 900, 0,
+        { splitNodeId: first.splitNodeId, ratio: 0.3 });
+      const moved: Array<SshWorkspacePaneDivider> = resolveSshWorkspacePaneDividers(workspace, dragged, 1600, 900,
+        { splitNodeId: first.splitNodeId, ratio: 0.3 });
+      const along: number = first.direction === 'horizontal' ? moved[0].xVp : moved[0].yVp;
+      expect(along).assertEqual(first.originVp + Math.floor(first.spanVp * 0.3));
+      expect(JSON.stringify(workspace.paneRoot)).assertEqual(treeBefore);
     });
   });
 }

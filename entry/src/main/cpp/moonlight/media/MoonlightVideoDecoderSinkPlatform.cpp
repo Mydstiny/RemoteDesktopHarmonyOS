@@ -200,8 +200,16 @@ public:
             const DecoderPresentationTelemetrySnapshot telemetry =
                 DecoderNapi::GetActivePresentationTelemetry(
                     decoderOwner(requested.key));
+            // A new codec configuration may carry a new picture size; the
+            // binding follows it instead of declaring the stream stale.
+            const auto dimensions = moonlightInStreamDecoderDimensions(
+                accessUnit->codecConfigurationChanged, requested.width,
+                requested.height, telemetry.width, telemetry.height);
+            MoonlightVideoDecoderBinding observed = requested;
+            observed.width = dimensions.width;
+            observed.height = dimensions.height;
             const auto handoff = classifyMoonlightDecoderGenerationHandoff(
-                telemetryMatchesStableBinding(telemetry, requested),
+                dimensions.accepted && telemetryMatchesStableBinding(telemetry, observed),
                 requested.decoderGeneration, telemetry.decoderGeneration,
                 accessUnit->codecConfigurationChanged &&
                     currentConfiguration != 0U);
@@ -211,6 +219,11 @@ public:
             }
             if (handoff == MoonlightDecoderGenerationHandoff::Advanced) {
                 acceptedBinding.decoderGeneration = telemetry.decoderGeneration;
+                bindingChanged = true;
+            }
+            if (observed.width != requested.width || observed.height != requested.height) {
+                acceptedBinding.width = observed.width;
+                acceptedBinding.height = observed.height;
                 bindingChanged = true;
             }
         }
@@ -287,13 +300,18 @@ public:
             return MoonlightDecoderPortRebindStatus::Stale;
         }
 
-        std::lock_guard<std::mutex> lock(mutex_);
-        if (!active_ || !suspended_ || binding_ != current) {
-            (void)DecoderNapi::DetachVideoPipeline(next.decoderHandle, owner);
-            return MoonlightDecoderPortRebindStatus::Stale;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (!active_ || !suspended_ || binding_ != current) {
+                (void)DecoderNapi::DetachVideoPipeline(next.decoderHandle, owner);
+                return MoonlightDecoderPortRebindStatus::Stale;
+            }
+            binding_ = next;
+            suspended_ = false;
         }
-        binding_ = next;
-        suspended_ = false;
+        if (current.ownsDecoderHandle && next.decoderHandle != current.decoderHandle) {
+            DecoderNapi::DestroyDecoderHandle(current.decoderHandle, owner);
+        }
         return MoonlightDecoderPortRebindStatus::Rebound;
     }
 

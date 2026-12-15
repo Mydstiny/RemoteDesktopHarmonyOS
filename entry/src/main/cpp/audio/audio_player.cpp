@@ -11,7 +11,9 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <ohaudio/native_audiorenderer.h>
 #include <ohaudio/native_audiostreambuilder.h>
@@ -28,10 +30,11 @@ struct ActiveAudioSlot {
     std::shared_ptr<AudioPlayer> player;
     int64_t handle = 0;
     std::shared_ptr<AudioActivityState> activity = std::make_shared<AudioActivityState>();
+    bool focusRequired = false;
 };
 static std::mutex g_activeAudioMutex;
 static std::vector<ActiveAudioSlot> g_activeAudio;
-// The session whose window has focus: only it plays while several sessions are live (0 = none chosen, all play).
+// Only the selected workspace session plays. Ordinary sessions retain their fallback when one is not selected.
 static std::atomic<uint64_t> g_audioFocusSessionId {0};
 static OpaqueHandleRegistry<AudioPlayer> g_audioRegistry;
 
@@ -47,6 +50,19 @@ static ActiveAudioSlot* AudioSlotLocked(const Render::DecoderSessionIdentity& ow
     return nullptr;
 }
 
+// Sessions muted before their slot exists (a page sends the host's saved mute as soon as it knows the session).
+static constexpr size_t kMaxPendingMutedSessions = 16;
+static std::vector<uint64_t> g_pendingMutedSessions;
+
+static bool ErasePendingMuteLocked(uint64_t sessionId) {
+    const auto it = std::find(g_pendingMutedSessions.begin(), g_pendingMutedSessions.end(), sessionId);
+    if (it == g_pendingMutedSessions.end()) {
+        return false;
+    }
+    g_pendingMutedSessions.erase(it);
+    return true;
+}
+
 static ActiveAudioSlot* SoleAudioSlotLocked() {
     return g_activeAudio.size() == 1 ? &g_activeAudio.front() : nullptr;
 }
@@ -60,16 +76,13 @@ static std::shared_ptr<AudioActivityState> AudioActivityFor(const Render::Decode
 // Another live session holding the audio focus silences this one (its PCM is dropped, not queued).
 static bool AudioFocusAllows(const Render::DecoderSessionIdentity& owner) {
     const uint64_t focus = g_audioFocusSessionId.load(std::memory_order_acquire);
-    if (focus == 0 || focus == owner.sessionId) {
-        return true;
-    }
     std::lock_guard<std::mutex> lock(g_activeAudioMutex);
-    for (const ActiveAudioSlot& slot : g_activeAudio) {
-        if (slot.owner.sessionId == focus) {
-            return false;
-        }
-    }
-    return true;
+    const ActiveAudioSlot* ownSlot = AudioSlotLocked(owner);
+    if (ownSlot == nullptr) { return false; }
+    const bool anotherLiveSelection = focus != 0 && std::any_of(
+        g_activeAudio.begin(), g_activeAudio.end(),
+        [focus](const ActiveAudioSlot& slot) { return slot.owner.sessionId == focus; });
+    return AudioFocusAllowsPlayback(focus == owner.sessionId, ownSlot->focusRequired, anotherLiveSelection);
 }
 
 // Entry points that carry only a player handle act for the session that handle is bound to.
@@ -134,7 +147,8 @@ static void ReleaseRendererResources(OH_AudioRenderer* renderer,
 }
 
 static AudioPlayerRegistration CreateAudioPlayer(
-    int sampleRate, int channels, const Render::DecoderSessionIdentity& owner) {
+    int sampleRate, int channels, const Render::DecoderSessionIdentity& owner,
+    AudioLatencyProfile profile = AudioLatencyProfile::Buffered) {
     const int safeRate = sampleRate > 0 ? sampleRate : 48000;
     const int safeChannels = channels > 0 ? channels : 2;
     auto player = std::shared_ptr<AudioPlayer>(new AudioPlayer(owner, AudioActivityFor(owner)));
@@ -146,7 +160,7 @@ static AudioPlayerRegistration CreateAudioPlayer(
         player->Destroy();
         return {};
     }
-    int ret = player->Init(safeRate, safeChannels);
+    int ret = player->Init(safeRate, safeChannels, profile);
     if (ret != 0) {
         OH_LOG_ERROR(LOG_APP,
             "[Audio] lazy init failed ret=%{public}d rate=%{public}d channels=%{public}d",
@@ -187,7 +201,7 @@ AudioPlayer::~AudioPlayer() {
     Destroy();
 }
 
-int AudioPlayer::Init(int sampleRate, int channels) {
+int AudioPlayer::Init(int sampleRate, int channels, AudioLatencyProfile profile) {
     OH_LOG_INFO(LOG_APP, "[Audio] Init: %{public}dHz %{public}dch", sampleRate, channels);
     // Keep shared-owned instances alive while a bounded Destroy handoff is
     // waiting for this Init thread. The local also covers the narrow window
@@ -216,14 +230,24 @@ int AudioPlayer::Init(int sampleRate, int channels) {
         sampleRate_ = safeRate;
         channels_ = safeChannels;
     }
+    bool queueReady = false;
+    {
+        std::lock_guard<std::mutex> lock(bufferMutex_);
+        const size_t capacity = AudioQueueCapacityBytes(profile, safeRate, safeChannels);
+        queueReady = capacity <= static_cast<size_t>(std::numeric_limits<int>::max()) &&
+            pcmBuffer_.Reset(capacity);
+        latencyProfile_ = profile;
+        queueConfig_ = AudioQueuePolicyFor(profile, safeRate, safeChannels, 0);
+        prebuffering_ = true;
+    }
 
     // Init owns these locals until the lifecycle coordinator accepts publish.
     OH_AudioStreamBuilder* builder = nullptr;
     OH_AudioRenderer* renderer = nullptr;
-    OH_AudioStream_Result ret = OH_AudioStreamBuilder_Create(&builder,
-        AUDIOSTREAM_TYPE_RENDERER);
+    OH_AudioStream_Result ret = queueReady ? OH_AudioStreamBuilder_Create(&builder, AUDIOSTREAM_TYPE_RENDERER)
+        : AUDIOSTREAM_ERROR_SYSTEM;
     if (ret != AUDIOSTREAM_SUCCESS || !builder) {
-        OH_LOG_ERROR(LOG_APP, "[Audio] Builder create failed: %{public}d", ret);
+        OH_LOG_ERROR(LOG_APP, "[Audio] Builder or PCM queue create failed: %{public}d", ret);
         ReleaseRendererResources(renderer, builder);
         const auto completion = platformLifecycle_.completeInit(initToken, false);
         if (completion == Render::PlatformLifecycle::InitCompletion::DestroyDeferredToInitOwner) {
@@ -236,23 +260,46 @@ int AudioPlayer::Init(int sampleRate, int channels) {
         return -1;
     }
 
-    // 配置音频参数: 48kHz, 立体声, S16LE PCM。播放器自身已有
-    // 120-300ms 抖动预缓冲，FAST 的约 5ms 拉取周期不会降低端到端延迟，
-    // 反而会与软件视频解码争用 CPU，并放大空拉取/平台日志风暴。
+    // Buffered sessions use the platform's normal latency. Only Interactive
+    // asks for FAST, and it can still fall back to the normal renderer.
     OH_AudioStreamBuilder_SetSamplingRate(builder, safeRate);
     OH_AudioStreamBuilder_SetChannelCount(builder, safeChannels);
     OH_AudioStreamBuilder_SetSampleFormat(builder, AUDIOSTREAM_SAMPLE_S16LE);
     OH_AudioStreamBuilder_SetEncodingType(builder, AUDIOSTREAM_ENCODING_TYPE_RAW);
-    const OH_AudioStream_Result latencyResult =
+    const bool interactive = profile == AudioLatencyProfile::Interactive;
+    const bool fast = interactive &&
+        OH_AudioStreamBuilder_SetLatencyMode(builder, AUDIOSTREAM_LATENCY_MODE_FAST) == AUDIOSTREAM_SUCCESS;
+    if (!fast) {
         OH_AudioStreamBuilder_SetLatencyMode(builder, AUDIOSTREAM_LATENCY_MODE_NORMAL);
-    OH_LOG_INFO(LOG_APP,
-        "[Audio] renderer latency=normal jitterBuffered=true result=%{public}d",
-        latencyResult);
+    }
+    if (interactive) {
+        // Pull 10 ms at a time instead of the platform's ~90 ms so a short queue keeps the sound near the picture.
+        const OH_AudioStream_Result frameResult = OH_AudioStreamBuilder_SetFrameSizeInCallback(
+            builder, safeRate * static_cast<int>(kInteractiveAudioCallbackMs) / 1000);
+        OH_LOG_INFO(LOG_APP, "[Audio] interactive profile callbackMs=%{public}u result=%{public}d",
+            kInteractiveAudioCallbackMs, frameResult);
+    }
     OH_AudioStreamBuilder_SetRendererInfo(builder, AUDIOSTREAM_USAGE_MUSIC);
     OH_AudioStreamBuilder_SetRendererWriteDataCallback(
         builder, AudioPlayer::OnWriteData, callbackContext_.get());
+    // Voice input or a call takes audio focus and force-pauses this stream;
+    // without the interrupt callback it never learned it may resume and the
+    // remote audio stayed silent until reconnect.
+    const OH_AudioStream_Result interruptResult = OH_AudioStreamBuilder_SetRendererInterruptCallback(
+        builder, AudioPlayer::OnInterrupt, callbackContext_.get());
+    if (interruptResult != AUDIOSTREAM_SUCCESS) {
+        OH_LOG_WARN(LOG_APP, "[Audio] interrupt callback unavailable: %{public}d", interruptResult);
+    }
 
     ret = OH_AudioStreamBuilder_GenerateRenderer(builder, &renderer);
+    if (fast && (ret != AUDIOSTREAM_SUCCESS || !renderer)) {
+        ReleaseRendererResources(renderer, nullptr);
+        renderer = nullptr;
+        ret = OH_AudioStreamBuilder_SetLatencyMode(builder, AUDIOSTREAM_LATENCY_MODE_NORMAL);
+        if (ret == AUDIOSTREAM_SUCCESS) {
+            ret = OH_AudioStreamBuilder_GenerateRenderer(builder, &renderer);
+        }
+    }
     if (ret != AUDIOSTREAM_SUCCESS || !renderer) {
         OH_LOG_ERROR(LOG_APP, "[Audio] GenerateRenderer failed: %{public}d", ret);
         ReleaseRendererResources(renderer, builder);
@@ -265,6 +312,17 @@ int AudioPlayer::Init(int sampleRate, int channels) {
         }
         releaseInitHold();
         return -2;
+    }
+
+    // Apply persisted per-session volume before starting so initial PCM never pops at 100%.
+    if (activity_) {
+        const float initialVolume = activity_->volume();
+        if (initialVolume < 0.9999f) {
+            const OH_AudioStream_Result volResult = OH_AudioRenderer_SetVolume(renderer, initialVolume);
+            if (volResult != AUDIOSTREAM_SUCCESS) {
+                OH_LOG_WARN(LOG_APP, "[Audio] initial SetVolume failed: %{public}d", volResult);
+            }
+        }
     }
 
     // 启动播放
@@ -299,6 +357,10 @@ int AudioPlayer::Init(int sampleRate, int channels) {
         }
     }
     if (completion == Render::PlatformLifecycle::InitCompletion::Published) {
+        if (activity_) {
+            // Re-apply in case volume changed while Init was in flight.
+            SetVolume(activity_->volume());
+        }
         OH_LOG_INFO(LOG_APP, "[Audio] ✓ Renderer running: %{public}dHz %{public}dch",
                     safeRate, safeChannels);
         releaseInitHold();
@@ -369,8 +431,7 @@ void AudioPlayer::CompleteDeferredDestroyOnInitOwner() {
     }
     {
         std::lock_guard<std::mutex> lock(bufferMutex_);
-        pcmBuffer_.clear();
-        pcmReadOffset_ = 0;
+        pcmBuffer_.Clear();
         prebuffering_ = true;
     }
     platformLifecycle_.finishDeferredDestroy();
@@ -392,13 +453,19 @@ bool AudioPlayer::IsRunning() const {
     return state_ == AudioPlayerState::RUNNING && renderer_ != nullptr && !destroying_;
 }
 
+bool AudioPlayer::IsReusableForPcm() const {
+    std::lock_guard<std::mutex> lock(lifecycleMutex_);
+    return renderer_ && !destroying_ && (state_ == AudioPlayerState::RUNNING ||
+        (state_ == AudioPlayerState::PAUSED && suspendedForInactivity_));
+}
+
 size_t AudioPlayer::FrameBytes() const {
     const int safeChannels = channels_ > 0 ? channels_ : 2;
     return static_cast<size_t>(safeChannels) * 2;
 }
 
 size_t AudioPlayer::QueuedBytesLocked() const {
-    return pcmBuffer_.size() > pcmReadOffset_ ? pcmBuffer_.size() - pcmReadOffset_ : 0;
+    return pcmBuffer_.Size();
 }
 
 void AudioPlayer::LogQueueStatsIfDue(uint64_t nowMs, const char* reason, size_t queuedBytes,
@@ -439,63 +506,77 @@ int AudioPlayer::Write(const uint8_t* data, size_t size) {
     if (!data || size == 0) {
         return 0;
     }
+    if (size > static_cast<size_t>(std::numeric_limits<int>::max())) { return -1; }
+    if (state_ == AudioPlayerState::RUNNING) {
+        RecoverFromSystemInterruptLocked(AudioNowMs());
+        ApplySharedDuckLocked();
+    }
     // OHAudio uses callback-based pull; protocol PCM is buffered here and drained
     // by the renderer callback with a small jitter budget.
     size_t queuedBytes = 0;
     bool prebuffering = true;
+    bool shouldResume = false;
     {
         std::lock_guard<std::mutex> lock(bufferMutex_);
-        queueConfig_ = AudioQueuePolicyForIncomingPcm(sampleRate_, channels_, size);
+        queueConfig_ = AudioQueuePolicyFor(latencyProfile_, sampleRate_, channels_, size);
         const AudioQueuePolicyConfig config = queueConfig_;
         const size_t bufferedBytes = QueuedBytesLocked();
-        size_t dropBytes = AudioDropBytesForOverflow(config, bufferedBytes, size);
         const size_t frameBytes = FrameBytes();
+        const size_t limit = std::min(MaxAudioQueueBytes(config), pcmBuffer_.Capacity());
+        size_t skipped = size > limit ? size - limit : 0;
+        if (skipped > 0 && frameBytes > 0 && skipped % frameBytes != 0) {
+            skipped = std::min(size, skipped + frameBytes - skipped % frameBytes);
+        }
+        const size_t incoming = size - skipped;
+        size_t dropBytes = AudioDropBytesForOverflow(config, bufferedBytes, incoming);
         if (frameBytes > 0 && dropBytes > 0) {
             dropBytes -= dropBytes % frameBytes;
         }
-        if (dropBytes > bufferedBytes) {
-            dropBytes = bufferedBytes;
+        if (latencyProfile_ == AudioLatencyProfile::Interactive && !prebuffering_) {
+            trimWindowMinBytes_ = std::min(trimWindowMinBytes_, bufferedBytes);
+            const uint64_t nowMs = AudioNowMs();
+            if (trimWindowStartMs_ == 0) {
+                trimWindowStartMs_ = nowMs;
+            } else if (nowMs - trimWindowStartMs_ >= kInteractiveAudioTrimWindowMs) {
+                dropBytes = std::max(dropBytes, InteractiveAudioTrimBytes(config, trimWindowMinBytes_));
+                trimWindowMinBytes_ = SIZE_MAX;
+                trimWindowStartMs_ = nowMs;
+            }
+        } else {
+            trimWindowMinBytes_ = SIZE_MAX;
+            trimWindowStartMs_ = 0;
         }
-        if (dropBytes > 0) {
-            pcmReadOffset_ += dropBytes;
-            dropCount_.fetch_add(1);
-            droppedBytes_.fetch_add(dropBytes);
+        const size_t physicalOverflow = bufferedBytes + incoming > pcmBuffer_.Capacity()
+            ? bufferedBytes + incoming - pcmBuffer_.Capacity() : 0;
+        const size_t dropped = skipped + pcmBuffer_.Discard(std::max(dropBytes, physicalOverflow));
+        if (dropped > 0) {
+            dropCount_.fetch_add(1, std::memory_order_relaxed);
+            droppedBytes_.fetch_add(dropped, std::memory_order_relaxed);
         }
-        if (pcmReadOffset_ > 0 &&
-            (pcmReadOffset_ > MaxAudioQueueBytes(config) / 2 || pcmReadOffset_ > pcmBuffer_.size() / 2)) {
-            pcmBuffer_.erase(pcmBuffer_.begin(), pcmBuffer_.begin() + static_cast<std::ptrdiff_t>(pcmReadOffset_));
-            pcmReadOffset_ = 0;
-        }
-        pcmBuffer_.insert(pcmBuffer_.end(), data, data + size);
+        pcmBuffer_.Append(data + skipped, incoming);
         queuedBytes = QueuedBytesLocked();
         if (prebuffering_ && ShouldReleaseAudioFromPrebuffer(config, queuedBytes)) {
             prebuffering_ = false;
-            OH_LOG_INFO(LOG_APP,
-                "[AudioDiag] prebuffer ready queued=%{public}zu threshold=%{public}zu prebufferMs=%{public}u maxBufferMs=%{public}u",
-                queuedBytes,
-                AudioBytesForDurationMs(sampleRate_, channels_, config.prebufferMs),
-                config.prebufferMs,
-                config.maxBufferMs);
         }
         prebuffering = prebuffering_;
-        if (suspendedForInactivity_ &&
-            ShouldReleaseAudioFromPrebuffer(queueConfig_, queuedBytes)) {
-            const OH_AudioStream_Result resumeResult = OH_AudioRenderer_Start(renderer_);
-            if (resumeResult == AUDIOSTREAM_SUCCESS) {
-                suspendedForInactivity_ = false;
-                rendererStopped_ = false;
-                state_ = AudioPlayerState::RUNNING;
-                if (activity_) {
-                    activity_->markResumed();
-                }
-                OH_LOG_INFO(LOG_APP,
-                    "[AudioDiag] inactivity resume after prebuffer queued=%{public}zu prebufferMs=%{public}u",
-                    queuedBytes, queueConfig_.prebufferMs);
-            } else {
-                OH_LOG_WARN(LOG_APP,
-                    "[AudioDiag] inactivity resume failed result=%{public}d",
-                    resumeResult);
+        shouldResume = suspendedForInactivity_ && ShouldReleaseAudioFromPrebuffer(config, queuedBytes);
+    }
+    // Start can synchronously request PCM. The lifecycle lock pins the renderer;
+    // the pull callback must be free to take bufferMutex_.
+    if (shouldResume) {
+        const OH_AudioStream_Result resumeResult = OH_AudioRenderer_Start(renderer_);
+        if (resumeResult == AUDIOSTREAM_SUCCESS) {
+            suspendedForInactivity_ = false;
+            rendererStopped_ = false;
+            state_ = AudioPlayerState::RUNNING;
+            // A FORCE interrupt can arrive inside Start. Its later RESUME must
+            // reach RecoverFromSystemInterruptLocked on the next PCM write.
+            if (activity_) {
+                activity_->markResumed();
             }
+            OH_LOG_INFO(LOG_APP, "[AudioDiag] inactivity resume after prebuffer queued=%{public}zu", queuedBytes);
+        } else {
+            OH_LOG_WARN(LOG_APP, "[AudioDiag] inactivity resume failed result=%{public}d", resumeResult);
         }
     }
     const uint64_t writeCount = writeCount_.fetch_add(1) + 1;
@@ -514,81 +595,31 @@ int AudioPlayer::Write(const uint8_t* data, size_t size) {
 }
 
 int AudioPlayer::FillAudioBuffer(void* audioData, int32_t audioDataSize) {
-    if (!audioData || audioDataSize <= 0) {
-        return 0;
-    }
+    if (!audioData || audioDataSize <= 0) { return 0; }
     auto* out = static_cast<uint8_t*>(audioData);
-    int32_t copied = 0;
-    bool prebufferedSilence = false;
-    size_t queuedBytes = 0;
-    bool prebuffering = true;
+    const size_t requested = static_cast<size_t>(audioDataSize);
+    size_t copied = 0;
+    bool prebufferSilence = false;
     {
         std::lock_guard<std::mutex> lock(bufferMutex_);
-        const AudioQueuePolicyConfig config = queueConfig_;
-        const size_t available = QueuedBytesLocked();
-        if (prebuffering_ && !ShouldReleaseAudioFromPrebuffer(config, available)) {
-            prebufferedSilence = true;
-        } else {
-            if (prebuffering_) {
-                prebuffering_ = false;
-            }
-            const size_t copyBytes = std::min(static_cast<size_t>(audioDataSize), available);
-            if (copyBytes > 0) {
-                std::memcpy(out, pcmBuffer_.data() + pcmReadOffset_, copyBytes);
-                pcmReadOffset_ += copyBytes;
-                copied = static_cast<int32_t>(copyBytes);
-            }
+        prebufferSilence = prebuffering_ && !ShouldReleaseAudioFromPrebuffer(queueConfig_, QueuedBytesLocked());
+        if (!prebufferSilence) {
+            copied = pcmBuffer_.Read(out, requested);
+            prebuffering_ = copied < requested;
         }
-        if (pcmReadOffset_ == pcmBuffer_.size()) {
-            pcmBuffer_.clear();
-            pcmReadOffset_ = 0;
-        } else if (pcmReadOffset_ > 8192 && pcmReadOffset_ > pcmBuffer_.size() / 2) {
-            pcmBuffer_.erase(pcmBuffer_.begin(), pcmBuffer_.begin() + static_cast<std::ptrdiff_t>(pcmReadOffset_));
-            pcmReadOffset_ = 0;
-        }
-        queuedBytes = QueuedBytesLocked();
-        prebuffering = prebuffering_;
     }
-    if (copied < audioDataSize) {
-        std::memset(out + copied, 0, static_cast<size_t>(audioDataSize - copied));
-        silenceBytes_.fetch_add(static_cast<uint64_t>(audioDataSize - copied));
-        if (prebufferedSilence) {
-            const uint64_t prebufferSilenceCount = prebufferSilenceCount_.fetch_add(1) + 1;
-            if (prebufferSilenceCount <= 10 || prebufferSilenceCount % 100 == 0) {
-                OH_LOG_INFO(LOG_APP,
-                    "[Audio] Fill prebuffer silence #%{public}llu request=%{public}d queued=%{public}zu",
-                    static_cast<unsigned long long>(prebufferSilenceCount),
-                    audioDataSize,
-                    queuedBytes);
-            }
+    if (copied < requested) {
+        std::memset(out + copied, 0, requested - copied);
+        silenceBytes_.fetch_add(requested - copied, std::memory_order_relaxed);
+        if (prebufferSilence) {
+            prebufferSilenceCount_.fetch_add(1, std::memory_order_relaxed);
         } else {
-            {
-                std::lock_guard<std::mutex> lock(bufferMutex_);
-                prebuffering_ = true;
-                prebuffering = true;
-            }
-            const uint64_t underrunCount = underrunCount_.fetch_add(1) + 1;
-            if (underrunCount <= 10 || underrunCount % 100 == 0) {
-                OH_LOG_INFO(LOG_APP,
-                    "[Audio] Fill underrun #%{public}llu request=%{public}d copied=%{public}d queued=%{public}zu",
-                    static_cast<unsigned long long>(underrunCount),
-                    audioDataSize,
-                    copied,
-                    queuedBytes);
-            }
+            underrunCount_.fetch_add(1, std::memory_order_relaxed);
         }
     } else {
-        const uint64_t fillCount = fillCount_.fetch_add(1) + 1;
-        if (fillCount <= 10 || fillCount % 200 == 0) {
-            OH_LOG_INFO(LOG_APP,
-                "[Audio] Fill ok #%{public}llu request=%{public}d",
-                static_cast<unsigned long long>(fillCount),
-                audioDataSize);
-        }
+        fillCount_.fetch_add(1, std::memory_order_relaxed);
     }
-    callbackBytes_.fetch_add(static_cast<uint64_t>(audioDataSize));
-    LogQueueStatsIfDue(AudioNowMs(), copied < audioDataSize ? "silence" : "fill", queuedBytes,
-                       prebuffering);
+    callbackBytes_.fetch_add(requested, std::memory_order_relaxed);
     return audioDataSize;
 }
 
@@ -622,8 +653,120 @@ OH_AudioData_Callback_Result AudioPlayer::OnWriteData(
     // OHAudio can have one callback in flight while teardown releases the
     // renderer. The context admission and registry lease pin the object until
     // the pull callback returns; a late callback never dereferences it.
+    if (!AudioFocusAllows(callbackSnapshot.owner)) {
+        if (audioData != nullptr && audioDataSize > 0) {
+            std::memset(audioData, 0, static_cast<size_t>(audioDataSize));
+        }
+        return AUDIO_DATA_CALLBACK_RESULT_VALID;
+    }
     playerLease->writeCallbackGate_.Invoke(audioData, audioDataSize);
     return AUDIO_DATA_CALLBACK_RESULT_VALID;
+}
+
+void AudioPlayer::OnInterrupt(OH_AudioRenderer* /*renderer*/, void* userData,
+    OH_AudioInterrupt_ForceType type, OH_AudioInterrupt_Hint hint) {
+    // Same admission chain as OnWriteData: the platform may deliver this
+    // after teardown began, so the player is reached only through leases.
+    auto* context = static_cast<Render::CallbackAdmissionContext*>(userData);
+    if (!context) {
+        return;
+    }
+    auto callbackLease = context->tryAcquire();
+    if (!callbackLease) {
+        return;
+    }
+    const auto callbackSnapshot = callbackLease.snapshot();
+    auto ownerLease = Render::SharedSessionSinkOwnerLease().acquire(callbackSnapshot.owner);
+    if (!ownerLease) {
+        return;
+    }
+    const auto playerLease = g_audioRegistry.acquire(
+        callbackSnapshot.token, callbackSnapshot.owner);
+    if (!playerLease) {
+        return;
+    }
+    playerLease->RecordSystemInterrupt(type, hint);
+}
+
+void AudioPlayer::RecordSystemInterrupt(OH_AudioInterrupt_ForceType type, OH_AudioInterrupt_Hint hint) {
+    // The system already applies forced volume changes. Shared hints ask
+    // the application to adjust its renderer from a non-callback thread.
+    if (hint == AUDIOSTREAM_INTERRUPT_HINT_DUCK || hint == AUDIOSTREAM_INTERRUPT_HINT_UNDUCK) {
+        if (type == AUDIOSTREAM_INTERRUPT_SHARE) {
+            sharedDuckRequested_.store(hint == AUDIOSTREAM_INTERRUPT_HINT_DUCK);
+        }
+        return;
+    }
+    // No OHAudio control call inside the platform callback.
+    if (type == AUDIOSTREAM_INTERRUPT_FORCE &&
+        (hint == AUDIOSTREAM_INTERRUPT_HINT_PAUSE || hint == AUDIOSTREAM_INTERRUPT_HINT_STOP)) {
+        systemResumeReady_.store(false);
+        // A stop never gets a resume hint; retry it later, not while the
+        // other stream (voice input) still holds focus.
+        systemInterruptRetryAtMs_.store(AudioNowMs() + kSystemInterruptRetryMs);
+        systemInterruptHint_.store(static_cast<int>(hint));
+    } else if (hint == AUDIOSTREAM_INTERRUPT_HINT_RESUME && systemInterruptHint_.load() != 0) {
+        systemResumeReady_.store(true);
+    }
+    OH_LOG_INFO(LOG_APP, "[AudioDiag] interrupt force=%{public}d hint=%{public}d",
+        static_cast<int>(type), static_cast<int>(hint));
+}
+
+void AudioPlayer::RecoverFromSystemInterruptLocked(uint64_t nowMs) {
+    const int hint = systemInterruptHint_.load();
+    if (hint == 0 || !renderer_ || destroying_) {
+        return;
+    }
+    const bool resume = systemResumeReady_.exchange(false);
+    if (!resume && (hint != static_cast<int>(AUDIOSTREAM_INTERRUPT_HINT_STOP) ||
+                    nowMs < systemInterruptRetryAtMs_.load())) {
+        return;
+    }
+    // Take the hint before Start: an interrupt that arrives while Start runs
+    // stores a new hint, which must survive for its own resume.
+    int taken = hint;
+    if (!systemInterruptHint_.compare_exchange_strong(taken, 0)) {
+        return;
+    }
+    const OH_AudioStream_Result result = OH_AudioRenderer_Start(renderer_);
+    if (result == AUDIOSTREAM_SUCCESS) {
+        rendererStopped_ = false;
+        {
+            // Audio queued while paused is stale; start from fresh PCM.
+            std::lock_guard<std::mutex> bufferLock(bufferMutex_);
+            pcmBuffer_.Clear();
+            prebuffering_ = true;
+        }
+        OH_LOG_INFO(LOG_APP, "[AudioDiag] resumed after system interrupt hint=%{public}d trigger=%{public}s",
+            hint, resume ? "resume" : "retry");
+    } else {
+        int cleared = 0;
+        systemInterruptHint_.compare_exchange_strong(cleared, hint);
+        systemInterruptRetryAtMs_.store(nowMs + kSystemInterruptRetryMs);
+        OH_LOG_WARN(LOG_APP, "[AudioDiag] resume after system interrupt failed result=%{public}d", result);
+    }
+}
+
+namespace {
+constexpr float kSharedDuckGain = 0.25f;
+constexpr int32_t kSharedDuckRampMs = 120;
+}
+
+void AudioPlayer::ApplySharedDuckLocked() {
+    const bool desired = sharedDuckRequested_.load();
+    if (desired == sharedDuckApplied_) {
+        return;
+    }
+    const float volume = desired ? requestedVolume_ * kSharedDuckGain : requestedVolume_;
+    const OH_AudioStream_Result ramp = OH_AudioRenderer_SetVolumeWithRamp(renderer_, volume, kSharedDuckRampMs);
+    if (ramp == AUDIOSTREAM_SUCCESS || OH_AudioRenderer_SetVolume(renderer_, volume) == AUDIOSTREAM_SUCCESS) {
+        sharedDuckApplied_ = desired;
+    }
+}
+
+void AudioPlayer::ClearSystemInterruptLocked() {
+    systemInterruptHint_.store(0);
+    systemResumeReady_.store(false);
 }
 
 void AudioPlayer::Pause() {
@@ -648,6 +791,7 @@ void AudioPlayer::Resume() {
             suspendedForInactivity_ = false;
             rendererStopped_ = false;
             state_ = AudioPlayerState::RUNNING;
+            ClearSystemInterruptLocked();
             OH_LOG_INFO(LOG_APP, "[Audio] Resumed");
         } else {
             OH_LOG_WARN(LOG_APP, "[Audio] Resume failed: %{public}d", result);
@@ -677,6 +821,29 @@ void AudioPlayer::Stop() {
     }
 }
 
+bool AudioPlayer::SetVolume(float volume) {
+    const float clamped = (!std::isfinite(volume) || volume <= 0.0f)
+        ? 0.0f
+        : (volume >= 1.0f ? 1.0f : volume);
+    if (activity_) {
+        activity_->setVolume(clamped);
+    }
+    std::lock_guard<std::mutex> lock(lifecycleMutex_);
+    if (!renderer_ || destroying_ || state_ == AudioPlayerState::RELEASED) {
+        return false;
+    }
+    requestedVolume_ = clamped;
+    const bool desired = sharedDuckRequested_.load();
+    const float volumeDuringInterrupt = desired ? clamped * kSharedDuckGain : clamped;
+    const OH_AudioStream_Result result = OH_AudioRenderer_SetVolume(renderer_, volumeDuringInterrupt);
+    if (result != AUDIOSTREAM_SUCCESS) {
+        OH_LOG_WARN(LOG_APP, "[Audio] SetVolume failed: %{public}d", result);
+        return false;
+    }
+    sharedDuckApplied_ = desired;
+    return true;
+}
+
 void AudioPlayer::SuspendForInactivity() {
     std::lock_guard<std::mutex> lifecycleLock(lifecycleMutex_);
     if (!renderer_ || destroying_ || state_ == AudioPlayerState::RELEASED ||
@@ -693,8 +860,7 @@ void AudioPlayer::SuspendForInactivity() {
     suspendedForInactivity_ = true;
     {
         std::lock_guard<std::mutex> bufferLock(bufferMutex_);
-        pcmBuffer_.clear();
-        pcmReadOffset_ = 0;
+        pcmBuffer_.Clear();
         prebuffering_ = true;
     }
     OH_LOG_INFO(LOG_APP,
@@ -742,8 +908,7 @@ void AudioPlayer::Destroy() {
     }
     {
         std::lock_guard<std::mutex> lock(bufferMutex_);
-        pcmBuffer_.clear();
-        pcmReadOffset_ = 0;
+        pcmBuffer_.Clear();
         prebuffering_ = true;
     }
     RetireAudioCallbackContext(std::move(callbackContext_), renderer, builder,
@@ -768,6 +933,15 @@ static void QuiesceRegisteredAudioPlayer(
         const auto lease = g_audioRegistry.acquire(handle, *owner);
         if (lease) {
             player = lease.shared();
+        } else {
+            // TakeSlotPlayer(..., deferQuiesce=true) deactivates the entry on
+            // the UI thread before DestroyDetachedNative runs on the teardown
+            // executor. Still retain it by matching bound owner so
+            // BeginCallbackTeardown() quiesces audio callbacks before Destroy().
+            const auto metadata = g_audioRegistry.snapshot(handle);
+            if (metadata.found && metadata.boundOwner == *owner) {
+                player = g_audioRegistry.retain(handle);
+            }
         }
     } else {
         player = g_audioRegistry.retain(handle);
@@ -813,6 +987,7 @@ static void EnsureAudioSlot(const Render::DecoderSessionIdentity& owner) {
     if (owner.valid() && AudioSlotLocked(owner) == nullptr) {
         ActiveAudioSlot slot;
         slot.owner = owner;
+        slot.activity->setMuted(ErasePendingMuteLocked(owner.sessionId));
         g_activeAudio.push_back(std::move(slot));
     }
 }
@@ -993,7 +1168,12 @@ napi_value NapiSetActiveAudioMute(napi_env env, napi_callback_info info) {
     bool mute = false;
     napi_get_value_bool(env, args[0], &mute);
     // setActiveAudioMute(mute, sessionId?): the page's own session when named.
-    AudioPlayerNapi::SetActiveAudioMuted(OwnerFromSessionArg(env, argc >= 2 ? args[1] : nullptr), mute);
+    int64_t sessionId = 0;
+    if (argc >= 2 && napi_get_value_int64(env, args[1], &sessionId) == napi_ok && sessionId > 0) {
+        AudioPlayerNapi::SetSessionAudioMuted(static_cast<uint64_t>(sessionId), mute);
+    } else {
+        AudioPlayerNapi::SetActiveAudioMuted(OwnerFromSessionArg(env, argc >= 2 ? args[1] : nullptr), mute);
+    }
     OH_LOG_INFO(LOG_APP, "[Audio] setActiveAudioMute: muted=%{public}s", mute ? "true" : "false");
     return undefined;
 }
@@ -1023,6 +1203,73 @@ napi_value NapiSetAudioFocusSession(napi_env env, napi_callback_info info) {
     return undefined;
 }
 
+static napi_value NapiClearAudioFocusSession(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value args[1] = {nullptr};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    int64_t sessionId = 0;
+    if (argc == 1 && napi_get_value_int64(env, args[0], &sessionId) == napi_ok && sessionId > 0) {
+        AudioPlayerNapi::ClearAudioFocusSession(static_cast<uint64_t>(sessionId));
+    }
+    napi_value result;
+    napi_get_undefined(env, &result);
+    return result;
+}
+
+static napi_value NapiSetSessionAudioFocusRequired(napi_env env, napi_callback_info info) {
+    size_t argc = 4;
+    napi_value args[4];
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    int64_t sessionId = 0, generation = 0, ownerToken = 0;
+    bool required = false;
+    int previous = -1;
+    if (argc == 4 && napi_get_value_int64(env, args[0], &sessionId) == napi_ok &&
+        napi_get_value_int64(env, args[1], &generation) == napi_ok &&
+        napi_get_value_int64(env, args[2], &ownerToken) == napi_ok &&
+        napi_get_value_bool(env, args[3], &required) == napi_ok &&
+        sessionId > 0 && generation > 0 && ownerToken > 0) {
+        const Render::DecoderSessionIdentity owner {
+            static_cast<uint64_t>(sessionId), static_cast<uint64_t>(generation),
+            static_cast<uint64_t>(ownerToken)};
+        previous = AudioPlayerNapi::SetSessionFocusRequired(owner, required);
+    }
+    napi_value result;
+    napi_create_int32(env, previous, &result);
+    return result;
+}
+
+napi_value NapiSetActiveAudioVolume(napi_env env, napi_callback_info info) {
+    size_t argc = 2;
+    napi_value args[2] = {nullptr, nullptr};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    napi_value ok;
+    if (argc < 1 || args[0] == nullptr) {
+        napi_get_boolean(env, false, &ok);
+        return ok;
+    }
+    double vol = 1.0;
+    if (napi_get_value_double(env, args[0], &vol) != napi_ok) {
+        napi_get_boolean(env, false, &ok);
+        return ok;
+    }
+    const bool applied = AudioPlayerNapi::SetActiveAudioVolume(
+        OwnerFromSessionArg(env, argc >= 2 ? args[1] : nullptr),
+        static_cast<float>(vol));
+    napi_get_boolean(env, applied, &ok);
+    return ok;
+}
+
+napi_value NapiGetActiveAudioVolume(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value args[1] = {nullptr};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    const float vol = AudioPlayerNapi::GetActiveAudioVolume(
+        OwnerFromSessionArg(env, argc >= 1 ? args[0] : nullptr));
+    napi_value out;
+    napi_create_double(env, static_cast<double>(vol), &out);
+    return out;
+}
+
 } // anonymous namespace
 
 napi_value AudioPlayerNapi::Init(napi_env env, napi_value exports) {
@@ -1035,10 +1282,19 @@ napi_value AudioPlayerNapi::Init(napi_env env, napi_value exports) {
     napi_set_named_property(env, exports, "setAudioMute", fn);
     napi_create_function(env, "setActiveAudioMute", NAPI_AUTO_LENGTH, NapiSetActiveAudioMute, nullptr, &fn);
     napi_set_named_property(env, exports, "setActiveAudioMute", fn);
+    napi_create_function(env, "setActiveAudioVolume", NAPI_AUTO_LENGTH, NapiSetActiveAudioVolume, nullptr, &fn);
+    napi_set_named_property(env, exports, "setActiveAudioVolume", fn);
+    napi_create_function(env, "getActiveAudioVolume", NAPI_AUTO_LENGTH, NapiGetActiveAudioVolume, nullptr, &fn);
+    napi_set_named_property(env, exports, "getActiveAudioVolume", fn);
     napi_create_function(env, "isAudioPlaybackActive", NAPI_AUTO_LENGTH, NapiIsAudioPlaybackActive, nullptr, &fn);
     napi_set_named_property(env, exports, "isAudioPlaybackActive", fn);
     napi_create_function(env, "setAudioFocusSession", NAPI_AUTO_LENGTH, NapiSetAudioFocusSession, nullptr, &fn);
     napi_set_named_property(env, exports, "setAudioFocusSession", fn);
+    napi_create_function(env, "clearAudioFocusSession", NAPI_AUTO_LENGTH, NapiClearAudioFocusSession, nullptr, &fn);
+    napi_set_named_property(env, exports, "clearAudioFocusSession", fn);
+    napi_create_function(env, "setSessionAudioFocusRequired", NAPI_AUTO_LENGTH,
+                         NapiSetSessionAudioFocusRequired, nullptr, &fn);
+    napi_set_named_property(env, exports, "setSessionAudioFocusRequired", fn);
     return exports;
 }
 
@@ -1053,7 +1309,7 @@ int AudioPlayerNapi::DispatchActiveNative(const uint8_t* data, size_t size, int 
 
 int AudioPlayerNapi::DispatchActiveNative(
     const Render::DecoderSessionIdentity& owner, const uint8_t* data, size_t size,
-    int sampleRate, int channels) {
+    int sampleRate, int channels, AudioLatencyProfile profile) {
     auto sinkLease = Render::SharedSessionSinkOwnerLease().acquire(owner);
     if (!sinkLease) {
         return -1;
@@ -1115,9 +1371,10 @@ int AudioPlayerNapi::DispatchActiveNative(
     }
 
     auto playerLease = g_audioRegistry.acquire(handle, owner);
-    const bool formatMismatch = playerLease && playerLease->IsRunning() &&
+    const bool reusable = playerLease && playerLease->IsReusableForPcm();
+    const bool formatMismatch = reusable &&
         (playerLease->SampleRate() != safeRate || playerLease->Channels() != safeChannels);
-    if (playerLease && playerLease->IsRunning() && !formatMismatch) {
+    if (reusable && !formatMismatch) {
         return playerLease->Write(data, writableSize);
     }
     playerLease = {};
@@ -1127,7 +1384,7 @@ int AudioPlayerNapi::DispatchActiveNative(
         const std::shared_ptr<AudioPlayer> oldPlayer = g_audioRegistry.destroy(handle, owner);
         if (oldPlayer) {
             OH_LOG_INFO(LOG_APP,
-                "[Audio] %s, recreate renderer handle=%{public}lld rate=%{public}d channels=%{public}d",
+                "[Audio] %{public}s, recreate renderer handle=%{public}lld rate=%{public}d channels=%{public}d",
                 formatMismatch ? "format changed" : "active renderer unavailable",
                 static_cast<long long>(handle), safeRate, safeChannels);
             oldPlayer->Destroy();
@@ -1141,7 +1398,7 @@ int AudioPlayerNapi::DispatchActiveNative(
         }
     }
 
-    auto registration = CreateAudioPlayer(safeRate, safeChannels, owner);
+    auto registration = CreateAudioPlayer(safeRate, safeChannels, owner, profile);
     auto newPlayer = registration.player;
     const int64_t newHandle = registration.handle;
     if (!newPlayer || newHandle <= 0) {
@@ -1171,7 +1428,10 @@ void AudioPlayerNapi::DestroyActiveNative() {
 
 // Takes a session's player out of its slot (`target` null: the only live session's); the slot itself stays until the
 // session is deactivated.
-static std::shared_ptr<AudioPlayer> TakeSlotPlayer(const Render::DecoderSessionIdentity* target) {
+static std::shared_ptr<AudioPlayer> TakeSlotPlayer(
+    const Render::DecoderSessionIdentity* target,
+    int64_t* outHandle = nullptr,
+    bool deferQuiesce = false) {
     std::shared_ptr<AudioPlayer> player;
     int64_t handle = 0;
     Render::DecoderSessionIdentity owner;
@@ -1180,6 +1440,9 @@ static std::shared_ptr<AudioPlayer> TakeSlotPlayer(const Render::DecoderSessionI
         std::lock_guard<std::mutex> lock(g_activeAudioMutex);
         ActiveAudioSlot* slot = target != nullptr ? AudioSlotLocked(*target) : SoleAudioSlotLocked();
         if (slot == nullptr) {
+            if (outHandle != nullptr) {
+                *outHandle = -1;
+            }
             return nullptr;
         }
         player = std::move(slot->player);
@@ -1189,13 +1452,22 @@ static std::shared_ptr<AudioPlayer> TakeSlotPlayer(const Render::DecoderSessionI
         slot->player = nullptr;
         slot->handle = 0;
     }
+    if (outHandle != nullptr) {
+        *outHandle = handle > 0 ? handle : -1;
+    }
     if (handle > 0) {
         const Render::DecoderSessionIdentity* ownerPtr = owner.valid() ? &owner : nullptr;
-        QuiesceRegisteredAudioPlayer(handle, ownerPtr);
-        const std::shared_ptr<AudioPlayer> registered = owner.valid() ?
-            g_audioRegistry.destroy(handle, owner) : g_audioRegistry.destroy(handle);
-        if (registered) {
-            player = registered;
+        if (deferQuiesce && owner.valid()) {
+            // Non-blocking deactivation on the UI thread; DestroyDetachedNative
+            // performs QuiesceRegisteredAudioPlayer + destroy on g_teardownExecutor.
+            g_audioRegistry.deactivate(handle, owner);
+        } else {
+            QuiesceRegisteredAudioPlayer(handle, ownerPtr);
+            const std::shared_ptr<AudioPlayer> registered = owner.valid() ?
+                g_audioRegistry.destroy(handle, owner) : g_audioRegistry.destroy(handle);
+            if (registered) {
+                player = registered;
+            }
         }
     }
     if (activity) {
@@ -1209,12 +1481,12 @@ std::shared_ptr<AudioPlayer> AudioPlayerNapi::TakeActiveNative() {
 }
 
 std::shared_ptr<AudioPlayer> AudioPlayerNapi::TakeActiveNative(
-    const Render::DecoderSessionIdentity& owner) {
-    return TakeSlotPlayer(&owner);
+    const Render::DecoderSessionIdentity& owner, int64_t* outHandle) {
+    return TakeSlotPlayer(&owner, outHandle, outHandle != nullptr);
 }
 
 void AudioPlayerNapi::SetActiveSessionOwner(
-    const Render::DecoderSessionIdentity& owner) {
+    const Render::DecoderSessionIdentity& owner, bool focusRequired) {
     if (!owner.valid()) {
         return;
     }
@@ -1224,10 +1496,13 @@ void AudioPlayerNapi::SetActiveSessionOwner(
         if (ActiveAudioSlot* slot = AudioSlotLocked(owner)) {
             // Same session again (a RustDesk transport reconnect): keep its player.
             activeHandle = slot->handle;
+            slot->focusRequired = slot->focusRequired || focusRequired;
         } else {
             // Another live session keeps its own player; this one starts without (created lazily on first PCM).
             ActiveAudioSlot fresh;
             fresh.owner = owner;
+            fresh.focusRequired = focusRequired;
+            fresh.activity->setMuted(ErasePendingMuteLocked(owner.sessionId));
             g_activeAudio.push_back(std::move(fresh));
         }
     }
@@ -1242,6 +1517,7 @@ void AudioPlayerNapi::ClearActiveSessionOwner(
     int64_t leftoverHandle = 0;
     {
         std::lock_guard<std::mutex> lock(g_activeAudioMutex);
+        (void)ErasePendingMuteLocked(owner.sessionId);
         for (auto it = g_activeAudio.begin(); it != g_activeAudio.end(); ++it) {
             if (it->owner == owner) {
                 leftover = std::move(it->player);
@@ -1379,8 +1655,94 @@ void AudioPlayerNapi::SetActiveAudioMuted(const Render::DecoderSessionIdentity& 
     }
 }
 
+void AudioPlayerNapi::SetSessionAudioMuted(uint64_t sessionId, bool muted) {
+    if (sessionId == 0) {
+        return;
+    }
+    Render::DecoderSessionIdentity owner;
+    {
+        std::lock_guard<std::mutex> lock(g_activeAudioMutex);
+        for (const ActiveAudioSlot& slot : g_activeAudio) {
+            if (slot.owner.sessionId == sessionId) {
+                owner = slot.owner;
+                break;
+            }
+        }
+        if (!owner.valid()) {
+            (void)ErasePendingMuteLocked(sessionId);
+            if (muted) {
+                if (g_pendingMutedSessions.size() >= kMaxPendingMutedSessions) {
+                    g_pendingMutedSessions.erase(g_pendingMutedSessions.begin());
+                }
+                g_pendingMutedSessions.push_back(sessionId);
+            }
+            return;
+        }
+    }
+    SetActiveAudioMuted(owner, muted);
+}
+
+bool AudioPlayerNapi::SetActiveAudioVolume(const Render::DecoderSessionIdentity& owner, float volume) {
+    int64_t handle = 0;
+    std::shared_ptr<AudioActivityState> activity;
+    {
+        std::lock_guard<std::mutex> lock(g_activeAudioMutex);
+        const ActiveAudioSlot* slot = AudioSlotLocked(owner);
+        if (slot == nullptr) {
+            return false;
+        }
+        handle = slot->handle;
+        activity = slot->activity;
+    }
+    activity->setVolume(volume);
+    const auto sinkLease = Render::SharedSessionSinkOwnerLease().acquire(owner);
+    if (!sinkLease) {
+        return true;
+    }
+    const auto playerLease = g_audioRegistry.acquire(handle, owner);
+    if (!playerLease) {
+        // Lazy player not yet created: persisted on activity_ and applied on Init().
+        return true;
+    }
+    return playerLease->SetVolume(activity->volume());
+}
+
+float AudioPlayerNapi::GetActiveAudioVolume(const Render::DecoderSessionIdentity& owner) {
+    const auto activity = AudioActivityFor(owner);
+    return activity != nullptr ? activity->volume() : 1.0f;
+}
+
 void AudioPlayerNapi::SetAudioFocusSession(uint64_t sessionId) {
     g_audioFocusSessionId.store(sessionId, std::memory_order_release);
+}
+
+void AudioPlayerNapi::ClearAudioFocusSession(uint64_t sessionId) {
+    const uint64_t target = sessionId;
+    if (g_audioFocusSessionId.compare_exchange_strong(sessionId, 0, std::memory_order_acq_rel)) {
+        const auto owner = Render::SharedSessionSinkOwnerLease().ownerForSession(target);
+        bool required = false;
+        {
+            std::lock_guard<std::mutex> lock(g_activeAudioMutex);
+            const ActiveAudioSlot* slot = AudioSlotLocked(owner);
+            required = slot != nullptr && slot->focusRequired;
+        }
+        if (required) { SuspendActiveNative(owner); }
+    }
+}
+
+int AudioPlayerNapi::SetSessionFocusRequired(const Render::DecoderSessionIdentity& owner, bool required) {
+    int previous = -1;
+    {
+        const auto sinkLease = Render::SharedSessionSinkOwnerLease().acquire(owner);
+        if (!sinkLease) { return -1; }
+        std::lock_guard<std::mutex> lock(g_activeAudioMutex);
+        ActiveAudioSlot* slot = AudioSlotLocked(owner);
+        if (slot == nullptr) { return -1; }
+        previous = slot->focusRequired ? 1 : 0;
+        slot->focusRequired = required;
+    }
+    if (required && previous == 0) { SuspendActiveNative(owner); }
+    return previous;
 }
 
 #if defined(RDP_NATIVE_CALLBACK_TESTING)
@@ -1391,6 +1753,7 @@ std::shared_ptr<AudioPlayer> AudioPlayerNapi::RegisterCallbackTestPlayer(
     if (!owner.valid() || !ownerLease) {
         return nullptr;
     }
+    EnsureAudioSlot(owner);
     auto player = std::make_shared<AudioPlayer>(owner);
     handle = g_audioRegistry.registerObject(player, owner);
     if (handle <= 0 || !player->BindCallbackHandle(handle)) {

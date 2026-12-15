@@ -1,0 +1,152 @@
+diff --git a/include/freerdp/multitransport.h b/include/freerdp/multitransport.h
+index f82076846..178ddea74 100644
+--- a/include/freerdp/multitransport.h
++++ b/include/freerdp/multitransport.h
+@@ -47,6 +47,11 @@ extern "C"
+ 		UINT64 channelBytesReceived;
+ 		UINT32 channelMask; /* FREERDP_MULTITRANSPORT_CHANNEL_*: classes that moved to the tunnel */
+ 		UINT32 silenceMs;   /* since the last valid datagram; 0 unless the tunnel is ready */
++		/* 0 none, 6 the tunnel ended the connection while it was being set up, 7 after it was ready.
++		 * Unlike fallbackReason this is not cleared when a failed connection is torn down: it stays
++		 * until the next freerdp_connect() begins, so the caller can still read it after
++		 * freerdp_connect() returned FALSE. */
++		UINT32 lastEndReason;
+ 	} FreeRDP_MultitransportStats;
+ 
+ 	/* Classes of a dynamic channel that moved to the tunnel; a bridged static channel (its data is
+diff --git a/libfreerdp/core/freerdp.c b/libfreerdp/core/freerdp.c
+index 90569d688..ebe7a8d24 100644
+--- a/libfreerdp/core/freerdp.c
++++ b/libfreerdp/core/freerdp.c
+@@ -33,6 +33,7 @@
+ #include "surface.h"
+ #include "transport.h"
+ #include "connection.h"
++#include "multitransport.h"
+ #include "message.h"
+ #include <freerdp/buildflags.h>
+ #include "gateway/rpc_fault.h"
+@@ -112,6 +113,9 @@ static int freerdp_connect_begin(freerdp* instance)
+ 	rdp = instance->context->rdp;
+ 	WINPR_ASSERT(rdp);
+ 
++	/* How the tunnel ended the previous connection is no fact about this one. */
++	multitransport_begin_connection(rdp->multitransport);
++
+ 	settings = instance->context->settings;
+ 	WINPR_ASSERT(settings);
+ 
+@@ -228,7 +232,15 @@ BOOL freerdp_connect(freerdp* instance)
+ 	else
+ 	{
+ 		status2 = CHANNEL_RC_OK;
+-		if (freerdp_get_last_error(instance->context) == FREERDP_ERROR_CONNECT_TRANSPORT_FAILED)
++		if (multitransport_tunnel_end_reason(rdp->multitransport) != 0)
++		{
++			/* The reliable UDP tunnel ended this connection. Reconnecting here would offer UDP again and
++			 * the caller would not learn that the tunnel failed: it reconnects over TCP itself. */
++			WLog_Print(instance->context->log, WLOG_WARN,
++			           "the UDP tunnel ended the connection, not reconnecting with UDP");
++			goto freerdp_connect_finally;
++		}
++		else if (freerdp_get_last_error(instance->context) == FREERDP_ERROR_CONNECT_TRANSPORT_FAILED)
+ 			status = freerdp_reconnect(instance);
+ 		else
+ 			goto freerdp_connect_finally;
+diff --git a/libfreerdp/core/multitransport.c b/libfreerdp/core/multitransport.c
+index bdf1768cb..cb2e6b99c 100644
+--- a/libfreerdp/core/multitransport.c
++++ b/libfreerdp/core/multitransport.c
+@@ -94,6 +94,9 @@ struct rdp_multitransport
+ 	UINT32 fallbackReason;
+ 	LONG channelMigrations;
+ 	LONG channelMask;
++	/* Sticky across multitransport_reset(): 0, or the fallback reason (6, 7) of the last time the tunnel
++	 * ended the connection. Cleared by multitransport_begin_connection() only. Interlocked access. */
++	LONG tunnelEndReason;
+ 	LONG64 channelBytesSent;
+ 	LONG64 channelBytesReceived;
+ 	LONG64 softSyncPendingSince;
+@@ -639,7 +642,29 @@ static void multitransport_direct(rdpMultitransport* multi)
+ 		WLog_DBG(TAG, "tunnel data still waits in events, the main loop comes back for it");
+ }
+ 
+-BOOL multitransport_check(rdpMultitransport* multi)
++static void multitransport_set_end_reason(rdpMultitransport* multi, LONG reason)
++{
++	WINPR_ASSERT(multi);
++	LONG previous = InterlockedCompareExchange(&multi->tunnelEndReason, 0, 0);
++	while (InterlockedCompareExchange(&multi->tunnelEndReason, reason, previous) != previous)
++		previous = InterlockedCompareExchange(&multi->tunnelEndReason, 0, 0);
++}
++
++UINT32 multitransport_tunnel_end_reason(rdpMultitransport* multi)
++{
++	if (!multi)
++		return 0;
++	return WINPR_ASSERTING_INT_CAST(UINT32, InterlockedCompareExchange(&multi->tunnelEndReason, 0, 0));
++}
++
++void multitransport_begin_connection(rdpMultitransport* multi)
++{
++	if (multi)
++		multitransport_set_end_reason(multi, 0);
++}
++
++WINPR_ATTR_NODISCARD
++static BOOL multitransport_check_events(rdpMultitransport* multi)
+ {
+ 	WINPR_ASSERT(multi);
+ 
+@@ -690,6 +715,24 @@ BOOL multitransport_check(rdpMultitransport* multi)
+ 	return TRUE;
+ }
+ 
++BOOL multitransport_check(rdpMultitransport* multi)
++{
++	WINPR_ASSERT(multi);
++
++	const BOOL rc = multitransport_check_events(multi);
++	if (!rc)
++	{
++		/* Whatever returned FALSE (a lost event, the tunnel breaking down, a channel that could not take
++		 * its data) came from the tunnel, and the connection ends because of it. A failed connection runs
++		 * multitransport_reset() before freerdp_connect() returns, which clears everything above: this
++		 * stays so the caller can still tell the tunnel from TCP or the server. */
++		const BOOL ready = multi->endedConnection ||
++		                   (multi->reliableState == FREERDP_MULTITRANSPORT_TUNNEL_READY);
++		multitransport_set_end_reason(multi, ready ? 7 : 6);
++	}
++	return rc;
++}
++
+ HANDLE multitransport_get_event_handle(rdpMultitransport* multi)
+ {
+ 	WINPR_ASSERT(multi);
+@@ -925,6 +968,7 @@ BOOL freerdp_multitransport_get_stats(rdpContext* context, FreeRDP_Multitranspor
+ 	LeaveCriticalSection(&multi->lock);
+ 	stats->channelMigrations = WINPR_ASSERTING_INT_CAST(UINT32, InterlockedCompareExchange(&multi->channelMigrations, 0, 0));
+ 	stats->channelMask = WINPR_ASSERTING_INT_CAST(UINT32, InterlockedCompareExchange(&multi->channelMask, 0, 0));
++	stats->lastEndReason = multitransport_tunnel_end_reason(multi);
+ 	stats->channelBytesSent = WINPR_ASSERTING_INT_CAST(UINT64, InterlockedCompareExchange64(&multi->channelBytesSent, 0, 0));
+ 	stats->channelBytesReceived = WINPR_ASSERTING_INT_CAST(UINT64, InterlockedCompareExchange64(&multi->channelBytesReceived, 0, 0));
+ 	return TRUE;
+diff --git a/libfreerdp/core/multitransport.h b/libfreerdp/core/multitransport.h
+index f2a1b2bbc..eae22da8a 100644
+--- a/libfreerdp/core/multitransport.h
++++ b/libfreerdp/core/multitransport.h
+@@ -76,6 +76,14 @@ FREERDP_LOCAL BOOL multitransport_send_autodetect_response(rdpMultitransport* mu
+ WINPR_ATTR_NODISCARD
+ FREERDP_LOCAL BOOL multitransport_ended_connection(const rdpMultitransport* multi);
+ 
++/** The fallback reason (6 setup, 7 ready) of the last time the tunnel ended the connection, 0 when it did
++ * not. Unlike the other state it survives multitransport_reset(), which a failed connection runs before
++ * freerdp_connect() returns; only multitransport_begin_connection() clears it. */
++FREERDP_LOCAL UINT32 multitransport_tunnel_end_reason(rdpMultitransport* multi);
++
++/** A new freerdp_connect() starts: forgets the end of the previous one. */
++FREERDP_LOCAL void multitransport_begin_connection(rdpMultitransport* multi);
++
+ /** Tears down any tunnel, e.g. when the main connection goes away. */
+ FREERDP_LOCAL void multitransport_reset(rdpMultitransport* multi);
+ 

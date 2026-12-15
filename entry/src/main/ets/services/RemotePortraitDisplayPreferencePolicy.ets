@@ -1,3 +1,5 @@
+import { t } from './i18n/I18nService';
+import { RdpPortraitOptions } from './RdpPortraitDisplayPolicy';
 export type RemotePortraitProtocol = 'rdp' | 'rustdesk' | 'vnc' | 'moonlight';
 export type RemotePortraitDisplayMode = 'default' | 'portrait';
 
@@ -47,6 +49,8 @@ export interface RemotePortraitDisplayPreferencePresence {
 export interface RemotePortraitDisplayPreferenceUpdate {
   values: RemotePortraitDisplayPreferences;
   touched: RemotePortraitDisplayPreferencePresence;
+  /** RDP only: how a portrait phone shows the desktop. Absent keeps what is stored. */
+  rdpOptions?: RdpPortraitOptions;
 }
 
 const REMOTE_PORTRAIT_PROTOCOLS: RemotePortraitProtocol[] = [
@@ -123,7 +127,7 @@ export function remotePortraitDisplayMode(
 }
 
 export function remotePortraitDisplayModeLabel(mode: RemotePortraitDisplayMode): string {
-  return mode === 'portrait' ? '竖屏' : '默认方向';
+  return mode === 'portrait' ? t('settings.remoteportraitdisplaysetting.d5cf29', undefined, '竖屏') : t('settings.remoteportraitdisplaysetting.340213', undefined, '默认方向');
 }
 
 export function withRemotePortraitDisplayPreference(
@@ -213,7 +217,7 @@ export function remotePortraitDisplaySelectionSummary(
   if (values.rustdesk.enabled) { labels.push('RustDesk'); }
   if (values.vnc.enabled) { labels.push('VNC'); }
   if (values.moonlight.enabled) { labels.push('Moonlight'); }
-  return labels.length === 0 ? '未选择协议' : '已开启：' + labels.join('、');
+  return labels.length === 0 ? t('settings.remoteportraitdisplayprefere.8bc0c1', undefined, '未选择协议') : t('settings.remoteportraitdisplayprefere.85505d', undefined, '已开启：') + labels.join(t('common.punct.enum_sep', undefined, '、'));
 }
 
 export function remotePortraitDisplayPreferenceObject(
@@ -264,5 +268,5 @@ export function remotePortraitDisplayActionVisible(values: RemotePortraitDisplay
 }
 
 export function remotePortraitDisplayActionLabel(active: boolean): string {
-  return active ? '翻转：恢复横屏' : '翻转：竖屏显示';
+  return active ? t('settings.remoteportraitdisplayprefere.ec3c90', undefined, '翻转：恢复横屏') : t('settings.remoteportraitdisplayprefere.e9a7d7', undefined, '翻转：竖屏显示');
 }

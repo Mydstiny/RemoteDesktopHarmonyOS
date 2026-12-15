@@ -10,6 +10,8 @@ export interface RemotePointerFocusRecoveryState {
   recoveryNeeded: boolean;
   requestScheduled: boolean;
   requestPending: boolean;
+  /** False when the hidden keyboard proxy does not currently hold ArkUI focus at all. */
+  proxyActive?: boolean;
 }
 
 /**
@@ -50,5 +52,6 @@ export function shouldRecoverRemotePointerFocus(
   state: RemotePointerFocusRecoveryState
 ): boolean {
   return state.proxyExpected &&
-    (state.recoveryNeeded || state.requestScheduled || state.requestPending);
+    (state.recoveryNeeded || state.requestScheduled || state.requestPending ||
+      state.proxyActive === false);
 }

@@ -5,9 +5,9 @@ import {
   migrateLegacyRdpDisplayProfile,
   normalizeRdpDesktopScalePercent,
   normalizeRemoteDisplayGeometry,
-  remoteDisplayProfileRequiresPro,
   resolveRdpScaleProfile,
-  rustDeskCustomResolutionDecision,
+  rdpResolutionSelection,
+  rdpDesktopScaleSelection,
   validateRemoteDisplayGeometry
 } from '../main/ets/services/RemoteDisplayProfilePolicy';
 import { resolveRdpAdaptiveDisplay } from '../main/ets/services/RdpAdaptiveDisplayPolicy';
@@ -19,7 +19,6 @@ export default function remoteDisplayProfilePolicyTest(): void {
       expect(profile.resolution.mode).assertEqual('auto');
       expect(profile.rdpScale.desktopPercent).assertEqual(100);
       expect(profile.localViewMode).assertEqual('fit');
-      expect(remoteDisplayProfileRequiresPro(profile)).assertFalse();
     });
 
     it('accepts_even_custom_geometry_and_rejects_odd_width', 0, (): void => {
@@ -66,53 +65,16 @@ export default function remoteDisplayProfilePolicyTest(): void {
       expect(profile.resolution.width).assertEqual(1920);
       expect(profile.rdpScale.desktopPercent).assertEqual(140);
       expect(profile.rdpScale.devicePercent).assertEqual(140);
-      expect(remoteDisplayProfileRequiresPro(profile)).assertFalse();
     });
 
-    it('requires_pro_for_custom_geometry_or_desktop_scale', 0, (): void => {
-      const profile = defaultRemoteDisplayProfile('host-1', 'rdp');
-      profile.resolution.mode = 'custom';
-      profile.resolution.width = 2560;
-      profile.resolution.height = 1080;
-      expect(remoteDisplayProfileRequiresPro(profile)).assertTrue();
-      profile.resolution.mode = 'preset';
-      profile.rdpScale.desktopMode = 'custom';
-      profile.rdpScale.desktopPercent = 125;
-      expect(remoteDisplayProfileRequiresPro(profile)).assertTrue();
-      profile.rdpScale.desktopMode = 'preset';
-      profile.rdpScale.desktopPercent = 150;
-      expect(remoteDisplayProfileRequiresPro(profile)).assertTrue();
-      profile.rdpScale.desktopPercent = 140;
-      expect(remoteDisplayProfileRequiresPro(profile)).assertFalse();
+    it('shows_only_supported_presets_from_older_profiles', 0, (): void => {
+      expect(rdpResolutionSelection('custom')).assertEqual('auto');
+      expect(rdpResolutionSelection('1920x1080')).assertEqual('1920x1080');
+      expect(rdpDesktopScaleSelection('custom', 125)).assertEqual('auto');
+      expect(rdpDesktopScaleSelection('preset', 150)).assertEqual('auto');
+      expect(rdpDesktopScaleSelection('preset', 140)).assertEqual('140');
+      expect(rdpDesktopScaleSelection('custom', 180)).assertEqual('180');
+      expect(rdpDesktopScaleSelection('auto', 100)).assertEqual('auto');
     });
-
-    it('fails_closed_for_unknown_or_unsupported_rustdesk_peers', 0, (): void => {
-      expect(rustDeskCustomResolutionDecision({
-        peerVersion: '', platform: 'windows', hasDisplayIndex: true,
-        hasPermission: true, hasVirtualDisplay: true
-      }).allowed).assertFalse();
-      expect(rustDeskCustomResolutionDecision({
-        peerVersion: '1.2.3', platform: 'windows', hasDisplayIndex: true,
-        hasPermission: true, hasVirtualDisplay: true
-      }).allowed).assertFalse();
-      expect(rustDeskCustomResolutionDecision({
-        peerVersion: '1.2.4', platform: 'linux_wayland', hasDisplayIndex: true,
-        hasPermission: true, hasVirtualDisplay: true
-      }).allowed).assertFalse();
-    });
-
-    it('allows_verified_windows_and_x11_custom_requests', 0, (): void => {
-      const windows = rustDeskCustomResolutionDecision({
-        peerVersion: '1.2.4', platform: 'windows', hasDisplayIndex: true,
-        hasPermission: true, hasVirtualDisplay: false
-      });
-      const x11 = rustDeskCustomResolutionDecision({
-        peerVersion: '1.3.0', platform: 'linux_x11', hasDisplayIndex: true,
-        hasPermission: true, hasVirtualDisplay: true
-      });
-      expect(windows.allowed).assertTrue();
-      expect(x11.allowed).assertTrue();
-    });
-
   });
 }

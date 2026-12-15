@@ -12,7 +12,7 @@ import { recordDiagnosticEvent } from './DiagnosticCaptureRuntime';
  */
 export type RdpSecurityDowngrade = 'legacy-tls' | 'tls-without-nla' | 'standard-rdp-security';
 
-/** rdp_security_choice codes (see the diagnostic event glossary). */
+/** rdp_security_choice codes (see the AI event glossary). */
 const CHOICE_ALLOW_LEGACY_TLS: number = 1;
 const CHOICE_ALLOW_TLS_SIGN_IN: number = 2;
 const CHOICE_REVOKE_TLS_SIGN_IN: number = 3;
@@ -93,7 +93,7 @@ export class RdpLegacyTlsConsentStore {
     if (store === null || hostId === '' || routeIdentity === '') { return false; }
     try {
       store.putSync(this.key(kind, hostId, routeIdentity), true);
-      store.flush().catch((): void => {});
+      store.flushSync();
       this.recordChoice(context, allowChoice(kind), 'succeeded');
       return true;
     } catch (_error) {
@@ -107,7 +107,7 @@ export class RdpLegacyTlsConsentStore {
     if (store === null) { return; }
     try {
       store.deleteSync(this.key(kind, hostId, routeIdentity));
-      store.flush().catch((): void => {});
+      store.flushSync();
     } catch (_error) { /* nothing stored */ }
     this.recordChoice(context, revokeChoice(kind), 'succeeded');
   }
@@ -155,12 +155,12 @@ export class RdpLegacyTlsConsentStore {
       Object.keys(all).forEach((key: string): void => {
         if (matches(key)) { store.deleteSync(key); removed++; }
       });
-      store.flush().catch((): void => {});
+      store.flushSync();
     } catch (_error) { /* nothing to remove */ }
     return removed;
   }
 
-  /** A lowered or restored security choice for log reading: no host, only what changed and how many remain. */
+  /** A lowered or restored security choice for the AI's log reading: no host, only what changed and how many remain. */
   private recordChoice(context: common.Context, choice: number, outcome: 'succeeded' | 'failed'): void {
     try {
       recordDiagnosticEvent('connection.rdp', 'rdp_security_choice', outcome, 0, 0, choice, 0, this.hostCount(context));

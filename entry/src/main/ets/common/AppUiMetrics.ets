@@ -1,4 +1,4 @@
-/** Shared free UI dimensions; no account or network dependency. */
+/** Shared free UI dimensions; no account, network or entitlement dependency. */
 export class AppUiMetrics {
   static readonly minTouchTarget: number = 44;
   static readonly sheetHeaderMinHeight: number = 64;

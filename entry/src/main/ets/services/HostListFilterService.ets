@@ -20,9 +20,14 @@ export function searchHosts(hosts: RemoteHost[], query: string, relayNames?: Map
       (relayNames.get(host.rustdeskRelayId) ?? '').toLowerCase().includes(normalized)));
 }
 
+export function hostMatchesListProtocol(host: RemoteHost, protocol: string): boolean {
+  if (protocol === '') { return true; }
+  return host.protocol === protocol;
+}
+
 export function filterHostsByProtocol(hosts: RemoteHost[], protocol: string): RemoteHost[] {
   if (protocol === '') { return hosts; }
-  return hosts.filter((host: RemoteHost): boolean => host.protocol === protocol);
+  return hosts.filter((host: RemoteHost): boolean => hostMatchesListProtocol(host, protocol));
 }
 
 export function hostListProtocolForTab(tabIndex: number): string {

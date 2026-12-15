@@ -77,7 +77,20 @@ export function vncCanonicalJson(values: Record<string, Object>): string {
   return JSON.stringify(ordered);
 }
 
+// SHA-256 of a payload never changes; record loads re-validate every row, so remember recent digests.
+const VNC_PAYLOAD_HASH_CACHE_LIMIT: number = 512;
+const vncPayloadHashCache: Map<string, string> = new Map<string, string>();
+
 export function vncPayloadHashSha256(payload: string): string {
+  const cached: string | undefined = vncPayloadHashCache.get(payload);
+  if (cached !== undefined) { return cached; }
+  const digest: string = vncPayloadHashSha256Uncached(payload);
+  if (vncPayloadHashCache.size >= VNC_PAYLOAD_HASH_CACHE_LIMIT) { vncPayloadHashCache.clear(); }
+  vncPayloadHashCache.set(payload, digest);
+  return digest;
+}
+
+function vncPayloadHashSha256Uncached(payload: string): string {
   // OpenHarmony 7.0.0.102 Beta2 rejects a zero-length DataBlob in
   // Md.updateSync with 401. The empty payload remains hashable for quarantine
   // and legacy compatibility by returning its standard SHA-256 identity.
@@ -490,6 +503,11 @@ export function vncRecordFromCloudRow(row: Record<string, string>): VncRecord {
 export function vncRecordWins(candidate: VncRecord, current: VncRecord): boolean {
   if (candidate.resetEpoch !== current.resetEpoch) { return candidate.resetEpoch > current.resetEpoch; }
   if (candidate.syncVersion !== current.syncVersion) { return candidate.syncVersion > current.syncVersion; }
+  // P2-5: Under identical resetEpoch and syncVersion, a deletion tombstone beats
+  // an active edit so device clock skew cannot resurrect a deleted VNC record.
+  const candidateDeleted: boolean = candidate.deletedAt > 0;
+  const currentDeleted: boolean = current.deletedAt > 0;
+  if (candidateDeleted !== currentDeleted) { return candidateDeleted; }
   if (candidate.updatedAt !== current.updatedAt) { return candidate.updatedAt > current.updatedAt; }
   return candidate.id > current.id;
 }
@@ -525,4 +543,14 @@ export function vncRecordHasActiveEncryptedCiphertext(record: VncRecord): boolea
     record.ciphertext.startsWith(
       VNC_LEGACY_SECRET_ENVELOPE_VERSION.toString() + ':');
   return current || legacy;
+}
+
+export interface VncTrustResetEpochRead { ok: boolean; epoch: number; }
+export function decodeVncTrustResetEpoch(present: boolean, value: string): VncTrustResetEpochRead {
+  if (!present) { return { ok: true, epoch: 0 }; }
+  if (typeof value !== 'string' || value.length > 16 || !/^(0|[1-9][0-9]*)$/.test(value)) {
+    return { ok: false, epoch: 0 };
+  }
+  const epoch: number = Number(value);
+  return Number.isSafeInteger(epoch) && epoch >= 0 ? { ok: true, epoch: epoch } : { ok: false, epoch: 0 };
 }

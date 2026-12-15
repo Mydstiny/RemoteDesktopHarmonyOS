@@ -3,6 +3,9 @@ import { auditedDescribe as describe, auditedIt as it } from '../main/ets/servic
 import {
   buildRustDeskProLoginRequest,
   buildRustDeskProMinimalLoginRequest,
+  buildRustDeskProVerificationRequest,
+  normalizeRustDeskProVerificationCode,
+  parseRustDeskProVerificationResponse,
   normalizeRustDeskProServerUrl,
   parseRustDeskProAddressBookResponse,
   parseRustDeskProLoginResponse,
@@ -10,12 +13,65 @@ import {
   parseRustDeskProPersonalAddressBookResponse,
   parseRustDeskProSharedAddressBookProfiles,
   rustDeskProApiRouteId,
-  RustDeskProApiError
+  RustDeskProApiError,
+  RustDeskProLoginChallenge,
+  parseRustDeskProOidcProviders, parseRustDeskProOidcAuthorization, parseRustDeskProOidcQuery,
+  RustDeskProOidcAuthorization
 } from '../main/ets/services/RustDeskProApiPolicy';
 import { jsonRecord } from './helpers/RecordTestUtils';
 
+function apiRecord(raw: string): Record<string, Object> {
+  return JSON.parse(raw) as Record<string, Object>;
+}
+
 export default function rustDeskProApiPolicyTest() {
   describe('RustDeskProApiPolicy', () => {
+    it('parses_both_official_oidc_provider_formats', 0, () => {
+      const oldOptions: Object = JSON.parse('["account", "oidc/company"]') as Object;
+      expect(parseRustDeskProOidcProviders(oldOptions, 200)[0].name).assertEqual('company');
+      const newOptions: Object = JSON.parse('["common-oidc/[{\\"name\\":\\"company\\"}]"]') as Object;
+      expect(parseRustDeskProOidcProviders(newOptions, 200)[0].name).assertEqual('company');
+      expect(parseRustDeskProOidcProviders(apiRecord('{}'), 404).length).assertEqual(0);
+    });
+
+    it('rejects_unsafe_oidc_links_and_accepts_authorization_queries', 0, () => {
+      const safe = parseRustDeskProOidcAuthorization(apiRecord('{"code":"pending","url":"https://idp.example/authorize?client_id=client"}'), 200);
+      expect(safe.code).assertEqual('pending');
+      const urls: string[] = ['javascript:alert(1)', 'file:///etc/passwd', 'https://user:pass@idp.example/authorize'];
+      for (const url of urls) {
+        let code: string = '';
+        const payload: RustDeskProOidcAuthorization = { code: 'pending', url };
+        try { parseRustDeskProOidcAuthorization(payload, 200); }
+        catch (err) { code = err instanceof RustDeskProApiError ? err.code : ''; }
+        expect(code).assertEqual('invalid_response');
+      }
+    });
+
+    it('separates_pending_oidc_from_rejection_and_success', 0, () => {
+      expect(parseRustDeskProOidcQuery(apiRecord('{"error":"No authed oidc is found"}'), 200) === null).assertTrue();
+      const result = parseRustDeskProOidcQuery(apiRecord('{"type":"access_token","access_token":"fixture"}'), 200);
+      expect(result === null ? '' : result.accessToken).assertEqual('fixture');
+      let code: string = '';
+      try { parseRustDeskProOidcQuery(apiRecord('{"error":"denied"}'), 200); }
+      catch (err) { code = err instanceof RustDeskProApiError ? err.code : ''; }
+      expect(code).assertEqual('oidc_rejected');
+    });
+
+    it('keeps_the_sso_device_identity_for_additional_verification', 0, () => {
+      let deviceId: string = '';
+      let uuid: string = '';
+      try {
+        parseRustDeskProOidcQuery(apiRecord('{"type":"email_check","tfa_type":"tfa_check","secret":"fixture","user":{"name":"company-user"}}'),
+          200, 'oidc-device', 'oidc-uuid');
+      } catch (err) {
+        if (err instanceof RustDeskProApiError && err.challenge !== undefined) {
+          deviceId = err.challenge.deviceId;
+          uuid = err.challenge.deviceUuid;
+        }
+      }
+      expect(deviceId).assertEqual('oidc-device');
+      expect(uuid).assertEqual('oidc-uuid');
+    });
     it('normalizes_server_url_without_changing_scheme', 0, () => {
       expect(normalizeRustDeskProServerUrl('https://pro.example/api/')).assertEqual('https://pro.example');
       expect(normalizeRustDeskProServerUrl('http://10.0.0.2:21114///')).assertEqual('http://10.0.0.2:21114');
@@ -69,7 +125,7 @@ export default function rustDeskProApiPolicyTest() {
       let challenge: string = '';
       try { parseRustDeskProLoginResponse({ 'type': 'email_check' } as Record<string, Object>, 200); }
       catch (err) { challenge = err instanceof RustDeskProApiError ? err.code : ''; }
-      expect(challenge).assertEqual('two_factor_required');
+      expect(challenge).assertEqual('verification_required');
       let denied: string = '';
       try { parseRustDeskProLoginResponse({ 'error': 'wrong password' } as Record<string, Object>, 200); }
       catch (err) { denied = err instanceof RustDeskProApiError ? err.code : ''; }
@@ -93,6 +149,52 @@ export default function rustDeskProApiPolicyTest() {
       try { parseRustDeskProAddressBookResponse({} as Record<string, Object>, 401); }
       catch (err) { code = err instanceof RustDeskProApiError ? err.code : ''; }
       expect(code).assertEqual('token_expired');
+    });
+
+    it('distinguishes_permissions_rate_limits_and_service_failures', 0, () => {
+      const statuses: number[] = [403, 429, 503];
+      const codes: string[] = ['permission_denied', 'rate_limited', 'service_unavailable'];
+      for (let i = 0; i < statuses.length; i++) {
+        let code: string = '';
+        try { parseRustDeskProAddressBookResponse(apiRecord('{}'), statuses[i]); }
+        catch (err) { code = err instanceof RustDeskProApiError ? err.code : ''; }
+        expect(code).assertEqual(codes[i]);
+      }
+    });
+
+    it('rejects_unknown_address_book_shapes_instead_of_clearing_devices', 0, () => {
+      const payloads: string[] = ['{}', '{"data":"not-json"}', '{"data":{"message":"ok"}}'];
+      for (const raw of payloads) {
+        let code: string = '';
+        try { parseRustDeskProAddressBookResponse(apiRecord(raw), 200); }
+        catch (err) { code = err instanceof RustDeskProApiError ? err.code : ''; }
+        expect(code).assertEqual('invalid_response');
+      }
+    });
+
+    it('tolerates_third_party_panel_rows_as_1_2_0_did', 0, () => {
+      const book = parseRustDeskProAddressBookResponse(apiRecord(
+        '{"data":[{"id":123456789},{"id":"a1"},{"id":"a1"},{"id":""},{"alias":"no id"}]}'), 200);
+      expect(book.peers.length).assertEqual(2);
+      expect(book.peers[0].id).assertEqual('123456789');
+      expect(book.skippedPeers).assertEqual(3);
+      const page = parseRustDeskProAddressBookPage(apiRecord('{"total":"2","data":[{"id":"x"},{"id":"y"}]}'), 200);
+      expect(page.total).assertEqual(2);
+      const empty = parseRustDeskProAddressBookPage(apiRecord('{"total":0,"data":null}'), 200);
+      expect(empty.addressBook.peers.length).assertEqual(0);
+    });
+
+    it('canonicalizes_api_authority_but_preserves_case_sensitive_paths', 0, () => {
+      expect(normalizeRustDeskProServerUrl('HTTPS://API.EXAMPLE:443/Team/api/')).assertEqual('https://api.example/Team');
+      expect(normalizeRustDeskProServerUrl('http://[2001:db8::1]:21114/api')).assertEqual('http://[2001:db8::1]:21114');
+      const urls: string[] = ['https://user:pass@api.example', 'https://api.example?a=b',
+        'https://api.example/#login', 'wss://api.example/ws/id', 'https://api.example:99999'];
+      for (const url of urls) {
+        let code: string = '';
+        try { normalizeRustDeskProServerUrl(url); }
+        catch (err) { code = err instanceof RustDeskProApiError ? err.code : ''; }
+        expect(code).assertEqual('invalid_url');
+      }
     });
 
     it('never_exposes_server_error_body_or_address_book_guid', 0, () => {
@@ -126,12 +228,12 @@ export default function rustDeskProApiPolicyTest() {
       try { parseRustDeskProPersonalAddressBookResponse(
         { 'error': 'internal' } as Record<string, Object>, 500); }
       catch (err) { personal500 = err instanceof RustDeskProApiError ? err.code : ''; }
-      expect(personal500).assertEqual('http_error');
+      expect(personal500).assertEqual('service_unavailable');
       let shared502: string = '';
       try { parseRustDeskProSharedAddressBookProfiles(
         { 'message': 'bad gateway' } as Record<string, Object>, 502); }
       catch (err) { shared502 = err instanceof RustDeskProApiError ? err.code : ''; }
-      expect(shared502).assertEqual('http_error');
+      expect(shared502).assertEqual('service_unavailable');
       let expired: string = '';
       try { parseRustDeskProSharedAddressBookProfiles({} as Record<string, Object>, 401); }
       catch (err) { expired = err instanceof RustDeskProApiError ? err.code : ''; }
@@ -155,6 +257,70 @@ export default function rustDeskProApiPolicyTest() {
       } as Record<string, Object>, 200);
       expect(profiles.length).assertEqual(1);
       expect(profiles[0]).assertEqual('shared-1');
+    });
+
+    it('parses_official_email_and_tfa_challenges', 0, () => {
+      let email: RustDeskProLoginChallenge | undefined = undefined;
+      try {
+        parseRustDeskProLoginResponse({
+          'type': 'email_check', 'secret': 's-1',
+          'user': { 'name': 'alice', 'email': 'a@example.com' } as Record<string, Object>
+        } as Record<string, Object>, 200, 'typed', 'rdh-1', 'uuid-1');
+      } catch (err) { email = err instanceof RustDeskProApiError ? err.challenge : undefined; }
+      expect(email !== undefined && email.kind === 'email').assertTrue();
+      expect(email !== undefined && email.secret === 's-1' && email.username === 'alice').assertTrue();
+      expect(email !== undefined && email.deviceId === 'rdh-1' && email.deviceUuid === 'uuid-1').assertTrue();
+      let tfa: RustDeskProLoginChallenge | undefined = undefined;
+      try {
+        parseRustDeskProLoginResponse({ 'type': 'email_check', 'tfa_type': 'tfa_check', 'secret': 's-2' } as
+          Record<string, Object>, 200, ' bob ', 'rdh-2', 'uuid-2');
+      } catch (err) { tfa = err instanceof RustDeskProApiError ? err.challenge : undefined; }
+      expect(tfa !== undefined && tfa.kind === 'tfa' && tfa.username === 'bob').assertTrue();
+      let unknownCode: string = '';
+      try {
+        parseRustDeskProLoginResponse({ 'type': 'email_check', 'tfa_type': 'sms' } as Record<string, Object>, 200);
+      } catch (err) { unknownCode = err instanceof RustDeskProApiError ? err.code : ''; }
+      expect(unknownCode).assertEqual('invalid_response');
+    });
+
+    it('builds_official_verification_body_without_password', 0, () => {
+      const challenge: RustDeskProLoginChallenge = {
+        kind: 'tfa', secret: 's-2', username: 'bob', email: '', deviceId: 'rdh-2', deviceUuid: 'uuid-2'
+      };
+      const tfaBody = jsonRecord(buildRustDeskProVerificationRequest(challenge, '123456', '1.2.1'));
+      expect(tfaBody['type']).assertEqual('email_code');
+      expect(tfaBody['verificationCode']).assertEqual('123456');
+      expect(tfaBody['tfaCode']).assertEqual('123456');
+      expect(tfaBody['secret']).assertEqual('s-2');
+      expect(tfaBody['id']).assertEqual('rdh-2');
+      expect(tfaBody['password']).assertEqual(undefined);
+      challenge.kind = 'email';
+      const emailBody = jsonRecord(buildRustDeskProVerificationRequest(challenge, 'AB12CD', '1.2.1'));
+      expect(emailBody['verificationCode']).assertEqual('AB12CD');
+      expect(emailBody['tfaCode']).assertEqual(undefined);
+    });
+
+    it('normalizes_verification_codes', 0, () => {
+      expect(normalizeRustDeskProVerificationCode('tfa', ' 123 456 ')).assertEqual('123456');
+      expect(normalizeRustDeskProVerificationCode('tfa', '12a456')).assertEqual('');
+      expect(normalizeRustDeskProVerificationCode('tfa', '12345')).assertEqual('');
+      expect(normalizeRustDeskProVerificationCode('email', ' Ab12 ')).assertEqual('Ab12');
+      expect(normalizeRustDeskProVerificationCode('email', '   ')).assertEqual('');
+    });
+
+    it('keeps_challenge_when_verification_is_rejected', 0, () => {
+      const challenge: RustDeskProLoginChallenge = {
+        kind: 'email', secret: 's-1', username: 'alice', email: '', deviceId: 'rdh-1', deviceUuid: 'uuid-1'
+      };
+      let rejected: RustDeskProApiError | null = null;
+      try { parseRustDeskProVerificationResponse({ 'error': 'Wrong code' } as Record<string, Object>, 400, challenge); }
+      catch (err) { rejected = err instanceof RustDeskProApiError ? err : null; }
+      expect(rejected !== null && rejected.code === 'verification_rejected').assertTrue();
+      expect(rejected !== null && rejected.challenge === challenge).assertTrue();
+      const ok = parseRustDeskProVerificationResponse({
+        'type': 'access_token', 'access_token': 'tok', 'user': { 'name': 'alice' } as Record<string, Object>
+      } as Record<string, Object>, 200, challenge);
+      expect(ok.accessToken).assertEqual('tok');
     });
   });
 }

@@ -39,11 +39,6 @@ std::uint64_t requiredCodecBit(
 
 bool adaptLaunchVideoMode(MoonlightLaunchConfiguration& configuration,
                           const MoonlightServerInfo& server) noexcept {
-    const std::uint64_t codecBit = requiredCodecBit(configuration.videoCodec);
-    if (codecBit == 0U || !server.codecModeSupport.has_value() ||
-        ((*server.codecModeSupport & codecBit) == 0U)) {
-        return false;
-    }
     if (configuration.resolutionPolicy !=
         MoonlightLaunchConfiguration::ResolutionPolicy::HostCapability) {
         return true;
@@ -384,6 +379,7 @@ struct MoonlightHostControl::Impl final {
     std::unordered_map<std::string, LaneState> lanes;
     std::optional<std::uint64_t> activeMutationOwner;
     std::size_t activeMutations = 0;
+    std::size_t activeAssetReads = 0;
 };
 
 namespace {
@@ -689,6 +685,7 @@ MoonlightHostControlResult::MoonlightHostControlResult(
       transportAttempts(other.transportAttempts), partialAppCount(other.partialAppCount),
       generation(other.generation), observedAtMs(other.observedAtMs),
       idempotent(other.idempotent), mutationMayHaveBeenSent(other.mutationMayHaveBeenSent),
+      supportedVideoCodecMask(other.supportedVideoCodecMask),
       apps(std::move(other.apps)), asset(std::move(other.asset)),
       rtspSessionUrl(std::move(other.rtspSessionUrl)),
       sessionAddress(std::move(other.sessionAddress)),
@@ -718,6 +715,7 @@ MoonlightHostControlResult& MoonlightHostControlResult::operator=(
         observedAtMs = other.observedAtMs;
         idempotent = other.idempotent;
         mutationMayHaveBeenSent = other.mutationMayHaveBeenSent;
+        supportedVideoCodecMask = other.supportedVideoCodecMask;
         apps = std::move(other.apps);
         asset = std::move(other.asset);
         rtspSessionUrl = std::move(other.rtspSessionUrl);
@@ -884,6 +882,21 @@ MoonlightHostControlResult MoonlightHostControl::asset(MoonlightAssetRequest req
             result.preflightTruth = MoonlightHostControlTruth::Failed;
             return finish(std::move(result), MoonlightHostControlCode::Unavailable);
         }
+        {
+            std::lock_guard<std::mutex> lock(impl->mutex);
+            if (impl->activeAssetReads >= kMoonlightAppAssetMaxConcurrent) {
+                result.preflightTruth = MoonlightHostControlTruth::Failed;
+                return finish(std::move(result), MoonlightHostControlCode::Busy);
+            }
+            ++impl->activeAssetReads;
+        }
+        struct AssetSlot final {
+            std::shared_ptr<MoonlightHostControl::Impl> owner;
+            ~AssetSlot() {
+                std::lock_guard<std::mutex> lock(owner->mutex);
+                --owner->activeAssetReads;
+            }
+        } assetSlot {impl};
         MoonlightHostCall validation;
         validation.key = hostKey(request.context.key);
         validation.operation = MoonlightHostOperation::AppAsset;
@@ -934,6 +947,12 @@ MoonlightHostControlResult MoonlightHostControl::asset(MoonlightAssetRequest req
         if (!appPresent(impl, admission.active, request.context, request.appId,
                         request.catalogGeneration)) {
             return finish(std::move(result), MoonlightHostControlCode::Stale);
+        }
+        if (!moonlightAppAssetImageAccepted(hostResult.asset.data(), hostResult.asset.size())) {
+            // Oversized, empty or not a PNG/JPEG: nothing of it reaches ArkTS or the cache.
+            std::fill(hostResult.asset.begin(), hostResult.asset.end(), 0U);
+            hostResult.asset.clear();
+            return finish(std::move(result), MoonlightHostControlCode::ProtocolFailure);
         }
         result.asset = std::move(hostResult.asset);
         result.observedAtMs = impl->wallClock();
@@ -1021,6 +1040,16 @@ MoonlightHostControlResult MoonlightHostControl::runLaunch(
         if (precondition.serverInfo->uniqueId != request.context.serverUuid) {
             result.preflightTruth = MoonlightHostControlTruth::Failed;
             return finish(std::move(result), MoonlightHostControlCode::Stale);
+        }
+        constexpr std::uint64_t videoCodecMask = kCodecH264 | kCodecHevc | kCodecAv1;
+        const std::uint64_t supportedCodecs =
+            precondition.serverInfo->codecModeSupport.value_or(0U) & videoCodecMask;
+        if ((supportedCodecs & requiredCodecBit(request.material.configuration_.videoCodec)) == 0U) {
+            // The only request sent has been the pinned read of serverinfo.
+            // An automatic codec choice can restart preflight with a known common codec.
+            result.supportedVideoCodecMask = static_cast<std::uint32_t>(supportedCodecs);
+            result.preflightTruth = MoonlightHostControlTruth::Failed;
+            return finish(std::move(result), MoonlightHostControlCode::CodecUnavailable);
         }
         if (!adaptLaunchVideoMode(request.material.configuration_,
                                   *precondition.serverInfo)) {

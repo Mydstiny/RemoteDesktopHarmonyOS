@@ -236,6 +236,59 @@ export function cryptoLifecycleOperationFailed(
   return result;
 }
 
+/**
+ * The operation's transaction is known to have rolled back, so the data is what
+ * it was before: return to the prior phase instead of sealing later writes.
+ * Use cryptoLifecycleOperationFailed only when the outcome is uncertain.
+ */
+export function cryptoLifecycleOperationRolledBack(
+  state: CryptoLifecycleDurableState,
+  transactionId: string,
+  failure: string,
+  priorPhase: CryptoLifecyclePhase,
+  now: number = Date.now()
+): CryptoLifecycleDurableState {
+  if (state.transactionId !== transactionId || transactionId === '') {
+    return state;
+  }
+  const result: CryptoLifecycleDurableState =
+    cloneCryptoLifecycleDurableState(state);
+  result.revision = state.revision + 1;
+  result.phase = phaseIsTransient(priorPhase) ? 'recovery_required' : priorPhase;
+  result.transactionId = '';
+  result.lastFailure = failure;
+  result.updatedAt = now;
+  return result;
+}
+
+/**
+ * A key that passed the committed verifier proves the committed parameters and
+ * this key belong together, whatever earlier failure or restore left the durable
+ * phase behind. An operation still in flight keeps ownership of the phase.
+ */
+export function cryptoLifecycleVerifiedUnlock(
+  state: CryptoLifecycleDurableState,
+  committed: CryptoCommittedState,
+  now: number = Date.now()
+): CryptoLifecycleDurableState {
+  if (state.phase === 'active_unlocked' || phaseIsTransient(state.phase) ||
+    committedPhase(committed) !== 'active_locked') {
+    return state;
+  }
+  const result: CryptoLifecycleDurableState =
+    cloneCryptoLifecycleDurableState(state);
+  result.revision = state.revision + 1;
+  result.phase = 'active_unlocked';
+  result.kdfVersion = safeVersion(committed.kdfVersion);
+  result.kdfIterations = safeVersion(committed.kdfIterations);
+  result.keyVersion = safeVersion(committed.keyVersion);
+  result.verifierVersion = safeVersion(committed.verifierVersion);
+  result.envelopeVersion = safeVersion(committed.envelopeVersion);
+  result.lastFailure = '';
+  result.updatedAt = now;
+  return result;
+}
+
 export function cryptoLifecycleMemoryStateChanged(
   state: CryptoLifecycleDurableState,
   unlocked: boolean,

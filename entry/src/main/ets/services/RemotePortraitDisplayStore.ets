@@ -24,6 +24,14 @@ import {
   migrateRemotePortraitDisplayPreferences
 } from './RemotePortraitDisplayPreferencePolicy';
 import {
+  defaultRdpPortraitOptions,
+  normalizeRdpPortraitOptions,
+  RdpPortraitOptions,
+  RDP_PORTRAIT_FIT_KEY,
+  RDP_PORTRAIT_FOLLOW_ROTATION_KEY,
+  resolveRdpPortraitFit
+} from './RdpPortraitDisplayPolicy';
+import {
   RemotePortraitSidebarHeightMode,
   REMOTE_PORTRAIT_SIDEBAR_HEIGHT_MODE_KEY,
   normalizeRemotePortraitSidebarHeightMode
@@ -35,6 +43,7 @@ export interface RemotePortraitDisplaySnapshot {
   values: RemotePortraitDisplayPreferences;
   revision: number;
   sidebarHeightMode: RemotePortraitSidebarHeightMode;
+  rdpOptions: RdpPortraitOptions;
 }
 
 function finiteRevision(value: Object): number {
@@ -69,6 +78,19 @@ function readValues(prefs: preferences.Preferences): RemotePortraitDisplayPrefer
     }
   };
   return current;
+}
+
+/** `rdpEnabled` is the stored value, so an upgrade keeps the picture an existing portrait user knows. */
+function readRdpOptions(prefs: preferences.Preferences, rdpEnabled: boolean): RdpPortraitOptions {
+  return normalizeRdpPortraitOptions({
+    fit: resolveRdpPortraitFit(prefs.getSync(RDP_PORTRAIT_FIT_KEY, '') as string, rdpEnabled),
+    followRotation: prefs.getSync(RDP_PORTRAIT_FOLLOW_ROTATION_KEY, false) === true
+  }, rdpEnabled);
+}
+
+function writeRdpOptions(prefs: preferences.Preferences, options: RdpPortraitOptions): void {
+  prefs.putSync(RDP_PORTRAIT_FIT_KEY, options.fit);
+  prefs.putSync(RDP_PORTRAIT_FOLLOW_ROTATION_KEY, options.followRotation);
 }
 
 function presence(prefs: preferences.Preferences): RemotePortraitDisplayPreferencePresence {
@@ -113,6 +135,8 @@ function publish(snapshot: RemotePortraitDisplaySnapshot): void {
   AppStorage.setOrCreate(VNC_PORTRAIT_DISPLAY_MODE_KEY, values.vnc.mode);
   AppStorage.setOrCreate(MOONLIGHT_PORTRAIT_DISPLAY_ENABLED_KEY, values.moonlight.enabled);
   AppStorage.setOrCreate(MOONLIGHT_PORTRAIT_DISPLAY_MODE_KEY, values.moonlight.mode);
+  AppStorage.setOrCreate<string>(RDP_PORTRAIT_FIT_KEY, snapshot.rdpOptions.fit);
+  AppStorage.setOrCreate<boolean>(RDP_PORTRAIT_FOLLOW_ROTATION_KEY, snapshot.rdpOptions.followRotation);
   AppStorage.setOrCreate(REMOTE_PORTRAIT_DISPLAY_REVISION_KEY, snapshot.revision);
   AppStorage.setOrCreate<RemotePortraitSidebarHeightMode>(
     REMOTE_PORTRAIT_SIDEBAR_HEIGHT_MODE_KEY, snapshot.sidebarHeightMode);
@@ -149,27 +173,30 @@ export class RemotePortraitDisplayStore {
       const sidebarHeightMode: RemotePortraitSidebarHeightMode =
         normalizeRemotePortraitSidebarHeightMode(
           prefs.getSync(REMOTE_PORTRAIT_SIDEBAR_HEIGHT_MODE_KEY, 'auto') as string);
+      const rdpOptions: RdpPortraitOptions = readRdpOptions(prefs, migrated.rdp.enabled);
       const shouldPersist: boolean = !prefs.hasSync(REMOTE_PORTRAIT_DISPLAY_PREFERENCE_VERSION_KEY) ||
         !prefs.hasSync(RDP_PORTRAIT_DISPLAY_ENABLED_KEY) ||
         !prefs.hasSync(RUSTDESK_PORTRAIT_DISPLAY_ENABLED_KEY) ||
         !prefs.hasSync(VNC_PORTRAIT_DISPLAY_ENABLED_KEY) ||
         !prefs.hasSync(MOONLIGHT_PORTRAIT_DISPLAY_ENABLED_KEY) ||
         !prefs.hasSync(REMOTE_PORTRAIT_SIDEBAR_HEIGHT_MODE_KEY) ||
+        !prefs.hasSync(RDP_PORTRAIT_FIT_KEY) ||
         JSON.stringify(current) !== JSON.stringify(migrated);
       if (shouldPersist) {
         writeValues(prefs, migrated);
+        writeRdpOptions(prefs, rdpOptions);
         prefs.putSync(REMOTE_PORTRAIT_SIDEBAR_HEIGHT_MODE_KEY, sidebarHeightMode);
         prefs.putSync(REMOTE_PORTRAIT_DISPLAY_REVISION_KEY, revision);
         prefs.flushSync();
       }
       const snapshot: RemotePortraitDisplaySnapshot = {
-        values: migrated, revision, sidebarHeightMode
+        values: migrated, revision, sidebarHeightMode, rdpOptions
       };
       publish(snapshot);
       return snapshot;
     } catch (_error) {
       const snapshot: RemotePortraitDisplaySnapshot = {
-        values: defaults, revision: 0, sidebarHeightMode: 'auto'
+        values: defaults, revision: 0, sidebarHeightMode: 'auto', rdpOptions: defaultRdpPortraitOptions()
       };
       publish(snapshot);
       return snapshot;
@@ -184,6 +211,9 @@ export class RemotePortraitDisplayStore {
       const previous: RemotePortraitDisplayPreferences = readValues(prefs);
       const current: RemotePortraitDisplayPreferences = applyRemotePortraitDisplayPreferenceUpdate(
         previous, update);
+      const previousRdpOptions: RdpPortraitOptions = readRdpOptions(prefs, previous.rdp.enabled);
+      const rdpOptions: RdpPortraitOptions = normalizeRdpPortraitOptions(
+        update.rdpOptions ?? previousRdpOptions, current.rdp.enabled);
       const previousRevision: number = finiteRevision(
         prefs.getSync(REMOTE_PORTRAIT_DISPLAY_REVISION_KEY, 0) as Object);
       const previousSidebarHeightMode: RemotePortraitSidebarHeightMode =
@@ -193,12 +223,14 @@ export class RemotePortraitDisplayStore {
         1 : previousRevision + 1;
       try {
         writeValues(prefs, current);
+        writeRdpOptions(prefs, rdpOptions);
         prefs.putSync(REMOTE_PORTRAIT_SIDEBAR_HEIGHT_MODE_KEY, previousSidebarHeightMode);
         prefs.putSync(REMOTE_PORTRAIT_DISPLAY_REVISION_KEY, nextRevision);
         prefs.flushSync();
       } catch (_writeError) {
         try {
           writeValues(prefs, previous);
+          writeRdpOptions(prefs, previousRdpOptions);
           prefs.putSync(REMOTE_PORTRAIT_SIDEBAR_HEIGHT_MODE_KEY, previousSidebarHeightMode);
           prefs.putSync(REMOTE_PORTRAIT_DISPLAY_REVISION_KEY, previousRevision);
           prefs.flushSync();
@@ -206,7 +238,7 @@ export class RemotePortraitDisplayStore {
         return false;
       }
       publish({ values: current, revision: nextRevision,
-        sidebarHeightMode: previousSidebarHeightMode });
+        sidebarHeightMode: previousSidebarHeightMode, rdpOptions });
       return true;
     } catch (_error) {
       return false;
@@ -240,7 +272,8 @@ export class RemotePortraitDisplayStore {
         } catch (_rollbackError) {}
         return false;
       }
-      publish({ values, revision: nextRevision, sidebarHeightMode: normalized });
+      publish({ values, revision: nextRevision, sidebarHeightMode: normalized,
+        rdpOptions: readRdpOptions(prefs, values.rdp.enabled) });
       return true;
     } catch (_error) {
       return false;
@@ -269,5 +302,19 @@ export class RemotePortraitDisplayStore {
     if (protocol === 'vnc') { values.vnc.mode = mode; touched.vncMode = true; }
     if (protocol === 'moonlight') { values.moonlight.mode = mode; touched.moonlightMode = true; }
     return this.savePatch(context, { values, touched });
+  }
+
+  /**
+   * The RDP session panel's 方向 and 画面: the same values as 设置 › 竖屏显示 › RDP. `mode` is left as stored when
+   * absent. Saving bumps the revision, so an open session lays its desktop out again at once.
+   */
+  setRdpPortraitChoice(context: common.Context, mode: RemotePortraitDisplayMode | null,
+    options: RdpPortraitOptions): boolean {
+    const current: RemotePortraitDisplaySnapshot = this.load(context);
+    if (!current.values.rdp.enabled) { return false; }
+    const values: RemotePortraitDisplayPreferences = JSON.parse(JSON.stringify(current.values)) as RemotePortraitDisplayPreferences;
+    const touched: RemotePortraitDisplayPreferencePresence = emptyTouched();
+    if (mode !== null) { values.rdp.mode = mode; touched.rdpMode = true; }
+    return this.savePatch(context, { values, touched, rdpOptions: options });
   }
 }

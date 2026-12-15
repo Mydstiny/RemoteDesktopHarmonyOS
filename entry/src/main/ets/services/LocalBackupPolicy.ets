@@ -15,6 +15,10 @@ import {
   PortableBackupData,
   PortableBackupRedactionResult,
   fullPortableBackupData,
+  PortableSecretOpener,
+  PortableSecretTranscodeTally,
+  openPortablePayloadSecrets,
+  openPortableSecrets,
   portableDataCarriesCiphertext,
   redactPortableBackupData,
   withoutPortableSecretFields
@@ -24,6 +28,7 @@ import {
   BackupCryptoRestoreDecision,
   backupCryptoContractFromRows,
   backupCryptoRowsToMerge,
+  backupResetEpochFromRows,
   decideBackupCryptoRestore
 } from './BackupCryptoContractPolicy';
 import {
@@ -52,7 +57,21 @@ import {
   AccountScopeToken,
   AccountSessionLease
 } from './AccountScopePolicy';
-import { remoteHostEndpointIsDevicePrivateForTransfer } from './LanHostAddressPolicy';
+import {
+  DYNAMIC_LAN_HOST_EXTENSION_TABLE,
+  remoteHostEndpointIsDevicePrivateForTransfer
+} from './LanHostAddressPolicy';
+import { classifyCryptoEnvelope } from './CryptoEnvelopePolicy';
+import {
+  LocalBackupAuxCounts,
+  LocalBackupAuxV1,
+  isValidLocalBackupAux,
+  localBackupAuxCounts,
+  sanitizeLocalBackupAuxForExport
+} from './LocalBackupAuxPolicy';
+import { decodeUserSettingsPayload, encodeUserSettingsPayload } from './CloudTableAdapter';
+import { t } from './i18n/I18nService';
+import { HostSessionSyncedKeyParts, parseHostSessionSyncedKey } from './hostsession/HostSessionSettingPolicy';
 
 export const LOCAL_BACKUP_FORMAT: string = 'remotedesktop-local-backup';
 export const LOCAL_BACKUP_VERSION: number = 3;
@@ -129,8 +148,8 @@ const REMOTE_HOST_EXTENSION_PAYLOAD_COLUMNS: string[] = [
   'rustdesktotpautosubmit', 'rustdesktotpdeviceid', 'localpersonalizationversion',
   'localdisplayconfig', 'locallastconnected', 'locallasthealth',
   'locallastlatency', 'localrustdeskadaptiveorientation',
-  'localrustdeskdesktopflipmode',
-  'localrustdeskprolastseenat', 'localrustdeskprosyncerror'
+  'localrustdeskdesktopflipmode', 'localsshfilechannel', 'localsshlegacyalgorithms',
+  'localsshcompression', 'localsshagentforwarding', 'localrustdeskprolastseenat', 'localrustdeskprosyncerror', 'meshprofilehint'
 ];
 
 const DEVICE_LOCAL_RUSTDESK_PEER_2FA_KEYS: string[] = [
@@ -245,6 +264,12 @@ export interface LocalBackupDocument {
   extensions?: Array<Record<string, string>>;
   localTables?: Record<string, Array<Record<string, string>>>;
   manifest?: BackupManifestV3;
+  /** cos mode presets written by earlier builds: still part of the hash, never restored. */
+  cosPresets?: Object;
+  /** Optional v3 auxiliary sections (D4: SSH proxy/forwarding/snippets & non-sensitive Diagnostic AI). Omitted when empty for 1.3.1 byte-compat. */
+  auxBackup?: LocalBackupAuxV1;
+  /** 精简设置 (LiteModeStore), only when the user simplified the app. Not in the hash: a build before 1.3.4 reads past it, and what cannot be read counts as nothing hidden. */
+  liteMode?: string;
   sha256: string;
 }
 
@@ -355,13 +380,15 @@ export function normalizeLocalBackupRows(table: string,
   return normalized;
 }
 
-export function localBackupCanonicalPayload(
+function localBackupCanonicalRecord(
   createdAt: number, appVersion: string, tables: Record<string, Array<Record<string, string>>>,
   extensions?: Array<Record<string, string>>, version: number = LOCAL_BACKUP_VERSION,
   localTables?: Record<string, Array<Record<string, string>>>,
   manifest?: BackupManifestV3,
-  tableInventory?: string[]
-): string {
+  tableInventory?: string[],
+  cosPresets?: Object,
+  auxBackup?: LocalBackupAuxV1
+): Record<string, Object> {
   const ordered: Record<string, Array<Record<string, string>>> = {};
   const inventory: string[] = tableInventory === undefined
     ? LOCAL_BACKUP_PORTABLE_TABLES : tableInventory;
@@ -394,7 +421,26 @@ export function localBackupCanonicalPayload(
     }
     base['localTables'] = orderedLocal;
   }
-  return JSON.stringify(base);
+  if (version >= 3 && cosPresets !== undefined) {
+    base['cosPresets'] = cosPresets as Object;
+  }
+  if (version >= 3 && auxBackup !== undefined) {
+    base['auxBackup'] = auxBackup as Object;
+  }
+  return base;
+}
+
+export function localBackupCanonicalPayload(
+  createdAt: number, appVersion: string, tables: Record<string, Array<Record<string, string>>>,
+  extensions?: Array<Record<string, string>>, version: number = LOCAL_BACKUP_VERSION,
+  localTables?: Record<string, Array<Record<string, string>>>,
+  manifest?: BackupManifestV3,
+  tableInventory?: string[],
+  cosPresets?: Object,
+  auxBackup?: LocalBackupAuxV1
+): string {
+  return JSON.stringify(localBackupCanonicalRecord(createdAt, appVersion, tables, extensions, version,
+    localTables, manifest, tableInventory, cosPresets, auxBackup));
 }
 
 function sectionManifest(
@@ -519,16 +565,23 @@ function createBackupManifestV3(
 }
 
 export function localBackupSha256(text: string): string {
+  return localBackupBytesSha256(new util.TextEncoder().encode(text));
+}
+
+export function localBackupBytesSha256(data: Uint8Array): string {
   // Keep the public hash helper total on platform builds that reject a
   // zero-length DataBlob in Md.updateSync. Non-empty backup behavior is
   // unchanged; this is the standard SHA-256 digest of empty input.
-  if (text.length === 0) {
+  if (data.length === 0) {
     return 'e3b0c44298fc1c149afbf4c8996fb924' +
       '27ae41e4649b934ca495991b7852b855';
   }
   const md = cryptoFramework.createMd('SHA256');
-  md.updateSync({ data: new util.TextEncoder().encode(text) });
-  const bytes: Uint8Array = md.digestSync().data;
+  md.updateSync({ data });
+  return localBackupDigestHex(md.digestSync().data);
+}
+
+export function localBackupDigestHex(bytes: Uint8Array): string {
   let hex: string = '';
   for (let i = 0; i < bytes.length; i++) { hex += bytes[i].toString(16).padStart(2, '0'); }
   return hex;
@@ -541,7 +594,8 @@ export function createLocalBackupDocument(
   accountScope: string = 'legacy-unbound',
   rdbSchemaVersion: number = 3,
   sourceCryptoConfigured: boolean = false,
-  sensitivityMode: BackupSensitivityMode = 'redacted'
+  sensitivityMode: BackupSensitivityMode = 'redacted',
+  auxBackup?: LocalBackupAuxV1
 ): LocalBackupDocument {
   if ((tables[MOONLIGHT_CLOUD_TABLE] !== undefined &&
     !moonlightBackupSourceRowsAreValid(
@@ -561,25 +615,33 @@ export function createLocalBackupDocument(
   const manifest: BackupManifestV3 = createBackupManifestV3(
     portable, createdAt, appVersion, accountScope,
     rdbSchemaVersion, sourceCryptoConfigured, sensitivityMode);
-  const payload: string = localBackupCanonicalPayload(
+  const normalizedAuxBackup: LocalBackupAuxV1 | undefined =
+    sanitizeLocalBackupAuxForExport(auxBackup, sensitivityMode, sourceCryptoConfigured);
+  const canonical: Record<string, Object> = localBackupCanonicalRecord(
     createdAt, appVersion, portable.tables, portable.extensions,
-    LOCAL_BACKUP_VERSION, portable.localTables, manifest);
-  const parsed = JSON.parse(payload) as Record<string, Object>;
-  return {
+    LOCAL_BACKUP_VERSION, portable.localTables, manifest, undefined,
+    undefined, normalizedAuxBackup);
+  const payload: string = JSON.stringify(canonical);
+  const doc: LocalBackupDocument = {
     format: LOCAL_BACKUP_FORMAT,
     version: LOCAL_BACKUP_VERSION,
     createdAt,
     appVersion,
-    tables: parsed['tables'] as
+    tables: canonical['tables'] as
       Record<string, Array<Record<string, string>>>,
-    extensions: parsed['extensions'] as
+    extensions: canonical['extensions'] as
       Array<Record<string, string>>,
-    localTables: parsed['localTables'] as
+    localTables: canonical['localTables'] as
       Record<string, Array<Record<string, string>>>,
     manifest,
     sha256: localBackupSha256(payload)
   };
+  if (normalizedAuxBackup !== undefined) {
+    doc.auxBackup = normalizedAuxBackup;
+  }
+  return doc;
 }
+
 
 /**
  * Validation outcome. `stage` names the first check that failed ('' when the
@@ -620,10 +682,13 @@ export function validateLocalBackupDocumentDetailed(text: string): LocalBackupVa
     hilog.error(0x0001, 'LocalBackupPolicy', 'validate stage=shape');
     return { document: null, stage: 'shape', version: 0 };
   }
-  const document: LocalBackupDocument = parsed as LocalBackupDocument;
+  return validateLocalBackupValue(parsed as LocalBackupDocument, true);
+}
+
+export function validateLocalBackupValue(document: LocalBackupDocument, normalizeRows: boolean = false): LocalBackupValidation {
   const version: number = Number.isSafeInteger(document.version) ? document.version : 0;
   try {
-    const stage: string = localBackupValidationFailureStage(document);
+    const stage: string = localBackupValidationFailureStage(document, normalizeRows);
     return { document: stage === '' ? document : null, stage, version };
   } catch (_e) {
     hilog.error(0x0001, 'LocalBackupPolicy', 'validate stage=exception');
@@ -632,7 +697,7 @@ export function validateLocalBackupDocumentDetailed(text: string): LocalBackupVa
 }
 
 /** Returns '' when valid; on success `document.tables` is normalized in place. */
-function localBackupValidationFailureStage(document: LocalBackupDocument): string {
+function localBackupValidationFailureStage(document: LocalBackupDocument, normalizeRows: boolean): string {
   if (document.format === LOCAL_BACKUP_FORMAT &&
     Number.isSafeInteger(document.version) &&
     document.version > LOCAL_BACKUP_VERSION) {
@@ -688,6 +753,24 @@ function localBackupValidationFailureStage(document: LocalBackupDocument): strin
     hilog.error(0x0001, 'LocalBackupPolicy', 'validate stage=localTables legacy');
     return 'localTables';
   }
+  if (document.version < 3 && document.cosPresets !== undefined) {
+    hilog.error(0x0001, 'LocalBackupPolicy', 'validate stage=shape legacy cosPresets');
+    return 'shape';
+  }
+  if (document.version >= 3 && document.cosPresets !== undefined &&
+    (document.cosPresets === null || typeof document.cosPresets !== 'object' || Array.isArray(document.cosPresets))) {
+    hilog.error(0x0001, 'LocalBackupPolicy', 'validate stage=shape invalid cosPresets');
+    return 'shape';
+  }
+  if (document.version < 3 && document.auxBackup !== undefined) {
+    hilog.error(0x0001, 'LocalBackupPolicy', 'validate stage=shape legacy auxBackup');
+    return 'shape';
+  }
+  if (document.version >= 3 && document.auxBackup !== undefined &&
+    !isValidLocalBackupAux(document.auxBackup as Object, document.manifest?.crypto.mode)) {
+    hilog.error(0x0001, 'LocalBackupPolicy', 'validate stage=shape invalid auxBackup');
+    return 'shape';
+  }
   if (document.version >= 3 &&
     !validateBackupManifestV3(document, inventory)) {
     hilog.error(0x0001, 'LocalBackupPolicy', 'validate stage=manifest');
@@ -696,7 +779,8 @@ function localBackupValidationFailureStage(document: LocalBackupDocument): strin
   const canonical: string = localBackupCanonicalPayload(
     document.createdAt, document.appVersion,
     document.tables, document.extensions, document.version,
-    document.localTables, document.manifest, inventory);
+    document.localTables, document.manifest, inventory,
+    document.cosPresets, document.auxBackup);
   // Hash the source shape before dropping ResultSet system columns. Existing
   // backups created by older builds legitimately include #_deleted_flag.
   if (localBackupSha256(canonical) !== document.sha256) {
@@ -736,7 +820,7 @@ function localBackupValidationFailureStage(document: LocalBackupDocument): strin
       return 'v3rows';
     }
   }
-  document.tables = normalizedTables;
+  if (normalizeRows) { document.tables = normalizedTables; }
   return '';
 }
 
@@ -1058,6 +1142,12 @@ export interface PortableBackupRestorePlan extends PortableBackupData {
   presentLocalTables: string[];
   extensionsPresent: boolean;
   quarantinedRows: number;
+  /** Offline import: skip any id already present instead of updating it. */
+  insertOnly?: boolean;
+  /** Offline import (P1-22): merged usersettings ids allowed to replace existing row even when insertOnly=true. */
+  mergeableSettingIds?: string[];
+  /** Offline import: device-only LAN/SSH host extension rows, inserted as-is and never uploaded. */
+  dynamicLanHosts?: Array<Record<string, string>>;
 }
 
 function reboundRows(
@@ -1198,11 +1288,14 @@ export function portableRestorePlanTrustedGroups(plan: PortableBackupRestorePlan
  */
 export function portableRestoreCryptoDecision(
   data: PortableBackupData,
-  target: BackupCryptoContract
+  target: BackupCryptoContract,
+  targetResetEpoch: number = 0
 ): BackupCryptoRestoreDecision {
-  const backup: BackupCryptoContract =
-    backupCryptoContractFromRows(data.tables['cryptoparams'] || []);
-  const decision: BackupCryptoRestoreDecision = decideBackupCryptoRestore(backup, target);
+  const cryptoRows: Array<Record<string, string>> = data.tables['cryptoparams'] || [];
+  const backup: BackupCryptoContract = backupCryptoContractFromRows(cryptoRows);
+  const backupResetEpoch: number = backupResetEpochFromRows(cryptoRows);
+  const decision: BackupCryptoRestoreDecision =
+    decideBackupCryptoRestore(backup, target, backupResetEpoch, targetResetEpoch);
   if (!backup.configured && portableDataCarriesCiphertext(data)) { return 'secrets_withheld'; }
   return decision;
 }
@@ -1220,11 +1313,13 @@ export interface PortableRestoreCryptoPlan {
  */
 export function planForTargetCryptoContract(
   plan: PortableBackupRestorePlan,
-  target: BackupCryptoContract
+  target: BackupCryptoContract,
+  targetResetEpoch: number = 0
 ): PortableRestoreCryptoPlan {
   if (plan.sensitivityMode !== 'full') { return { plan, decision: 'keep_target' }; }
   const decision: BackupCryptoRestoreDecision = portableRestoreCryptoDecision(
-    { tables: plan.tables, extensions: plan.extensions, localTables: plan.localTables }, target);
+    { tables: plan.tables, extensions: plan.extensions, localTables: plan.localTables },
+    target, targetResetEpoch);
   const next: PortableBackupRestorePlan =
     decision === 'secrets_withheld' ? withholdPortableRestoreSecrets(plan) : plan;
   if (next.tables['cryptoparams'] === undefined) { return { plan: next, decision }; }
@@ -1252,10 +1347,42 @@ export function planForTargetCryptoContract(
         next.presentTables.filter((table: string): boolean => table !== 'cryptoparams'),
       presentLocalTables: next.presentLocalTables.slice(),
       extensionsPresent: next.extensionsPresent,
-      quarantinedRows: next.quarantinedRows
+      quarantinedRows: next.quarantinedRows,
+      insertOnly: next.insertOnly,
+      mergeableSettingIds: next.mergeableSettingIds,
+      dynamicLanHosts: next.dynamicLanHosts
     },
     decision
   };
+}
+
+function redactDynamicLanHostSecrets(
+  rows: Array<Record<string, string>> | undefined
+): Array<Record<string, string>> | undefined {
+  if (rows === undefined) { return undefined; }
+  const out: Array<Record<string, string>> = [];
+  for (let i = 0; i < rows.length; i++) {
+    const copy: Record<string, string> = {};
+    const keys: string[] = Object.keys(rows[i]);
+    for (let k = 0; k < keys.length; k++) {
+      copy[keys[k]] = rows[i][keys[k]];
+    }
+    try {
+      const payload: Record<string, string> =
+        JSON.parse(copy['payload'] || '{}') as Record<string, string>;
+      let changed: boolean = false;
+      for (let s = 0; s < DYNAMIC_LAN_HOST_SECRET_KEYS.length; s++) {
+        const secretKey: string = DYNAMIC_LAN_HOST_SECRET_KEYS[s];
+        if (payload[secretKey] !== undefined && payload[secretKey] !== '') {
+          payload[secretKey] = '';
+          changed = true;
+        }
+      }
+      if (changed) { copy['payload'] = JSON.stringify(payload); }
+    } catch (_e) {}
+    out.push(copy);
+  }
+  return out;
 }
 
 /**
@@ -1283,7 +1410,69 @@ export function withholdPortableRestoreSecrets(
     presentTables: plan.presentTables.filter((table: string): boolean => table !== 'cryptoparams'),
     presentLocalTables: plan.presentLocalTables.slice(),
     extensionsPresent: plan.extensionsPresent,
-    quarantinedRows: plan.quarantinedRows + stripped.excludedRows
+    quarantinedRows: plan.quarantinedRows + stripped.excludedRows,
+    insertOnly: plan.insertOnly,
+    mergeableSettingIds: plan.mergeableSettingIds,
+    dynamicLanHosts: redactDynamicLanHostSecrets(plan.dynamicLanHosts)
+  };
+}
+
+/** Restore plan whose secrets were opened with the backup's own master password (F04). */
+export function openPortableRestoreSecrets(
+  plan: PortableBackupRestorePlan,
+  open: PortableSecretOpener,
+  tally: PortableSecretTranscodeTally
+): PortableBackupRestorePlan {
+  const opened: PortableBackupData = openPortableSecrets({
+    tables: plan.tables,
+    extensions: plan.extensions,
+    localTables: plan.localTables
+  }, open, tally);
+  let openedDynamicLanHosts: Array<Record<string, string>> | undefined = undefined;
+  if (plan.dynamicLanHosts !== undefined) {
+    openedDynamicLanHosts = [];
+    for (let i = 0; i < plan.dynamicLanHosts.length; i++) {
+      openedDynamicLanHosts.push(openPortablePayloadSecrets(
+        plan.dynamicLanHosts[i], DYNAMIC_LAN_HOST_SECRET_KEYS, open, tally));
+    }
+  }
+  return {
+    sourceFormatVersion: plan.sourceFormatVersion,
+    sourceAccountScope: plan.sourceAccountScope,
+    targetAccountScope: plan.targetAccountScope,
+    legacyOwnerAdopted: plan.legacyOwnerAdopted,
+    restoreMode: plan.restoreMode,
+    sensitivityMode: plan.sensitivityMode,
+    tables: opened.tables,
+    extensions: opened.extensions,
+    localTables: opened.localTables,
+    presentTables: plan.presentTables.filter((table: string): boolean => table !== 'cryptoparams'),
+    presentLocalTables: plan.presentLocalTables.slice(),
+    extensionsPresent: plan.extensionsPresent,
+    quarantinedRows: plan.quarantinedRows,
+    insertOnly: plan.insertOnly,
+    mergeableSettingIds: plan.mergeableSettingIds,
+    dynamicLanHosts: openedDynamicLanHosts
+  };
+}
+
+/** The offline store's data with its ciphertext opened, for the same reason (R12). */
+export function openDeviceLocalImportSecrets(
+  source: DeviceLocalImportSource,
+  open: PortableSecretOpener,
+  tally: PortableSecretTranscodeTally
+): DeviceLocalImportSource {
+  const opened: PortableBackupData = openPortableSecrets(source, open, tally);
+  const dynamicLanHosts: Array<Record<string, string>> = [];
+  for (let i = 0; i < source.dynamicLanHosts.length; i++) {
+    dynamicLanHosts.push(openPortablePayloadSecrets(
+      source.dynamicLanHosts[i], DYNAMIC_LAN_HOST_SECRET_KEYS, open, tally));
+  }
+  return {
+    tables: opened.tables,
+    extensions: opened.extensions,
+    localTables: opened.localTables,
+    dynamicLanHosts
   };
 }
 
@@ -1337,6 +1526,10 @@ export function createLocalBackupRestorePreview(
     rowCount += rows.length;
     tombstoneCount += backupSectionTombstones(rows);
   }
+  const auxCounts: LocalBackupAuxCounts = localBackupAuxCounts(document.auxBackup);
+  const sshAuxIncluded: boolean =
+    auxCounts.sshProxyProfiles > 0 || auxCounts.sshForwardingHosts > 0 ||
+    auxCounts.sshSnippets > 0 || auxCounts.encryptedSshProductivityIncluded;
   return {
     formatVersion: document.version,
     sourceAppVersion: document.appVersion,
@@ -1360,7 +1553,11 @@ export function createLocalBackupRestorePreview(
       document.manifest?.moonlight?.trustCandidatesIncluded === true,
     moonlightClientIdentityIncluded: false,
     moonlightRepairPairingRequired:
-      document.manifest?.moonlight !== undefined
+      document.manifest?.moonlight !== undefined,
+    sshAuxIncluded,
+    sshProxyProfilesCount: auxCounts.sshProxyProfiles,
+    sshForwardingHostsCount: auxCounts.sshForwardingHosts,
+    sshSnippetsCount: auxCounts.sshSnippets
   };
 }
 
@@ -1494,6 +1691,421 @@ export function adaptLocalBackupDocumentForRestore(
       document.extensions !== undefined,
     quarantinedRows
   };
+}
+
+/** Owners the offline (device-local) store writes; any other owner found there is never imported. */
+const DEVICE_LOCAL_IMPORT_SOURCE_OWNERS: string[] = ['device-local', 'local'];
+/**
+ * Account data an offline-store import carries. Appearance settings and
+ * cryptoparams stay with each scope; usersettings imports only host session overrides (`host.session.v1.*`).
+ * Rows of the removed Pro features (`pro.proxy.*`, `pro.org.*`, `pro.ws.*`) stay where they are and are not carried.
+ */
+const DEVICE_LOCAL_IMPORT_TABLES: string[] = [
+  'remotehosts', 'rdpcredentials', 'rustdeskrelays', 'sshkeys',
+  'totpentries', 'vncrecordv2', MOONLIGHT_CLOUD_TABLE, 'usersettings'
+];
+// host.session.v1.: per-host session overrides travel with the hosts. Offline import keeps host ids, so the keys
+// need no remapping; a host whose id already exists in the target is skipped, and so are all of its override rows
+// (the target host keeps exactly its own settings, see offlineHostSessionRowTargetsExistingHost).
+const DEVICE_LOCAL_IMPORT_SETTING_PREFIXES: string[] = ['host.session.v1.'];
+const DEVICE_LOCAL_IMPORT_LOCAL_TABLES: string[] = ['vnclocalrecords', MOONLIGHT_LOCAL_TABLE];
+const DEVICE_LOCAL_IMPORT_EXTENSION_OWNERS: string[] = ['remotehosts', 'rdpcredentials', 'sshkeys'];
+/** VNC/Moonlight settings ids derive from the owner, so an offline copy would shadow the account's own. */
+const DEVICE_LOCAL_IMPORT_OWNER_KEYED_TABLES: string[] = [
+  'vncrecordv2', 'vnclocalrecords', MOONLIGHT_CLOUD_TABLE, MOONLIGHT_LOCAL_TABLE
+];
+const DYNAMIC_LAN_HOST_SECRET_KEYS: string[] = [
+  'password', 'sshkeydata', 'sshkeypassphrase', 'sshproxypassword', 'sshproxykeypassphrase'
+];
+
+/** Offline store contents: portable sections plus the device-only dynamic LAN/SSH hosts. */
+export interface DeviceLocalImportSource extends PortableBackupData {
+  dynamicLanHosts: Array<Record<string, string>>;
+}
+
+export interface DeviceLocalImportCounts {
+  hosts: number;
+  lanHosts: number;
+  rdpCredentials: number;
+  relays: number;
+  sshKeys: number;
+  totp: number;
+  vnc: number;
+  moonlight: number;
+  /** Imported structured settings (host session overrides). */
+  settings?: number;
+  skippedExisting: number;
+  skippedForeign: number;
+}
+
+export interface DeviceLocalImportPlanResult {
+  plan: PortableBackupRestorePlan;
+  counts: DeviceLocalImportCounts;
+}
+
+/** ready: rows to import; empty: nothing new; absent: no offline store; encrypted: refused, see above. */
+export type DeviceLocalImportState = 'ready' | 'empty' | 'absent' | 'encrypted' | 'unavailable';
+
+export interface DeviceLocalImportPreparation {
+  state: DeviceLocalImportState;
+  ownerScopeId: string;
+  plan: PortableBackupRestorePlan | null;
+  counts: DeviceLocalImportCounts | null;
+  /** The offline store's cryptoparams, when state is 'encrypted': what its password opens. */
+  sourceCryptoRows?: Array<Record<string, string>>;
+  /** Secrets that could not come along even with the password. */
+  skippedSecrets?: number;
+}
+
+export function deviceLocalImportTableNames(): string[] {
+  return DEVICE_LOCAL_IMPORT_TABLES.slice();
+}
+
+export function deviceLocalImportLocalTableNames(): string[] {
+  return DEVICE_LOCAL_IMPORT_LOCAL_TABLES.slice();
+}
+
+export function deviceLocalImportTotal(counts: DeviceLocalImportCounts): number {
+  return counts.hosts + counts.lanHosts + counts.rdpCredentials + counts.relays + counts.sshKeys +
+    counts.totp + counts.vnc + counts.moonlight + (counts.settings || 0);
+}
+
+/** 「主机 3 台、SSH 密钥 1 个」; only the kinds that will be imported. */
+export function deviceLocalImportSummary(counts: DeviceLocalImportCounts): string {
+  const parts: string[] = [];
+  if (counts.hosts > 0) { parts.push(t('cloud_backup.localbackuppolicy.785faa', undefined, '主机 ') + counts.hosts.toString() + t('cloud_backup.localbackuppolicy.3ff725', undefined, ' 台')); }
+  if (counts.lanHosts > 0) { parts.push(t('cloud_backup.localbackuppolicy.b00ecb', undefined, '仅本机主机 ') + counts.lanHosts.toString() + t('cloud_backup.localbackuppolicy.3ff725', undefined, ' 台')); }
+  if (counts.vnc > 0) { parts.push(t('cloud_backup.localbackuppolicy.58fc7e', undefined, 'VNC 主机 ') + counts.vnc.toString() + t('cloud_backup.localbackuppolicy.3ff725', undefined, ' 台')); }
+  if (counts.moonlight > 0) { parts.push(t('cloud_backup.localbackuppolicy.803a08', undefined, 'Moonlight 主机 ') + counts.moonlight.toString() + t('cloud_backup.localbackuppolicy.3ff725', undefined, ' 台')); }
+  if (counts.rdpCredentials > 0) { parts.push(t('cloud_backup.localbackuppolicy.e64607', undefined, 'RDP 凭据 ') + counts.rdpCredentials.toString() + t('cloud_backup.localbackuppolicy.6ee50f', undefined, ' 个')); }
+  if (counts.relays > 0) { parts.push(t('cloud_backup.localbackuppolicy.4a707c', undefined, 'RustDesk 中继服务器 ') + counts.relays.toString() + t('cloud_backup.localbackuppolicy.6ee50f', undefined, ' 个')); }
+  if (counts.sshKeys > 0) { parts.push(t('cloud_backup.localbackuppolicy.f7da50', undefined, 'SSH 密钥 ') + counts.sshKeys.toString() + t('cloud_backup.localbackuppolicy.6ee50f', undefined, ' 个')); }
+  if (counts.totp > 0) { parts.push('2FA ' + counts.totp.toString() + t('cloud_backup.localbackuppolicy.6ee50f', undefined, ' 个')); }
+  if ((counts.settings || 0) > 0) {
+    parts.push(t('cloud_backup.localbackuppolicy.settings_items', undefined, '代理与分组配置 ') +
+      (counts.settings || 0).toString() + t('cloud_backup.localbackuppolicy.items_unit', undefined, ' 项'));
+  }
+  return parts.join(t('cloud_backup.localbackuppolicy.list_sep', undefined, '、'));
+}
+
+/**
+ * Offline secrets protected by the offline master password are bound to the
+ * offline scope and contract; they cannot be re-keyed into an account here, so
+ * the import is refused instead of silently dropping them.
+ */
+export function deviceLocalImportBlockedByEncryption(source: DeviceLocalImportSource): boolean {
+  if (backupCryptoContractFromRows(source.tables['cryptoparams'] || []).configured) { return true; }
+  const tables: Record<string, Array<Record<string, string>>> = {};
+  const names: string[] = Object.keys(source.tables);
+  for (let i = 0; i < names.length; i++) {
+    if (names[i] !== 'cryptoparams') { tables[names[i]] = source.tables[names[i]]; }
+  }
+  if (portableDataCarriesCiphertext({ tables, extensions: source.extensions, localTables: source.localTables })) {
+    return true;
+  }
+  for (let i = 0; i < source.dynamicLanHosts.length; i++) {
+    try {
+      const payload: Record<string, string> =
+        JSON.parse(source.dynamicLanHosts[i]['payload'] || '{}') as Record<string, string>;
+      for (let k = 0; k < DYNAMIC_LAN_HOST_SECRET_KEYS.length; k++) {
+        const value: string | undefined = payload[DYNAMIC_LAN_HOST_SECRET_KEYS[k]];
+        if (typeof value === 'string' && classifyCryptoEnvelope(value) !== 'plaintext') { return true; }
+      }
+    } catch (_e) {
+      continue;
+    }
+  }
+  return false;
+}
+
+/**
+ * One merge plan that copies the offline store's own rows into the signed-in
+ * account. Only offline-owned rows are taken, ids the account already holds
+ * are skipped so no account row is changed, and extensions follow only the rows
+ * imported here. Device-private (LAN) hosts are kept: the data stays on this
+ * device and cloud upload already keeps them local. Device trust arrives as
+ * candidates, exactly like a full backup restore.
+ */
+function decodeOfflineUserSettingEntry(
+  row: Record<string, string>
+): Record<string, string> | null {
+  const rawPayload: string = (row['payload'] || '').trim();
+  if (rawPayload !== '') {
+    const decoded: Array<Record<string, string>> = decodeUserSettingsPayload(row);
+    if (decoded.length > 0 && (decoded[0]['key'] || '') !== '') {
+      return decoded[0];
+    }
+  }
+  const key: string = (row['key'] || '').trim();
+  const value: string = row['value'] || '';
+  if (key !== '' && value !== '') {
+    const item: Record<string, string> = {};
+    item['key'] = key;
+    item['value'] = value;
+    return item;
+  }
+  return null;
+}
+
+function isOfflineImportableSettingKey(key: string): boolean {
+  for (let i = 0; i < DEVICE_LOCAL_IMPORT_SETTING_PREFIXES.length; i++) {
+    if (key.startsWith(DEVICE_LOCAL_IMPORT_SETTING_PREFIXES[i])) { return true; }
+  }
+  return false;
+}
+
+/** Host tables whose row ids are host ids; a host.session row of such an id belongs to a host the import skips. */
+/** The local VNC / Moonlight tables hold hosts of accounts that do not sync them. */
+const DEVICE_LOCAL_IMPORT_HOST_TABLES: string[] =
+  ['remotehosts', 'vncrecordv2', 'vnclocalrecords', MOONLIGHT_CLOUD_TABLE, MOONLIGHT_LOCAL_TABLE];
+
+function offlineHostSessionRowTargetsExistingHost(settingKey: string, existingHostIds: Set<string>): boolean {
+  const parts: HostSessionSyncedKeyParts | null = parseHostSessionSyncedKey(settingKey);
+  if (parts === null) { return true; }
+  const bare: string = parts.hostId.startsWith('vnc:') ? parts.hostId.substring(4) : parts.hostId;
+  return existingHostIds.has(parts.hostId) || existingHostIds.has(bare) || existingHostIds.has('vnc:' + bare);
+}
+
+function buildOfflineUserSettingsRows(
+  rows: Array<Record<string, string>>,
+  targetOwner: string,
+  existingHostIds: Set<string>,
+  existingIds: Set<string>,
+  existingUserSettings: Record<string, string>,
+  counts: DeviceLocalImportCounts,
+  mergeableSettingIds: string[]
+): Array<Record<string, string>> {
+  const kept: Array<Record<string, string>> = [];
+  for (let i = 0; i < rows.length; i++) {
+    const row: Record<string, string> = rows[i];
+    if (DEVICE_LOCAL_IMPORT_SOURCE_OWNERS.indexOf((row['userid'] || '').trim()) < 0) {
+      counts.skippedForeign++;
+      continue;
+    }
+    const entry: Record<string, string> | null = decodeOfflineUserSettingEntry(row);
+    if (entry === null) { continue; }
+    const settingKey: string = entry['key'] || '';
+    if (!isOfflineImportableSettingKey(settingKey)) { continue; }
+    if (settingKey.startsWith('host.session.v1.') &&
+      offlineHostSessionRowTargetsExistingHost(settingKey, existingHostIds)) {
+      counts.skippedExisting++;
+      continue;
+    }
+    const settingId: string = 'setting:' + settingKey;
+    if (existingIds.has(settingId)) {
+      counts.skippedExisting++;
+      continue;
+    }
+    const nowStr: string = row['updatedat'] || Date.now().toString();
+    const settingItem: Record<string, string> = {};
+    settingItem['id'] = settingId;
+    settingItem['key'] = settingKey;
+    settingItem['value'] = entry['value'];
+    settingItem['updatedat'] = nowStr;
+    const outRow: Record<string, string> = {};
+    outRow['id'] = settingId;
+    outRow['userid'] = targetOwner;
+    outRow['key'] = settingKey;
+    outRow['value'] = entry['value'];
+    outRow['payload'] = encodeUserSettingsPayload([settingItem]);
+    outRow['schemaversion'] = row['schemaversion'] || '1';
+    outRow['updatedat'] = nowStr;
+    kept.push(outRow);
+  }
+  return kept;
+}
+
+export function deviceLocalImportPlan(
+  source: DeviceLocalImportSource,
+  targetOwner: string,
+  existingIds: Record<string, string[]>,
+  existingUserSettings: Record<string, string> = {}
+): DeviceLocalImportPlanResult | null {
+  const owner: string = targetOwner.trim();
+  if (!/^owner-[0-9a-f]{64}$/.test(owner)) { return null; }
+  const counts: DeviceLocalImportCounts = {
+    hosts: 0, lanHosts: 0, rdpCredentials: 0, relays: 0, sshKeys: 0, totp: 0, vnc: 0, moonlight: 0,
+    settings: 0,
+    skippedExisting: 0, skippedForeign: 0
+  };
+  const mergeableSettingIds: string[] = [];
+  const existingHostIds: Set<string> = new Set<string>();
+  for (let i = 0; i < DEVICE_LOCAL_IMPORT_HOST_TABLES.length; i++) {
+    const ids: string[] = existingIds[DEVICE_LOCAL_IMPORT_HOST_TABLES[i]] || [];
+    for (let j = 0; j < ids.length; j++) { existingHostIds.add(ids[j]); }
+  }
+  const importedOwnerRows: Set<string> = new Set<string>();
+  const select = (table: string, rows: Array<Record<string, string>>): Array<Record<string, string>> => {
+    const existing: Set<string> = new Set<string>(existingIds[table] || []);
+    if (table === 'usersettings') {
+      return buildOfflineUserSettingsRows(
+        rows, owner, existingHostIds, existing, existingUserSettings, counts, mergeableSettingIds);
+    }
+    const kept: Array<Record<string, string>> = [];
+    for (let i = 0; i < rows.length; i++) {
+      const id: string = rows[i]['id'] || '';
+      if (id === '' || DEVICE_LOCAL_IMPORT_SOURCE_OWNERS.indexOf((rows[i]['userid'] || '').trim()) < 0) {
+        counts.skippedForeign++;
+        continue;
+      }
+      if (DEVICE_LOCAL_IMPORT_OWNER_KEYED_TABLES.indexOf(table) >= 0 && rows[i]['recordtype'] === 'settings') {
+        continue;
+      }
+      if (existing.has(id)) {
+        counts.skippedExisting++;
+        continue;
+      }
+      if (DEVICE_LOCAL_IMPORT_EXTENSION_OWNERS.indexOf(table) >= 0) { importedOwnerRows.add(table + ':' + id); }
+      kept.push(rows[i]);
+    }
+    return kept;
+  };
+  const selectedTables: Record<string, Array<Record<string, string>>> = {};
+  for (let i = 0; i < DEVICE_LOCAL_IMPORT_TABLES.length; i++) {
+    const table: string = DEVICE_LOCAL_IMPORT_TABLES[i];
+    if (source.tables[table] !== undefined) {
+      const selected: Array<Record<string, string>> = select(table, source.tables[table]);
+      if (table === 'usersettings' && selected.length === 0) { continue; }
+      selectedTables[table] = selected;
+    }
+  }
+  const selectedLocal: Record<string, Array<Record<string, string>>> = {};
+  for (let i = 0; i < DEVICE_LOCAL_IMPORT_LOCAL_TABLES.length; i++) {
+    const table: string = DEVICE_LOCAL_IMPORT_LOCAL_TABLES[i];
+    if (source.localTables[table] !== undefined) { selectedLocal[table] = select(table, source.localTables[table]); }
+  }
+  const selectedExtensions: Array<Record<string, string>> = [];
+  for (let i = 0; i < source.extensions.length; i++) {
+    const extension: Record<string, string> = source.extensions[i];
+    if (importedOwnerRows.has(localBackupExtensionOwnerTable(extension['tablename'] || '') + ':' +
+      (extension['recordid'] || ''))) {
+      selectedExtensions.push(extension);
+    }
+  }
+  const portable: PortableBackupRedactionResult = portableDataWithCandidateTrust(
+    fullPortableBackupData(selectedTables, selectedExtensions, selectedLocal));
+  let quarantinedRows: number = portable.excludedRows;
+  const tables: Record<string, Array<Record<string, string>>> = {};
+  const presentTables: string[] = [];
+  const tableNames: string[] = Object.keys(portable.tables);
+  for (let i = 0; i < tableNames.length; i++) {
+    const table: string = tableNames[i];
+    if (table === MOONLIGHT_CLOUD_TABLE) { continue; }
+    const rebound: Array<Record<string, string>> = reboundRows(table, portable.tables[table], owner);
+    tables[table] = table === 'vncrecordv2' ? validFullVncRows(rebound, owner) : rebound;
+    quarantinedRows += rebound.length - tables[table].length;
+    presentTables.push(table);
+  }
+  const localTables: Record<string, Array<Record<string, string>>> = {};
+  const presentLocalTables: string[] = [];
+  const localNames: string[] = Object.keys(portable.localTables);
+  for (let i = 0; i < localNames.length; i++) {
+    const table: string = localNames[i];
+    if (table === MOONLIGHT_LOCAL_TABLE) { continue; }
+    const rebound: Array<Record<string, string>> = reboundRows(table, portable.localTables[table], owner);
+    localTables[table] = table === 'vnclocalrecords' ? validFullVncRows(rebound, owner) : rebound;
+    quarantinedRows += rebound.length - localTables[table].length;
+    presentLocalTables.push(table);
+  }
+  const moonlightCloud: Array<Record<string, string>> = portable.tables[MOONLIGHT_CLOUD_TABLE] || [];
+  const moonlightLocal: Array<Record<string, string>> = portable.localTables[MOONLIGHT_LOCAL_TABLE] || [];
+  if (moonlightCloud.length + moonlightLocal.length > 0) {
+    const moonlight: MoonlightBackupRestoreResolution =
+      resolveMoonlightBackupForRestore(moonlightCloud, moonlightLocal, owner, 'full');
+    localTables[MOONLIGHT_LOCAL_TABLE] = moonlight.rows;
+    presentLocalTables.push(MOONLIGHT_LOCAL_TABLE);
+    quarantinedRows += moonlight.quarantinedRows;
+  }
+  counts.hosts = (tables['remotehosts'] || []).length;
+  counts.rdpCredentials = (tables['rdpcredentials'] || []).length;
+  counts.relays = (tables['rustdeskrelays'] || []).length;
+  counts.sshKeys = (tables['sshkeys'] || []).length;
+  counts.totp = (tables['totpentries'] || []).length;
+  counts.settings = (tables['usersettings'] || []).length;
+  const dynamicLanHosts: Array<Record<string, string>> = deviceLocalImportDynamicHosts(
+    source.dynamicLanHosts, owner, existingIds, counts);
+  counts.lanHosts = dynamicLanHosts.length;
+  counts.vnc = deviceLocalImportHostRecords(tables['vncrecordv2']) +
+    deviceLocalImportHostRecords(localTables['vnclocalrecords']);
+  counts.moonlight = deviceLocalImportHostRecords(localTables[MOONLIGHT_LOCAL_TABLE]);
+  return {
+    plan: {
+      sourceFormatVersion: LOCAL_BACKUP_VERSION,
+      sourceAccountScope: 'device-local',
+      targetAccountScope: owner,
+      legacyOwnerAdopted: false,
+      restoreMode: 'merge',
+      sensitivityMode: 'full',
+      tables,
+      extensions: portable.extensions,
+      localTables,
+      presentTables,
+      presentLocalTables,
+      extensionsPresent: portable.extensions.length > 0,
+      quarantinedRows,
+      insertOnly: true,
+      mergeableSettingIds: mergeableSettingIds.length > 0 ? mergeableSettingIds : undefined,
+      dynamicLanHosts
+    },
+    counts
+  };
+}
+
+function deviceLocalImportHostRecords(rows: Array<Record<string, string>> | undefined): number {
+  let hosts: number = 0;
+  const source: Array<Record<string, string>> = rows || [];
+  for (let i = 0; i < source.length; i++) {
+    if (source[i]['recordtype'] === 'host') { hosts++; }
+  }
+  return hosts;
+}
+
+/**
+ * Dynamic LAN and device-stored SSH hosts live only in localextensions. Their
+ * payload names the owner twice (ownerid and hostjson.userId); both are rebound.
+ */
+function deviceLocalImportDynamicHosts(rows: Array<Record<string, string>>, owner: string,
+  existingIds: Record<string, string[]>, counts: DeviceLocalImportCounts): Array<Record<string, string>> {
+  const existingHosts: Set<string> = new Set<string>(existingIds['remotehosts'] || []);
+  const existingExtensions: Set<string> = new Set<string>(existingIds['localextensions'] || []);
+  const result: Array<Record<string, string>> = [];
+  for (let i = 0; i < rows.length; i++) {
+    const id: string = rows[i]['id'] || '';
+    const recordId: string = rows[i]['recordid'] || '';
+    if ((rows[i]['tablename'] || '') !== DYNAMIC_LAN_HOST_EXTENSION_TABLE || recordId === '' ||
+      id !== DYNAMIC_LAN_HOST_EXTENSION_TABLE + ':' + recordId) {
+      counts.skippedForeign++;
+      continue;
+    }
+    try {
+      const payload: Record<string, string> = JSON.parse(rows[i]['payload'] || '{}') as Record<string, string>;
+      const host: Record<string, Object> = JSON.parse(payload['hostjson'] || '{}') as Record<string, Object>;
+      const hostOwner: string = typeof host['userId'] === 'string' ? (host['userId'] as string).trim() : '';
+      if (DEVICE_LOCAL_IMPORT_SOURCE_OWNERS.indexOf((payload['ownerid'] || '').trim()) < 0 ||
+        DEVICE_LOCAL_IMPORT_SOURCE_OWNERS.indexOf(hostOwner) < 0 ||
+        payload['schemaversion'] !== '1' || host['id'] !== recordId) {
+        counts.skippedForeign++;
+        continue;
+      }
+      if (existingHosts.has(recordId) || existingExtensions.has(id)) {
+        counts.skippedExisting++;
+        continue;
+      }
+      host['userId'] = owner;
+      payload['ownerid'] = owner;
+      payload['hostjson'] = JSON.stringify(host);
+      const row: Record<string, string> = {};
+      row['id'] = id;
+      row['tablename'] = DYNAMIC_LAN_HOST_EXTENSION_TABLE;
+      row['recordid'] = recordId;
+      row['payload'] = JSON.stringify(payload);
+      row['updatedat'] = rows[i]['updatedat'] || Date.now().toString();
+      result.push(row);
+    } catch (_e) {
+      counts.skippedForeign++;
+    }
+  }
+  return result;
 }
 
 /** Validates a pre-parsed snapshot before an RDB transaction begins. */

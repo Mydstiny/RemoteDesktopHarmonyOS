@@ -1,4 +1,4 @@
-prefix=C:/Users/14288/DevEcoStudioProjects/RemoteDesktop/libs/openssl/install/x86_64
+prefix=${pcfiledir}/../..
 exec_prefix=${prefix}
 libdir=${exec_prefix}/lib64
 includedir=${prefix}/include 

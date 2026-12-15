@@ -28,6 +28,8 @@ import {
   sshSftpTaskMaxCount
 } from './SshSftpTaskPolicy';
 import { recordDiagnosticEvent } from './DiagnosticCaptureRuntime';
+import { activeOwnerScopeId, subscribeActiveOwnerScopeChange } from './ActiveOwnerScopeBridge';
+import { legacyPrefsMigrationEligible, markLegacyPrefsStoreMigrated } from './LegacyPrefsOwnerMigration';
 
 const PREFS_NAME: string = 'RemoteDesktopSshSftpPrefs';
 const TASKS_KEY: string = 'ssh.sftp.tasks.v1';
@@ -58,6 +60,9 @@ export class SshSftpTaskStore {
   private batchSequence: number = 0;
   private taskSequence: number = 0;
   private initialized: boolean = false;
+  private boundOwner: string = '';
+  private scopeListenerBound: boolean = false;
+  private loadCorrupt: boolean = false;
 
   static getInstance(): SshSftpTaskStore {
     if (SshSftpTaskStore.instance === null) {
@@ -66,30 +71,79 @@ export class SshSftpTaskStore {
     return SshSftpTaskStore.instance;
   }
 
+  private scopedTasksKey(owner: string): string {
+    return TASKS_KEY + ':scope:' + owner;
+  }
+
   init(context: common.Context): void {
-    // This store is process-scoped. Re-entering the SSH page must not reload a
+    const owner: string = activeOwnerScopeId();
+    if (!this.scopeListenerBound) {
+      this.scopeListenerBound = true;
+      subscribeActiveOwnerScopeChange((_nextOwner: string): void => {
+        if (this.context !== null) {
+          this.initialized = false;
+          this.init(this.context);
+        }
+      });
+    }
+    // This store is account-scoped. Re-entering the SSH page under the same account must not reload a
     // possibly older preferences snapshot over an active background transfer.
-    if (this.initialized) {
+    if (this.initialized && this.boundOwner === owner) {
       this.context = context;
       return;
     }
-    this.initialized = true;
     if (this.flushTimer !== -1) {
       clearTimeout(this.flushTimer);
       this.flushTimer = -1;
     }
+    // D3 P2-6: Synchronously persist any pending 300ms debounced dirty records for the outgoing owner
+    // BEFORE resetting in-memory state for the incoming owner.
+    if (this.dirty && !this.loadCorrupt && this.context !== null && this.boundOwner !== '' &&
+      this.boundOwner !== owner) {
+      try {
+        const outgoingPrefs = preferences.getPreferencesSync(this.context, { name: PREFS_NAME });
+        outgoingPrefs.putSync(this.scopedTasksKey(this.boundOwner), JSON.stringify(this.records));
+        outgoingPrefs.flushSync();
+      } catch (_flushErr) { /* best effort before switching scope */ }
+    }
+    this.initialized = true;
+    this.boundOwner = owner;
+    this.loadCorrupt = false;
     this.context = context;
     this.records = [];
     this.taskSequence = 0;
     this.dirty = false;
     this.mutationVersion++;
     let recoveredInterruptedTask: boolean = false;
+    let rawStoredForQuarantine: string = '';
     try {
       const prefs = preferences.getPreferencesSync(context, { name: PREFS_NAME });
-      const stored: Object = prefs.getSync(TASKS_KEY, '');
+      const key: string = this.scopedTasksKey(owner);
+      let stored: Object = prefs.getSync(key, '');
+      if ((typeof stored !== 'string' || (stored as string).length === 0) &&
+        legacyPrefsMigrationEligible(context, 'ssh_sftp_tasks_v1', owner)) {
+        const legacyStored: Object = prefs.getSync(TASKS_KEY, '');
+        if (typeof legacyStored === 'string' && (legacyStored as string).length > 0) {
+          prefs.putSync(key, legacyStored as string);
+          prefs.flushSync();
+          if (prefs.getSync(key, '') === legacyStored) {
+            markLegacyPrefsStoreMigrated(context, 'ssh_sftp_tasks_v1', owner);
+            stored = legacyStored;
+          }
+        } else {
+          markLegacyPrefsStoreMigrated(context, 'ssh_sftp_tasks_v1', owner);
+        }
+      }
       if (typeof stored === 'string' && (stored as string).length > 0) {
+        rawStoredForQuarantine = stored as string;
         const parsed: Object = JSON.parse(stored as string) as Object;
-        if (Array.isArray(parsed)) {
+        if (!Array.isArray(parsed)) {
+          this.loadCorrupt = true;
+          try {
+            prefs.putSync(key + ':corrupt_quarantine', rawStoredForQuarantine);
+            prefs.flushSync();
+          } catch (_qErr) {}
+        } else {
           for (let index = 0; index < parsed.length; index++) {
             const normalized: SshSftpTaskRecord | null =
               normalizeSshSftpTaskRecord(parsed[index] as Object);
@@ -103,11 +157,20 @@ export class SshSftpTaskStore {
         }
       }
     } catch (_err) {
+      // D3 P2-6: Fail closed on corrupt JSON so subsequent writes never overwrite recoverable history.
+      this.loadCorrupt = true;
+      if (rawStoredForQuarantine !== '') {
+        try {
+          const prefs = preferences.getPreferencesSync(context, { name: PREFS_NAME });
+          prefs.putSync(this.scopedTasksKey(owner) + ':corrupt_quarantine', rawStoredForQuarantine);
+          prefs.flushSync();
+        } catch (_qErr) {}
+      }
       this.records = [];
     }
     this.dirty = recoveredInterruptedTask;
     this.publishRestoredRecords();
-    if (this.dirty) { this.scheduleFlush(); }
+    if (this.dirty && !this.loadCorrupt) { this.scheduleFlush(); }
   }
 
   /** Subscribe to durable task changes without exposing the preferences layer. */
@@ -500,12 +563,14 @@ export class SshSftpTaskStore {
     if (this.flushInFlight !== null) { return await this.flushInFlight; }
     const context: common.Context | null = this.context;
     if (!this.dirty || context === null) { return true; }
+    if (this.loadCorrupt) { return false; }
     const version: number = this.mutationVersion;
+    const owner: string = this.boundOwner !== '' ? this.boundOwner : activeOwnerScopeId();
     const snapshot: string = JSON.stringify(this.records);
     const operation: Promise<boolean> = (async (): Promise<boolean> => {
       try {
         const prefs = preferences.getPreferencesSync(context, { name: PREFS_NAME });
-        prefs.putSync(TASKS_KEY, snapshot);
+        prefs.putSync(this.scopedTasksKey(owner), snapshot);
         await prefs.flush();
         if (version === this.mutationVersion) {
           this.dirty = false;

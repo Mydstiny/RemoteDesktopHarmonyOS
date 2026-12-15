@@ -14,6 +14,97 @@ import {
   normalizeRustDeskDesktopFlipMode,
   RustDeskDesktopFlipMode
 } from '../services/RustDeskDesktopFlipPolicy';
+import {
+  SshFileChannelPreference,
+  normalizeSshFileChannelPreference
+} from '../services/ssh/sftp/SshFileChannelPolicy';
+import { t } from '../services/i18n/I18nService';
+
+// Legacy 虚拟组网 / proxy route values. The feature is gone from this edition; the values are only kept so stored and
+// synced host rows round-trip unchanged. Connections always go direct.
+export type MeshHostRouteKind = 'direct' | 'tailscale' | 'easytier' | 'wireguard';
+export type MeshLinkTargetMode = 'peer' | 'subnet';
+export type MeshRoutePreference = 'auto' | 'direct_only' | 'mesh_only' | 'proxy';
+
+/** The 虚拟组网 link kind as read back from sync, backup or a share; anything unknown is 'direct'. */
+export function normalizeMeshLinkKind(value: string | undefined): MeshHostRouteKind {
+  if (value === 'tailscale' || value === 'easytier' || value === 'wireguard') { return value; }
+  return 'direct';
+}
+
+/** The 虚拟组网 target mode as read back; anything unknown is 'peer'. */
+export function normalizeMeshTargetMode(value: string | undefined): MeshLinkTargetMode {
+  return value === 'subnet' ? 'subnet' : 'peer';
+}
+
+/** The 虚拟组网 route preference as read back; anything unknown is 'auto'. 'proxy' is the proxy route (contract 10.9). */
+export function normalizeMeshRoutePreference(value: string | undefined): MeshRoutePreference {
+  if (value === 'direct_only' || value === 'mesh_only' || value === 'proxy') { return value; }
+  return 'auto';
+}
+
+const HMLINK_ADDRESS_MAX_ENTRIES: number = 12;
+const HMLINK_ADDRESS_JSON_MAX_LENGTH: number = 4096;
+
+interface SanitizedHmlinkAddressEntry {
+  kind: string;
+  address: string;
+  port: number;
+  serverName: string;
+  origin: string;
+  meshProfileId: string;
+  lastUsed: boolean;
+}
+
+/**
+ * P3-7: Normalizes and caps Hmlink addresses JSON at CloudStore / RemoteHost boundaries
+ * (<= 12 entries, <= 4096 chars, strips fe80::/10 link-local IPv6, strips device-local lastUsed).
+ */
+export function sanitizeHmlinkAddressesJson(raw: string | undefined): string {
+  const trimmed: string = (raw ?? '').trim();
+  if (trimmed.length === 0) { return ''; }
+  try {
+    const parsed: Object = JSON.parse(trimmed) as Object;
+    if (!Array.isArray(parsed)) { return ''; }
+    const seen: Set<string> = new Set();
+    const out: SanitizedHmlinkAddressEntry[] = [];
+    for (let i = 0; i < parsed.length && out.length < HMLINK_ADDRESS_MAX_ENTRIES; i++) {
+      const entry = parsed[i] as Record<string, Object>;
+      if (entry === null || typeof entry !== 'object') { continue; }
+      const addr: string = typeof entry['address'] === 'string' ? entry['address'].trim() : '';
+      if (addr.length === 0 || addr.length > 255) { continue; }
+      const lower: string = addr.toLowerCase().replace(/^\[|\]$/g, '');
+      if (lower.startsWith('fe8') || lower.startsWith('fe9') ||
+        lower.startsWith('fea') || lower.startsWith('feb')) {
+        continue;
+      }
+      const rawKind: string = typeof entry['kind'] === 'string' ? entry['kind'] : 'lan';
+      const kind: string = rawKind === 'mesh' || rawKind === 'external' ? rawKind : 'lan';
+      const rawPort: number = typeof entry['port'] === 'number' ? entry['port'] : 21128;
+      const port: number = Number.isFinite(rawPort) && rawPort >= 1 && rawPort <= 65535
+        ? Math.trunc(rawPort) : 21128;
+      const dedupKey: string = kind + '|' + lower + ':' + port.toString();
+      if (seen.has(dedupKey)) { continue; }
+      seen.add(dedupKey);
+      const serverName: string = typeof entry['serverName'] === 'string'
+        ? entry['serverName'].trim().slice(0, 253) : '';
+      const origin: string = entry['origin'] === 'manual' ? 'manual' : 'host';
+      const meshProfileId: string = typeof entry['meshProfileId'] === 'string'
+        ? entry['meshProfileId'].trim().slice(0, 128) : '';
+      const candidate: SanitizedHmlinkAddressEntry = {
+        kind, address: addr, port, serverName, origin, meshProfileId, lastUsed: false
+      };
+      out.push(candidate);
+      if (JSON.stringify(out).length > HMLINK_ADDRESS_JSON_MAX_LENGTH) {
+        out.pop();
+        break;
+      }
+    }
+    return out.length > 0 ? JSON.stringify(out) : '';
+  } catch (_err) {
+    return '';
+  }
+}
 
 export enum LockType {
   NONE = 0,
@@ -81,46 +172,50 @@ export interface RdpEffectiveIdentity {
  */
 export function normalizeRdpCredentialParts(rawValue: string, authIdentityMode: number): RdpEffectiveIdentity {
   const rawUsername: string = rawValue.trim();
-  const slashIndex: number = rawUsername.indexOf('\\');
+  if (rawUsername === '') {
+    return { username: '', domain: '' };
+  }
+  const lowerUsername: string = rawUsername.toLowerCase();
+  const isMicrosoftPrefix: boolean = lowerUsername.startsWith('microsoftaccount\\');
+  const isAzureDotPrefix: boolean = lowerUsername.startsWith('.\\azuread\\');
+  const isAzureLeadingSlashPrefix: boolean = lowerUsername.startsWith('\\azuread\\');
+  const isAzureBarePrefix: boolean = lowerUsername.startsWith('azuread\\');
+  const stripAzurePrefix = (): string => {
+    if (isAzureDotPrefix) {
+      return rawUsername.substring('.\\AzureAD\\'.length);
+    }
+    if (isAzureLeadingSlashPrefix) {
+      return rawUsername.substring('\\AzureAD\\'.length);
+    }
+    if (isAzureBarePrefix) {
+      return rawUsername.substring('AzureAD\\'.length);
+    }
+    return rawUsername;
+  };
 
   if (authIdentityMode === 3 || authIdentityMode === 4) {
-    let emailUsername: string = rawUsername;
-    if (rawUsername.startsWith('.\\AzureAD\\')) {
-      emailUsername = rawUsername.substring('.\\AzureAD\\'.length);
-    } else if (rawUsername.startsWith('\\AzureAD\\')) {
-      emailUsername = rawUsername.substring('\\AzureAD\\'.length);
-    } else if (rawUsername.startsWith('AzureAD\\')) {
-      emailUsername = rawUsername.substring('AzureAD\\'.length);
-    }
+    const emailUsername: string = stripAzurePrefix();
     return authIdentityMode === 3
       ? { username: 'AzureAD\\' + emailUsername, domain: '.' }
       : { username: emailUsername, domain: 'AzureAD' };
   }
 
-  if (rawUsername.startsWith('.\\AzureAD\\') || rawUsername.startsWith('\\AzureAD\\') ||
-    rawUsername.startsWith('AzureAD\\')) {
-    let azureUsername: string = rawUsername;
-    if (rawUsername.startsWith('.\\AzureAD\\')) {
-      azureUsername = rawUsername.substring('.\\'.length);
-    } else if (rawUsername.startsWith('\\AzureAD\\')) {
-      azureUsername = rawUsername.substring('\\'.length);
-    }
-    return { username: azureUsername, domain: '.' };
+  if (isAzureDotPrefix || isAzureLeadingSlashPrefix || isAzureBarePrefix) {
+    return { username: 'AzureAD\\' + stripAzurePrefix(), domain: '.' };
   }
 
-  if (slashIndex > 0 && slashIndex < rawUsername.length - 1 &&
-    !rawUsername.startsWith('MicrosoftAccount\\')) {
+  const slashIndex: number = rawUsername.indexOf('\\');
+  if (slashIndex > 0 && slashIndex < rawUsername.length - 1 && !isMicrosoftPrefix) {
     return {
       username: rawUsername.substring(slashIndex + 1),
       domain: rawUsername.substring(0, slashIndex)
     };
   }
 
-  if (rawUsername.startsWith('MicrosoftAccount\\') || rawUsername.indexOf('@') > 0) {
-    let emailUsername: string = rawUsername;
-    if (rawUsername.startsWith('MicrosoftAccount\\')) {
-      emailUsername = rawUsername.substring('MicrosoftAccount\\'.length);
-    }
+  if (isMicrosoftPrefix || rawUsername.indexOf('@') > 0) {
+    const emailUsername: string = isMicrosoftPrefix
+      ? rawUsername.substring('MicrosoftAccount\\'.length)
+      : rawUsername;
     if (authIdentityMode === 1) {
       return { username: emailUsername, domain: 'MicrosoftAccount' };
     }
@@ -266,15 +361,21 @@ export interface RemoteHostJSON {
   rustdeskTargetDevice?: string
   rustdeskAdaptiveOrientation?: boolean
   rustdeskDesktopFlipMode?: string
+  sshFileChannel?: string
+  sshLegacyAlgorithms?: boolean
+  sshCompression?: boolean
+  sshAgentForwarding?: boolean
   /** Legacy read-only migration input. New serializations omit these fields. */
   rustdeskTotpEntryId?: string
   rustdeskTotpAutoSubmit?: boolean | string
   rustdeskTotpDeviceId?: string
   rdpCredentialId: string
+  rdpGatewayCredentialId?: string
   rdpAuthMode?: string
   rdpCredentialStorageMode?: string
   rdpRestrictedAdminSecretSource?: string
   sourceType: string
+  vncConnectionMode?: string
   rustdeskProAccountId: string
   rustdeskProPeerId: string
   rustdeskProPlatform: string
@@ -284,6 +385,23 @@ export interface RemoteHostJSON {
   lanAddressMode?: string
   lanDiscoveryIdentity?: string
   lanLastResolvedAt?: number
+  meshLinkKind?: string
+  meshPeerId?: string
+  meshAddress?: string
+  meshPeerName?: string
+  meshRoutePreference?: string
+  meshProfileHint?: string
+  meshTargetMode?: string
+  meshSubnetCidr?: string
+  proxyProfileId?: string
+  hmlinkPeerId?: string
+  hmlinkOpenLevel?: string
+  hmlinkPictureMode?: string
+  hmlinkAddresses?: string
+  hmlinkRouteMode?: string
+  hmlinkPinnedAddress?: string
+  hmlinkWanLimitKbps?: number
+  wakeOnLan?: string
 }
 
 /** 显示器配置 */
@@ -308,18 +426,23 @@ export class DisplayConfig {
 
   static fromJSON(json: DisplayConfigJSON): DisplayConfig {
     const cfg = new DisplayConfig();
-    if (json.width) { cfg.width = json.width; }
-    if (json.height) { cfg.height = json.height; }
+    // P2-11: Preserve 0x0 (adaptive resolution preset) instead of treating 0 as falsy.
+    if (typeof json.width === 'number' && Number.isFinite(json.width) && json.width >= 0) {
+      cfg.width = json.width;
+    }
+    if (typeof json.height === 'number' && Number.isFinite(json.height) && json.height >= 0) {
+      cfg.height = json.height;
+    }
     if (json.multiMonitor !== undefined) { cfg.multiMonitor = json.multiMonitor; }
-    if (json.monitorCount) { cfg.monitorCount = json.monitorCount; }
+    if (typeof json.monitorCount === 'number' && json.monitorCount > 0) { cfg.monitorCount = json.monitorCount; }
     if (json.dynamicResolution !== undefined) { cfg.dynamicResolution = json.dynamicResolution; }
-    if (json.colorDepth) { cfg.colorDepth = json.colorDepth; }
+    if (typeof json.colorDepth === 'number' && json.colorDepth > 0) { cfg.colorDepth = json.colorDepth; }
     return cfg;
   }
 
   static presets(): Array<PresetItem> {
     return [
-      { label: '自动 (自适应)', width: 0, height: 0 },
+      { label: t('nav_hosts.remotehost.c37834', undefined, '自动（自适应）'), width: 0, height: 0 },
       { label: 'Full HD (1920×1080)', width: 1920, height: 1080 },
       { label: '2K (2560×1440)', width: 2560, height: 1440 },
       { label: '4K (3840×2160)', width: 3840, height: 2160 },
@@ -425,6 +548,12 @@ export class RemoteHost implements LanHostAddressView {
   rustdeskPhoneChoiceVersion: number = 0;
   rustdeskAdaptiveOrientation: boolean = false; // 手机目标的自适应翻转，默认关闭
   rustdeskDesktopFlipMode: RustDeskDesktopFlipMode = 'reset'; // PC 查看器的本机按主机翻转覆盖
+  // SSH 文件传输方式（本机）：自动 = SFTP→SCP→命令行；仅 SFTP；SCP 优先
+  sshFileChannel: SshFileChannelPreference = 'auto';
+  // SSH 连接开关（本机，默认关）：兼容老旧设备（SHA-1 算法）、zlib 压缩、内置 SSH Agent 转发
+  sshLegacyAlgorithms: boolean = false;
+  sshCompression: boolean = false;
+  sshAgentForwarding: boolean = false;
   // Peer 2FA 绑定的运行时投影。权威值位于 owner/device 本地 Preferences，
   // 这些字段不得进入 RemoteHost JSON、云扩展或备份。
   rustdeskTotpEntryId: string = '';
@@ -433,12 +562,16 @@ export class RemoteHost implements LanHostAddressView {
   rustdeskTotpLegacyDeviceId: string = '';
   rustdeskTotpLegacySource: string = '';
   rdpCredentialId: string = ''; // RDP 绑定的 Windows 凭据 ID
+  // RDP-20: RD Gateway 单独的 Windows 凭据 ID；'' = 与主机相同（旧主机的行为）。只存引用，密码在凭据保管库里。
+  rdpGatewayCredentialId: string = '';
   // Restricted Admin 的 NTLM Hash 保存在本机加密扩展中，不进入 RemoteHost/JSON。
   rdpAuthMode: RdpAuthMode = 'password';
   // connect_time 只保存该非敏感策略；账号、密码和凭据引用均不持久化。
   rdpCredentialStorageMode: RdpCredentialStorageMode = 'saved';
   rdpRestrictedAdminSecretSource: RdpRestrictedAdminSecretSource = 'ntlm_hash';
   sourceType: string = 'manual'; // manual | rustdesk_pro
+  /** Runtime projection of a VNC record's mode: '' (standard) or 'apple_hp' (Mac high performance). */
+  vncConnectionMode: string = '';
   rustdeskProAccountId: string = ''; // Pro 账号设备端绑定 ID
   rustdeskProPeerId: string = ''; // Pro 地址簿中的稳定 peer ID
   rustdeskProPlatform: string = ''; // Pro 地址簿返回的平台: Windows/Linux/macOS 等
@@ -450,6 +583,27 @@ export class RemoteHost implements LanHostAddressView {
   lanAddressMode: LanHostAddressMode = 'manual';
   lanDiscoveryIdentity: string = '';
   lanLastResolvedAt: number = 0;
+  // 虚拟组网 link (contract MeshHostLink). The profile hint is a local profile id and never syncs.
+  meshLinkKind: MeshHostRouteKind = 'direct';
+  meshPeerId: string = '';
+  meshAddress: string = '';
+  meshPeerName: string = '';
+  meshRoutePreference: MeshRoutePreference = 'auto';
+  meshProfileHint: string = '';
+  meshTargetMode: MeshLinkTargetMode = 'peer';
+  meshSubnetCidr: string = '';
+  // The proxy profile of the proxy route (contract 10.9); kept when the preference is something else.
+  proxyProfileId: string = '';
+  // HarmonyOS Link (RDHL/1, 鸿蒙互控) 7 cloud-synced extension fields (master plan §9.3)
+  hmlinkPeerId: string = '';
+  hmlinkOpenLevel: string = 'control';
+  hmlinkPictureMode: string = 'auto';
+  hmlinkAddresses: string = '';
+  hmlinkRouteMode: string = 'auto';
+  hmlinkPinnedAddress: string = '';
+  hmlinkWanLimitKbps: number = -1;
+  /** Serialized HostWakeConfig (model/HostWakeConfig.ets); '' = never configured. */
+  wakeOnLan: string = '';
   syncVersion: number = 0;     // 同步版本号 (冲突检测)
   groupId: string = '';        // 工作区分组 ID
   sortOrder: number = 0;       // 手动排序序号
@@ -502,57 +656,57 @@ export class RemoteHost implements LanHostAddressView {
    */
   getValidationErrors(): string[] {
     const errors: string[] = [];
-    if (!this.label) { errors.push('主机名称不能为空'); }
+    if (!this.label) { errors.push(t('nav_hosts.remotehost.8b9388', undefined, '主机名称不能为空')); }
     if (this.protocol === 'rdp') {
       const mode: RdpAuthMode = normalizeRdpAuthMode(this.rdpAuthMode);
       const storageMode: RdpCredentialStorageMode = normalizeRdpCredentialStorageMode(
         this.rdpCredentialStorageMode);
-      if (!this.host) { errors.push('主机地址不能为空'); }
-      if (this.port <= 0 || this.port > 65535) { errors.push('端口号必须在 1-65535 之间'); }
+      if (!this.host) { errors.push(t('nav_hosts.remotehost.6f02f0', undefined, '主机地址不能为空')); }
+      if (this.port <= 0 || this.port > 65535) { errors.push(t('nav_hosts.remotehost.6ffce9', undefined, '端口号必须在 1–65535 之间')); }
       if (mode === 'password') {
         if (storageMode === 'saved') {
-          if (!this.username && !this.rdpCredentialId) { errors.push('用户名或 Windows 凭据不能为空'); }
-          if (!this.password && this.rdpCredentialId === '') { errors.push('密码不能为空 (或选择 Windows 凭据)'); }
+          if (!this.username && !this.rdpCredentialId) { errors.push(t('nav_hosts.remotehost.72cf67', undefined, '用户名或 Windows 凭据不能为空')); }
+          if (!this.password && this.rdpCredentialId === '') { errors.push(t('nav_hosts.remotehost.861d9d', undefined, '密码不能为空（或选择 Windows 凭据）')); }
         } else if (this.username !== '' || this.password !== '' || this.rdpCredentialId !== '') {
-          errors.push('连接时输入模式不能保存账号、密码或 Windows 凭据引用');
+          errors.push(t('nav_hosts.remotehost.44edb8', undefined, '连接时输入模式不能保存账号、密码或 Windows 凭据引用'));
         }
       } else {
-        if (!this.username) { errors.push('用户名不能为空'); }
-        if (this.rdpCredentialId !== '') { errors.push('此认证方式不能使用 Windows 凭据'); }
-        if (this.password !== '') { errors.push('此认证方式不能保存普通密码'); }
+        if (!this.username) { errors.push(t('nav_hosts.remotehost.ecb38c', undefined, '用户名不能为空')); }
+        if (this.rdpCredentialId !== '') { errors.push(t('nav_hosts.remotehost.ac3b70', undefined, '此认证方式不能使用 Windows 凭据')); }
+        if (this.password !== '') { errors.push(t('nav_hosts.remotehost.ce0efd', undefined, '此认证方式不能保存普通密码')); }
       }
       return errors;
     }
     if (this.protocol === 'rustdesk') {
       if (this.rustdeskDirectEnabled) {
-        if (!this.rustdeskDirectHost.trim()) { errors.push('RustDesk 直连地址不能为空'); }
+        if (!this.rustdeskDirectHost.trim()) { errors.push(t('nav_hosts.remotehost.26a219', undefined, 'RustDesk 直连地址不能为空')); }
         if (this.rustdeskDirectPort <= 0 || this.rustdeskDirectPort > 65535) {
-          errors.push('端口号必须在 1-65535 之间');
+          errors.push(t('nav_hosts.remotehost.6ffce9', undefined, '端口号必须在 1–65535 之间'));
         }
       } else {
-        if (!this.customHostname.trim()) { errors.push('远程ID不能为空'); }
+        if (!this.customHostname.trim()) { errors.push(t('nav_hosts.remotehost.4c62fe', undefined, '远程 ID 不能为空')); }
         if (!this.rustdeskRelayId) {
-          errors.push('RustDesk 中继连接必须绑定中继配置');
+          errors.push(t('nav_hosts.remotehost.14c1a7', undefined, 'RustDesk 中继连接必须绑定中继配置'));
         } else if (this.port <= 0 || this.port > 65535) {
-          errors.push('端口号必须在 1-65535 之间');
+          errors.push(t('nav_hosts.remotehost.6ffce9', undefined, '端口号必须在 1–65535 之间'));
         }
       }
     } else {
-      if (!this.host) { errors.push('主机地址不能为空'); }
-      if (!this.username) { errors.push('用户名不能为空'); }
-      if (this.port <= 0 || this.port > 65535) { errors.push('端口号必须在 1-65535 之间'); }
+      if (!this.host) { errors.push(t('nav_hosts.remotehost.6f02f0', undefined, '主机地址不能为空')); }
+      if (!this.username) { errors.push(t('nav_hosts.remotehost.ecb38c', undefined, '用户名不能为空')); }
+      if (this.port <= 0 || this.port > 65535) { errors.push(t('nav_hosts.remotehost.6ffce9', undefined, '端口号必须在 1–65535 之间')); }
     }
-    if (this.protocol !== 'rdp' && this.protocol !== 'rustdesk' && this.protocol !== 'ssh') { errors.push('协议类型无效'); }
+    if (this.protocol !== 'rdp' && this.protocol !== 'rustdesk' && this.protocol !== 'ssh') { errors.push(t('nav_hosts.remotehost.fce09c', undefined, '协议类型无效')); }
     // 中继连接的密码可以留空，表示在连接弹窗中临时输入；只有直连没有
     // ID/中继批准通道，才必须在主机配置中预先填写设备密码。
     const rustDeskRelayCanPrompt: boolean = this.protocol === 'rustdesk' &&
       !this.rustdeskDirectEnabled;
     if (!this.password && !rustDeskRelayCanPrompt && !(this.protocol === 'ssh' && this.sshUseKey)) {
       if (this.protocol === 'rustdesk') {
-        errors.push(this.rustdeskDirectEnabled ? 'RustDesk 直连模式需要设备密码' :
-          '密码不能为空，或选择“请求被控端批准”');
+        errors.push(this.rustdeskDirectEnabled ? t('nav_hosts.remotehost.eefcc5', undefined, 'RustDesk 直连模式需要设备密码') :
+          t('nav_hosts.remotehost.66d725', undefined, '密码不能为空，或选择「请求被控端批准」'));
       } else {
-        errors.push('密码不能为空 (或选择私钥认证)');
+        errors.push(t('nav_hosts.remotehost.799211', undefined, '密码不能为空（或选择私钥认证）'));
       }
     }
     return errors;
@@ -658,11 +812,17 @@ export class RemoteHost implements LanHostAddressView {
       rustdeskTargetDevice: this.rustdeskTargetDevice,
       rustdeskAdaptiveOrientation: this.rustdeskAdaptiveOrientation,
       rustdeskDesktopFlipMode: this.rustdeskDesktopFlipMode,
+      sshFileChannel: this.sshFileChannel,
+      sshLegacyAlgorithms: this.sshLegacyAlgorithms,
+      sshCompression: this.sshCompression,
+      sshAgentForwarding: this.sshAgentForwarding,
       rdpCredentialId: redactConnectTimeCredential ? '' : this.rdpCredentialId,
+      rdpGatewayCredentialId: this.rdpGatewayCredentialId,
       rdpAuthMode: this.rdpAuthMode,
       rdpCredentialStorageMode: this.rdpCredentialStorageMode,
       rdpRestrictedAdminSecretSource: this.rdpRestrictedAdminSecretSource,
       sourceType: this.sourceType,
+      vncConnectionMode: this.vncConnectionMode === 'apple_hp' ? 'apple_hp' : undefined,
       rustdeskProAccountId: this.rustdeskProAccountId,
       rustdeskProPeerId: this.rustdeskProPeerId,
       rustdeskProPlatform: this.rustdeskProPlatform,
@@ -671,7 +831,24 @@ export class RemoteHost implements LanHostAddressView {
       rustdeskProSyncError: this.rustdeskProSyncError,
       lanAddressMode: this.lanAddressMode,
       lanDiscoveryIdentity: this.lanDiscoveryIdentity,
-      lanLastResolvedAt: this.lanLastResolvedAt
+      lanLastResolvedAt: this.lanLastResolvedAt,
+      meshLinkKind: this.meshLinkKind,
+      meshPeerId: this.meshPeerId,
+      meshAddress: this.meshAddress,
+      meshPeerName: this.meshPeerName,
+      meshRoutePreference: this.meshRoutePreference,
+      meshProfileHint: this.meshProfileHint,
+      meshTargetMode: this.meshTargetMode === 'subnet' ? 'subnet' : undefined,
+      meshSubnetCidr: this.meshSubnetCidr !== '' ? this.meshSubnetCidr : undefined,
+      proxyProfileId: this.proxyProfileId,
+      hmlinkPeerId: this.hmlinkPeerId,
+      hmlinkOpenLevel: this.hmlinkOpenLevel,
+      hmlinkPictureMode: this.hmlinkPictureMode,
+      hmlinkAddresses: this.hmlinkAddresses,
+      hmlinkRouteMode: this.hmlinkRouteMode,
+      hmlinkPinnedAddress: this.hmlinkPinnedAddress,
+      hmlinkWanLimitKbps: this.hmlinkWanLimitKbps,
+      wakeOnLan: this.wakeOnLan
     };
   }
 
@@ -797,7 +974,8 @@ export class RemoteHost implements LanHostAddressView {
       host.rdpGatewayCertificateRouteIdentity = json.rdpGatewayCertificateRouteIdentity || '';
     }
     if (json.proxyHost) { host.proxyHost = json.proxyHost; }
-    if (json.proxyPort) { host.proxyPort = json.proxyPort; }
+    // The direct SSH profile stores zero, while legacy records without this field default to 22.
+    if (typeof json.proxyPort === 'number') { host.proxyPort = json.proxyPort; }
     if (json.proxyUsername) { host.proxyUsername = json.proxyUsername; }
     if (json.sshProxyAuthMethod === 'password' || json.sshProxyAuthMethod === 'publickey' ||
       json.sshProxyAuthMethod === 'kbd-interactive') {
@@ -828,6 +1006,10 @@ export class RemoteHost implements LanHostAddressView {
     }
     host.rustdeskDesktopFlipMode = normalizeRustDeskDesktopFlipMode(
       json.rustdeskDesktopFlipMode);
+    host.sshFileChannel = normalizeSshFileChannelPreference(json.sshFileChannel);
+    host.sshLegacyAlgorithms = json.sshLegacyAlgorithms === true;
+    host.sshCompression = json.sshCompression === true;
+    host.sshAgentForwarding = json.sshAgentForwarding === true;
     if (json.rustdeskTotpEntryId) {
       host.rustdeskTotpEntryId = json.rustdeskTotpEntryId;
       host.rustdeskTotpLegacySource = 'remote_json';
@@ -840,12 +1022,15 @@ export class RemoteHost implements LanHostAddressView {
       host.rustdeskTotpLegacyDeviceId = json.rustdeskTotpDeviceId;
     }
     if (json.rdpCredentialId) { host.rdpCredentialId = json.rdpCredentialId; }
+    host.rdpGatewayCredentialId = typeof json.rdpGatewayCredentialId === 'string' &&
+      json.rdpGatewayCredentialId.trim().length <= 128 ? json.rdpGatewayCredentialId.trim() : '';
     host.rdpAuthMode = normalizeRdpAuthMode(json.rdpAuthMode);
     host.rdpCredentialStorageMode = normalizeRdpCredentialStorageMode(
       json.rdpCredentialStorageMode);
     host.rdpRestrictedAdminSecretSource = normalizeRdpRestrictedAdminSecretSource(
       json.rdpRestrictedAdminSecretSource);
     if (json.sourceType) { host.sourceType = json.sourceType; }
+    host.vncConnectionMode = json.vncConnectionMode === 'apple_hp' ? 'apple_hp' : '';
     if (json.rustdeskProAccountId) { host.rustdeskProAccountId = json.rustdeskProAccountId; }
     if (json.rustdeskProPeerId) { host.rustdeskProPeerId = json.rustdeskProPeerId; }
     if (json.rustdeskProPlatform) { host.rustdeskProPlatform = json.rustdeskProPlatform; }
@@ -860,6 +1045,26 @@ export class RemoteHost implements LanHostAddressView {
       json.lanLastResolvedAt >= 0) {
       host.lanLastResolvedAt = json.lanLastResolvedAt;
     }
+    host.meshLinkKind = normalizeMeshLinkKind(json.meshLinkKind);
+    host.meshPeerId = json.meshPeerId || '';
+    host.meshAddress = json.meshAddress || '';
+    host.meshPeerName = json.meshPeerName || '';
+    host.meshRoutePreference = normalizeMeshRoutePreference(json.meshRoutePreference);
+    host.meshProfileHint = json.meshProfileHint || '';
+    host.meshTargetMode = normalizeMeshTargetMode(json.meshTargetMode);
+    host.meshSubnetCidr = json.meshSubnetCidr || '';
+    host.proxyProfileId = json.proxyProfileId || '';
+    host.hmlinkPeerId = json.hmlinkPeerId || '';
+    host.hmlinkOpenLevel = json.hmlinkOpenLevel === 'view' ? 'view' : 'control';
+    host.hmlinkPictureMode = json.hmlinkPictureMode === 'sharp' || json.hmlinkPictureMode === 'smooth'
+      ? json.hmlinkPictureMode : 'auto';
+    host.hmlinkAddresses = sanitizeHmlinkAddressesJson(json.hmlinkAddresses);
+    host.hmlinkRouteMode = json.hmlinkRouteMode === 'lan_only' || json.hmlinkRouteMode === 'pinned'
+      ? json.hmlinkRouteMode : 'auto';
+    host.hmlinkPinnedAddress = json.hmlinkPinnedAddress || '';
+    host.hmlinkWanLimitKbps = typeof json.hmlinkWanLimitKbps === 'number' && Number.isFinite(json.hmlinkWanLimitKbps)
+      ? Math.trunc(json.hmlinkWanLimitKbps) : -1;
+    host.wakeOnLan = typeof json.wakeOnLan === 'string' && json.wakeOnLan.length <= 2048 ? json.wakeOnLan : '';
     host.normalizeRdpAuthentication();
     return host;
   }
@@ -903,6 +1108,7 @@ export class RemoteHost implements LanHostAddressView {
       this.rdpAuthMode = 'password';
       this.rdpCredentialStorageMode = 'saved';
       this.rdpRestrictedAdminSecretSource = 'ntlm_hash';
+      this.rdpGatewayCredentialId = '';
       return;
     }
     if (this.rdpAuthMode === 'password') {

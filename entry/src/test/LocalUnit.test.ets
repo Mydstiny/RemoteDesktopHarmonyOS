@@ -14,7 +14,7 @@ import {
 } from '../main/ets/model/RemoteHost';
 import { UserAccount } from '../main/ets/model/UserAccount';
 import { RdpCredential } from '../main/ets/model/RdpCredential';
-import { normalizeRdpClientHostname } from '../main/ets/services/RdpConnectionIdentityPolicy';
+import { defaultRdpClientHostname, normalizeRdpClientHostname } from '../main/ets/services/RdpConnectionIdentityPolicy';
 import { jsonRecord } from './helpers/RecordTestUtils';
 
 export default function localUnitTest() {
@@ -87,6 +87,15 @@ export default function localUnitTest() {
       expect(normalizeRdpClientHostname('client name')).assertNull();
       expect(normalizeRdpClientHostname('-client')).assertNull();
       expect(normalizeRdpClientHostname('client.example.')).assertNull();
+    });
+
+    // Without a name Windows showed the shared folder as "RemoteD 在 localhost".
+    it('names_the_rdp_client_after_the_device_when_unset', 0, () => {
+      expect(defaultRdpClientHostname('HUAWEI MatePad Pro 13.2')).assertEqual('HUAWEI-MatePad');
+      expect(defaultRdpClientHostname('nova 12')).assertEqual('nova-12');
+      expect(defaultRdpClientHostname('华为平板')).assertEqual('HarmonyOS');
+      expect(defaultRdpClientHostname('')).assertEqual('HarmonyOS');
+      expect(normalizeRdpClientHostname(defaultRdpClientHostname('HUAWEI MatePad Pro 13.2'))).assertEqual('HUAWEI-MatePad');
     });
 
     it('runtime_clone_should_keep_secret_presence_out_of_serialized_json', 0, () => {
@@ -237,9 +246,29 @@ export default function localUnitTest() {
       expect(microsoft.username).assertEqual('user@example.com');
       expect(microsoft.domain).assertEqual('MicrosoftAccount');
 
+      const lowerMicrosoft = normalizeRdpCredentialParts('microsoftaccount\\user@example.com', 1);
+      expect(lowerMicrosoft.username).assertEqual('user@example.com');
+      expect(lowerMicrosoft.domain).assertEqual('MicrosoftAccount');
+
+      const lowerMicrosoftPrefix = normalizeRdpCredentialParts('microsoftaccount\\user@example.com', 0);
+      expect(lowerMicrosoftPrefix.username).assertEqual('MicrosoftAccount\\user@example.com');
+      expect(lowerMicrosoftPrefix.domain).assertEqual('');
+
       const azure = normalizeRdpCredentialParts('.\\AzureAD\\user@example.com', 3);
       expect(azure.username).assertEqual('AzureAD\\user@example.com');
       expect(azure.domain).assertEqual('.');
+
+      const lowerAzure = normalizeRdpCredentialParts('azuread\\user@example.com', 1);
+      expect(lowerAzure.username).assertEqual('AzureAD\\user@example.com');
+      expect(lowerAzure.domain).assertEqual('.');
+
+      const explicitDotEmail = normalizeRdpCredentialParts('.\\user@example.com', 1);
+      expect(explicitDotEmail.username).assertEqual('user@example.com');
+      expect(explicitDotEmail.domain).assertEqual('.');
+
+      const explicitCorpEmail = normalizeRdpCredentialParts('CORP\\alice@corp.example', 1);
+      expect(explicitCorpEmail.username).assertEqual('alice@corp.example');
+      expect(explicitCorpEmail.domain).assertEqual('CORP');
     });
 
     it('RDP_NTLM_hash_should_normalize_only_32_hex_characters', 0, () => {

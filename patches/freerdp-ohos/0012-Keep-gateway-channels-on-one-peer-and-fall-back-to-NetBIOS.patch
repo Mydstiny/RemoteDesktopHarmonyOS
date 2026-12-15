@@ -1,0 +1,1427 @@
+diff --git a/libfreerdp/core/gateway/rdg.c b/libfreerdp/core/gateway/rdg.c
+index feaffab27e7c646ded1e31ba8d78fdbab3244fa1..b512564836332d608d280e32fc780db416977d83 100644
+--- a/libfreerdp/core/gateway/rdg.c
++++ b/libfreerdp/core/gateway/rdg.c
+@@ -121,6 +121,7 @@ typedef struct
+ struct rdp_rdg
+ {
+ 	rdpContext* context;
++	char* peerAddress;
+ 	BOOL attached;
+ 	BIO* frontBio;
+ 	rdpTls* tlsIn;
+@@ -1383,7 +1384,7 @@ static BOOL rdg_send_http_request(rdpRdg* rdg, rdpTls* tls, const char* method,
+ }
+ 
+ WINPR_ATTR_NODISCARD
+-static BOOL rdg_tls_connect(rdpRdg* rdg, rdpTls* tls, const char* peerAddress, UINT32 timeout)
++static BOOL rdg_tls_connect(rdpRdg* rdg, rdpTls* tls, UINT32 timeout)
+ {
+ 	long status = 0;
+ 	BIO* layerBio = nullptr;
+@@ -1403,8 +1404,10 @@ static BOOL rdg_tls_connect(rdpRdg* rdg, rdpTls* tls, const char* peerAddress, U
+ 	if (settings->GatewayPort > UINT16_MAX)
+ 		return FALSE;
+ 
+-	layer = transport_connect_layer(transport, peerAddress ? peerAddress : peerHostname, peerPort,
+-	                                timeout);
++	/* Establish IN connection with the same peer/server as OUT connection,
++	 * even when server hostname resolves to different IP addresses. */
++	layer = transport_connect_layer_pinned(transport, peerHostname, peerPort, timeout,
++	                                       !isProxyConnection, &rdg->peerAddress);
+ 
+ 	if (!layer)
+ 	{
+@@ -1466,15 +1469,22 @@ static BOOL rdg_tls_connect(rdpRdg* rdg, rdpTls* tls, const char* peerAddress, U
+ 	return (status >= 1);
+ }
+ 
++#if defined(BUILD_TESTING_INTERNAL)
++BOOL rdg_test_tls_connect(rdpRdg* rdg, BOOL inChannel, UINT32 timeout)
++{
++	WINPR_ASSERT(rdg);
++	return rdg_tls_connect(rdg, inChannel ? rdg->tlsIn : rdg->tlsOut, timeout);
++}
++#endif
++
+ WINPR_ATTR_NODISCARD
+ static BOOL rdg_establish_data_connection(rdpRdg* rdg, rdpTls* tls, const char* method,
+-                                          const char* peerAddress, UINT32 timeout,
+-                                          BOOL* rpcFallback)
++                                          UINT32 timeout, BOOL* rpcFallback)
+ {
+ 	char buffer[64] = WINPR_C_ARRAY_INIT;
+ 	HttpResponse* response = nullptr;
+ 
+-	if (!rdg_tls_connect(rdg, tls, peerAddress, timeout))
++	if (!rdg_tls_connect(rdg, tls, timeout))
+ 		return FALSE;
+ 
+ 	WINPR_ASSERT(rpcFallback);
+@@ -1627,8 +1637,7 @@ static BOOL rdg_establish_data_connection(rdpRdg* rdg, rdpTls* tls, const char*
+ 					if (fd >= 0)
+ 						closesocket((SOCKET)fd);
+ 					http_context_enable_websocket_upgrade(rdg->http, FALSE);
+-					return rdg_establish_data_connection(rdg, tls, method, peerAddress, timeout,
+-					                                     rpcFallback);
++					return rdg_establish_data_connection(rdg, tls, method, timeout, rpcFallback);
+ 				}
+ 				return FALSE;
+ 			}
+@@ -1715,13 +1724,13 @@ static BOOL rdg_tunnel_connect(rdpRdg* rdg)
+ BOOL rdg_connect(rdpRdg* rdg, DWORD timeout, BOOL* rpcFallback)
+ {
+ 	BOOL status = 0;
+-	SOCKET outConnSocket = 0;
+-	char* peerAddress = nullptr;
+ 	BOOL rpcFallbackLocal = FALSE;
+ 
+ 	WINPR_ASSERT(rdg != nullptr);
+ 	freerdp_set_last_error(rdg->context, ERROR_SUCCESS);
+-	status = rdg_establish_data_connection(rdg, rdg->tlsOut, "RDG_OUT_DATA", nullptr, timeout,
++	free(rdg->peerAddress);
++	rdg->peerAddress = nullptr;
++	status = rdg_establish_data_connection(rdg, rdg->tlsOut, "RDG_OUT_DATA", timeout,
+ 	                                       &rpcFallbackLocal);
+ 
+ 	if (status)
+@@ -1732,14 +1741,8 @@ BOOL rdg_connect(rdpRdg* rdg, DWORD timeout, BOOL* rpcFallback)
+ 		}
+ 		else
+ 		{
+-			/* Establish IN connection with the same peer/server as OUT connection,
+-			 * even when server hostname resolves to different IP addresses.
+-			 */
+-			BIO_get_socket(rdg->tlsOut->underlying, &outConnSocket);
+-			peerAddress = freerdp_tcp_get_peer_address(outConnSocket);
+-			status = rdg_establish_data_connection(rdg, rdg->tlsIn, "RDG_IN_DATA", peerAddress,
+-			                                       timeout, &rpcFallbackLocal);
+-			free(peerAddress);
++			status = rdg_establish_data_connection(rdg, rdg->tlsIn, "RDG_IN_DATA", timeout,
++			                                       &rpcFallbackLocal);
+ 		}
+ 	}
+ 
+@@ -2448,6 +2451,7 @@ void rdg_free(rdpRdg* rdg)
+ 	if (!rdg)
+ 		return;
+ 
++	free(rdg->peerAddress);
+ 	freerdp_tls_free(rdg->tlsOut);
+ 	freerdp_tls_free(rdg->tlsIn);
+ 	http_context_free(rdg->http);
+diff --git a/libfreerdp/core/gateway/rdg.h b/libfreerdp/core/gateway/rdg.h
+index 650c93f4deef2747c9a3c2cfb992f79cbf5f31cb..2194cb565e86326cef3a94ac9dcf416b897eb703 100644
+--- a/libfreerdp/core/gateway/rdg.h
++++ b/libfreerdp/core/gateway/rdg.h
+@@ -44,6 +44,11 @@ FREERDP_LOCAL BIO* rdg_get_front_bio_and_take_ownership(rdpRdg* rdg);
+ WINPR_ATTR_NODISCARD
+ FREERDP_LOCAL BOOL rdg_connect(rdpRdg* rdg, DWORD timeout, BOOL* rpcFallback);
+ 
++#if defined(BUILD_TESTING_INTERNAL)
++WINPR_ATTR_NODISCARD
++FREERDP_LOCAL BOOL rdg_test_tls_connect(rdpRdg* rdg, BOOL inChannel, UINT32 timeout);
++#endif
++
+ WINPR_ATTR_NODISCARD
+ FREERDP_LOCAL DWORD rdg_get_event_handles(rdpRdg* rdg, HANDLE* events, DWORD count);
+ 
+diff --git a/libfreerdp/core/gateway/rpc.c b/libfreerdp/core/gateway/rpc.c
+index 32a70ce34fe0e39f34d46bc1ac581c6cad97b3a6..42d466620cfc7baace256af37c570915ed593f39 100644
+--- a/libfreerdp/core/gateway/rpc.c
++++ b/libfreerdp/core/gateway/rpc.c
+@@ -729,8 +729,10 @@ static BOOL rpc_channel_tls_connect(RpcChannel* channel, UINT32 timeout)
+ 	const char* proxyPassword = freerdp_settings_get_string(settings, FreeRDP_ProxyPassword);
+ 
+ 	rdpTransport* transport = freerdp_get_transport(context);
+-	rdpTransportLayer* layer =
+-	    transport_connect_layer(transport, channel->client->host, channel->client->port, timeout);
++	/* IN, OUT and replacement OUT channels must reach the same RPC proxy. */
++	rdpTransportLayer* layer = transport_connect_layer_pinned(
++	    transport, channel->client->host, channel->client->port, timeout, !channel->client->isProxy,
++	    &channel->client->peerAddress);
+ 
+ 	if (!layer)
+ 		return FALSE;
+diff --git a/libfreerdp/core/gateway/rpc.h b/libfreerdp/core/gateway/rpc.h
+index 542144c4a26b2f5bb3d094262bcaf54537a0a75a..220016f3c60a32aa0bfc920ab69c9e5be3f9e55a 100644
+--- a/libfreerdp/core/gateway/rpc.h
++++ b/libfreerdp/core/gateway/rpc.h
+@@ -599,6 +599,7 @@ typedef struct
+ 	char* host;
+ 	UINT16 port;
+ 	BOOL isProxy;
++	char* peerAddress;
+ } RpcClient;
+ 
+ typedef struct
+diff --git a/libfreerdp/core/gateway/rpc_client.c b/libfreerdp/core/gateway/rpc_client.c
+index ff1b94811d55ae82c6fa99064aaedb533e8a968d..0993621a0295f94d8d75a504857541677e19faee 100644
+--- a/libfreerdp/core/gateway/rpc_client.c
++++ b/libfreerdp/core/gateway/rpc_client.c
+@@ -1196,9 +1196,10 @@ static BOOL rpc_client_prepare_gateway(rdpSettings* settings, char** host, UINT1
+ 		const char* proxyPassword = freerdp_settings_get_string(settings, FreeRDP_GatewayPassword);
+ 		*port = (UINT16)freerdp_settings_get_uint32(settings, FreeRDP_GatewayPort);
+ 		*isProxy = proxy_prepare(settings, &peerHostname, port, &proxyUsername, &proxyPassword);
+-		/* Keep the hostname until transport_connect_layer so the bounded resolver
++		/* Keep the hostname until the first channel connects so the bounded resolver
+ 		 * and Happy Eyeballs engine retain the complete candidate set. Resolving
+-		 * here used to collapse RPC fallback to the first address. */
++		 * here used to collapse RPC fallback to the first address. The other channels
++		 * then use the peer the first one reached, see rpc_channel_tls_connect. */
+ 		*host = _strdup(peerHostname);
+ 		return *host != nullptr;
+ 	}
+@@ -1264,6 +1265,7 @@ void rpc_client_free(RpcClient* client)
+ 		return;
+ 
+ 	free(client->host);
++	free(client->peerAddress);
+ 
+ 	if (client->ReceiveFragment)
+ 		Stream_Free(client->ReceiveFragment, TRUE);
+diff --git a/libfreerdp/core/tcp.c b/libfreerdp/core/tcp.c
+index f7ffcda8f5dd5baf98a40d816171e34bbdc895c8..0c6021c8a8194739cb71e15360dedda89fcc81df 100644
+--- a/libfreerdp/core/tcp.c
++++ b/libfreerdp/core/tcp.c
+@@ -39,6 +39,7 @@
+ #if !defined(_WIN32)
+ 
+ #include <netdb.h>
++#include <pthread.h>
+ #include <unistd.h>
+ #include <sys/ioctl.h>
+ #include <sys/socket.h>
+@@ -708,6 +709,43 @@ char* freerdp_tcp_address_to_string(const struct sockaddr_storage* addr, BOOL* p
+ 	return _strdup(ipAddress);
+ }
+ 
++char* freerdp_tcp_address_to_string_scoped(const struct sockaddr_storage* addr)
++{
++	/* Room for an IPv6 address, '%' and a 32 bit interface index. */
++	char address[INET6_ADDRSTRLEN + 12] = WINPR_C_ARRAY_INIT;
++
++	if (!addr)
++		return nullptr;
++
++	if (addr->ss_family == AF_INET)
++	{
++		const struct sockaddr_in* ipv4 = (const struct sockaddr_in*)addr;
++		if (!inet_ntop(AF_INET, &ipv4->sin_addr, address, sizeof(address)))
++			return nullptr;
++	}
++	else if (addr->ss_family == AF_INET6)
++	{
++		const struct sockaddr_in6* ipv6 = (const struct sockaddr_in6*)addr;
++		if (!inet_ntop(AF_INET6, &ipv6->sin6_addr, address, sizeof(address)))
++			return nullptr;
++		/* The numeric form needs no interface name lookup and getaddrinfo accepts it. */
++		if (ipv6->sin6_scope_id != 0)
++		{
++			const size_t length = strnlen(address, sizeof(address));
++			if (sprintf_s(&address[length], sizeof(address) - length, "%%%" PRIu32,
++			              (UINT32)ipv6->sin6_scope_id) < 0)
++				return nullptr;
++		}
++	}
++	else
++	{
++		/* A Unix socket has no address another channel could connect to. */
++		return nullptr;
++	}
++
++	return _strdup(address);
++}
++
+ static bool freerdp_tcp_get_ip_address(rdpSettings* settings, int sockfd)
+ {
+ 	WINPR_ASSERT(settings);
+@@ -735,7 +773,7 @@ char* freerdp_tcp_get_peer_address(SOCKET sockfd)
+ 		return nullptr;
+ 	}
+ 
+-	return freerdp_tcp_address_to_string(&saddr, nullptr);
++	return freerdp_tcp_address_to_string_scoped(&saddr);
+ }
+ 
+ static int freerdp_uds_connect(const char* path)
+@@ -822,6 +860,8 @@ typedef struct
+ 	int (*resolve)(void* userData, const char* hostname, const char* service,
+ 	               const struct addrinfo* hints, struct addrinfo** result);
+ 	void (*freeResult)(void* userData, struct addrinfo* result);
++	HANDLE done;
++	volatile LONG finished;
+ } FREERDP_RESOLVE_STATE;
+ 
+ typedef enum
+@@ -883,13 +923,14 @@ static void freerdp_tcp_resolve_state_release(FREERDP_RESOLVE_STATE* state)
+ 		return;
+ 	if (state->result)
+ 		state->freeResult(state->resolverUserData, state->result);
++	if (state->done)
++		(void)CloseHandle(state->done);
+ 	free(state->hostname);
+ 	free(state);
+ }
+ 
+-static DWORD freerdp_tcp_resolve_worker(LPVOID argument)
++static void freerdp_tcp_resolve_run(FREERDP_RESOLVE_STATE* state)
+ {
+-	FREERDP_RESOLVE_STATE* state = (FREERDP_RESOLVE_STATE*)argument;
+ 	struct addrinfo hints = WINPR_C_ARRAY_INIT;
+ 	hints.ai_family = AF_UNSPEC;
+ 	hints.ai_socktype = SOCK_STREAM;
+@@ -897,10 +938,50 @@ static DWORD freerdp_tcp_resolve_worker(LPVOID argument)
+ 	state->status = state->resolve(state->resolverUserData, state->hostname, state->service, &hints,
+ 	                               &state->result);
+ 	freerdp_tcp_resolver_release();
++	(void)InterlockedIncrement(&state->finished);
++	(void)SetEvent(state->done);
+ 	freerdp_tcp_resolve_state_release(state);
++}
++
++#if defined(_WIN32)
++static DWORD WINAPI freerdp_tcp_resolve_worker(LPVOID argument)
++{
++	freerdp_tcp_resolve_run((FREERDP_RESOLVE_STATE*)argument);
+ 	return 0;
+ }
+ 
++static BOOL freerdp_tcp_resolve_start(FREERDP_RESOLVE_STATE* state)
++{
++	HANDLE thread = CreateThread(nullptr, 0, freerdp_tcp_resolve_worker, state, 0, nullptr);
++	if (!thread)
++		return FALSE;
++	(void)CloseHandle(thread);
++	return TRUE;
++}
++#else
++static void* freerdp_tcp_resolve_worker(void* argument)
++{
++	freerdp_tcp_resolve_run((FREERDP_RESOLVE_STATE*)argument);
++	return nullptr;
++}
++
++/* The caller may give up while getaddrinfo is blocked. A WinPR thread handle cannot be closed
++ * safely at that moment: ThreadCloseHandle can read the WINPR_THREAD after thread_launcher has
++ * seen the detached flag and freed it. The worker only touches its reference counted state. */
++static BOOL freerdp_tcp_resolve_start(FREERDP_RESOLVE_STATE* state)
++{
++	pthread_t thread;
++	pthread_attr_t attributes;
++	if (pthread_attr_init(&attributes) != 0)
++		return FALSE;
++	int rc = pthread_attr_setdetachstate(&attributes, PTHREAD_CREATE_DETACHED);
++	if (rc == 0)
++		rc = pthread_create(&thread, &attributes, freerdp_tcp_resolve_worker, state);
++	(void)pthread_attr_destroy(&attributes);
++	return rc == 0;
++}
++#endif
++
+ static FREERDP_RESOLVE_STATUS
+ freerdp_tcp_resolve_host_bounded_with_ops(const char* hostname, int port, int aiFlags,
+                                           UINT64 deadline, struct addrinfo** result,
+@@ -929,7 +1010,9 @@ freerdp_tcp_resolve_host_bounded_with_ops(const char* hostname, int port, int ai
+ 	state->resolverUserData = ops->userData;
+ 	state->resolve = ops->resolve;
+ 	state->freeResult = ops->freeResult;
+-	if (!state->hostname || (sprintf_s(state->service, sizeof(state->service), "%d", port) < 0))
++	state->done = CreateEvent(nullptr, TRUE, FALSE, nullptr);
++	if (!state->hostname || !state->done ||
++	    (sprintf_s(state->service, sizeof(state->service), "%d", port) < 0))
+ 	{
+ 		freerdp_tcp_resolver_release();
+ 		freerdp_tcp_resolve_state_release(state);
+@@ -937,8 +1020,7 @@ freerdp_tcp_resolve_host_bounded_with_ops(const char* hostname, int port, int ai
+ 		return FREERDP_RESOLVE_RESOURCE_EXHAUSTED;
+ 	}
+ 
+-	HANDLE thread = CreateThread(nullptr, 0, freerdp_tcp_resolve_worker, state, 0, nullptr);
+-	if (!thread)
++	if (!freerdp_tcp_resolve_start(state))
+ 	{
+ 		freerdp_tcp_resolver_release();
+ 		freerdp_tcp_resolve_state_release(state);
+@@ -963,10 +1045,11 @@ freerdp_tcp_resolve_host_bounded_with_ops(const char* hostname, int port, int ai
+ 		DWORD wait = FREERDP_RESOLVE_CANCEL_SLICE_MS;
+ 		if (deadline != UINT64_MAX)
+ 			wait = (DWORD)MIN((UINT64)wait, deadline - now);
+-		const DWORD waitStatus = WaitForSingleObject(thread, wait);
++		const DWORD waitStatus = WaitForSingleObject(state->done, wait);
+ 		if (waitStatus == WAIT_OBJECT_0)
+ 		{
+-			if ((state->status == 0) && state->result)
++			if ((InterlockedCompareExchange(&state->finished, 0, 0) != 0) && (state->status == 0) &&
++			    state->result)
+ 			{
+ 				*result = state->result;
+ 				state->result = nullptr;
+@@ -977,7 +1060,6 @@ freerdp_tcp_resolve_host_bounded_with_ops(const char* hostname, int port, int ai
+ 		if (waitStatus != WAIT_TIMEOUT)
+ 			break;
+ 	}
+-	CloseHandle(thread);
+ 	freerdp_tcp_resolve_state_release(state);
+ 	return outcome;
+ }
+@@ -1818,7 +1900,7 @@ void freerdp_tcp_test_resolver_release(void)
+ 
+ LONG freerdp_tcp_test_active_resolvers(void)
+ {
+-	return gFreerdpActiveResolvers;
++	return InterlockedCompareExchange(&gFreerdpActiveResolvers, 0, 0);
+ }
+ #endif
+ #endif
+@@ -1914,6 +1996,93 @@ static int freerdp_host_connect(rdpContext* context, const char* hostname, int p
+ 	                                     freerdp_tcp_deadline_from_timeout(timeout));
+ }
+ 
++typedef int (*FREERDP_TCP_HOST_CONNECT_FN)(rdpContext* context, const char* hostname, int port,
++                                           UINT64 deadline);
++
++static BOOL freerdp_tcp_redirect_prefers_netbios(UINT32 preferMask)
++{
++	if (preferMask == 0)
++		return TRUE;
++	/* Same groups as rdp_client_redirect: a set bit excludes the type from that group. */
++	for (; preferMask != 0; preferMask >>= 3)
++	{
++		if ((preferMask & 0x04) == 0)
++			return TRUE;
++	}
++	return FALSE;
++}
++
++static const char* freerdp_tcp_redirect_netbios_name(const rdpSettings* settings,
++                                                     const char* hostname)
++{
++	const UINT32 required = LB_TARGET_FQDN | LB_TARGET_NETBIOS_NAME;
++	const char* fqdn = settings->RedirectionTargetFQDN;
++	const char* netbios = settings->RedirectionTargetNetBiosName;
++	if (((settings->RedirectionFlags & required) != required) || !fqdn || !netbios ||
++	    (netbios[0] == '\0'))
++		return nullptr;
++	/* rdp_client_redirect keeps the original host here and chooses no name from the PDU. */
++	if ((settings->RedirectionFlags & LB_LOAD_BALANCE_INFO) != 0)
++		return nullptr;
++	/* Only the redirected FQDN falls back, not a later connection to some other name. */
++	if ((strcmp(hostname, fqdn) != 0) || (strcmp(netbios, fqdn) == 0))
++		return nullptr;
++	return freerdp_tcp_redirect_prefers_netbios(settings->RedirectionPreferType) ? netbios
++	                                                                             : nullptr;
++}
++
++/* rdp_client_redirect does not probe DNS, so the fallbacks it used to choose up front happen
++ * here, all within the deadline of the first attempt. */
++static int freerdp_tcp_connect_host_with_fallback(rdpContext* context, rdpSettings* settings,
++                                                  const char* hostname, int port, UINT64 deadline,
++                                                  FREERDP_TCP_HOST_CONNECT_FN hostConnect)
++{
++	int sockfd = hostConnect(context, hostname, port, deadline);
++	if ((sockfd >= 0) || settings->GatewayEnabled || settings->RemoteAssistanceMode ||
++	    (freerdp_get_last_error(context) != FREERDP_ERROR_DNS_NAME_NOT_FOUND))
++		return sockfd;
++
++	if ((settings->TargetNetAddress && (settings->TargetNetAddress[0] != '\0')) ||
++	    (settings->TargetNetAddressCount > 0))
++	{
++		freerdp_set_last_error_log(context, 0);
++		if (settings->TargetNetAddress && (settings->TargetNetAddress[0] != '\0'))
++			sockfd = hostConnect(context, settings->TargetNetAddress, port, deadline);
++
++		if ((sockfd < 0) && (settings->TargetNetAddressCount > 0))
++		{
++			WINPR_ASSERT(port <= UINT16_MAX);
++			sockfd = freerdp_tcp_connect_multi(context, settings->TargetNetAddresses,
++			                                   settings->TargetNetPorts,
++			                                   settings->TargetNetAddressCount, (UINT16)port, deadline);
++		}
++	}
++
++	const char* netbios = freerdp_tcp_redirect_netbios_name(settings, hostname);
++	if ((sockfd < 0) && netbios)
++	{
++		const UINT32 previousError = freerdp_get_last_error(context);
++		freerdp_set_last_error_log(context, 0);
++		sockfd = hostConnect(context, netbios, port, deadline);
++		/* A refused address says more than a name that did not resolve either. */
++		if ((sockfd < 0) && (freerdp_get_last_error(context) == FREERDP_ERROR_DNS_NAME_NOT_FOUND))
++			freerdp_set_last_error_log(context, previousError);
++	}
++	return sockfd;
++}
++
++#if defined(BUILD_TESTING_INTERNAL) && !defined(_WIN32) && defined(WINPR_HAVE_POLL_H)
++int freerdp_tcp_test_connect_host_with_fallback(rdpContext* context, rdpSettings* settings,
++                                                const char* hostname, int port, UINT64 deadline,
++                                                int (*hostConnect)(rdpContext* context,
++                                                                   const char* hostname, int port,
++                                                                   UINT64 deadline))
++{
++	return freerdp_tcp_connect_host_with_fallback(context, settings, hostname, port, deadline,
++	                                              hostConnect);
++}
++#endif
++
+ int freerdp_tcp_default_connect(rdpContext* context, rdpSettings* settings, const char* hostname,
+                                 int port, DWORD timeout)
+ {
+@@ -1962,26 +2131,8 @@ int freerdp_tcp_default_connect(rdpContext* context, rdpSettings* settings, cons
+ 		}
+ 
+ 		if (sockfd < 0)
+-			sockfd = freerdp_host_connect_deadline(context, hostname, port, connectDeadline);
+-
+-		if ((sockfd < 0) && !settings->GatewayEnabled && !settings->RemoteAssistanceMode &&
+-		    ((settings->TargetNetAddress && (settings->TargetNetAddress[0] != '\0')) ||
+-		     (settings->TargetNetAddressCount > 0)) &&
+-		    (freerdp_get_last_error(context) == FREERDP_ERROR_DNS_NAME_NOT_FOUND))
+-		{
+-			freerdp_set_last_error_log(context, 0);
+-			if (settings->TargetNetAddress && (settings->TargetNetAddress[0] != '\0'))
+-				sockfd = freerdp_host_connect_deadline(context, settings->TargetNetAddress, port,
+-				                                       connectDeadline);
+-
+-			if ((sockfd < 0) && (settings->TargetNetAddressCount > 0))
+-			{
+-				WINPR_ASSERT(port <= UINT16_MAX);
+-				sockfd = freerdp_tcp_connect_multi(
+-				    context, settings->TargetNetAddresses, settings->TargetNetPorts,
+-				    settings->TargetNetAddressCount, (UINT16)port, connectDeadline);
+-			}
+-		}
++			sockfd = freerdp_tcp_connect_host_with_fallback(
++			    context, settings, hostname, port, connectDeadline, freerdp_host_connect_deadline);
+ 	}
+ 
+ 	if (!vsock)
+@@ -2212,6 +2363,9 @@ rdpTransportLayer* freerdp_tcp_connect_layer(rdpContext* context, const char* ho
+ 	}
+ 
+ 	tcpLayer->sockfd = sockfd;
++	/* Recorded on the transport because ConnectLayer hooks may wrap this layer. */
++	transport_set_connect_peer_address(freerdp_get_transport(context),
++	                                   freerdp_tcp_get_peer_address(sockfd));
+ 
+ 	return layer;
+ 
+diff --git a/libfreerdp/core/tcp.h b/libfreerdp/core/tcp.h
+index a344490e9983bc78499938ad51164c3e0e0b0188..a11b064477ae4aa8f7ff6a30f29a909c48c2947f 100644
+--- a/libfreerdp/core/tcp.h
++++ b/libfreerdp/core/tcp.h
+@@ -95,6 +95,11 @@ FREERDP_LOCAL void freerdp_tcp_test_resolver_release(void);
+ 
+ WINPR_ATTR_NODISCARD
+ FREERDP_LOCAL LONG freerdp_tcp_test_active_resolvers(void);
++
++WINPR_ATTR_NODISCARD
++FREERDP_LOCAL int freerdp_tcp_test_connect_host_with_fallback(
++    rdpContext* context, rdpSettings* settings, const char* hostname, int port, UINT64 deadline,
++    int (*hostConnect)(rdpContext* context, const char* hostname, int port, UINT64 deadline));
+ #endif
+ #endif
+ 
+@@ -194,6 +199,12 @@ FREERDP_LOCAL struct addrinfo* freerdp_tcp_resolve_host(const char* hostname, in
+ WINPR_ATTR_NODISCARD
+ FREERDP_LOCAL char* freerdp_tcp_address_to_string(const struct sockaddr_storage* addr, BOOL* pIPv6);
+ 
++/** Like freerdp_tcp_address_to_string, but keeps the IPv6 scope so that the result can be
++ * connected to, and returns nullptr for addresses that cannot be (Unix sockets). */
++WINPR_ATTR_MALLOC(free, 1)
++WINPR_ATTR_NODISCARD
++FREERDP_LOCAL char* freerdp_tcp_address_to_string_scoped(const struct sockaddr_storage* addr);
++
+ FREERDP_LOCAL BOOL freerdp_tcp_set_nodelay(wLog* log, DWORD level, int sockfd);
+ 
+ #endif /* FREERDP_LIB_CORE_TCP_H */
+diff --git a/libfreerdp/core/test/TestGatewayIpv6Identity.c b/libfreerdp/core/test/TestGatewayIpv6Identity.c
+index 1b5062f7ba76741c792509bb67a4612f81ba0138..7e3e60a04d9465455e44a2409ab58a1c9d555c34 100644
+--- a/libfreerdp/core/test/TestGatewayIpv6Identity.c
++++ b/libfreerdp/core/test/TestGatewayIpv6Identity.c
+@@ -3,10 +3,25 @@
+ #include "../credssp_auth.h"
+ #include "../gateway/http.h"
+ #include "../gateway/identity.h"
++#include "../gateway/rdg.h"
++#include "../gateway/rpc.h"
+ #include "../gateway/rpc_client.h"
++#include "../tcp.h"
++#include "../transport.h"
+ 
++#include <freerdp/freerdp.h>
++#include <freerdp/error.h>
++#include <freerdp/transport_io.h>
++
++#include <arpa/inet.h>
++#include <net/if.h>
++#include <netdb.h>
++#include <netinet/in.h>
++#include <pthread.h>
+ #include <stdio.h>
+ #include <string.h>
++#include <sys/socket.h>
++#include <unistd.h>
+ 
+ #define TEST_CHECK(_condition)                                                                   \
+ 	do                                                                                           \
+@@ -148,10 +163,690 @@ fail:
+ 	return result;
+ }
+ 
++#define GATEWAY_NAME "gateway.example.test"
++#define PROXY_NAME "proxy.example.test"
++#define MAX_CONNECTS 4
++
++/* Same shape as the application's traffic hook: the layer the caller receives is not the TCP
++ * layer, and the requested name is what a multi-address gateway's resolver would be asked. */
++typedef struct
++{
++	rdpTransportIo original;
++	const char* mapTo;
++	BOOL plainLayer;
++	int port;
++	size_t count;
++	char hosts[MAX_CONNECTS][96];
++} PIN_HOOK;
++
++static PIN_HOOK gPinHook;
++
++static int pin_layer_read(void* context, void* data, int bytes)
++{
++	rdpTransportLayer* inner = (rdpTransportLayer*)context;
++	return inner->Read(inner->userContext, data, bytes);
++}
++
++static int pin_layer_write(void* context, const void* data, int bytes)
++{
++	rdpTransportLayer* inner = (rdpTransportLayer*)context;
++	return inner->Write(inner->userContext, data, bytes);
++}
++
++static BOOL pin_layer_wait(void* context, BOOL waitWrite, DWORD timeout)
++{
++	rdpTransportLayer* inner = (rdpTransportLayer*)context;
++	return inner->Wait(inner->userContext, waitWrite, timeout);
++}
++
++static HANDLE pin_layer_event(void* context)
++{
++	rdpTransportLayer* inner = (rdpTransportLayer*)context;
++	return inner->GetEvent(inner->userContext);
++}
++
++static BOOL pin_layer_close(void* context)
++{
++	transport_layer_free((rdpTransportLayer*)context);
++	return TRUE;
++}
++
++static BOOL pin_plain_close(WINPR_ATTR_UNUSED void* context)
++{
++	return TRUE;
++}
++
++static rdpTransportLayer* pin_connect_layer(rdpTransport* transport, const char* hostname,
++                                            WINPR_ATTR_UNUSED int port, DWORD timeout)
++{
++	if (gPinHook.count >= MAX_CONNECTS)
++		return nullptr;
++	(void)snprintf(gPinHook.hosts[gPinHook.count++], sizeof(gPinHook.hosts[0]), "%s", hostname);
++	if (gPinHook.plainLayer)
++	{
++		rdpTransportLayer* plain = transport_layer_new(transport, 0);
++		if (plain)
++			plain->Close = pin_plain_close;
++		return plain;
++	}
++
++	const BOOL named = (strcmp(hostname, GATEWAY_NAME) == 0) || (strcmp(hostname, PROXY_NAME) == 0);
++	const char* target = named ? gPinHook.mapTo : hostname;
++	rdpTransportLayer* inner =
++	    gPinHook.original.ConnectLayer(transport, target, gPinHook.port, timeout);
++	if (!inner)
++		return nullptr;
++	rdpTransportLayer* wrapped = transport_layer_new(transport, 0);
++	if (!wrapped)
++	{
++		transport_layer_free(inner);
++		return nullptr;
++	}
++	wrapped->userContext = inner;
++	wrapped->Read = pin_layer_read;
++	wrapped->Write = pin_layer_write;
++	wrapped->Wait = pin_layer_wait;
++	wrapped->GetEvent = pin_layer_event;
++	wrapped->Close = pin_layer_close;
++	return wrapped;
++}
++
++static int pin_listener(int family, const struct sockaddr* address, socklen_t length, int* port)
++{
++	int listener = socket(family, SOCK_STREAM, 0);
++	if (listener < 0)
++		return -1;
++	struct sockaddr_storage bound = WINPR_C_ARRAY_INIT;
++	socklen_t boundLength = sizeof(bound);
++	if ((bind(listener, address, length) != 0) || (listen(listener, MAX_CONNECTS) != 0) ||
++	    (getsockname(listener, (struct sockaddr*)&bound, &boundLength) != 0))
++	{
++		close(listener);
++		return -1;
++	}
++	*port = ntohs((family == AF_INET) ? ((struct sockaddr_in*)&bound)->sin_port
++	                                  : ((struct sockaddr_in6*)&bound)->sin6_port);
++	return listener;
++}
++
++static freerdp* pin_instance_new(void)
++{
++	freerdp* instance = freerdp_new();
++	if (!instance)
++		return nullptr;
++	instance->ContextSize = sizeof(rdpContext);
++	if (!freerdp_context_new(instance))
++	{
++		freerdp_free(instance);
++		return nullptr;
++	}
++	const rdpTransportIo* io = freerdp_get_io_callbacks(instance->context);
++	if (!io)
++	{
++		freerdp_context_free(instance);
++		freerdp_free(instance);
++		return nullptr;
++	}
++	memset(&gPinHook, 0, sizeof(gPinHook));
++	gPinHook.original = *io;
++	rdpTransportIo hooked = *io;
++	hooked.ConnectLayer = pin_connect_layer;
++	if (!freerdp_set_io_callbacks(instance->context, &hooked))
++	{
++		freerdp_context_free(instance);
++		freerdp_free(instance);
++		return nullptr;
++	}
++	return instance;
++}
++
++static void pin_instance_free(freerdp* instance)
++{
++	freerdp_context_free(instance);
++	freerdp_free(instance);
++}
++
++/* Connects three times as IN, OUT and replacement OUT do and returns what was asked for. */
++static BOOL pin_connect_three(freerdp* instance, BOOL pinPeer, char** peer)
++{
++	rdpTransport* transport = freerdp_get_transport(instance->context);
++	for (size_t index = 0; index < 3; index++)
++	{
++		rdpTransportLayer* layer = transport_connect_layer_pinned(
++		    transport, GATEWAY_NAME, gPinHook.port, 5000, pinPeer, peer);
++		if (!layer)
++			return FALSE;
++		transport_layer_free(layer);
++	}
++	return gPinHook.count == 3;
++}
++
++static BOOL test_channels_stay_on_first_peer(void)
++{
++	BOOL result = FALSE;
++	char* peer = nullptr;
++	struct sockaddr_in address = WINPR_C_ARRAY_INIT;
++	address.sin_family = AF_INET;
++	address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
++	freerdp* instance = pin_instance_new();
++	if (!instance)
++		return FALSE;
++	gPinHook.mapTo = "127.0.0.1";
++	const int listener =
++	    pin_listener(AF_INET, (struct sockaddr*)&address, sizeof(address), &gPinHook.port);
++	if ((listener >= 0) && pin_connect_three(instance, TRUE, &peer) && peer)
++	{
++		result = (strcmp(gPinHook.hosts[0], GATEWAY_NAME) == 0) &&
++		         (strcmp(gPinHook.hosts[1], "127.0.0.1") == 0) &&
++		         (strcmp(gPinHook.hosts[2], "127.0.0.1") == 0) && (strcmp(peer, "127.0.0.1") == 0);
++	}
++	if (listener >= 0)
++		close(listener);
++	free(peer);
++	pin_instance_free(instance);
++	return result;
++}
++
++static BOOL test_proxy_connection_is_not_pinned(void)
++{
++	BOOL result = FALSE;
++	char* peer = nullptr;
++	struct sockaddr_in address = WINPR_C_ARRAY_INIT;
++	address.sin_family = AF_INET;
++	address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
++	freerdp* instance = pin_instance_new();
++	if (!instance)
++		return FALSE;
++	gPinHook.mapTo = "127.0.0.1";
++	const int listener =
++	    pin_listener(AF_INET, (struct sockaddr*)&address, sizeof(address), &gPinHook.port);
++	if ((listener >= 0) && pin_connect_three(instance, FALSE, &peer))
++	{
++		result = !peer && (strcmp(gPinHook.hosts[0], GATEWAY_NAME) == 0) &&
++		         (strcmp(gPinHook.hosts[1], GATEWAY_NAME) == 0) &&
++		         (strcmp(gPinHook.hosts[2], GATEWAY_NAME) == 0);
++	}
++	if (listener >= 0)
++		close(listener);
++	pin_instance_free(instance);
++	return result;
++}
++
++static BOOL test_layer_without_tcp_peer_keeps_hostname(void)
++{
++	BOOL result = FALSE;
++	char* peer = nullptr;
++	freerdp* instance = pin_instance_new();
++	if (!instance)
++		return FALSE;
++	gPinHook.plainLayer = TRUE;
++	if (pin_connect_three(instance, TRUE, &peer))
++		result = !peer && (strcmp(gPinHook.hosts[1], GATEWAY_NAME) == 0) &&
++		         (strcmp(gPinHook.hosts[2], GATEWAY_NAME) == 0);
++	pin_instance_free(instance);
++	return result;
++}
++
++/* Accepts and closes, so that the gateway code gets past connecting and then fails its TLS
++ * handshake right away. */
++typedef struct
++{
++	int listener;
++	size_t connections;
++} PIN_REFUSER;
++
++static void* pin_refuser_run(void* argument)
++{
++	PIN_REFUSER* refuser = (PIN_REFUSER*)argument;
++	for (size_t index = 0; index < refuser->connections; index++)
++	{
++		const int connection = accept(refuser->listener, nullptr, nullptr);
++		if (connection >= 0)
++			close(connection);
++	}
++	return nullptr;
++}
++
++static BOOL pin_wiring_setup(freerdp** instance, BOOL useProxy, int* listener,
++                             PIN_REFUSER* refuser, pthread_t* thread)
++{
++	struct sockaddr_in address = WINPR_C_ARRAY_INIT;
++	address.sin_family = AF_INET;
++	address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
++	*instance = pin_instance_new();
++	if (!*instance)
++		return FALSE;
++	gPinHook.mapTo = "127.0.0.1";
++	*listener = pin_listener(AF_INET, (struct sockaddr*)&address, sizeof(address), &gPinHook.port);
++	if (*listener < 0)
++		return FALSE;
++	/* A connection that never comes must not hang the test. */
++	struct timeval limit = { .tv_sec = 10, .tv_usec = 0 };
++	if (setsockopt(*listener, SOL_SOCKET, SO_RCVTIMEO, &limit, sizeof(limit)) != 0)
++		return FALSE;
++	rdpSettings* settings = (*instance)->context->settings;
++	if (!freerdp_settings_set_string(settings, FreeRDP_GatewayHostname, GATEWAY_NAME) ||
++	    !freerdp_settings_set_uint32(settings, FreeRDP_GatewayPort, (UINT32)gPinHook.port))
++		return FALSE;
++	/* Ignore explicitly, a proxy in the environment of the test run must not change the route. */
++	if (!freerdp_settings_set_uint32(settings, FreeRDP_ProxyType,
++	                                 useProxy ? PROXY_TYPE_HTTP : PROXY_TYPE_IGNORE))
++		return FALSE;
++	if (useProxy && (!freerdp_settings_set_string(settings, FreeRDP_ProxyHostname, PROXY_NAME) ||
++	                 !freerdp_settings_set_uint16(settings, FreeRDP_ProxyPort, 3128)))
++		return FALSE;
++	refuser->listener = *listener;
++	refuser->connections = 2;
++	return pthread_create(thread, nullptr, pin_refuser_run, refuser) == 0;
++}
++
++static BOOL pin_wiring_hosts_match(BOOL useProxy)
++{
++	/* Behind a proxy the peer is the proxy, which says nothing about the gateway node. */
++	const char* first = useProxy ? PROXY_NAME : GATEWAY_NAME;
++	const char* second = useProxy ? PROXY_NAME : "127.0.0.1";
++	return (gPinHook.count == 2) && (strcmp(gPinHook.hosts[0], first) == 0) &&
++	       (strcmp(gPinHook.hosts[1], second) == 0);
++}
++
++static BOOL test_rpc_channels_are_wired_to_first_peer(BOOL useProxy)
++{
++	BOOL result = FALSE;
++	int listener = -1;
++	pthread_t thread;
++	PIN_REFUSER refuser = WINPR_C_ARRAY_INIT;
++	freerdp* instance = nullptr;
++	RpcClient* client = nullptr;
++	RpcOutChannel channel = WINPR_C_ARRAY_INIT;
++	const BOOL started = pin_wiring_setup(&instance, useProxy, &listener, &refuser, &thread);
++	if (started)
++	{
++		client = rpc_client_new(instance->context, 4096);
++		channel.common.client = client;
++		if (client)
++		{
++			/* Both fail in the TLS handshake; only where they connected matters here. */
++			const int first = rpc_out_channel_replacement_connect(&channel, 5000);
++			freerdp_tls_free(channel.common.tls);
++			channel.common.tls = nullptr;
++			const int second = rpc_out_channel_replacement_connect(&channel, 5000);
++			freerdp_tls_free(channel.common.tls);
++			result = (first < 0) && (second < 0) && pin_wiring_hosts_match(useProxy);
++		}
++		(void)shutdown(listener, SHUT_RDWR);
++		(void)pthread_join(thread, nullptr);
++	}
++	if (listener >= 0)
++		close(listener);
++	rpc_client_free(client);
++	if (instance)
++		pin_instance_free(instance);
++	return result;
++}
++
++static BOOL test_rdg_channels_are_wired_to_first_peer(BOOL useProxy)
++{
++	BOOL result = FALSE;
++	int listener = -1;
++	pthread_t thread;
++	PIN_REFUSER refuser = WINPR_C_ARRAY_INIT;
++	freerdp* instance = nullptr;
++	rdpRdg* rdg = nullptr;
++	const BOOL started = pin_wiring_setup(&instance, useProxy, &listener, &refuser, &thread);
++	if (started)
++	{
++		rdg = rdg_new(instance->context);
++		if (rdg)
++		{
++			const BOOL out = rdg_test_tls_connect(rdg, FALSE, 5000);
++			const BOOL in = rdg_test_tls_connect(rdg, TRUE, 5000);
++			result = !out && !in && pin_wiring_hosts_match(useProxy);
++		}
++		(void)shutdown(listener, SHUT_RDWR);
++		(void)pthread_join(thread, nullptr);
++	}
++	if (listener >= 0)
++		close(listener);
++	rdg_free(rdg);
++	if (instance)
++		pin_instance_free(instance);
++	return result;
++}
++
++/* macOS gives lo0 the link-local fe80::1, so a scoped peer can be connected to for real. */
++static BOOL test_scoped_peer_is_reconnectable(void)
++{
++#if defined(__APPLE__)
++	BOOL result = FALSE;
++	char* peer = nullptr;
++	char expected[64] = WINPR_C_ARRAY_INIT;
++	struct sockaddr_in6 address = WINPR_C_ARRAY_INIT;
++	address.sin6_family = AF_INET6;
++	address.sin6_scope_id = if_nametoindex("lo0");
++	TEST_CHECK(inet_pton(AF_INET6, "fe80::1", &address.sin6_addr) == 1);
++	freerdp* instance = pin_instance_new();
++	if (!instance)
++		return FALSE;
++	gPinHook.mapTo = "fe80::1%lo0";
++	const int listener =
++	    pin_listener(AF_INET6, (struct sockaddr*)&address, sizeof(address), &gPinHook.port);
++	if (listener < 0)
++	{
++		(void)fprintf(stderr, "skip scoped reconnect: fe80::1%%lo0 is not available\n");
++		pin_instance_free(instance);
++		return TRUE;
++	}
++	(void)snprintf(expected, sizeof(expected), "fe80::1%%%u", (unsigned)address.sin6_scope_id);
++	if (pin_connect_three(instance, TRUE, &peer) && peer)
++		result = (strcmp(peer, expected) == 0) && (strcmp(gPinHook.hosts[1], expected) == 0) &&
++		         (strcmp(gPinHook.hosts[2], expected) == 0);
++	close(listener);
++	free(peer);
++	pin_instance_free(instance);
++	return result;
++#else
++	return TRUE;
++#endif
++}
++
++static BOOL scoped_string_equals(const struct sockaddr_storage* address, const char* expected)
++{
++	char* text = freerdp_tcp_address_to_string_scoped(address);
++	const BOOL equal = text && (strcmp(text, expected) == 0);
++	free(text);
++	return equal;
++}
++
++static BOOL test_scoped_address_strings(void)
++{
++	struct sockaddr_storage storage = WINPR_C_ARRAY_INIT;
++	struct sockaddr_in6* ipv6 = (struct sockaddr_in6*)&storage;
++	ipv6->sin6_family = AF_INET6;
++	TEST_CHECK(inet_pton(AF_INET6, "fe80::42", &ipv6->sin6_addr) == 1);
++	ipv6->sin6_scope_id = 7;
++	TEST_CHECK(scoped_string_equals(&storage, "fe80::42%7"));
++
++	/* ClientAddress keeps its unscoped form, the server parses it. */
++	BOOL isIPv6 = FALSE;
++	char* unscoped = freerdp_tcp_address_to_string(&storage, &isIPv6);
++	const BOOL unscopedMatches = unscoped && isIPv6 && (strcmp(unscoped, "fe80::42") == 0);
++	free(unscoped);
++	TEST_CHECK(unscopedMatches);
++
++	ipv6->sin6_scope_id = UINT32_MAX;
++	TEST_CHECK(scoped_string_equals(&storage, "fe80::42%4294967295"));
++
++	ipv6->sin6_scope_id = 0;
++	TEST_CHECK(inet_pton(AF_INET6, "2001:db8::42", &ipv6->sin6_addr) == 1);
++	TEST_CHECK(scoped_string_equals(&storage, "2001:db8::42"));
++
++	/* The longest possible text must not be cut off. */
++	TEST_CHECK(inet_pton(AF_INET6, "ffff:ffff:ffff:ffff:ffff:ffff:255.255.255.255",
++	                     &ipv6->sin6_addr) == 1);
++	ipv6->sin6_scope_id = UINT32_MAX;
++	char* longest = freerdp_tcp_address_to_string_scoped(&storage);
++	const BOOL longestKept = longest && (strstr(longest, "%4294967295") != nullptr);
++	free(longest);
++	TEST_CHECK(longestKept);
++
++	memset(&storage, 0, sizeof(storage));
++	struct sockaddr_in* ipv4 = (struct sockaddr_in*)&storage;
++	ipv4->sin_family = AF_INET;
++	TEST_CHECK(inet_pton(AF_INET, "192.0.2.1", &ipv4->sin_addr) == 1);
++	TEST_CHECK(scoped_string_equals(&storage, "192.0.2.1"));
++
++	memset(&storage, 0, sizeof(storage));
++	storage.ss_family = AF_UNIX;
++	char* unixAddress = freerdp_tcp_address_to_string_scoped(&storage);
++	TEST_CHECK(!unixAddress);
++	free(unixAddress);
++	TEST_CHECK(!freerdp_tcp_address_to_string_scoped(nullptr));
++	return TRUE;
++}
++
++#define FALLBACK_FQDN "target.corp.example.test"
++#define FALLBACK_NETBIOS "TARGET"
++#define FALLBACK_IP "192.0.2.10"
++#define FALLBACK_DEADLINE 123456ULL
++
++typedef struct
++{
++	size_t count;
++	const char* hosts[4];
++	UINT64 deadlines[4];
++	const char* succeedOn;
++	UINT32 failureError;
++	const char* refusedHost;
++	BOOL abortAfterFirst;
++} FALLBACK_RECORD;
++
++static FALLBACK_RECORD gFallback;
++
++static int fallback_connect(rdpContext* context, const char* hostname, WINPR_ATTR_UNUSED int port,
++                            UINT64 deadline)
++{
++	if (gFallback.count < ARRAYSIZE(gFallback.hosts))
++	{
++		gFallback.hosts[gFallback.count] = hostname;
++		gFallback.deadlines[gFallback.count] = deadline;
++		gFallback.count++;
++	}
++	if (gFallback.succeedOn && (strcmp(hostname, gFallback.succeedOn) == 0))
++		return 42;
++	/* The real connector re-checks the abort event before each name. */
++	if (gFallback.abortAfterFirst && (gFallback.count > 1))
++		freerdp_set_last_error_if_not(context, FREERDP_ERROR_CONNECT_CANCELLED);
++	else if (gFallback.refusedHost && (strcmp(hostname, gFallback.refusedHost) == 0))
++		freerdp_set_last_error_if_not(context, FREERDP_ERROR_CONNECT_FAILED);
++	else
++		freerdp_set_last_error_if_not(context, gFallback.failureError);
++	return -1;
++}
++
++static BOOL fallback_settings(rdpSettings* settings, UINT32 flags, const char* targetAddress,
++                              UINT32 prefer)
++{
++	settings->RedirectionFlags = flags;
++	settings->RedirectionPreferType = prefer;
++	return freerdp_settings_set_string(settings, FreeRDP_RedirectionTargetFQDN, FALLBACK_FQDN) &&
++	       freerdp_settings_set_string(settings, FreeRDP_RedirectionTargetNetBiosName,
++	                                   FALLBACK_NETBIOS) &&
++	       freerdp_settings_set_string(settings, FreeRDP_TargetNetAddress, targetAddress);
++}
++
++static int fallback_run(rdpContext* context, const char* hostname, const char* succeedOn,
++                        UINT32 failureError)
++{
++	const char* refusedHost = gFallback.refusedHost;
++	const BOOL abortAfterFirst = gFallback.abortAfterFirst;
++	memset(&gFallback, 0, sizeof(gFallback));
++	gFallback.succeedOn = succeedOn;
++	gFallback.failureError = failureError;
++	gFallback.refusedHost = refusedHost;
++	gFallback.abortAfterFirst = abortAfterFirst;
++	freerdp_set_last_error_log(context, 0);
++	return freerdp_tcp_test_connect_host_with_fallback(
++	    context, context->settings, hostname, 3389, FALLBACK_DEADLINE, fallback_connect);
++}
++
++static BOOL test_redirect_falls_back_to_netbios(void)
++{
++	const UINT32 dnsError = FREERDP_ERROR_DNS_NAME_NOT_FOUND;
++	const UINT32 names = LB_TARGET_FQDN | LB_TARGET_NETBIOS_NAME;
++	BOOL result = FALSE;
++	freerdp* instance = freerdp_new();
++	if (!instance)
++		return FALSE;
++	instance->ContextSize = sizeof(rdpContext);
++	if (!freerdp_context_new(instance))
++	{
++		freerdp_free(instance);
++		return FALSE;
++	}
++	rdpContext* context = instance->context;
++	rdpSettings* settings = context->settings;
++
++#define FALLBACK_CHECK(_condition)                                                               \
++	do                                                                                           \
++	{                                                                                            \
++		if (!(_condition))                                                                       \
++		{                                                                                        \
++			(void)fprintf(stderr, "%s:%d: check failed: %s\n", __FILE__, __LINE__, #_condition); \
++			goto fail;                                                                           \
++		}                                                                                        \
++	} while (0)
++
++	/* FQDN and NetBIOS only: same deadline, and the error of the failed name is gone. */
++	FALLBACK_CHECK(fallback_settings(settings, names, "", 0));
++	FALLBACK_CHECK(fallback_run(context, FALLBACK_FQDN, FALLBACK_NETBIOS, dnsError) == 42);
++	FALLBACK_CHECK(gFallback.count == 2);
++	FALLBACK_CHECK(strcmp(gFallback.hosts[0], FALLBACK_FQDN) == 0);
++	FALLBACK_CHECK(strcmp(gFallback.hosts[1], FALLBACK_NETBIOS) == 0);
++	FALLBACK_CHECK(gFallback.deadlines[0] == FALLBACK_DEADLINE);
++	FALLBACK_CHECK(gFallback.deadlines[1] == FALLBACK_DEADLINE);
++	FALLBACK_CHECK(freerdp_get_last_error(context) == FREERDP_ERROR_SUCCESS);
++
++	/* Both names fail: the failure still reads as a DNS failure. */
++	FALLBACK_CHECK(fallback_run(context, FALLBACK_FQDN, nullptr, dnsError) == -1);
++	FALLBACK_CHECK(gFallback.count == 2);
++	FALLBACK_CHECK(freerdp_get_last_error(context) == FREERDP_ERROR_DNS_NAME_NOT_FOUND);
++
++	/* A target address is still tried before the NetBIOS name. */
++	FALLBACK_CHECK(fallback_settings(settings, names | LB_TARGET_NET_ADDRESS, FALLBACK_IP, 0));
++	FALLBACK_CHECK(fallback_run(context, FALLBACK_FQDN, FALLBACK_IP, dnsError) == 42);
++	FALLBACK_CHECK(gFallback.count == 2);
++	FALLBACK_CHECK(strcmp(gFallback.hosts[1], FALLBACK_IP) == 0);
++	FALLBACK_CHECK(fallback_run(context, FALLBACK_FQDN, FALLBACK_NETBIOS, dnsError) == 42);
++	FALLBACK_CHECK(gFallback.count == 3);
++	FALLBACK_CHECK(strcmp(gFallback.hosts[2], FALLBACK_NETBIOS) == 0);
++	FALLBACK_CHECK(gFallback.deadlines[2] == FALLBACK_DEADLINE);
++
++	/* A refused target address is the better report when the NetBIOS name fails DNS too. */
++	gFallback.refusedHost = FALLBACK_IP;
++	FALLBACK_CHECK(fallback_run(context, FALLBACK_FQDN, nullptr, dnsError) == -1);
++	FALLBACK_CHECK(gFallback.count == 3);
++	FALLBACK_CHECK(freerdp_get_last_error(context) == FREERDP_ERROR_CONNECT_FAILED);
++	gFallback.refusedHost = nullptr;
++
++	/* Cancelling while falling back stays a cancellation. */
++	gFallback.abortAfterFirst = TRUE;
++	FALLBACK_CHECK(fallback_run(context, FALLBACK_FQDN, nullptr, dnsError) == -1);
++	FALLBACK_CHECK(freerdp_get_last_error(context) == FREERDP_ERROR_CONNECT_CANCELLED);
++	gFallback.abortAfterFirst = FALSE;
++
++	/* Load balancing info keeps the original host, whatever the names in the PDU say. */
++	FALLBACK_CHECK(fallback_settings(settings, names | LB_LOAD_BALANCE_INFO, "", 0));
++	FALLBACK_CHECK(fallback_run(context, FALLBACK_FQDN, FALLBACK_NETBIOS, dnsError) == -1);
++	FALLBACK_CHECK(gFallback.count == 1);
++
++	/* A resolved but unreachable FQDN is not a reason to change the target. */
++	FALLBACK_CHECK(fallback_settings(settings, names, "", 0));
++	FALLBACK_CHECK(fallback_run(context, FALLBACK_FQDN, nullptr, FREERDP_ERROR_CONNECT_FAILED) ==
++	               -1);
++	FALLBACK_CHECK(gFallback.count == 1);
++
++	/* Cancelling is neither. */
++	FALLBACK_CHECK(fallback_run(context, FALLBACK_FQDN, nullptr, FREERDP_ERROR_CONNECT_CANCELLED) ==
++	               -1);
++	FALLBACK_CHECK(gFallback.count == 1);
++	FALLBACK_CHECK(freerdp_get_last_error(context) == FREERDP_ERROR_CONNECT_CANCELLED);
++
++	/* Only the redirected FQDN falls back. */
++	FALLBACK_CHECK(fallback_run(context, "other.example.test", FALLBACK_NETBIOS, dnsError) == -1);
++	FALLBACK_CHECK(gFallback.count == 1);
++
++	/* The NetBIOS name itself has nowhere further to go. */
++	FALLBACK_CHECK(fallback_run(context, FALLBACK_NETBIOS, nullptr, dnsError) == -1);
++	FALLBACK_CHECK(gFallback.count == 1);
++
++	/* The server has to have sent both names. */
++	FALLBACK_CHECK(fallback_settings(settings, LB_TARGET_FQDN, "", 0));
++	FALLBACK_CHECK(fallback_run(context, FALLBACK_FQDN, FALLBACK_NETBIOS, dnsError) == -1);
++	FALLBACK_CHECK(gFallback.count == 1);
++
++	/* Preference groups: 06 = FQDN only, 03 = NetBIOS only, 03 << 3 = NetBIOS as second. */
++	FALLBACK_CHECK(fallback_settings(settings, names, "", 06));
++	FALLBACK_CHECK(fallback_run(context, FALLBACK_FQDN, FALLBACK_NETBIOS, dnsError) == -1);
++	FALLBACK_CHECK(gFallback.count == 1);
++	FALLBACK_CHECK(fallback_settings(settings, names, "", 06 | (03 << 3)));
++	FALLBACK_CHECK(fallback_run(context, FALLBACK_FQDN, FALLBACK_NETBIOS, dnsError) == 42);
++	FALLBACK_CHECK(gFallback.count == 2);
++
++	/* Gateways resolve the target themselves. */
++	FALLBACK_CHECK(fallback_settings(settings, names, "", 0));
++	settings->GatewayEnabled = TRUE;
++	FALLBACK_CHECK(fallback_run(context, FALLBACK_FQDN, FALLBACK_NETBIOS, dnsError) == -1);
++	FALLBACK_CHECK(gFallback.count == 1);
++	settings->GatewayEnabled = FALSE;
++
++	/* A connection that works is left alone. */
++	FALLBACK_CHECK(fallback_run(context, FALLBACK_FQDN, FALLBACK_FQDN, dnsError) == 42);
++	FALLBACK_CHECK(gFallback.count == 1);
++	result = TRUE;
++
++fail:
++	freerdp_context_free(instance);
++	freerdp_free(instance);
++	return result;
++}
++
++/* The whole path with the real resolver. The empty label cannot resolve anywhere, with or
++ * without a network, and the loopback literal needs no DNS. */
++static BOOL test_default_connect_falls_back_to_netbios(void)
++{
++	BOOL result = FALSE;
++	int port = 0;
++	struct sockaddr_in address = WINPR_C_ARRAY_INIT;
++	address.sin_family = AF_INET;
++	address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
++	freerdp* instance = pin_instance_new();
++	if (!instance)
++		return FALSE;
++	const int listener = pin_listener(AF_INET, (struct sockaddr*)&address, sizeof(address), &port);
++	rdpSettings* settings = instance->context->settings;
++	settings->RedirectionFlags = LB_TARGET_FQDN | LB_TARGET_NETBIOS_NAME;
++	if ((listener >= 0) &&
++	    freerdp_settings_set_string(settings, FreeRDP_RedirectionTargetFQDN, "target..invalid") &&
++	    freerdp_settings_set_string(settings, FreeRDP_RedirectionTargetNetBiosName, "127.0.0.1"))
++	{
++		const int sockfd = freerdp_tcp_default_connect(instance->context, settings,
++		                                               "target..invalid", port, 30000);
++		result = sockfd >= 0;
++		if (sockfd >= 0)
++			close(sockfd);
++	}
++	if (listener >= 0)
++		close(listener);
++	pin_instance_free(instance);
++	return result;
++}
++
+ int TestGatewayIpv6Identity(int argc, char* argv[])
+ {
+ 	WINPR_UNUSED(argc);
+ 	WINPR_UNUSED(argv);
++	if (!test_scoped_address_strings())
++		return -1;
++	if (!test_channels_stay_on_first_peer())
++		return -1;
++	if (!test_proxy_connection_is_not_pinned())
++		return -1;
++	if (!test_layer_without_tcp_peer_keeps_hostname())
++		return -1;
++	if (!test_rpc_channels_are_wired_to_first_peer(FALSE))
++		return -1;
++	if (!test_rpc_channels_are_wired_to_first_peer(TRUE))
++		return -1;
++	if (!test_rdg_channels_are_wired_to_first_peer(FALSE))
++		return -1;
++	if (!test_rdg_channels_are_wired_to_first_peer(TRUE))
++		return -1;
++	if (!test_default_connect_falls_back_to_netbios())
++		return -1;
++	if (!test_scoped_peer_is_reconnectable())
++		return -1;
++	if (!test_redirect_falls_back_to_netbios())
++		return -1;
+ 	if (!test_gateway_transport_is_separate_from_identity())
+ 		return -1;
+ 	if (!test_gateway_http_host_uses_identity_authority())
+diff --git a/libfreerdp/core/test/TestTcpHappyEyeballs.c b/libfreerdp/core/test/TestTcpHappyEyeballs.c
+index 90b1eedd0668bcc574d5fa8d258229ae45672d53..63863f1dec4a0e2e73472784c300c250cec98448 100644
+--- a/libfreerdp/core/test/TestTcpHappyEyeballs.c
++++ b/libfreerdp/core/test/TestTcpHappyEyeballs.c
+@@ -415,10 +415,87 @@ static BOOL test_resolver_cancel_releases_late_worker_result(void)
+ 	return test_resolver_late_result_is_freed_once(FREERDP_TCP_TEST_RESOLVE_CANCELLED, TRUE);
+ }
+ 
++typedef struct
++{
++	volatile LONG started;
++	volatile LONG resolved;
++	volatile LONG freed;
++} GIVE_UP_COUNTS;
++
++static UINT64 give_up_now(WINPR_ATTR_UNUSED void* userData)
++{
++	return 0;
++}
++
++/* Gives up only once this round's worker is on its way out, while it is finishing. */
++static BOOL give_up_cancelled(void* userData)
++{
++	GIVE_UP_COUNTS* counts = (GIVE_UP_COUNTS*)userData;
++	const LONG round = InterlockedIncrement(&counts->started);
++	while (InterlockedCompareExchange(&counts->resolved, 0, 0) < round)
++		Sleep(0);
++	return TRUE;
++}
++
++static int give_up_resolve(void* userData, WINPR_ATTR_UNUSED const char* hostname,
++                           WINPR_ATTR_UNUSED const char* service,
++                           WINPR_ATTR_UNUSED const struct addrinfo* hints, struct addrinfo** result)
++{
++	GIVE_UP_COUNTS* counts = (GIVE_UP_COUNTS*)userData;
++	(void)InterlockedIncrement(&counts->resolved);
++	*result = (struct addrinfo*)calloc(1, sizeof(struct addrinfo));
++	return *result ? 0 : EAI_MEMORY;
++}
++
++static void give_up_free(void* userData, struct addrinfo* result)
++{
++	GIVE_UP_COUNTS* counts = (GIVE_UP_COUNTS*)userData;
++	free(result);
++	(void)InterlockedIncrement(&counts->freed);
++}
++
++/* The caller gives up at the moment the worker finishes, again and again. A sanitizer build
++ * reports it if either side touches what the other one has released. */
++static BOOL test_resolver_give_up_races_worker_exit(void)
++{
++	enum
++	{
++		ROUNDS = 2000
++	};
++	static GIVE_UP_COUNTS counts;
++	FREERDP_TCP_RESOLVE_TEST_OPS ops = WINPR_C_ARRAY_INIT;
++	ops.userData = &counts;
++	ops.now = give_up_now;
++	ops.cancelled = give_up_cancelled;
++	ops.resolve = give_up_resolve;
++	ops.freeResult = give_up_free;
++
++	for (size_t round = 0; round < ROUNDS; round++)
++	{
++		struct addrinfo* result = nullptr;
++		const FREERDP_TCP_TEST_RESOLVE_STATUS status =
++		    freerdp_tcp_test_resolve_host_bounded("gateway.invalid", 3389, 1000, &result, &ops);
++		TEST_CHECK(status == FREERDP_TCP_TEST_RESOLVE_CANCELLED);
++		TEST_CHECK(result == nullptr);
++		for (size_t wait = 0; (wait < 5000) && (freerdp_tcp_test_active_resolvers() != 0); wait++)
++			Sleep(1);
++		TEST_CHECK(freerdp_tcp_test_active_resolvers() == 0);
++	}
++	for (size_t wait = 0; (wait < 5000) && (InterlockedCompareExchange(&counts.freed, 0, 0) !=
++	                                        InterlockedCompareExchange(&counts.resolved, 0, 0));
++	     wait++)
++		Sleep(1);
++	TEST_CHECK(InterlockedCompareExchange(&counts.resolved, 0, 0) == ROUNDS);
++	TEST_CHECK(InterlockedCompareExchange(&counts.freed, 0, 0) == ROUNDS);
++	return TRUE;
++}
++
+ int TestTcpHappyEyeballs(int argc, char* argv[])
+ {
+ 	WINPR_UNUSED(argc);
+ 	WINPR_UNUSED(argv);
++	if (!test_resolver_give_up_races_worker_exit())
++		return -1;
+ 	if (!test_late_alternate_and_loser_cleanup())
+ 		return -1;
+ 	if (!test_deadline_closes_pending_socket())
+diff --git a/libfreerdp/core/transport.c b/libfreerdp/core/transport.c
+index 78c464fcd020070be8b2a20eea4181fbf69a359d..365a36987ccdf1d1c471465fe79e618bb6f7cf8c 100644
+--- a/libfreerdp/core/transport.c
++++ b/libfreerdp/core/transport.c
+@@ -101,6 +101,7 @@ struct rdp_transport
+ 	HANDLE ioEvent;
+ 	BOOL useIoEvent;
+ 	BOOL earlyUserAuth;
++	char* connectPeerAddress;
+ };
+ 
+ #if defined(__OHOS__) || defined(__MUSL__)
+@@ -1712,6 +1713,34 @@ rdpTransportLayer* transport_connect_layer(rdpTransport* transport, const char*
+ 	return rc;
+ }
+ 
++void transport_set_connect_peer_address(rdpTransport* transport, char* peerAddress)
++{
++	WINPR_ASSERT(transport);
++	free(transport->connectPeerAddress);
++	transport->connectPeerAddress = peerAddress;
++}
++
++rdpTransportLayer* transport_connect_layer_pinned(rdpTransport* transport, const char* hostname,
++                                                  int port, DWORD timeout, BOOL pinPeer,
++                                                  char** pinnedPeer)
++{
++	WINPR_ASSERT(transport);
++	WINPR_ASSERT(pinnedPeer);
++
++	transport_set_connect_peer_address(transport, nullptr);
++	rdpTransportLayer* layer = transport_connect_layer(
++	    transport, *pinnedPeer ? *pinnedPeer : hostname, port, timeout);
++	/* A layer that is not backed by freerdp_tcp_connect_layer reports no peer and keeps
++	 * connecting by hostname. */
++	if (layer && pinPeer && !*pinnedPeer)
++	{
++		*pinnedPeer = transport->connectPeerAddress;
++		transport->connectPeerAddress = nullptr;
++	}
++	transport_set_connect_peer_address(transport, nullptr);
++	return layer;
++}
++
+ static rdpTransportLayer* transport_default_connect_layer(rdpTransport* transport,
+                                                           const char* hostname, int port,
+                                                           DWORD timeout)
+@@ -1951,6 +1980,7 @@ void transport_free(rdpTransport* transport)
+ 		LeaveCriticalSection(&(transport->WriteLock));
+ 	DeleteCriticalSection(&(transport->WriteLock));
+ 	WLog_Discard(transport->log);
++	free(transport->connectPeerAddress);
+ 	free(transport);
+ }
+ 
+diff --git a/libfreerdp/core/transport.h b/libfreerdp/core/transport.h
+index 469e237b60cf51f77103ba93e33cf8129aa88ab4..26f935966531237795a6e6d869215a2e307fa907 100644
+--- a/libfreerdp/core/transport.h
++++ b/libfreerdp/core/transport.h
+@@ -232,6 +232,16 @@ WINPR_ATTR_NODISCARD
+ FREERDP_LOCAL rdpTransportLayer*
+ transport_connect_layer(rdpTransport* transport, const char* hostname, int port, DWORD timeout);
+ 
++/** Records the peer of the TCP connection being made, taking ownership of peerAddress. */
++FREERDP_LOCAL void transport_set_connect_peer_address(rdpTransport* transport, char* peerAddress);
++
++/** Connects to *pinnedPeer if set, otherwise to hostname. With pinPeer, the first peer reached
++ * is stored in *pinnedPeer, so gateway channels of one connection stay on one gateway node. */
++WINPR_ATTR_NODISCARD
++FREERDP_LOCAL rdpTransportLayer*
++transport_connect_layer_pinned(rdpTransport* transport, const char* hostname, int port,
++                               DWORD timeout, BOOL pinPeer, char** pinnedPeer);
++
+ FREERDP_LOCAL void transport_free(rdpTransport* transport);
+ 
+ WINPR_ATTR_MALLOC(transport_free, 1)

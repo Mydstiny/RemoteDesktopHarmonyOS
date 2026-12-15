@@ -1,34 +1,25 @@
-import { RemoteTextHelperSettings } from './RemoteTextHelperSettings';
+import { liquidSlider } from './ui/LiquidSlider';
 import { HarmonySystemKeyCapture } from '../services/HarmonySystemKeyCapture';
 import { deviceInfo } from '@kit.BasicServicesKit';
 import { pasteboard } from '@kit.BasicServicesKit';
 import { common } from '@kit.AbilityKit';
 import { AppSheetHeader } from './AppSheetHeader';
-import { settingsVisualIsModern } from '../services/SettingsVisualStylePolicy';
-import { appUiOnAccentText } from '../common/AppUiColorPolicy';
-import { LengthMetrics, promptAction } from '@kit.ArkUI';
+import { AppSettingsSwitchRow } from './AppSettingsSwitchRow';
 import {
-  RemoteCustomShortcut,
-  RemoteCustomShortcutKeyGroup,
-  RemoteCustomShortcutKeyOption,
-  RemoteCustomShortcutEditorLayout,
-  RemoteCustomShortcutUpdate,
-  remoteCustomShortcutEditorLayout,
-  remoteCustomShortcutKeyGroupForKeyCode,
-  remoteCustomShortcutKeyOptions,
-  remoteCustomShortcutAvailableOnPlatform,
-  remoteCustomShortcutKeyAvailableOnPlatform,
-  remoteCustomShortcutLabelForPlatform,
-  removeRemoteCustomShortcut,
-  moveRemoteCustomShortcut,
-  upsertRemoteCustomShortcutSteps,
-  remoteCustomShortcutSteps,
-  remoteCustomShortcutStepsLabel,
-  remoteCustomShortcutDisplayName,
-  REMOTE_CUSTOM_SHORTCUT_GROUPS,
-  REMOTE_CUSTOM_SHORTCUT_MAX_STEPS,
-  REMOTE_CUSTOM_SHORTCUT_NAME_MAX
-} from '../services/RemoteCustomShortcutPolicy';
+  appUiAccentTextOnSurface,
+  appUiButtonFill,
+  appUiLayer,
+  appUiOnAccentText,
+  appUiSwitchOnColor
+} from '../common/AppUiColorPolicy';
+import { AppConfig, Palette, themePalette } from '../common/Theme';
+import { AppRadius, AppSize, AppSpace, AppStroke, AppType, AppWeight } from '../common/AppTokens';
+import { AppButton, AppButtonKind, AppButtonSize } from './ui/AppButton';
+import { AppChoiceRow } from './ui/AppChoiceRow';
+import { appConfirm, appToast, AppToastKind } from './ui/AppFeedback';
+import { AppGroup, AppGroupDivider } from './ui/AppGroup';
+import { AppIconButton, AppIconTone } from './ui/AppIconButton';
+import { ColorMetrics, LengthMetrics } from '@kit.ArkUI';
 import { defaultRemoteKeyboardBehavior, RemoteKeyboardAutoOpenPolicy, RemoteKeyboardInputIntent,
   RemoteKeyboardPlacement } from '../services/RemoteTextInputPolicy';
 import {
@@ -58,17 +49,19 @@ import {
   HarmonyShortcutBlockingPreferences,
   HarmonyShortcutDeviceClass,
   HarmonyShortcutProtocol,
-  HARMONY_SYSTEM_KEY_CAPTURE_STORAGE_KEY
+  HARMONY_VOLUME_KEY_FORWARD_DEFAULT,
+  HARMONY_VOLUME_KEY_FORWARD_STORAGE_KEY
 } from '../services/HarmonyShortcutBlockingPolicy';
+import { t, tp, I18N_STORAGE_REVISION_KEY } from '../services/i18n/I18nService';
 
 @Component
 export struct VirtualKeyboardSettingsSheet {
+  @StorageProp(I18N_STORAGE_REVISION_KEY) i18nRevision: number = 0;
   @StorageProp('systemKeyCaptureCapability') systemKeyCapability: string = 'not-probed';
-  @StorageProp(HARMONY_SYSTEM_KEY_CAPTURE_STORAGE_KEY) systemKeyCaptureOptIn: boolean = false;
+  @StorageProp(HARMONY_VOLUME_KEY_FORWARD_STORAGE_KEY) volumeKeyForward: boolean = HARMONY_VOLUME_KEY_FORWARD_DEFAULT;
   @StorageProp('remoteLocalKeyboardKind') localKeyboardKind: string = 'auto';
   @StorageProp('systemKeyCaptureCode') systemKeyCode: number = 0;
   @StorageProp('systemHotkeyInventoryCount') systemHotkeyCount: number = 0;
-  @StorageProp('systemHotkeyUnknownCount') systemHotkeyUnknownCount: number = 0;
   @StorageProp('systemHotkeyInventoryState') systemHotkeyState: string = 'unknown';
   private async copySystemHotkeyReport(): Promise<void> {
     const capture: HarmonySystemKeyCapture = HarmonySystemKeyCapture.getInstance();
@@ -76,27 +69,26 @@ export struct VirtualKeyboardSettingsSheet {
     try {
       const report: string = capture.inventoryReport(deviceInfo.deviceType, deviceInfo.sdkApiVersion, deviceInfo.osFullName);
       await pasteboard.getSystemPasteboard().setData(pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, report));
-      promptAction.showToast({ message: '系统快捷键清单已复制，可用于反馈核对', duration: 1800 });
+      appToast(t('settings.virtualkeyboardsettingssheet.556c60', undefined, '系统快捷键清单已复制，可用于反馈核对', this.i18nRevision), AppToastKind.SUCCESS);
     } catch (_error) {
-      promptAction.showToast({ message: '暂时无法复制快捷键清单', duration: 1800 });
+      appToast(t('settings.virtualkeyboardsettingssheet.0fcff1', undefined, '暂时无法复制快捷键清单', this.i18nRevision), AppToastKind.ERROR);
     }
   }
   private systemKeyCapabilityText(): string {
-    if (this.systemKeyCapability === 'available') { return '本机系统捕获已获授权（菜单期间暂停）'; }
-    if (this.systemKeyCapability === 'permission-denied') { return '系统未授予全键捕获权限，部分系统组合仍可能冲突'; }
-    if (this.systemKeyCapability === 'unsupported') { return '此系统未提供全键捕获能力'; }
-    if (this.systemKeyCapability === 'release-failed') { return '系统捕获释放失败，可用触控退出；若本机按键仍无响应，请关闭应用'; }
-    if (this.systemKeyCapability === 'failed') { return '捕获暂不可用，状态码 ' + this.systemKeyCode.toString(); }
-    return '尚未在实体键盘远程会话中验证系统捕获';
+    if (this.systemKeyCapability === 'available') { return t('settings.virtualkeyboardsettingssheet.397118', undefined, '已获授权', this.i18nRevision); }
+    if (this.systemKeyCapability === 'permission-denied') { return t('settings.virtualkeyboardsettingssheet.06d83e', undefined, '未获授权，部分系统组合仍由鸿蒙处理', this.i18nRevision); }
+    if (this.systemKeyCapability === 'unsupported') { return t('settings.virtualkeyboardsettingssheet.e939d4', undefined, '此系统不支持', this.i18nRevision); }
+    if (this.systemKeyCapability === 'release-failed') { return t('settings.virtualkeyboardsettingssheet.702810', undefined, '释放失败，请关闭应用后重试', this.i18nRevision); }
+    if (this.systemKeyCapability === 'failed') { return t('settings.virtualkeyboardsettingssheet.b16544', undefined, '暂不可用（', this.i18nRevision) + this.systemKeyCode.toString() + t('common.punct.close_paren', undefined, '）', this.i18nRevision); }
+    return t('settings.virtualkeyboardsettingssheet.b4d823', undefined, '连接远程会话后检测', this.i18nRevision);
   }
 
-  @StorageLink('accentColor') accentColor: string = '#007DFF';
-  @StorageLink('currentTheme') theme: string = 'dark';
+  @StorageProp('accentColor') accentColor: string = '#007DFF';
+  @StorageProp('currentTheme') theme: string = 'light';
   @State private platformMode: string = 'windows';
   @State private simpleKeyboardEnabled: boolean = false;
   @State private functionKeysVisible: boolean = true;
   @State private closeAfterShortcut: boolean = false;
-  @State private autoOpenOnRemoteClick: boolean = false;
   @State private autoOpenPolicy: RemoteKeyboardAutoOpenPolicy = 'off';
   @State private inputIntent: RemoteKeyboardInputIntent = 'automatic';
   @State private avoidanceEnabled: boolean = true;
@@ -106,18 +98,6 @@ export struct VirtualKeyboardSettingsSheet {
     available: false, currentLabel: '', currentSubtype: '', methods: [], error: ''
   };
   @State private systemLoading: boolean = false;
-  @State private customShortcuts: Array<RemoteCustomShortcut> = [];
-  @State @Watch('reportEditorDirty') private editorVisible: boolean = false;
-  @State private editingId: string = '';
-  @State @Watch('reportEditorDirty') private modifierCodes: Array<number> = [];
-  @State private actionGroup: RemoteCustomShortcutKeyGroup = 'letters';
-  @State @Watch('reportEditorDirty') private actionKeyCode: number = 2017;
-  // Completed steps of the sequence being edited; the modifier/key pickers edit step `activeStep`.
-  @State @Watch('reportEditorDirty') private draftSteps: Array<Array<number>> = [];
-  @State @Watch('reportEditorDirty') private activeStep: number = 0;
-  @State @Watch('reportEditorDirty') private draftName: string = '';
-  @State private recording: boolean = false;
-  private recordModifiers: Array<number> = [];
   @State private viewportWidth: number = 360;
   @State private viewportHeight: number = 640;
   @State private harmonyShortcutBlocking: HarmonyShortcutBlockingPreferences =
@@ -126,30 +106,32 @@ export struct VirtualKeyboardSettingsSheet {
   @StorageProp('isPadDevice') private isPadDevice: boolean = false;
   @State private selectedHarmonyShortcutDevice: HarmonyShortcutDeviceClass = 'phone';
   @Prop requestedSection: VirtualKeyboardSettingsSection = 'system';
-  private customSequence: number = 0;
+  /** Bumped when a save fails, so the switches go back to the stored values even where those did not change. */
+  @State private switchRevision: number = 0;
+  /** Which tappable cell the pointer is over / a finger is on ('' : none). */
+  @State private hoverKey: string = '';
+  @State private pressedKey: string = '';
   private readonly service: RemoteKeyboardSettingsService =
     RemoteKeyboardSettingsService.getInstance();
   onClose: () => void = (): void => {};
-  onCustomEditorVisibleChange: (visible: boolean) => void = (_visible: boolean): void => {};
-  /** 设置 → 个性化 → 全新视觉: the shared sheet header and descriptions of at least 12vp. */
-  @StorageProp('settingsVisualStyle') visualStyle: string = 'modern';
-  /** A new combo, or changes to the one being edited, that are not saved yet (closing the sheet asks first). */
-  onCustomEditorDirtyChange: (dirty: boolean) => void = (_dirty: boolean): void => {};
-  private editorStart: string = '';
 
-  private dark(): boolean { return this.theme === 'dark'; }
-  private modern(): boolean { return settingsVisualIsModern(this.visualStyle); }
-  private bg(): string { return this.dark() ? '#1C1C1F' : '#F4F6F9'; }
-  private card(): string { return this.dark() ? 'rgba(255,255,255,0.075)' : '#FFFFFF'; }
-  private cardStroke(): string {
-    return this.dark() ? 'rgba(255,255,255,0.10)' : 'rgba(18,24,36,0.08)';
+  private pal(): Palette { return themePalette(this.theme, this.accentColor); }
+
+  private hoverOn(key: string, isHover: boolean): void {
+    if (isHover) { this.hoverKey = key; } else if (this.hoverKey === key) { this.hoverKey = ''; }
   }
-  private text(): string { return this.dark() ? '#F5F7FA' : '#18202B'; }
-  private text2(): string { return this.dark() ? 'rgba(245,247,250,0.66)' : '#667085'; }
-  private accentSoft(): string {
-    return this.dark() ? 'rgba(0,125,255,0.18)' : 'rgba(0,125,255,0.09)';
+
+  private pressOn(key: string, event: TouchEvent): void {
+    if (event.type === TouchType.Down) { this.pressedKey = key; }
+    if (event.type === TouchType.Up || event.type === TouchType.Cancel) { this.pressedKey = ''; }
   }
-  private danger(): string { return '#FF6B6B'; }
+
+  /** A tappable cell's fill: the press or hover overlay laid over its resting (or chosen) fill. */
+  private cellFill(key: string, base: string): string {
+    if (this.pressedKey === key) { return appUiLayer(base, this.pal().pressedOverlay); }
+    if (this.hoverKey === key) { return appUiLayer(base, this.pal().hoverOverlay); }
+    return base;
+  }
 
   aboutToAppear(): void {
     const context: common.Context = getContext(this) as common.Context;
@@ -158,14 +140,12 @@ export struct VirtualKeyboardSettingsSheet {
     this.simpleKeyboardEnabled = values.simpleKeyboardEnabled;
     this.functionKeysVisible = values.functionKeysVisible;
     this.closeAfterShortcut = values.closePanelAfterShortcut;
-    this.autoOpenOnRemoteClick = values.autoOpenOnRemoteClick;
-    const behavior = values.behavior ?? defaultRemoteKeyboardBehavior(values.autoOpenOnRemoteClick);
+    const behavior = values.behavior ?? defaultRemoteKeyboardBehavior();
     this.autoOpenPolicy = behavior.autoOpenPolicy;
     this.inputIntent = behavior.inputIntent;
     this.avoidanceEnabled = behavior.avoidanceEnabled;
     this.placement = behavior.placement;
     this.gapVp = behavior.gapVp;
-    this.customShortcuts = this.service.loadCustomShortcuts(context);
     this.harmonyShortcutBlocking = this.service.loadHarmonyShortcutBlocking(context);
     this.selectedHarmonyShortcutDevice = harmonyShortcutDeviceClass(
       this.isDesktopDevice, this.isPadDevice);
@@ -173,31 +153,27 @@ export struct VirtualKeyboardSettingsSheet {
   }
 
   private pageTitle(): string {
-    if (this.requestedSection === 'behavior') { return '输入行为'; }
-    if (this.requestedSection === 'shortcuts') { return '快捷键平台'; }
-    if (this.requestedSection === 'functions') { return '功能键与面板'; }
-    if (this.requestedSection === 'custom') { return '自定义组合键'; }
-    if (this.requestedSection === 'harmonyShortcuts') { return '屏蔽鸿蒙快捷键'; }
-    return '系统输入法';
+    if (this.requestedSection === 'behavior') { return t('settings.search.r26.title', undefined, '输入行为', this.i18nRevision); }
+    if (this.requestedSection === 'shortcuts') { return t('settings.search.r27.title', undefined, '快捷键平台', this.i18nRevision); }
+    if (this.requestedSection === 'functions') { return t('settings.search.r28.title', undefined, '功能键与面板', this.i18nRevision); }
+    if (this.requestedSection === 'harmonyShortcuts') { return t('settings.search.r29.title', undefined, '屏蔽鸿蒙快捷键', this.i18nRevision); }
+    return t('settings.search.r25.title', undefined, '系统输入法', this.i18nRevision);
   }
 
   private pageSubtitle(): string {
     if (this.requestedSection === 'behavior') {
-      return '控制连接中 HarmonyOS 软键盘的文本输入方式';
+      return t('settings.virtualkeyboardsettingssheet.3ac117', undefined, '控制连接中 HarmonyOS 软键盘的文本输入方式', this.i18nRevision);
     }
     if (this.requestedSection === 'shortcuts') {
-      return '设置组合键目录与修饰键的默认显示语义';
+      return t('settings.virtualkeyboardsettingssheet.736fc7', undefined, '设置组合键目录与修饰键的默认显示方式', this.i18nRevision);
     }
     if (this.requestedSection === 'functions') {
-      return '分别管理功能键入口与组合键面板的发送行为';
-    }
-    if (this.requestedSection === 'custom') {
-      return '创建可在所有远程连接中复用的快捷组合';
+      return t('settings.virtualkeyboardsettingssheet.64c314', undefined, '分别管理功能键入口与组合键面板的发送行为', this.i18nRevision);
     }
     if (this.requestedSection === 'harmonyShortcuts') {
-      return '打开后本机屏蔽并发送远端；关闭后由鸿蒙处理';
+      return t('settings.virtualkeyboardsettingssheet.1f1fd2', undefined, '打开后本机屏蔽并发送远端；关闭后由鸿蒙处理', this.i18nRevision);
     }
-    return '查看当前输入法，并进入 HarmonyOS 官方设置';
+    return t('settings.virtualkeyboardsettingssheet.e38573', undefined, '查看当前输入法，并进入 HarmonyOS 官方设置', this.i18nRevision);
   }
 
   private platform(): RemoteShortcutPlatform {
@@ -210,27 +186,23 @@ export struct VirtualKeyboardSettingsSheet {
       simpleKeyboardEnabled: this.simpleKeyboardEnabled,
       functionKeysVisible: this.functionKeysVisible,
       closePanelAfterShortcut: this.closeAfterShortcut,
-      autoOpenOnRemoteClick: this.autoOpenPolicy === 'compatibilityClick',
       behavior: { version: 1, autoOpenPolicy: this.autoOpenPolicy, inputIntent: this.inputIntent,
         avoidanceEnabled: this.avoidanceEnabled, placement: this.placement, gapVp: this.gapVp }
     };
     if (!this.service.savePreferences(values, getContext(this) as common.Context)) {
       const retained = this.service.loadPreferences(getContext(this) as common.Context);
-      const behavior = retained.behavior ?? defaultRemoteKeyboardBehavior(retained.autoOpenOnRemoteClick);
+      const behavior = retained.behavior ?? defaultRemoteKeyboardBehavior();
       this.platformMode = retained.shortcutPlatform; this.simpleKeyboardEnabled = retained.simpleKeyboardEnabled;
       this.functionKeysVisible = retained.functionKeysVisible; this.closeAfterShortcut = retained.closePanelAfterShortcut;
       this.autoOpenPolicy = behavior.autoOpenPolicy; this.inputIntent = behavior.inputIntent;
       this.avoidanceEnabled = behavior.avoidanceEnabled; this.placement = behavior.placement; this.gapVp = behavior.gapVp;
-      promptAction.showToast({ message: '键盘设置保存失败', duration: 2000 });
+      this.switchRevision++;
+      appToast(t('settings.virtualkeyboardsettingssheet.64d0a1', undefined, '键盘设置保存失败', this.i18nRevision), AppToastKind.ERROR);
     }
   }
 
   private selectPlatform(platform: RemoteShortcutPlatform): void {
     this.platformMode = platform;
-    if (!remoteCustomShortcutKeyAvailableOnPlatform(this.actionKeyCode, platform)) {
-      this.actionGroup = 'functions';
-      this.actionKeyCode = 2090;
-    }
     this.savePreferences();
   }
 
@@ -246,14 +218,15 @@ export struct VirtualKeyboardSettingsSheet {
         deviceClass, protocol, enabled, getContext(this) as common.Context);
     if (next === null) {
       this.harmonyShortcutBlocking = decodeHarmonyShortcutBlockingPreferences(before);
-      promptAction.showToast({ message: '鸿蒙快捷键屏蔽设置保存失败', duration: 2000 });
+      this.switchRevision++;
+      appToast(t('settings.virtualkeyboardsettingssheet.420df5', undefined, '鸿蒙快捷键屏蔽设置保存失败', this.i18nRevision), AppToastKind.ERROR);
       return;
     }
     this.harmonyShortcutBlocking = next;
   }
 
   private harmonyShortcutDeviceLabel(deviceClass: HarmonyShortcutDeviceClass): string {
-    if (deviceClass === 'phone') { return '手机'; }
+    if (deviceClass === 'phone') { return t('settings.virtualkeyboardsettingssheet.9c01ad', undefined, '手机', this.i18nRevision); }
     if (deviceClass === 'pad') { return 'Pad'; }
     return 'PC';
   }
@@ -266,8 +239,8 @@ export struct VirtualKeyboardSettingsSheet {
     if (selection.rustdesk) { count++; }
     if (selection.vnc) { count++; }
     if (selection.moonlight) { count++; }
-    return count === 0 ? '未屏蔽任何协议' :
-      (count === 4 ? '4 个协议均已屏蔽' : '已屏蔽 ' + count.toString() + ' 个协议');
+    if (selection.ssh) { count++; }
+    return count === 0 ? t('settings.virtualkeyboardsettingssheet.a754e1', undefined, '未屏蔽', this.i18nRevision) : (count === 5 ? t('settings.virtualkeyboardsettingssheet.2d50ac', undefined, '全部协议已屏蔽', this.i18nRevision) : t('settings.virtualkeyboardsettingssheet.f0ec85', undefined, '已屏蔽 ', this.i18nRevision) + tp('settings.intercepted_protocol_count', count, undefined, '{count} 个协议', this.i18nRevision));
   }
 
   private harmonyShortcutDeviceOptions(): HarmonyShortcutDeviceClass[] {
@@ -287,7 +260,7 @@ export struct VirtualKeyboardSettingsSheet {
     protocol: HarmonyShortcutProtocol
   ): string {
     return harmonyShortcutBlockingEnabled(this.harmonyShortcutBlocking, deviceClass, protocol) ?
-      '已屏蔽并发送远端' : '允许鸿蒙处理';
+      t('settings.virtualkeyboardsettingssheet.374a3e', undefined, '发送到远端', this.i18nRevision) : t('settings.virtualkeyboardsettingssheet.be91d0', undefined, '由鸿蒙处理', this.i18nRevision);
   }
 
   private refreshSystemInputMethods(): void {
@@ -303,7 +276,7 @@ export struct VirtualKeyboardSettingsSheet {
         currentLabel: '',
         currentSubtype: '',
         methods: [],
-        error: '读取系统输入法失败'
+        error: t('settings.virtualkeyboardsettingssheet.f331a5', undefined, '读取系统输入法失败', this.i18nRevision)
       };
     });
   }
@@ -312,7 +285,7 @@ export struct VirtualKeyboardSettingsSheet {
     const opened: boolean = this.service.openSystemInputMethodSettings(
       getContext(this) as common.UIAbilityContext);
     if (!opened) {
-      promptAction.showToast({ message: '无法打开系统输入法设置', duration: 2000 });
+      appToast(t('settings.virtualkeyboardsettingssheet.ae52ce', undefined, '无法打开系统输入法设置', this.i18nRevision), AppToastKind.ERROR);
     }
   }
 
@@ -320,798 +293,353 @@ export struct VirtualKeyboardSettingsSheet {
     const opened: boolean = this.service.openSystemInputMethodDetail(
       getContext(this) as common.UIAbilityContext, method);
     if (!opened) {
-      promptAction.showToast({ message: '无法打开该输入法详情', duration: 2000 });
+      appToast(t('settings.virtualkeyboardsettingssheet.58112c', undefined, '无法打开该输入法详情', this.i18nRevision), AppToastKind.ERROR);
     }
-  }
-
-  private modifierActive(keyCode: number): boolean {
-    return this.modifierCodes.indexOf(keyCode) >= 0;
-  }
-
-  private toggleModifier(keyCode: number): void {
-    const next: Array<number> = this.modifierCodes.slice(0);
-    const index: number = next.indexOf(keyCode);
-    if (index >= 0) { next.splice(index, 1); } else { next.push(keyCode); }
-    this.modifierCodes = next;
-  }
-
-  private draftKeyCodes(): Array<number> {
-    const result: Array<number> = this.modifierCodes.slice(0);
-    result.push(remoteCustomShortcutKeyAvailableOnPlatform(
-      this.actionKeyCode, this.platform()) ? this.actionKeyCode : 2090);
-    return result;
-  }
-
-  /** All steps with the step under edit replaced by the live picker state. */
-  private allDraftSteps(): Array<Array<number>> {
-    const steps: Array<Array<number>> = this.draftSteps.map((step: Array<number>): Array<number> => step.slice(0));
-    if (this.activeStep >= steps.length) { steps.push(this.draftKeyCodes()); } else { steps[this.activeStep] = this.draftKeyCodes(); }
-    return steps;
-  }
-
-  private visibleCustomShortcuts(): Array<RemoteCustomShortcut> {
-    return this.customShortcuts.filter((shortcut: RemoteCustomShortcut): boolean =>
-      remoteCustomShortcutAvailableOnPlatform(shortcut, this.platform()));
-  }
-
-  private draftLabel(): string {
-    return remoteCustomShortcutStepsLabel(this.allDraftSteps(), this.platform());
-  }
-
-  private stepLabel(index: number): string {
-    const steps: Array<Array<number>> = this.allDraftSteps();
-    return index < steps.length ? remoteCustomShortcutLabelForPlatform(steps[index], this.platform()) : '';
-  }
-
-  private stepIndexes(): Array<number> {
-    const result: Array<number> = [];
-    for (let index: number = 0; index < this.allDraftSteps().length; index++) { result.push(index); }
-    return result;
-  }
-
-  private groupLabel(group: RemoteCustomShortcutKeyGroup): string {
-    if (group === 'letters') { return '字母'; }
-    if (group === 'digits') { return '数字'; }
-    if (group === 'symbols') { return '符号'; }
-    if (group === 'functions') { return 'F 键'; }
-    if (group === 'directions') { return '方向'; }
-    if (group === 'system') { return '系统键'; }
-    if (group === 'numpad') { return '小键盘'; }
-    return '导航';
-  }
-
-  private customEditorLayout(): RemoteCustomShortcutEditorLayout {
-    return remoteCustomShortcutEditorLayout(this.viewportWidth, this.viewportHeight);
   }
 
   private contentLayout(): VirtualKeyboardSettingsContentLayout {
     return virtualKeyboardSettingsContentLayout(this.viewportWidth, this.viewportHeight);
   }
 
-  /** Keep vertical gesture ownership on the outer sheet Scroll. */
-  private customActionRows(): Array<Array<RemoteCustomShortcutKeyOption>> {
-    const items: Array<RemoteCustomShortcutKeyOption> =
-      remoteCustomShortcutKeyOptions(this.actionGroup, this.platform());
-    const columns: number = this.customEditorLayout().columns;
-    const rows: Array<Array<RemoteCustomShortcutKeyOption>> = [];
-    for (let index: number = 0; index < items.length; index += columns) {
-      rows.push(items.slice(index, Math.min(index + columns, items.length)));
-    }
-    return rows;
-  }
-
-  private customActionEmptyCells(itemCount: number): Array<number> {
-    const result: Array<number> = [];
-    const emptyCount: number = this.customEditorLayout().columns - itemCount;
-    for (let index: number = 0; index < emptyCount; index++) { result.push(index); }
-    return result;
-  }
-
-  private loadPicker(step: Array<number>): void {
-    this.modifierCodes = step.slice(0, Math.max(0, step.length - 1));
-    this.actionKeyCode = step.length === 0 ? 2017 : step[step.length - 1];
-    this.actionGroup = remoteCustomShortcutKeyGroupForKeyCode(this.actionKeyCode);
-  }
-
-  private editorSnapshot(): string {
-    return JSON.stringify([this.draftName, this.allDraftSteps()]);
-  }
-
-  private reportEditorDirty(): void {
-    this.onCustomEditorDirtyChange(this.editorVisible && this.editorSnapshot() !== this.editorStart);
-  }
-
-  private beginEditor(shortcut: RemoteCustomShortcut | null = null): void {
-    this.editorStart = '';
-    this.editorVisible = true;
-    this.onCustomEditorVisibleChange(true);
-    this.editingId = shortcut === null ? '' : shortcut.id;
-    this.draftName = shortcut === null ? '' : (shortcut.name ?? '');
-    const steps: Array<Array<number>> = shortcut === null ? [[2072, 2017]] : remoteCustomShortcutSteps(shortcut);
-    this.draftSteps = steps;
-    this.activeStep = 0;
-    this.recording = false;
-    this.loadPicker(steps[0]);
-    // Opening the editor changes nothing yet; only edits after this point count as unsaved.
-    this.editorStart = this.editorSnapshot();
-    this.reportEditorDirty();
-  }
-
-  /** Switch the picker to another step, keeping the edits of the current one. */
-  private selectStep(index: number): void {
-    const steps: Array<Array<number>> = this.allDraftSteps();
-    this.draftSteps = steps;
-    this.activeStep = Math.max(0, Math.min(index, steps.length - 1));
-    this.loadPicker(steps[this.activeStep]);
-  }
-
-  private addStep(): void {
-    const steps: Array<Array<number>> = this.allDraftSteps();
-    if (steps.length >= REMOTE_CUSTOM_SHORTCUT_MAX_STEPS) { return; }
-    steps.push([2072, 2017]);
-    this.draftSteps = steps;
-    this.activeStep = steps.length - 1;
-    this.loadPicker(steps[this.activeStep]);
-  }
-
-  private removeStep(index: number): void {
-    const steps: Array<Array<number>> = this.allDraftSteps();
-    if (steps.length <= 1) { return; }
-    steps.splice(index, 1);
-    this.draftSteps = steps;
-    this.activeStep = Math.min(this.activeStep, steps.length - 1);
-    this.loadPicker(steps[this.activeStep]);
-  }
-
-  private closeEditor(): void {
-    this.editorVisible = false;
-    this.onCustomEditorVisibleChange(false);
-    this.editingId = '';
-    this.draftName = '';
-    this.draftSteps = [];
-    this.activeStep = 0;
-    this.recording = false;
-    this.modifierCodes = [];
-    this.actionGroup = 'letters';
-    this.actionKeyCode = 2017;
-  }
-
-  private persist(next: Array<RemoteCustomShortcut>): boolean {
-    if (!this.service.saveCustomShortcuts(next, getContext(this) as common.Context)) {
-      promptAction.showToast({ message: '自定义组合键保存失败', duration: 2000 });
-      return false;
-    }
-    this.customShortcuts = next;
-    return true;
-  }
-
-  private saveCustomShortcut(): void {
-    const id: string = this.editingId.length > 0 ? this.editingId :
-      'shortcut-settings-' + Date.now().toString() + '-' + (++this.customSequence).toString();
-    const update: RemoteCustomShortcutUpdate =
-      upsertRemoteCustomShortcutSteps(this.customShortcuts, id, this.draftName, this.allDraftSteps());
-    if (!update.accepted) {
-      promptAction.showToast({ message: update.reason, duration: 1800 });
-      return;
-    }
-    if (this.persist(update.shortcuts)) { this.closeEditor(); }
-  }
-
-  private canAddShortcut(): boolean { return this.customShortcuts.length < 32; }
-
-  private moveCustomShortcut(id: string, delta: number): void {
-    this.persist(moveRemoteCustomShortcut(this.customShortcuts, id, delta));
-  }
-
-  /** Opens a copy in the editor as a new entry; an unchanged sequence would be rejected as a duplicate. */
-  private duplicateCustomShortcut(shortcut: RemoteCustomShortcut): void {
-    this.beginEditor(shortcut);
-    this.editingId = '';
-    const base: string = (shortcut.name ?? '').length > 0 ? (shortcut.name ?? '') : '副本';
-    this.draftName = base.slice(0, REMOTE_CUSTOM_SHORTCUT_NAME_MAX - 2) + ' 2';
-  }
-
-  private deleteCustomShortcut(shortcut: RemoteCustomShortcut): void {
-    this.getUIContext().getPromptAction().showDialog({
-      title: '删除组合键',
-      message: '删除「' + remoteCustomShortcutDisplayName(shortcut, this.platform()) + '」？此操作不可撤销。',
-      buttons: [{ text: '取消', color: this.text2() }, { text: '删除', color: this.danger() }]
-    }).then((result): void => {
-      if (result.index === 1) { this.persist(removeRemoteCustomShortcut(this.customShortcuts, shortcut.id)); }
-    }).catch((): void => {});
-  }
-
-  /** Physical keyboard recording: modifiers are collected, the first other key completes the step. */
-  private recordKey(event: KeyEvent): boolean {
-    if (!this.recording) { return false; }
-    const code: number = event.keyCode === 2073 ? 2072 : event.keyCode === 2046 ? 2045 :
-      event.keyCode === 2048 ? 2047 : event.keyCode === 2077 ? 2076 : event.keyCode;
-    const modifier: boolean = code === 2072 || code === 2045 || code === 2047 || code === 2076;
-    if (event.type === KeyType.Down) {
-      if (modifier) {
-        if (this.recordModifiers.indexOf(code) < 0) { this.recordModifiers.push(code); }
-        return true;
-      }
-      const group: RemoteCustomShortcutKeyGroup = remoteCustomShortcutKeyGroupForKeyCode(code);
-      const known: boolean = remoteCustomShortcutKeyOptions(group, this.platform())
-        .some((option: RemoteCustomShortcutKeyOption): boolean => option.keyCode === code);
-      if (known) {
-        this.modifierCodes = this.recordModifiers.slice(0);
-        this.actionKeyCode = code;
-        this.actionGroup = group;
-        this.recording = false;
-      }
-      return true;
-    }
-    if (modifier) { this.recordModifiers = this.recordModifiers.filter((item: number): boolean => item !== code); }
-    return true;
-  }
-
   @Builder
   private sectionTitle(title: string, subtitle: string) {
-    Column({ space: 3 }) {
-      Text(title).fontSize(15).fontWeight(FontWeight.Bold).fontColor(this.text()).width('100%')
-      Text(subtitle).fontSize(this.modern() ? 12 : 10).fontColor(this.text2()).width('100%')
+    Column({ space: AppSpace.xxs }) {
+      Text(title).fontSize(AppType.callout.size).lineHeight(AppType.callout.lineHeight).fontWeight(AppWeight.semibold)
+        .fontColor(this.pal().text).fontFamily(AppConfig.fontFamily).width('100%')
+      Text(subtitle).fontSize(AppType.caption.size).lineHeight(AppType.caption.lineHeight).fontColor(this.pal().text2)
+        .fontFamily(AppConfig.fontFamily).width('100%')
     }.width('100%').alignItems(HorizontalAlign.Start)
-      .margin({ top: this.contentLayout().sectionTopMargin, bottom: 10 })
+      .margin({ top: this.contentLayout().sectionTopMargin, bottom: AppSpace.md + 2 })
   }
 
+  // The values are getters: a plain value is copied when the builder is called and the row would never follow a
+  // change (a failed save, the volume detail line).
   @Builder
-  private switchRow(title: string, subtitle: string, enabled: boolean,
+  private switchRow(title: string, subtitle: () => string, isOn: () => boolean,
     onChange: (enabled: boolean) => void) {
-    Row() {
-      Column({ space: 3 }) {
-        Text(title).fontSize(13).fontWeight(FontWeight.Medium).fontColor(this.text())
-        Text(subtitle).fontSize(this.modern() ? 12 : 10).fontColor(this.text2()).maxLines(2)
-      }.alignItems(HorizontalAlign.Start).layoutWeight(1)
-      Toggle({ type: ToggleType.Switch, isOn: enabled })
-        .selectedColor(this.accentColor).onChange(onChange)
-    }.width('100%').padding(this.contentLayout().cardPadding)
-      .borderRadius(16).backgroundColor(this.card())
-      .border({ width: 0.5, color: this.cardStroke() })
+    AppGroup() {
+      AppSettingsSwitchRow({ title: title, detail: subtitle(), isOn: isOn(), revision: this.switchRevision,
+        onChange: onChange })
+    }
   }
 
   @Builder
   private infoRow(title: string, value: string) {
-    Row() {
-      Text(title).fontSize(12).fontColor(this.text2()).layoutWeight(1)
-      Text(value).fontSize(12).fontColor(this.text()).maxLines(2)
-        .textAlign(TextAlign.End)
-    }.width('100%').padding({
+    Row({ space: AppSpace.lg }) {
+      Text(title).fontSize(AppType.footnote.size).fontColor(this.pal().text2).fontFamily(AppConfig.fontFamily)
+        .layoutWeight(1)
+      Text(value).fontSize(AppType.footnote.size).fontColor(this.pal().text).fontFamily(AppConfig.fontFamily)
+        .maxLines(2).textAlign(TextAlign.End)
+    }.width('100%').constraintSize({ minHeight: AppSize.minTouchTarget + 4 }).padding({
       left: this.contentLayout().cardPadding,
       right: this.contentLayout().cardPadding,
-      top: 14,
-      bottom: 14
+      top: AppSpace.lg,
+      bottom: AppSpace.lg
     })
-      .borderRadius(14).backgroundColor(this.card())
-      .border({ width: 0.5, color: this.cardStroke() })
+      .borderRadius(AppRadius.lg).backgroundColor(this.pal().card)
+      .border({ width: AppStroke.hairline, color: this.pal().cardBorder })
+      .accessibilityGroup(true)
+  }
+
+  /**
+   * One cell of a pick-one or toggle grid (modifiers, key groups, keys, device classes). `selected` is a getter so the
+   * cell redraws when the choice changes. Hover, press and keyboard focus show on every cell.
+   */
+  @Builder
+  private pickCell(key: string, label: string, selected: () => boolean, cellHeight: number, weight: number, a11y: string,
+    action: () => void) {
+    Text(label).height(cellHeight).width('100%').layoutWeight(weight)
+      .fontSize(AppType.caption.size).maxFontSize(AppType.caption.size).minFontSize(AppType.micro.size)
+      .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).maxFontScale(AppType.denseMaxFontScale)
+      .fontWeight(selected() ? AppWeight.semibold : AppWeight.regular).fontFamily(AppConfig.fontFamily)
+      .textAlign(TextAlign.Center).borderRadius(AppRadius.sm)
+      .fontColor(selected() ? appUiOnAccentText(this.accentColor) : this.pal().text2)
+      .backgroundColor(this.cellFill(key, selected() ? appUiButtonFill(this.accentColor) : this.pal().card))
+      .border({ width: AppStroke.hairline, color: selected() ? appUiButtonFill(this.accentColor) : this.pal().cardBorder })
+      .focusable(true)
+      .focusBox({
+        margin: LengthMetrics.vp(AppStroke.focus),
+        strokeColor: ColorMetrics.resourceColor(appUiButtonFill(this.accentColor)),
+        strokeWidth: LengthMetrics.vp(AppStroke.focus)
+      })
+      .accessibilityText(a11y)
+      .accessibilityRole(AccessibilityRoleType.BUTTON)
+      .accessibilitySelected(selected())
+      .onHover((isHover: boolean): void => { this.hoverOn(key, isHover); })
+      .onTouch((event: TouchEvent): void => { this.pressOn(key, event); })
+      .onClick(action)
   }
 
   @Builder
   private platformChoice(platform: RemoteShortcutPlatform, label: string, subtitle: string) {
-    Button() {
-      Column({ space: 2 }) {
-        Text(label).fontSize(13).fontWeight(FontWeight.Bold)
-          .fontColor(this.platform() === platform ? '#FFFFFF' : this.text())
-        Text(subtitle).fontSize(9)
-          .fontColor(this.platform() === platform ? 'rgba(255,255,255,0.78)' : this.text2())
-      }
-    }.layoutWeight(1).height(58).borderRadius(12)
-      .backgroundColor(this.platform() === platform ? this.accentColor : this.card())
-      .border({ width: 1, color: this.platform() === platform ? this.accentColor : this.cardStroke() })
-      .onClick((): void => { this.selectPlatform(platform); })
-  }
-
-  @Builder
-  private editorPlatformChoice(platform: RemoteShortcutPlatform, label: string) {
-    Button() {
-      Row({ space: 6 }) {
-        Text(label).fontSize(11).fontWeight(FontWeight.Medium)
-          .fontColor(this.platform() === platform ? '#FFFFFF' : this.text2())
-        if (this.platform() === platform) {
-          SymbolGlyph($r('sys.symbol.checkmark')).fontSize(12).fontColor(['#FFFFFF'])
-        }
-      }.justifyContent(FlexAlign.Center)
-    }
-    .layoutWeight(1).height(38).borderRadius(10)
-    .backgroundColor(this.platform() === platform ? this.accentColor : this.card())
-    .border({ width: 1, color: this.platform() === platform ? this.accentColor : this.cardStroke() })
-    .onClick((): void => { this.selectPlatform(platform); })
-    .accessibilityText('切换到' + label + '组合键')
+    AppChoiceRow({ title: label, detail: subtitle, selected: this.platform() === platform, carded: true,
+      onTap: (): void => { this.selectPlatform(platform); } }).layoutWeight(1)
   }
 
   @Builder
   private inputMethodRow(method: RemoteSystemInputMethodInfo) {
-    Row() {
-      Column({ space: 3 }) {
-        Row({ space: 6 }) {
-          Text(method.label).fontSize(12).fontWeight(FontWeight.Medium).fontColor(this.text())
+    Row({ space: AppSpace.md }) {
+      Column({ space: AppSpace.xxs }) {
+        Row({ space: AppSpace.sm }) {
+          Text(method.label).fontSize(AppType.body.size).fontWeight(AppWeight.medium).fontColor(this.pal().text)
+            .fontFamily(AppConfig.fontFamily)
           if (method.current) {
-            Text('当前').fontSize(8).fontColor(appUiOnAccentText(this.accentColor))
-              .padding({ left: 6, right: 6, top: 2, bottom: 2 })
-              .borderRadius(5).backgroundColor(this.accentColor)
+            Text(t('settings.virtualkeyboardsettingssheet.25e74d', undefined, '当前', this.i18nRevision)).fontSize(AppType.micro.size).lineHeight(AppType.micro.lineHeight).fontWeight(AppWeight.semibold)
+              .fontColor(appUiOnAccentText(this.accentColor))
+              .padding({ left: AppSpace.sm, right: AppSpace.sm, top: AppSpace.xxs, bottom: AppSpace.xxs })
+              .borderRadius(AppRadius.xs).backgroundColor(appUiButtonFill(this.accentColor))
           }
           if (!method.enabled) {
-            Text('未启用').fontSize(8).fontColor(this.text2())
+            Text(t('settings.virtualkeyboardsettingssheet.8bb38e', undefined, '未启用', this.i18nRevision)).fontSize(AppType.micro.size).lineHeight(AppType.micro.lineHeight).fontColor(this.pal().text2)
+              .padding({ left: AppSpace.sm, right: AppSpace.sm, top: AppSpace.xxs, bottom: AppSpace.xxs })
+              .borderRadius(AppRadius.xs).backgroundColor(this.pal().surface)
           }
         }
         Text(method.subtypeSummary.length > 0 ? method.subtypeSummary : method.bundleName)
-          .fontSize(this.modern() ? 12 : 9).fontColor(this.text2()).maxLines(2)
+          .fontSize(AppType.caption.size).lineHeight(AppType.caption.lineHeight).fontColor(this.pal().text2).maxLines(2)
       }.alignItems(HorizontalAlign.Start).layoutWeight(1)
-      SymbolGlyph($r('sys.symbol.chevron_right')).fontSize(14).fontColor([this.text2()])
+      SymbolGlyph($r('sys.symbol.chevron_right')).fontSize(AppSize.iconSm).fontColor([this.pal().text3])
+        .accessibilityLevel('no')
     }
-    .width('100%').padding(this.contentLayout().cardPadding)
-    .borderRadius(14).backgroundColor(this.card())
-    .border({ width: 0.5, color: this.cardStroke() }).margin({ bottom: 6 })
+    .width('100%').constraintSize({ minHeight: AppSize.settingsRowMinHeight }).padding(this.contentLayout().cardPadding)
+    .borderRadius(AppRadius.lg)
+    .backgroundColor(this.cellFill('ime-' + method.bundleName + ':' + method.inputMethodId, this.pal().card))
+    .border({ width: AppStroke.hairline, color: this.pal().cardBorder }).margin({ bottom: AppSpace.sm })
+    .focusable(true)
+    .focusBox({
+      margin: LengthMetrics.vp(AppStroke.focus),
+      strokeColor: ColorMetrics.resourceColor(appUiButtonFill(this.accentColor)),
+      strokeWidth: LengthMetrics.vp(AppStroke.focus)
+    })
+    .accessibilityGroup(true)
+    .accessibilityRole(AccessibilityRoleType.BUTTON)
+    .accessibilityText(t('settings.virtualkeyboardsettingssheet.179431', undefined, '打开 ', this.i18nRevision) + method.label + t('settings.virtualkeyboardsettingssheet.f3139b', undefined, ' 输入法详情', this.i18nRevision))
+    .onHover((isHover: boolean): void => { this.hoverOn('ime-' + method.bundleName + ':' + method.inputMethodId, isHover); })
+    .onTouch((event: TouchEvent): void => { this.pressOn('ime-' + method.bundleName + ':' + method.inputMethodId, event); })
     .onClick((): void => { this.openInputMethodDetail(method); })
-    .accessibilityText('打开 ' + method.label + ' 输入法详情')
   }
 
   @Builder
-  private modifierChoice(label: string, keyCode: number) {
-    Button(label).height(34).layoutWeight(1).fontSize(10).borderRadius(8)
-      .fontColor(this.modifierActive(keyCode) ? appUiOnAccentText(this.accentColor) : this.text2())
-      .backgroundColor(this.modifierActive(keyCode) ? this.accentColor : this.card())
-      .onClick((): void => { this.toggleModifier(keyCode); })
-  }
-
-  @Builder
-  private groupChoice(group: RemoteCustomShortcutKeyGroup) {
-    Text(this.groupLabel(group)).height(30).layoutWeight(1).fontSize(9)
-      .textAlign(TextAlign.Center).borderRadius(8)
-      .fontColor(this.actionGroup === group ? appUiOnAccentText(this.accentColor) : this.text2())
-      .backgroundColor(this.actionGroup === group ? this.accentColor : this.card())
-      .onClick((): void => {
-        this.actionGroup = group;
-        const options: Array<RemoteCustomShortcutKeyOption> =
-          remoteCustomShortcutKeyOptions(group, this.platform());
-        if (options.length > 0) { this.actionKeyCode = options[0].keyCode; }
-      })
-  }
-
-  @Builder
-  private actionChoice(option: RemoteCustomShortcutKeyOption) {
-    Text(option.label).height(this.customEditorLayout().itemHeight).width('100%')
-      .fontSize(9).textAlign(TextAlign.Center)
-      .borderRadius(7)
-      .fontColor(this.actionKeyCode === option.keyCode ? appUiOnAccentText(this.accentColor) : this.text2())
-      .backgroundColor(this.actionKeyCode === option.keyCode ? this.accentColor : this.card())
-      .onClick((): void => { this.actionKeyCode = option.keyCode; })
-  }
-
-  @Builder
-  private customActionRow(options: Array<RemoteCustomShortcutKeyOption>) {
-    Row({ space: this.customEditorLayout().itemGap }) {
-      ForEach(options, (option: RemoteCustomShortcutKeyOption): void => {
-        Column() { this.actionChoice(option) }.layoutWeight(1)
-      }, (option: RemoteCustomShortcutKeyOption): string => option.keyCode.toString())
-      ForEach(this.customActionEmptyCells(options.length), (index: number): void => {
-        Blank().height(this.customEditorLayout().itemHeight).layoutWeight(1)
-      }, (index: number): string => index.toString())
-    }.width('100%')
-  }
-
-  @Builder
-  private stepChip(index: number) {
-    Row({ space: 4 }) {
-      Text((index + 1).toString()).fontSize(9).fontWeight(FontWeight.Bold)
-        .fontColor(index === this.activeStep ? this.accentColor : '#FFFFFF')
-        .width(16).height(16).textAlign(TextAlign.Center).borderRadius(8)
-        .backgroundColor(index === this.activeStep ? '#FFFFFF' : this.text2())
-      Text(this.stepLabel(index)).fontSize(10).maxLines(1)
-        .fontColor(index === this.activeStep ? '#FFFFFF' : this.text())
-      if (this.allDraftSteps().length > 1) {
-        SymbolGlyph($r('sys.symbol.xmark')).fontSize(10)
-          .fontColor([index === this.activeStep ? '#FFFFFF' : this.text2()])
-          .onClick((): void => { this.removeStep(index); })
-      }
-    }.height(30).padding({ left: 6, right: 8 }).borderRadius(15)
-      .backgroundColor(index === this.activeStep ? this.accentColor : this.card())
-      .border({ width: 0.5, color: this.cardStroke() })
-      .onClick((): void => { this.selectStep(index); })
-  }
-
-  @Builder
-  private customEditor() {
-    Column({ space: 10 }) {
-      Row() {
-        Text(this.editingId.length > 0 ? '编辑组合键' : '新建组合键')
-          .fontSize(14).fontWeight(FontWeight.Bold).fontColor(this.text()).layoutWeight(1)
-        Button('取消').height(32).fontSize(11).backgroundColor(Color.Transparent)
-          .fontColor(this.text2()).onClick((): void => { this.closeEditor(); })
-      }.width('100%')
-      TextInput({ text: this.draftName, placeholder: '名称（可选，例如「全部保存」）' })
-        .height(38).fontSize(12).maxLength(REMOTE_CUSTOM_SHORTCUT_NAME_MAX)
-        .backgroundColor(this.card()).borderRadius(10)
-        .onChange((value: string): void => { this.draftName = value; })
-      if (this.contentLayout().stackPrimaryActions) {
-        Column({ space: 6 }) {
-          Row() { this.editorPlatformChoice('windows', 'Windows · Ctrl') }.width('100%')
-          Row() { this.editorPlatformChoice('macos', 'macOS · Cmd') }.width('100%')
-        }.width('100%')
-      } else {
-        Row({ space: 6 }) {
-          this.editorPlatformChoice('windows', 'Windows · Ctrl')
-          this.editorPlatformChoice('macos', 'macOS · Cmd')
-        }.width('100%')
-      }
-      Text('按键序列 · 依次发送，最多 ' + REMOTE_CUSTOM_SHORTCUT_MAX_STEPS.toString() + ' 步')
-        .fontSize(this.modern() ? 12 : 10).fontColor(this.text2()).width('100%')
-      Flex({ wrap: FlexWrap.Wrap, space: { main: LengthMetrics.vp(6), cross: LengthMetrics.vp(6) } }) {
-        ForEach(this.stepIndexes(), (index: number): void => { this.stepChip(index) },
-          (index: number): string => index.toString() + ':' + this.stepLabel(index) + ':' + this.activeStep.toString())
-        if (this.allDraftSteps().length < REMOTE_CUSTOM_SHORTCUT_MAX_STEPS) {
-          Text(this.modern() ? '添加下一步' : '＋ 下一步').fontSize(this.modern() ? 12 : 10).fontColor(this.accentColor).height(30)
-            .padding({ left: 10, right: 10 }).borderRadius(15)
-            .border({ width: 1, color: this.accentColor, style: BorderStyle.Dashed })
-            .onClick((): void => { this.addStep(); })
-        }
-      }.width('100%')
-      Row({ space: 5 }) {
-        if (this.platform() === 'macos') {
-          this.modifierChoice('Cmd', 2076)
-          this.modifierChoice('Option', 2045)
-          this.modifierChoice('Shift', 2047)
-          this.modifierChoice('Control', 2072)
-        } else {
-          this.modifierChoice('Ctrl', 2072)
-          this.modifierChoice('Alt', 2045)
-          this.modifierChoice('Shift', 2047)
-          this.modifierChoice('Win', 2076)
-        }
-      }.width('100%')
-      Row({ space: 4 }) {
-        ForEach(REMOTE_CUSTOM_SHORTCUT_GROUPS.slice(0, 4), (group: RemoteCustomShortcutKeyGroup): void => {
-          this.groupChoice(group)
-        }, (group: RemoteCustomShortcutKeyGroup): string => group)
-      }.width('100%')
-      Row({ space: 4 }) {
-        ForEach(REMOTE_CUSTOM_SHORTCUT_GROUPS.slice(4), (group: RemoteCustomShortcutKeyGroup): void => {
-          this.groupChoice(group)
-        }, (group: RemoteCustomShortcutKeyGroup): string => group)
-      }.width('100%')
-      Column({ space: this.customEditorLayout().itemGap }) {
-        ForEach(this.customActionRows(),
-          (row: Array<RemoteCustomShortcutKeyOption>): void => { this.customActionRow(row) },
-          (row: Array<RemoteCustomShortcutKeyOption>): string => row[0].keyCode.toString())
-      }.width('100%')
-      Button(this.recording ? '请在实体键盘上按下组合…（点此取消）' : '用实体键盘录制本步')
-        .width('100%').height(36).fontSize(11).borderRadius(10)
-        .backgroundColor(this.recording ? this.accentSoft() : this.card())
-        .fontColor(this.recording ? this.accentColor : this.text())
-        .onClick((): void => { this.recordModifiers = []; this.recording = !this.recording; })
-        .onKeyEvent((event: KeyEvent): void => { if (this.recordKey(event)) { event.stopPropagation(); } })
-      Column({ space: 4 }) {
-        Text(this.draftName.trim().length > 0 ? this.draftName.trim() : '预览').fontSize(this.modern() ? 12 : 10).fontColor(this.text2())
-          .width('100%')
-        Text(this.draftLabel().length > 0 ? this.draftLabel() :
-          '当前步骤不完整：字母、数字和符号需要至少一个修饰键')
-          .fontSize(13).fontWeight(FontWeight.Medium)
-          .fontColor(this.draftLabel().length > 0 ? this.text() : this.danger()).width('100%')
-      }.width('100%').padding(10).borderRadius(10).backgroundColor(this.accentSoft())
-      Button('保存').width('100%').height(40).fontSize(13).borderRadius(12)
-        .backgroundColor(this.draftLabel().length > 0 ? this.accentColor : this.card())
-        .fontColor(this.draftLabel().length > 0 ? appUiOnAccentText(this.accentColor) : this.text2())
-        .enabled(this.draftLabel().length > 0)
-        .onClick((): void => { this.saveCustomShortcut(); })
-    }.width('100%').padding(this.customEditorLayout().cardPadding)
-      .borderRadius(16).backgroundColor(this.card())
-      .border({ width: 0.5, color: this.cardStroke() })
-  }
-
-  @Builder
-  private listIcon(symbol: Resource, label: string, color: ResourceColor, enabled: boolean, action: () => void) {
-    Button() { SymbolGlyph(symbol).fontSize(15).fontColor([color]) }
-      .width(32).height(32).padding(0).backgroundColor(Color.Transparent)
-      .enabled(enabled).opacity(enabled ? 1 : 0.3).accessibilityText(label).onClick(action)
-  }
-
-  @Builder
-  private customShortcutList() {
-    Column({ space: 6 }) {
-      Row() {
-        Text(this.customShortcuts.length.toString() + ' / 32')
-          .fontSize(this.modern() ? 12 : 10).fontColor(this.text2()).layoutWeight(1)
-        Button(this.modern() ? '新建组合键' : '＋ 新建').height(this.modern() ? 44 : 34).fontSize(this.modern() ? 13 : 11).borderRadius(9)
-          .backgroundColor(this.accentColor).fontColor(appUiOnAccentText(this.accentColor))
-          .onClick((): void => { this.beginEditor(); })
-      }.width('100%')
-      if (this.visibleCustomShortcuts().length === 0) {
-        Text(this.customShortcuts.length === 0 ? '尚未保存自定义组合键' :
-          '当前平台没有可用组合键；F21–F24 仅支持 Windows')
-          .width('100%').height(58).fontSize(11).textAlign(TextAlign.Center)
-          .fontColor(this.text2()).backgroundColor(this.card()).borderRadius(12)
-      } else {
-        ForEach(this.visibleCustomShortcuts(), (shortcut: RemoteCustomShortcut, index: number): void => {
-          Row({ space: 2 }) {
-            Column({ space: 2 }) {
-              Text(remoteCustomShortcutDisplayName(shortcut, this.platform()))
-                .fontSize(13).fontWeight(FontWeight.Medium).fontColor(this.text()).maxLines(1)
-                .textOverflow({ overflow: TextOverflow.Ellipsis })
-              if ((shortcut.name ?? '').length > 0 || remoteCustomShortcutSteps(shortcut).length > 1) {
-                Text(remoteCustomShortcutStepsLabel(remoteCustomShortcutSteps(shortcut), this.platform()))
-                  .fontSize(this.modern() ? 12 : 10).fontColor(this.text2()).maxLines(1)
-                  .textOverflow({ overflow: TextOverflow.Ellipsis })
-              }
-            }.alignItems(HorizontalAlign.Start).layoutWeight(1)
-            this.listIcon($r('sys.symbol.chevron_up'), '上移', this.text2(), index > 0,
-              (): void => { this.moveCustomShortcut(shortcut.id, -1); })
-            this.listIcon($r('sys.symbol.chevron_down'), '下移', this.text2(),
-              index < this.visibleCustomShortcuts().length - 1,
-              (): void => { this.moveCustomShortcut(shortcut.id, 1); })
-            this.listIcon($r('sys.symbol.rectangle_on_rectangle'), '复制', this.text2(),
-              this.canAddShortcut(), (): void => { this.duplicateCustomShortcut(shortcut); })
-            this.listIcon($r('sys.symbol.square_and_pencil'), '编辑', this.accentColor, true,
-              (): void => { this.beginEditor(shortcut); })
-            this.listIcon($r('sys.symbol.ohos_trash'), '删除', this.danger(), true,
-              (): void => { this.deleteCustomShortcut(shortcut); })
-          }.width('100%').padding({ left: 14, right: 4, top: 8, bottom: 8 }).borderRadius(12)
-            .backgroundColor(this.card()).border({ width: 0.5, color: this.cardStroke() })
-        }, (shortcut: RemoteCustomShortcut, index: number): string =>
-          shortcut.id + ':' + index.toString() + ':' + (shortcut.name ?? '') + ':' + shortcut.label)
-      }
-    }.width('100%')
+  private heroLine(text: string) {
+    Text(text).fontSize(AppType.caption.size).lineHeight(AppType.caption.lineHeight).fontColor(this.pal().text2).maxLines(2)
   }
 
   @Builder
   private pageHero(section: VirtualKeyboardSettingsSection, eyebrow: string) {
-    Row({ space: 14 }) {
+    Row({ space: AppSpace.lg + 2 }) {
       Row() {
         SymbolGlyph(section === 'harmonyShortcuts' ?
           $r('sys.symbol.lock_shield_fill') : $r('sys.symbol.keyboard'))
-          .fontSize(23).fontColor([this.accentColor])
+          .fontSize(AppSize.iconLg).fontColor([appUiAccentTextOnSurface(this.accentColor, this.pal().text)])
+          .accessibilityLevel('no')
       }.width(this.contentLayout().heroIconSize).height(this.contentLayout().heroIconSize)
         .justifyContent(FlexAlign.Center)
-        .borderRadius(15).backgroundColor(this.accentSoft())
-      Column({ space: 4 }) {
-        Text(eyebrow).fontSize(14).fontWeight(FontWeight.Bold).fontColor(this.text())
+        .borderRadius(AppRadius.lg + 2).backgroundColor(this.pal().primarySoft)
+      Column({ space: AppSpace.xs }) {
+        Text(eyebrow).fontSize(AppType.body.size).fontWeight(AppWeight.bold).fontColor(this.pal().text)
         if (section === 'behavior') {
-          Text(this.simpleKeyboardEnabled ? '精简键盘已开启' : '完整键盘已开启')
-            .fontSize(this.modern() ? 12 : 10).fontColor(this.text2()).maxLines(2)
+          this.heroLine(this.simpleKeyboardEnabled ? t('settings.virtualkeyboardsettingssheet.95d797', undefined, '精简键盘已开启', this.i18nRevision) : t('settings.virtualkeyboardsettingssheet.a662b6', undefined, '完整键盘已开启', this.i18nRevision))
         } else if (section === 'shortcuts') {
-          Text(this.platform() === 'macos' ? 'macOS · Cmd / Option' : 'Windows · Ctrl / Alt / Win')
-            .fontSize(this.modern() ? 12 : 10).fontColor(this.text2()).maxLines(2)
+          this.heroLine(this.platform() === 'macos' ? 'macOS · Cmd / Option' : 'Windows · Ctrl / Alt / Win')
         } else if (section === 'functions') {
-          Text((this.functionKeysVisible ? '完整功能键' : '精简功能键') + ' · ' +
-            (this.closeAfterShortcut ? '发送后关闭' : '连续发送'))
-            .fontSize(this.modern() ? 12 : 10).fontColor(this.text2()).maxLines(2)
-        } else if (section === 'custom') {
-          Text(this.customShortcuts.length.toString() + ' 个已保存 · 上限 32 个')
-            .fontSize(this.modern() ? 12 : 10).fontColor(this.text2()).maxLines(2)
+          this.heroLine((this.functionKeysVisible ? t('settings.virtualkeyboardsettingssheet.f9cc1d', undefined, '完整功能键', this.i18nRevision) : t('settings.virtualkeyboardsettingssheet.304588', undefined, '精简功能键', this.i18nRevision)) + ' · ' +
+            (this.closeAfterShortcut ? t('settings.virtualkeyboardsettingssheet.8fe2e3', undefined, '发送后关闭', this.i18nRevision) : t('settings.virtualkeyboardsettingssheet.0057a6', undefined, '连续发送', this.i18nRevision)))
         } else if (section === 'harmonyShortcuts') {
-          Text(this.harmonyShortcutDeviceLabel(this.selectedHarmonyShortcutDevice) + ' · ' +
+          this.heroLine(this.harmonyShortcutDeviceLabel(this.selectedHarmonyShortcutDevice) + ' · ' +
             this.harmonyShortcutDeviceSubtitle(this.selectedHarmonyShortcutDevice))
-            .fontSize(this.modern() ? 12 : 10).fontColor(this.text2()).maxLines(2)
         } else {
-          Text(this.systemLoading ? '正在读取系统输入法状态' :
-            (this.systemSnapshot.available ? '当前：' + this.systemSnapshot.currentLabel : '由系统统一管理'))
-            .fontSize(this.modern() ? 12 : 10).fontColor(this.text2()).maxLines(2)
+          this.heroLine(this.systemLoading ? t('settings.virtualkeyboardsettingssheet.d044ec', undefined, '正在读取系统输入法状态', this.i18nRevision) :
+            (this.systemSnapshot.available ? t('settings.remoteportraitdisplaysetting.23ef9f', undefined, '当前：', this.i18nRevision) + this.systemSnapshot.currentLabel : t('settings.virtualkeyboardsettingssheet.410bf3', undefined, '由系统统一管理', this.i18nRevision)))
         }
       }.alignItems(HorizontalAlign.Start).layoutWeight(1)
     }.width('100%').padding(this.contentLayout().heroPadding)
-      .borderRadius(20).backgroundColor(this.card())
-      .border({ width: 0.5, color: this.cardStroke() })
+      .borderRadius(AppRadius.xxl).backgroundColor(this.pal().card)
+      .border({ width: AppStroke.hairline, color: this.pal().cardBorder })
+      .accessibilityGroup(true)
   }
 
   @Builder
   private refreshInputMethodsButton() {
-    Button(this.systemLoading ? '正在刷新…' : '刷新状态')
-      .width('100%').height(this.modern() ? 44 : 42).fontSize(this.modern() ? 13 : 11).borderRadius(12)
-      .backgroundColor(this.card()).fontColor(this.text())
-      .enabled(!this.systemLoading).onClick((): void => { this.refreshSystemInputMethods(); })
+    AppButton({ label: this.systemLoading ? t('settings.virtualkeyboardsettingssheet.70c184', undefined, '正在刷新…', this.i18nRevision) : t('settings.virtualkeyboardsettingssheet.7cc7f0', undefined, '刷新状态', this.i18nRevision), kind: AppButtonKind.SECONDARY, stretch: true,
+      loading: this.systemLoading, onTap: (): void => { this.refreshSystemInputMethods(); } })
   }
 
   @Builder
   private openSystemInputMethodSettingsButton() {
-    Button('系统输入法设置').width('100%').height(this.modern() ? 44 : 42).fontSize(this.modern() ? 13 : 11)
-      .borderRadius(12).backgroundColor(this.accentColor).fontColor(appUiOnAccentText(this.accentColor))
-      .onClick((): void => { this.openSystemSettings(); })
+    AppButton({ label: t('settings.virtualkeyboardsettingssheet.84a35e', undefined, '系统输入法设置', this.i18nRevision), stretch: true, onTap: (): void => { this.openSystemSettings(); } })
   }
 
   @Builder
   private systemInputMethodContent() {
-    this.pageHero('system', 'HarmonyOS 官方输入法')
-    this.sectionTitle('输入法状态', '应用只读取公开状态，不会绕过系统权限切换输入法。')
+    this.pageHero('system', t('settings.virtualkeyboardsettingssheet.79d6ca', undefined, 'HarmonyOS 官方输入法', this.i18nRevision))
+    this.sectionTitle(t('settings.virtualkeyboardsettingssheet.c82e7d', undefined, '输入法状态', this.i18nRevision), t('settings.virtualkeyboardsettingssheet.534133', undefined, '应用只读取公开状态，不会绕过系统权限切换输入法。', this.i18nRevision))
     if (this.contentLayout().stackPrimaryActions) {
-      Column({ space: 8 }) {
+      Column({ space: AppSpace.md }) {
         this.refreshInputMethodsButton()
         this.openSystemInputMethodSettingsButton()
-      }.width('100%').margin({ bottom: 10 })
+      }.width('100%').margin({ bottom: AppSpace.md + 2 })
     } else {
-      Row({ space: 8 }) {
+      Row({ space: AppSpace.md }) {
         Column() { this.refreshInputMethodsButton() }.layoutWeight(1)
         Column() { this.openSystemInputMethodSettingsButton() }.layoutWeight(2)
-      }.width('100%').margin({ bottom: 10 })
+      }.width('100%').margin({ bottom: AppSpace.md + 2 })
     }
     if (this.systemSnapshot.available) {
-      Column({ space: 6 }) {
-        this.infoRow('当前输入法', this.systemSnapshot.currentLabel)
-        this.infoRow('语言 / 子类型', this.systemSnapshot.currentSubtype)
+      Column({ space: AppSpace.sm }) {
+        this.infoRow(t('settings.virtualkeyboardsettingssheet.c1737b', undefined, '当前输入法', this.i18nRevision), this.systemSnapshot.currentLabel)
+        this.infoRow(t('settings.virtualkeyboardsettingssheet.a5e20c', undefined, '语言 / 子类型', this.i18nRevision), this.systemSnapshot.currentSubtype)
       }.width('100%')
-      this.sectionTitle('已安装输入法', '点按任一输入法可打开对应的系统详情页。')
+      this.sectionTitle(t('settings.virtualkeyboardsettingssheet.eb3ca1', undefined, '已安装输入法', this.i18nRevision), t('settings.virtualkeyboardsettingssheet.378033', undefined, '点按任一输入法可打开对应的系统详情页。', this.i18nRevision))
       ForEach(this.systemSnapshot.methods, (method: RemoteSystemInputMethodInfo): void => {
         this.inputMethodRow(method)
       }, (method: RemoteSystemInputMethodInfo): string =>
         method.bundleName + ':' + method.inputMethodId)
     } else if (!this.systemLoading) {
-      this.infoRow('系统输入法状态',
-        this.systemSnapshot.error.length > 0 ? this.systemSnapshot.error : '当前设备未返回可用信息')
+      this.infoRow(t('settings.virtualkeyboardsettingssheet.54289b', undefined, '系统输入法状态', this.i18nRevision),
+        this.systemSnapshot.error.length > 0 ? this.systemSnapshot.error : t('settings.virtualkeyboardsettingssheet.7003d8', undefined, '当前设备未返回可用信息', this.i18nRevision))
     }
   }
 
   @Builder
-  private behaviorChoice(title: string, subtitle: string, selected: boolean, action: () => void) {
-    Button() {
-      Row({ space: 10 }) {
-        Column({ space: 3 }) {
-          Text(title).fontSize(13).fontWeight(FontWeight.Medium).fontColor(this.text())
-          Text(subtitle).fontSize(12).fontColor(this.text2()).textAlign(TextAlign.Start)
-        }.alignItems(HorizontalAlign.Start).layoutWeight(1)
-        if (selected) {
-          SymbolGlyph($r('sys.symbol.checkmark')).fontSize(16).fontColor([this.accentColor])
-        }
-      }.width('100%')
-    }.width('100%').padding(this.contentLayout().cardPadding).borderRadius(16)
-      .backgroundColor(selected ? this.accentSoft() : this.card())
-      .border({ width: selected ? 1 : 0.5, color: selected ? this.accentColor : this.cardStroke() })
-      .onClick(action)
-      .accessibilityText(title + (selected ? '，已选择' : ''))
+  // `selected` is a getter: a plain boolean is copied when the builder is called, and ArkUI then never redraws the
+  // choice, so tapping one saved the setting while the check mark and highlight stayed where they were.
+  private behaviorChoice(title: string, subtitle: string, selected: () => boolean, action: () => void) {
+    AppChoiceRow({ title: title, detail: subtitle, selected: selected(), carded: true, onTap: action })
   }
 
   @Builder
   private inputBehaviorContent() {
-    this.pageHero('behavior', '连接输入约定')
-    this.sectionTitle('键盘布局', '此行为仅影响连接中唤起的 HarmonyOS 软键盘。')
-    this.switchRow('精简键盘模式',
-      '使用 HarmonyOS API 23 减少软键盘中的非必要扩展区域',
-      this.simpleKeyboardEnabled, (enabled: boolean): void => {
+    this.pageHero('behavior', t('settings.virtualkeyboardsettingssheet.0ddbc4', undefined, '连接输入约定', this.i18nRevision))
+    this.sectionTitle(t('settings.virtualkeyboardsettingssheet.75be1d', undefined, '键盘布局', this.i18nRevision), t('settings.virtualkeyboardsettingssheet.571e90', undefined, '此行为仅影响连接中唤起的 HarmonyOS 软键盘。', this.i18nRevision))
+    this.switchRow(t('settings.virtualkeyboardsettingssheet.38f0b9', undefined, '精简键盘模式', this.i18nRevision),
+      (): string => t('settings.virtualkeyboardsettingssheet.9837db', undefined, '减少系统软键盘中的非必要扩展区域', this.i18nRevision),
+      (): boolean => this.simpleKeyboardEnabled, (enabled: boolean): void => {
         this.simpleKeyboardEnabled = enabled;
         this.savePreferences();
       })
-    this.sectionTitle('输入方式', '虚拟键盘模式可在连接实体键盘时继续使用软键盘。')
-    Column({ space: 6 }) {
-      this.behaviorChoice('自动', '根据实体键盘和连接控制模式选择', this.inputIntent === 'automatic', (): void => {
+    this.sectionTitle(t('settings.section.virtualKeyboard', undefined, '键盘', this.i18nRevision), t('settings.virtualkeyboardsettingssheet.1ff710', undefined, '与指针方式分开选择；连接中也可在控制模式旁切换。', this.i18nRevision))
+    Column({ space: AppSpace.sm }) {
+      this.behaviorChoice(t('settings.virtualkeyboardsettingssheet.4afad8', undefined, '自动', this.i18nRevision), t('settings.virtualkeyboardsettingssheet.86a7ca', undefined, '检测到实体键盘时直接转发按键（保持当前触控/触控板方式），无实体键盘时使用软键盘', this.i18nRevision), (): boolean => this.inputIntent === 'automatic', (): void => {
         this.inputIntent = 'automatic'; this.savePreferences();
       })
-      this.behaviorChoice('虚拟键盘', '使用 HarmonyOS 软键盘输入', this.inputIntent === 'virtual', (): void => {
+      this.behaviorChoice(t('settings.virtualkeyboardsettingssheet.ac24fc', undefined, '软键盘', this.i18nRevision), t('settings.virtualkeyboardsettingssheet.1332db', undefined, '始终用软键盘输入，远端输入框可自动弹出键盘', this.i18nRevision), (): boolean => this.inputIntent === 'virtual', (): void => {
         this.inputIntent = 'virtual'; this.savePreferences();
       })
-      this.behaviorChoice('实体键盘', '自动弹起和自动避让暂停', this.inputIntent === 'physical', (): void => {
+      this.behaviorChoice(t('settings.virtualkeyboardsettingssheet.469554', undefined, '实体键盘', this.i18nRevision), t('settings.virtualkeyboardsettingssheet.ffaa32', undefined, '任何指针方式下都把按键和快捷键直接发到远端，软键盘不自动弹出', this.i18nRevision), (): boolean => this.inputIntent === 'physical', (): void => {
         this.inputIntent = 'physical'; this.savePreferences();
       })
     }.width('100%')
-    this.sectionTitle('远端输入框', '自动弹起仅在虚拟键盘模式下生效。')
-    Column({ space: 6 }) {
-      this.behaviorChoice('手动弹起', '通过连接侧栏打开键盘；SSH 点击终端仍可输入', this.autoOpenPolicy === 'off', (): void => {
+    this.sectionTitle(t('settings.virtualkeyboardsettingssheet.ef16d1', undefined, '远端输入框', this.i18nRevision), t('settings.virtualkeyboardsettingssheet.d7c233', undefined, '自动弹起仅在软键盘模式下生效。', this.i18nRevision))
+    Column({ space: AppSpace.sm }) {
+      this.behaviorChoice(t('settings.virtualkeyboardsettingssheet.5d7d58', undefined, '手动弹起', this.i18nRevision), t('settings.virtualkeyboardsettingssheet.25c726', undefined, '通过连接侧栏打开键盘；SSH 点击终端仍可输入', this.i18nRevision), (): boolean => this.autoOpenPolicy === 'off', (): void => {
         this.autoOpenPolicy = 'off'; this.savePreferences();
       })
-      this.behaviorChoice('智能弹起', '远端提供输入框信息时自动打开；不支持的连接可手动打开', this.autoOpenPolicy === 'smart', (): void => {
+      this.behaviorChoice(t('settings.virtualkeyboardsettingssheet.efb568', undefined, '智能弹起', this.i18nRevision), t('settings.virtualkeyboardsettingssheet.fa98cf', undefined, '远端提供输入框信息时自动打开；不支持的连接可手动打开', this.i18nRevision), (): boolean => this.autoOpenPolicy === 'smart', (): void => {
         this.autoOpenPolicy = 'smart'; this.savePreferences();
       })
-      this.behaviorChoice('点击兼容模式', '点击远程画面即打开键盘，按点击位置避让', this.autoOpenPolicy === 'compatibilityClick', (): void => {
-        this.autoOpenPolicy = 'compatibilityClick'; this.savePreferences();
-      })
     }.width('100%')
-    this.sectionTitle('输入框避让', '支持输入位置的连接会将当前输入位置移到键盘上方。')
-    this.switchRow('自动避让输入框', '保留画面缩放，收起键盘后恢复原位置',
-      this.avoidanceEnabled, (enabled: boolean): void => {
+    this.sectionTitle(t('settings.virtualkeyboardsettingssheet.9244ed', undefined, '屏幕避让', this.i18nRevision), t('settings.virtualkeyboardsettingssheet.7533d6', undefined, '键盘弹出时是否移动 RDP、RustDesk、VNC 与 Moonlight 的画面；连接中也可在键盘菜单里切换。SSH 终端始终让光标留在键盘上方。', this.i18nRevision))
+    this.switchRow(t('settings.virtualkeyboardsettingssheet.521dc7', undefined, '键盘弹出时上移画面', this.i18nRevision),
+      (): string => t('settings.virtualkeyboardsettingssheet.63db90', undefined, '系统键盘让输入位置留在键盘上方，Windows/Mac 键盘按其「画面」设置上移；关闭后画面保持不动', this.i18nRevision),
+      (): boolean => this.avoidanceEnabled, (enabled: boolean): void => {
         this.avoidanceEnabled = enabled;
         this.savePreferences();
       })
     if (this.avoidanceEnabled) {
-      Column({ space: 6 }) {
-        this.behaviorChoice('贴近键盘上方', '输入位置与键盘保留少量间距', this.placement === 'nearKeyboard', (): void => {
+      Column({ space: AppSpace.sm }) {
+        this.behaviorChoice(t('settings.virtualkeyboardsettingssheet.eda171', undefined, '贴近键盘上方', this.i18nRevision), t('settings.virtualkeyboardsettingssheet.5cfc8d', undefined, '输入位置与键盘保留少量间距', this.i18nRevision), (): boolean => this.placement === 'nearKeyboard', (): void => {
           this.placement = 'nearKeyboard'; this.savePreferences();
         })
-        this.behaviorChoice('仅保持可见', '只有输入位置被遮挡时才移动', this.placement === 'keepVisible', (): void => {
+        this.behaviorChoice(t('settings.virtualkeyboardsettingssheet.282653', undefined, '仅保持可见', this.i18nRevision), t('settings.virtualkeyboardsettingssheet.249730', undefined, '只有输入位置被遮挡时才移动', this.i18nRevision), (): boolean => this.placement === 'keepVisible', (): void => {
           this.placement = 'keepVisible'; this.savePreferences();
         })
-        this.infoRow('键盘上方间距', Math.round(this.gapVp).toString() + ' vp')
+        this.infoRow(t('settings.virtualkeyboardsettingssheet.107eba', undefined, '键盘上方间距', this.i18nRevision), Math.round(this.gapVp).toString() + ' vp')
         Slider({ value: this.gapVp, min: 8, max: 32, step: 1 })
-          .selectedColor(this.accentColor)
+          .contentModifier(liquidSlider(appUiSwitchOnColor(this.accentColor, this.pal().text)))
+          .accessibilityText(t('settings.virtualkeyboardsettingssheet.107eba', undefined, '键盘上方间距', this.i18nRevision))
           .onChange((value: number, mode: SliderChangeMode): void => {
             this.gapVp = value;
             if (mode === SliderChangeMode.End || mode === SliderChangeMode.Click) { this.savePreferences(); }
           })
       }.width('100%')
     }
-    RemoteTextHelperSettings()
-    this.sectionTitle('文本发送规则', '这些兼容规则用于避免预编辑文字和远端按键重复。')
-    Column({ space: 6 }) {
-      this.infoRow('输入类型', '普通文本')
-      this.infoRow('回车键', '发送 Enter')
-      this.infoRow('候选预编辑', '确认候选后发送')
-      this.infoRow('键盘唤起 / 收起', '连接侧栏始终可手动控制')
+    this.sectionTitle(t('settings.virtualkeyboardsettingssheet.f2253c', undefined, '文本发送规则', this.i18nRevision), t('settings.virtualkeyboardsettingssheet.0b4ef9', undefined, '这些兼容规则用于避免预编辑文字和远端按键重复。', this.i18nRevision))
+    Column({ space: AppSpace.sm }) {
+      this.infoRow(t('settings.virtualkeyboardsettingssheet.e4ee04', undefined, '输入类型', this.i18nRevision), t('settings.virtualkeyboardsettingssheet.04a44e', undefined, '普通文本', this.i18nRevision))
+      this.infoRow(t('settings.virtualkeyboardsettingssheet.9b1365', undefined, '回车键', this.i18nRevision), t('settings.virtualkeyboardsettingssheet.6a4e15', undefined, '发送 Enter', this.i18nRevision))
+      this.infoRow(t('settings.virtualkeyboardsettingssheet.0fa307', undefined, '候选预编辑', this.i18nRevision), t('settings.virtualkeyboardsettingssheet.2fbac7', undefined, '确认候选后发送', this.i18nRevision))
+      this.infoRow(t('settings.virtualkeyboardsettingssheet.b48b5b', undefined, '键盘唤起 / 收起', this.i18nRevision), t('settings.virtualkeyboardsettingssheet.6bfdc2', undefined, '连接侧栏始终可手动控制', this.i18nRevision))
     }.width('100%')
   }
 
   @Builder
   private shortcutPlatformContent() {
-    this.pageHero('shortcuts', '默认快捷键目录')
-    this.sectionTitle('平台语义', '设置默认目录；连接中的组合键面板仍可随时切换。')
+    this.pageHero('shortcuts', t('settings.virtualkeyboardsettingssheet.87d31d', undefined, '默认快捷键目录', this.i18nRevision))
+    this.sectionTitle(t('settings.virtualkeyboardsettingssheet.95cfa3', undefined, '默认平台', this.i18nRevision), t('settings.virtualkeyboardsettingssheet.218ac4', undefined, '设置默认目录；连接中的组合键面板仍可随时切换。', this.i18nRevision))
     if (this.contentLayout().stackPrimaryActions) {
-      Column({ space: 8 }) {
-        Row() { this.platformChoice('windows', 'Windows', '通用键：Ctrl') }.width('100%')
-        Row() { this.platformChoice('macos', 'macOS', '通用键：Cmd') }.width('100%')
+      Column({ space: AppSpace.md }) {
+        Row() { this.platformChoice('windows', 'Windows', t('settings.virtualkeyboardsettingssheet.28af09', undefined, '通用键：Ctrl', this.i18nRevision)) }.width('100%')
+        Row() { this.platformChoice('macos', 'macOS', t('settings.virtualkeyboardsettingssheet.105d05', undefined, '通用键：Cmd', this.i18nRevision)) }.width('100%')
       }.width('100%')
     } else {
-      Row({ space: 10 }) {
-        this.platformChoice('windows', 'Windows', '通用键：Ctrl')
-        this.platformChoice('macos', 'macOS', '通用键：Cmd')
+      Row({ space: AppSpace.md + 2 }) {
+        this.platformChoice('windows', 'Windows', t('settings.virtualkeyboardsettingssheet.28af09', undefined, '通用键：Ctrl', this.i18nRevision))
+        this.platformChoice('macos', 'macOS', t('settings.virtualkeyboardsettingssheet.105d05', undefined, '通用键：Cmd', this.i18nRevision))
       }.width('100%')
     }
-    this.sectionTitle('实体键盘类型', '自动识别 Apple 键盘；识别不准时可手动指定。决定 Ctrl 与 Command 是否互换。')
-    Column({ space: 8 }) {
-      this.localKeyboardChoice('auto', '自动识别', 'Apple 键盘按 Mac 键盘处理')
-      this.localKeyboardChoice('pc', 'PC 键盘', 'Ctrl / Alt / Win')
-      this.localKeyboardChoice('mac', 'Mac 键盘', 'Control / Option / Command')
+    this.sectionTitle(t('settings.virtualkeyboardsettingssheet.6ceca9', undefined, '实体键盘类型', this.i18nRevision), t('settings.virtualkeyboardsettingssheet.c29c1f', undefined, '自动识别 Apple 键盘；识别不准时可手动指定。决定 Ctrl 与 Command 是否互换。', this.i18nRevision))
+    Column({ space: AppSpace.md }) {
+      this.localKeyboardChoice('auto', t('settings.virtualkeyboardsettingssheet.34f7dc', undefined, '自动识别', this.i18nRevision), t('settings.virtualkeyboardsettingssheet.40431a', undefined, 'Apple 键盘按 Mac 键盘处理', this.i18nRevision))
+      this.localKeyboardChoice('pc', t('settings.virtualkeyboardsettingssheet.1c8d55', undefined, 'PC 键盘', this.i18nRevision), 'Ctrl / Alt / Win')
+      this.localKeyboardChoice('mac', t('settings.virtualkeyboardsettingssheet.f388a7', undefined, 'Mac 键盘', this.i18nRevision), 'Control / Option / Command')
+    }.width('100%').margin({ bottom: AppSpace.sm })
+    Column({ space: AppSpace.sm }) {
+      this.infoRow(t('settings.virtualkeyboardsettingssheet.4a901c', undefined, 'PC 键盘 → macOS', this.i18nRevision), t('settings.virtualkeyboardsettingssheet.00426d', undefined, 'Ctrl 作 Command，Win 作 Control', this.i18nRevision))
+      this.infoRow(t('settings.virtualkeyboardsettingssheet.2884da', undefined, 'Mac 键盘 → Windows', this.i18nRevision), t('settings.virtualkeyboardsettingssheet.0d6817', undefined, 'Command 作 Ctrl，Control 作 Win', this.i18nRevision))
+      this.infoRow(t('settings.virtualkeyboardsettingssheet.c1f0ca', undefined, '同类键盘与系统', this.i18nRevision), t('settings.virtualkeyboardsettingssheet.11511b', undefined, '所有按键保持原样', this.i18nRevision))
     }.width('100%')
-    this.infoRow('PC 键盘 → macOS', 'Ctrl 作 Command，Win 作 Control')
-    this.infoRow('Mac 键盘 → Windows', 'Command 作 Ctrl，Control 作 Win')
-    this.infoRow('同类键盘与系统', '所有按键保持原样')
-    this.sectionTitle('映射说明', '切换平台只改变快捷键名称与组合目录，不会修改远端系统。')
-    Column({ space: 6 }) {
-      this.infoRow('Windows 通用组合', 'Ctrl+C / Ctrl+V / Ctrl+Z')
-      this.infoRow('macOS 通用组合', 'Cmd+C / Cmd+V / Cmd+Z')
-      this.infoRow('macOS Control', '仅保留调度中心、空间切换等系统键')
-      this.infoRow('会话内切换', '即时生效，可自由往返')
+    this.sectionTitle(t('settings.virtualkeyboardsettingssheet.131f35', undefined, '映射说明', this.i18nRevision), t('settings.virtualkeyboardsettingssheet.4f3534', undefined, '切换平台只改变快捷键名称与组合目录，不会修改远端系统。', this.i18nRevision))
+    Column({ space: AppSpace.sm }) {
+      this.infoRow(t('settings.virtualkeyboardsettingssheet.4e9454', undefined, 'Windows 通用组合', this.i18nRevision), 'Ctrl+C / Ctrl+V / Ctrl+Z')
+      this.infoRow(t('settings.virtualkeyboardsettingssheet.506c68', undefined, 'macOS 通用组合', this.i18nRevision), 'Cmd+C / Cmd+V / Cmd+Z')
+      this.infoRow('macOS Control', t('settings.virtualkeyboardsettingssheet.727d37', undefined, '仅保留调度中心、空间切换等系统键', this.i18nRevision))
+      this.infoRow(t('settings.virtualkeyboardsettingssheet.3e873b', undefined, '会话内切换', this.i18nRevision), t('settings.virtualkeyboardsettingssheet.a257ad', undefined, '即时生效，可自由往返', this.i18nRevision))
     }.width('100%')
   }
 
   @Builder
   private localKeyboardChoice(value: string, title: string, detail: string) {
-    Row({ space: 10 }) {
-      Column({ space: 2 }) {
-        Text(title).fontSize(13).fontWeight(FontWeight.Medium).fontColor(this.text())
-        Text(detail).fontSize(this.modern() ? 12 : 10).fontColor(this.text2())
-      }.alignItems(HorizontalAlign.Start).layoutWeight(1)
-      if (this.localKeyboardKind === value) {
-        SymbolGlyph($r('sys.symbol.checkmark')).fontSize(18).fontColor([this.accentColor])
-      }
-    }.width('100%').padding(this.contentLayout().cardPadding)
-      .borderRadius(16).backgroundColor(this.card())
-      .border({ width: this.localKeyboardKind === value ? 1 : 0.5,
-        color: this.localKeyboardKind === value ? this.accentColor : this.cardStroke() })
-      .onClick((): void => {
+    AppChoiceRow({ title: title, detail: detail, selected: this.localKeyboardKind === value, carded: true,
+      onTap: (): void => {
         if (!this.service.saveLocalKeyboardPreference(value, getContext(this) as common.Context)) {
-          promptAction.showToast({ message: '键盘类型保存失败', duration: 2000 });
+          appToast(t('settings.virtualkeyboardsettingssheet.11b1f4', undefined, '键盘类型保存失败', this.i18nRevision), AppToastKind.ERROR);
         }
-      })
+      } })
   }
 
   @Builder
   private functionPanelContent() {
-    this.pageHero('functions', '功能键与面板行为')
-    this.sectionTitle('功能键目录', '单独控制扩展功能键是否出现在连接面板。')
-    this.switchRow('显示完整功能键页',
-      '包含 F1–F24、导航、Delete、锁定键、PrtSc、Pause 和 Menu；方向键始终独立显示',
-      this.functionKeysVisible, (enabled: boolean): void => {
+    this.pageHero('functions', t('settings.virtualkeyboardsettingssheet.957308', undefined, '功能键与面板行为', this.i18nRevision))
+    this.sectionTitle(t('settings.virtualkeyboardsettingssheet.cec167', undefined, '功能键目录', this.i18nRevision), t('settings.virtualkeyboardsettingssheet.5ed233', undefined, '单独控制扩展功能键是否出现在连接面板。', this.i18nRevision))
+    this.switchRow(t('settings.virtualkeyboardsettingssheet.b8f193', undefined, '显示完整功能键页', this.i18nRevision),
+      (): string => t('settings.virtualkeyboardsettingssheet.f3591e', undefined, '包含 F1–F24、导航、Delete、锁定键、PrtSc、Pause 和 Menu；方向键始终独立显示', this.i18nRevision),
+      (): boolean => this.functionKeysVisible, (enabled: boolean): void => {
         this.functionKeysVisible = enabled;
         this.savePreferences();
       })
-    this.sectionTitle('面板发送行为', '面板关闭行为与功能键可见性互不影响。')
-    this.switchRow('发送后自动关闭面板',
-      '适合一次性快捷键；关闭此项后可连续发送多个组合键',
-      this.closeAfterShortcut, (enabled: boolean): void => {
+    this.sectionTitle(t('settings.virtualkeyboardsettingssheet.a2a453', undefined, '面板发送行为', this.i18nRevision), t('settings.virtualkeyboardsettingssheet.d6c25b', undefined, '面板关闭行为与功能键可见性互不影响。', this.i18nRevision))
+    this.switchRow(t('settings.virtualkeyboardsettingssheet.6efec4', undefined, '发送后自动关闭面板', this.i18nRevision),
+      (): string => t('settings.virtualkeyboardsettingssheet.8da6ba', undefined, '适合一次性快捷键；关闭此项后可连续发送多个组合键', this.i18nRevision),
+      (): boolean => this.closeAfterShortcut, (enabled: boolean): void => {
         this.closeAfterShortcut = enabled;
         this.savePreferences();
       })
-    this.sectionTitle('触控约定', '连接中的浮层只拦截自身覆盖区域。')
-    Column({ space: 6 }) {
-      this.infoRow('面板覆盖区域', '阻止触控透传')
-      this.infoRow('面板以外区域', '连接仍可正常触控')
-      this.infoRow('位置调整', '拖动面板标题栏')
+    this.sectionTitle(t('settings.virtualkeyboardsettingssheet.b2ae55', undefined, '触控约定', this.i18nRevision), t('settings.virtualkeyboardsettingssheet.60e018', undefined, '连接中的浮层只拦截自身覆盖区域。', this.i18nRevision))
+    Column({ space: AppSpace.sm }) {
+      this.infoRow(t('settings.virtualkeyboardsettingssheet.0e6668', undefined, '面板覆盖区域', this.i18nRevision), t('settings.virtualkeyboardsettingssheet.5bcd9e', undefined, '触控不会传到远端', this.i18nRevision))
+      this.infoRow(t('settings.virtualkeyboardsettingssheet.05f561', undefined, '面板以外区域', this.i18nRevision), t('settings.virtualkeyboardsettingssheet.42a5b3', undefined, '连接仍可正常触控', this.i18nRevision))
+      this.infoRow(t('settings.virtualkeyboardsettingssheet.279953', undefined, '位置调整', this.i18nRevision), t('settings.virtualkeyboardsettingssheet.394485', undefined, '拖动面板标题栏', this.i18nRevision))
     }.width('100%')
-  }
-
-  @Builder
-  private customShortcutContent() {
-    this.pageHero('custom', '可复用组合键')
-    this.sectionTitle('自定义组合键',
-      '可命名、排序，支持最多 4 步的按键序列；系统键、功能键、导航键和小键盘可单独使用。')
-    this.infoRow('当前标签平台', this.platform() === 'macos' ? 'macOS' : 'Windows')
-    Column().height(8)
-    if (this.editorVisible) { this.customEditor() } else { this.customShortcutList() }
   }
 
   @Builder
@@ -1119,50 +647,26 @@ export struct VirtualKeyboardSettingsSheet {
     deviceClass: HarmonyShortcutDeviceClass,
     protocol: HarmonyShortcutProtocol
   ) {
-    Row() {
-      SymbolGlyph(protocolIcon(protocol)).fontSize(18).fontColor([this.text2()])
-        .margin({ right: 10 })
-      Column({ space: 2 }) {
-        Text(this.harmonyShortcutProtocolLabel(protocol))
-          .fontSize(12).fontWeight(FontWeight.Medium).fontColor(this.text())
-        Text(this.harmonyShortcutProtocolStatus(deviceClass, protocol))
-          .fontSize(this.modern() ? 12 : 9).fontColor(this.text2())
-      }.alignItems(HorizontalAlign.Start).layoutWeight(1)
-      Toggle({
-        type: ToggleType.Switch,
-        isOn: harmonyShortcutBlockingEnabled(
-          this.harmonyShortcutBlocking, deviceClass, protocol)
-      }).selectedColor(this.accentColor).scale({ x: 0.86, y: 0.86 })
-        .onChange((enabled: boolean): void => {
-          this.setHarmonyShortcutBlocking(deviceClass, protocol, enabled);
-        })
-        .accessibilityText(this.harmonyShortcutDeviceLabel(deviceClass) + ' ' +
-          this.harmonyShortcutProtocolLabel(protocol) + '，' +
-          this.harmonyShortcutProtocolStatus(deviceClass, protocol))
-    }.width('100%').padding({ left: 13, right: 10, top: 9, bottom: 9 })
+    AppSettingsSwitchRow({ icon: protocolIcon(protocol), title: this.harmonyShortcutProtocolLabel(protocol),
+      detail: this.harmonyShortcutProtocolStatus(deviceClass, protocol),
+      isOn: harmonyShortcutBlockingEnabled(this.harmonyShortcutBlocking, deviceClass, protocol),
+      revision: this.switchRevision,
+      accessibilityLabel: this.harmonyShortcutDeviceLabel(deviceClass) + ' ' +
+        this.harmonyShortcutProtocolLabel(protocol) + t('common.punct.comma_sep', undefined, '，', this.i18nRevision) + this.harmonyShortcutProtocolStatus(deviceClass, protocol),
+      onChange: (enabled: boolean): void => { this.setHarmonyShortcutBlocking(deviceClass, protocol, enabled); } })
   }
 
   @Builder
   private harmonyShortcutDeviceChoice(deviceClass: HarmonyShortcutDeviceClass) {
-    Button(this.harmonyShortcutDeviceLabel(deviceClass))
-      .layoutWeight(1).height(40).fontSize(11).fontWeight(FontWeight.Medium)
-      .fontColor(this.selectedHarmonyShortcutDevice === deviceClass ? '#FFFFFF' : this.text2())
-      .backgroundColor(this.selectedHarmonyShortcutDevice === deviceClass ?
-        this.accentColor : this.card())
-      .borderRadius(10)
-      .border({
-        width: 1,
-        color: this.selectedHarmonyShortcutDevice === deviceClass ?
-          this.accentColor : this.cardStroke()
-      })
-      .onClick((): void => { this.selectedHarmonyShortcutDevice = deviceClass; })
-      .accessibilityText(this.harmonyShortcutDeviceLabel(deviceClass) + '，' +
-        (this.selectedHarmonyShortcutDevice === deviceClass ? '已选中' : '未选中'))
+    this.pickCell('device-' + deviceClass, this.harmonyShortcutDeviceLabel(deviceClass),
+      (): boolean => this.selectedHarmonyShortcutDevice === deviceClass, AppSize.minTouchTarget, 1,
+      this.harmonyShortcutDeviceLabel(deviceClass),
+      (): void => { this.selectedHarmonyShortcutDevice = deviceClass; })
   }
 
   @Builder
   private harmonyShortcutDevicePicker() {
-    Row({ space: 8 }) {
+    Row({ space: AppSpace.md }) {
       ForEach(this.harmonyShortcutDeviceOptions(),
         (deviceClass: HarmonyShortcutDeviceClass): void => {
           this.harmonyShortcutDeviceChoice(deviceClass)
@@ -1173,38 +677,72 @@ export struct VirtualKeyboardSettingsSheet {
   @Builder
   private harmonyShortcutDeviceCard() {
     Column() {
-      ForEach(harmonyShortcutProtocols(), (protocol: HarmonyShortcutProtocol): void => {
-        this.harmonyShortcutProtocolRow(this.selectedHarmonyShortcutDevice, protocol)
-      }, (protocol: HarmonyShortcutProtocol): string =>
-        this.selectedHarmonyShortcutDevice + ':' + protocol)
-    }.width('100%').borderRadius(15).backgroundColor(this.card())
-      .border({ width: 0.5, color: this.cardStroke() }).margin({ bottom: 10 })
+      AppGroup() {
+        ForEach(harmonyShortcutProtocols(), (protocol: HarmonyShortcutProtocol, index: number): void => {
+          if (index > 0) { AppGroupDivider({ pal: this.pal() }) }
+          this.harmonyShortcutProtocolRow(this.selectedHarmonyShortcutDevice, protocol)
+        }, (protocol: HarmonyShortcutProtocol): string =>
+          this.selectedHarmonyShortcutDevice + ':' + protocol)
+      }
+    }.width('100%').margin({ bottom: AppSpace.md + 2 })
+  }
+
+  /** One row of the status card: a label and its value, no card of its own (they used to stack edge to edge). */
+  @Builder
+  private harmonyShortcutStatusLine(title: string, value: string) {
+    Row() {
+      Text(title).fontSize(AppType.footnote.size).fontColor(this.pal().text2)
+      Blank()
+      Text(value).fontSize(AppType.footnote.size).fontColor(this.pal().text).maxLines(1)
+        .textOverflow({ overflow: TextOverflow.Ellipsis }).textAlign(TextAlign.End)
+    }.width('100%').height(AppSize.minTouchTarget).accessibilityGroup(true)
   }
 
   @Builder
   private harmonyShortcutBlockingContent() {
-    this.pageHero('harmonyShortcuts', '远程会话快捷键')
-    this.sectionTitle('设备', '默认选中当前设备；PC 默认打开，手机和 Pad 默认关闭。')
+    this.pageHero('harmonyShortcuts', t('settings.virtualkeyboardsettingssheet.c0dbf5', undefined, '远程会话快捷键', this.i18nRevision))
+    this.sectionTitle(t('settings.virtualkeyboardsettingssheet.01f2c1', undefined, '设备', this.i18nRevision), t('settings.virtualkeyboardsettingssheet.ca6185', undefined, '每类设备分别设置，默认全部屏蔽。', this.i18nRevision))
     this.harmonyShortcutDevicePicker()
-    this.sectionTitle('远程协议', '开启后，按当前设备授予的能力屏蔽并转发。')
+    this.sectionTitle(t('settings.virtualkeyboardsettingssheet.b0c431', undefined, '协议', this.i18nRevision), t('settings.virtualkeyboardsettingssheet.d9f8e8', undefined, '开启后，实体键盘的系统快捷键（如 Alt+Tab、Win 键）发送到远端。', this.i18nRevision))
     this.harmonyShortcutDeviceCard()
-    this.sectionTitle('完整实体键捕获', '额外开关：只对上方已开启屏蔽的设备与协议生效，并需要系统授予受限权限。')
-    this.switchRow('捕获全部实体键', this.systemKeyCaptureOptIn ?
-      '远端拥有输入时，所有实体键（含系统组合）都发送到远端' :
-      '关闭时只屏蔽上面选择的媒体与音量键', this.systemKeyCaptureOptIn, (enabled: boolean): void => {
-        if (!this.service.saveSystemKeyCaptureEnabled(enabled, getContext(this) as common.Context)) {
-          promptAction.showToast({ message: '实体键捕获设置保存失败', duration: 2000 });
+    this.sectionTitle(t('settings.virtualkeyboardsettingssheet.ea28bd', undefined, '音量键', this.i18nRevision), t('settings.virtualkeyboardsettingssheet.d71115', undefined, '单独设置，默认调节本机音量。', this.i18nRevision))
+    this.switchRow(t('settings.virtualkeyboardsettingssheet.e1224c', undefined, '音量键和媒体键发送到远端', this.i18nRevision), (): string => this.volumeKeyForward ?
+      t('settings.virtualkeyboardsettingssheet.459dbe', undefined, '会话中调节远端音量、控制远端播放', this.i18nRevision) : t('settings.virtualkeyboardsettingssheet.0015d4', undefined, '关闭时始终调节本机音量', this.i18nRevision), (): boolean => this.volumeKeyForward,
+      (enabled: boolean): void => {
+        if (!this.service.saveVolumeKeyForward(enabled, getContext(this) as common.Context)) {
+          this.switchRevision++;
+          appToast(t('settings.virtualkeyboardsettingssheet.11ee37', undefined, '音量键设置保存失败', this.i18nRevision), AppToastKind.ERROR);
         }
       })
-    this.infoRow('当前能力', this.systemKeyCapabilityText())
-    this.infoRow('系统报告快捷键', this.systemHotkeyState === 'reported' ? this.systemHotkeyCount.toString() + ' 项（仍需实机验证）' : '清单暂不可验证')
-    this.infoRow('待核对新增组合', this.systemHotkeyUnknownCount.toString() + ' 项')
-    Button('刷新并复制系统快捷键清单').onClick((): void => { void this.copySystemHotkeyReport(); })
-      .fontSize(12).margin({ top: 4, bottom: 8 })
-    Text('完整实体键捕获需要系统授权，仅在远端拥有输入且窗口获焦时启用。打开本地菜单或输入法会退出捕获。' +
-      '未获授权时保留普通按键和可用媒体键；SSH 只发送终端支持的组合。电源、SOS 和固件 Fn 键不属于可承诺拦截的范围。')
-      .fontSize(this.modern() ? 12 : 9).fontColor(this.text2()).lineHeight(this.modern() ? 18 : 14).width('100%')
-      .padding({ left: 4, right: 4, top: 2 })
+    Column() {
+      this.harmonyShortcutStatusLine(t('settings.virtualkeyboardsettingssheet.6eeeb5', undefined, '系统权限', this.i18nRevision), this.systemKeyCapabilityText())
+      if (this.systemHotkeyState === 'reported') {
+        Divider().strokeWidth(AppStroke.hairline).color(this.pal().divider)
+        this.harmonyShortcutStatusLine(t('settings.virtualkeyboardsettingssheet.141ed6', undefined, '系统快捷键', this.i18nRevision), this.systemHotkeyCount.toString() + t('settings.virtualkeyboardsettingssheet.12de8e', undefined, ' 项', this.i18nRevision))
+      }
+      Divider().strokeWidth(AppStroke.hairline).color(this.pal().divider)
+      Row() {
+        Text(t('settings.virtualkeyboardsettingssheet.264102', undefined, '复制快捷键清单（用于反馈）', this.i18nRevision)).fontSize(AppType.footnote.size).fontWeight(AppWeight.medium)
+          .fontColor(appUiAccentTextOnSurface(this.accentColor, this.pal().text))
+      }.width('100%').height(AppSize.minTouchTarget).borderRadius(AppRadius.sm)
+        .backgroundColor(this.cellFill('copy-report', 'rgba(0,0,0,0)'))
+        .focusable(true)
+        .focusBox({
+          margin: LengthMetrics.vp(0),
+          strokeColor: ColorMetrics.resourceColor(appUiButtonFill(this.accentColor)),
+          strokeWidth: LengthMetrics.vp(AppStroke.focus)
+        })
+        .accessibilityGroup(true)
+        .accessibilityRole(AccessibilityRoleType.BUTTON)
+        .onHover((isHover: boolean): void => { this.hoverOn('copy-report', isHover); })
+        .onTouch((event: TouchEvent): void => { this.pressOn('copy-report', event); })
+        .onClick((): void => { void this.copySystemHotkeyReport(); })
+    }.width('100%').padding({ left: this.contentLayout().cardPadding, right: this.contentLayout().cardPadding })
+      .margin({ top: AppSpace.md + 2 }).borderRadius(AppRadius.lg).backgroundColor(this.pal().card)
+      .border({ width: AppStroke.hairline, color: this.pal().cardBorder })
+    Text(t('settings.virtualkeyboardsettingssheet.0de944', undefined, '打开本地菜单或输入法时暂停捕获；电源键、SOS 等系统按键无法拦截。', this.i18nRevision))
+      .fontSize(AppType.caption.size).fontColor(this.pal().text2).lineHeight(AppType.caption.lineHeight + 2).width('100%')
+      .padding({ left: AppSpace.xs, right: AppSpace.xs, top: AppSpace.md + 2, bottom: AppSpace.md })
   }
 
   @Builder
@@ -1215,53 +753,28 @@ export struct VirtualKeyboardSettingsSheet {
       this.shortcutPlatformContent()
     } else if (this.requestedSection === 'functions') {
       this.functionPanelContent()
-    } else if (this.requestedSection === 'custom') {
     } else if (this.requestedSection === 'harmonyShortcuts') {
       this.harmonyShortcutBlockingContent()
     } else {
       this.systemInputMethodContent()
     }
-    Column().height(this.contentLayout().headerBottomPadding + 14)
+    Column().height(this.contentLayout().headerBottomPadding + AppSpace.lg + 2)
   }
 
   build() {
     Column() {
       Row() {
-        if (this.modern()) {
-          AppSheetHeader({ title: this.pageTitle(), subtitle: this.pageSubtitle(), horizontalPadding: 0,
-            whiteOnAccent: true, onClose: (): void => { this.onClose(); } })
-            .width('100%').constraintSize({ maxWidth: this.contentLayout().maxContentWidth })
-            .padding({
-              left: this.contentLayout().headerHorizontalPadding,
-              right: this.contentLayout().headerHorizontalPadding
-            })
-        } else {
-        Row() {
-          Column({ space: 3 }) {
-            Text('键盘设置').fontSize(10).fontWeight(FontWeight.Medium)
-              .fontColor(this.accentColor)
-            Text(this.pageTitle()).fontSize(this.contentLayout().titleFontSize)
-              .fontWeight(FontWeight.Bold).fontColor(this.text()).maxLines(1)
-              .textOverflow({ overflow: TextOverflow.Ellipsis })
-            Text(this.pageSubtitle()).fontSize(this.modern() ? 12 : 10).fontColor(this.text2()).maxLines(2)
-          }.alignItems(HorizontalAlign.Start).layoutWeight(1)
-          Button() {
-            SymbolGlyph($r('sys.symbol.xmark')).fontSize(18).fontColor([this.text()])
-          }.width(42).height(42).padding(0).borderRadius(14).backgroundColor(this.card())
-            .border({ width: 0.5, color: this.cardStroke() })
-            .onClick((): void => { this.onClose(); }).accessibilityText('关闭键盘设置')
-        }.width('100%').constraintSize({ maxWidth: this.contentLayout().maxContentWidth })
+        AppSheetHeader({ title: this.pageTitle(), subtitle: this.pageSubtitle(), horizontalPadding: 0,
+          onClose: (): void => { this.onClose(); } })
+          .width('100%').constraintSize({ maxWidth: this.contentLayout().maxContentWidth })
           .padding({
             left: this.contentLayout().headerHorizontalPadding,
-            right: this.contentLayout().headerHorizontalPadding,
-            top: this.contentLayout().headerTopPadding,
-            bottom: this.contentLayout().headerBottomPadding
+            right: this.contentLayout().headerHorizontalPadding
           })
-        }
       }.width('100%').justifyContent(FlexAlign.Center)
 
       Scroll() {
-        if (this.requestedSection === 'system' || this.requestedSection === 'custom') {
+        if (this.requestedSection === 'system') {
           Column() {
             this.pageContent()
           }.width('100%')
@@ -1281,7 +794,7 @@ export struct VirtualKeyboardSettingsSheet {
           }.width('100%').justifyContent(FlexAlign.Center).alignItems(VerticalAlign.Top)
         }
       }.width('100%').layoutWeight(1).scrollBar(BarState.Auto).edgeEffect(EdgeEffect.Spring)
-    }.width('100%').height('100%').backgroundColor(this.bg())
+    }.width('100%').height('100%').backgroundColor(this.pal().sheetBg)
       .borderRadius(this.contentLayout().cornerRadius)
       .onAreaChange((_old: Area, next: Area): void => {
         const nextWidth: number = next.width as number;

@@ -5,6 +5,7 @@ import {
   backupCryptoContractFromRows,
   backupCryptoRestoreNotice,
   backupCryptoRowsToMerge,
+  backupResetEpochFromRows,
   decideBackupCryptoRestore
 } from '../main/ets/services/BackupCryptoContractPolicy';
 
@@ -70,6 +71,23 @@ export default function backupCryptoContractPolicyTest(): void {
       expect(backupCryptoRestoreNotice('keep_target', false, false, true)).assertEqual('');
       expect(backupCryptoRestoreNotice('keep_target', true, true, true)).assertEqual('');
       expect(backupCryptoRestoreNotice('keep_target', false, true, false)).assertEqual('');
+    });
+
+    it('withholds_pre_reset_backup_when_target_reset_epoch_is_higher', 0, (): void => {
+      const preResetRows: Array<Record<string, string>> = [
+        paramRow('crypto_salt', 'salt-old'), paramRow('crypto_verifier', 'verifier-old')
+      ];
+      const postResetRows: Array<Record<string, string>> = [
+        paramRow('crypto_salt', 'salt-new'), paramRow('crypto_verifier', 'verifier-new'),
+        paramRow('vnc_reset_epoch', '2')
+      ];
+      const none: BackupCryptoContract = backupCryptoContract('', '');
+      expect(backupResetEpochFromRows(preResetRows)).assertEqual(0);
+      expect(backupResetEpochFromRows(postResetRows)).assertEqual(2);
+      expect(decideBackupCryptoRestore(backupCryptoContractFromRows(preResetRows), none, 0, 1))
+        .assertEqual('secrets_withheld');
+      expect(decideBackupCryptoRestore(backupCryptoContractFromRows(postResetRows), none, 2, 1))
+        .assertEqual('adopt');
     });
   });
 }

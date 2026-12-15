@@ -10,7 +10,8 @@ namespace Render {
 // transport/input state, but must reuse this process-wide sink boundary.
 // `exclusive` (Moonlight, a foreground SSH page) keeps the single-owner rule: admitted only while no other owner is,
 // and blocks every other owner while admitted. Picture sessions (RDP, RustDesk, VNC) share the sinks with each other.
-bool ActivateSharedSessionSinks(const DecoderSessionIdentity& owner, bool exclusive = false) noexcept;
+bool ActivateSharedSessionSinks(const DecoderSessionIdentity& owner, bool exclusive = false,
+                                bool adoptPendingRenderer = true) noexcept;
 bool DeactivateSharedSessionSinks(const DecoderSessionIdentity& owner) noexcept;
 void DeactivateAllSharedSessionSinks() noexcept;
 

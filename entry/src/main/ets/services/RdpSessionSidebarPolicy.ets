@@ -1,3 +1,6 @@
+import { REMOTE_SESSION_COLLAPSED_RAIL_TOUCH_WIDTH } from './RemoteSessionTopBarPolicy';
+import { t } from './i18n/I18nService';
+
 export type RdpSessionSettingActivation = 'live' | 'reconnect';
 
 export const RDP_SESSION_CONTROL_ACCENT: string = '#4F8DFF';
@@ -23,9 +26,10 @@ export function normalizeRdpSessionColorDepth(depth: number): number {
   return depth === 16 || depth === 24 ? depth : 32;
 }
 
+/** Windows keeps only the first 7 characters of a redirected drive name (RDPDR PreferredDosName). */
 export function normalizeRdpSessionDriveName(value: string): string {
   let out: string = '';
-  for (let index: number = 0; index < value.length && out.length < 20; index++) {
+  for (let index: number = 0; index < value.length && out.length < 7; index++) {
     const ch: string = value.charAt(index);
     const code: number = ch.charCodeAt(0);
     const alnum: boolean = (code >= 48 && code <= 57) ||
@@ -36,13 +40,13 @@ export function normalizeRdpSessionDriveName(value: string): string {
       out += '_';
     }
   }
-  return out.length > 0 ? out : 'RemoteDesktop';
+  return out.length > 0 ? out : 'RemoteD';
 }
 
+/** 共享文件夹 (rdpDriveEnabled / rdpDriveName) is mounted and re-mounted during the session, so it is live. */
 export function rdpSessionSettingActivation(key: string): RdpSessionSettingActivation {
   if (key === 'rdpDesktopResolutionId' || key === 'rdpRemoteUiScale' || key === 'rdpColorDepth' ||
-    key === 'rdpAudioEnabled' || key === 'rdpDriveEnabled' ||
-    key === 'rdpDriveName' || key === 'rdpAuthIdentityMode' ||
+    key === 'rdpAudioEnabled' || key === 'rdpAuthIdentityMode' ||
     key === 'rdpTlsWithoutNla' || key === 'rdpClipboardEnabled') {
     return 'reconnect';
   }
@@ -68,11 +72,27 @@ export function rdpSessionPerformanceSummary(lastRenderResult: number,
     lastRemoteUpdateAgeMs >= 2500;
   const failed: boolean = lastRenderResult < 0;
   return {
-    status: failed ? '恢复中' : (!sampled ? '待采样' : (stalled ? '画面停滞' : '实时')),
+    status: failed ? t('rdp.rdpsessionsidebarpolicy.d6426a', undefined, '恢复中') : (!sampled ? t('rdp.rdpdiagnosticshud.04f6b5', undefined, '待采样') : (stalled ? t('rdp.rdpsessionsidebarpolicy.117343', undefined, '画面停滞') : t('rdp.rdpcontrolcenter.bd1ab1', undefined, '实时'))),
     color: failed || stalled ? '#FF6B6B' :
       (sampled ? RDP_SESSION_CONTROL_ACCENT : RDP_SESSION_NEUTRAL_ACCENT),
     transport: gfxChannelConnected ? 'GFX' : 'GDI',
     frameAge: ageMs(lastRemoteUpdateAgeMs),
     queueP95: durationUs(queueP95Us)
   };
+}
+
+/**
+ * The RDP toolbar sits above the floating keyboard panels (zIndex 220). When 组合键与功能键 opens, an open rail
+ * folds away so the panels are not covered; the folded handle then closes them, as it already does.
+ */
+export function rdpToolbarFoldsForShortcuts(shortcutsJustOpened: boolean, expanded: boolean): boolean {
+  return shortcutsJustOpened && expanded;
+}
+
+/**
+ * Room the floating panels keep free at the right edge in an RDP session: on a phone or tablet the folded rail
+ * handle lives there above them; the PC toolbar sits at the top and needs none.
+ */
+export function rdpFloatingPanelRightInset(rdpToolbarShown: boolean, deviceClass: string): number {
+  return rdpToolbarShown && deviceClass !== 'pc' ? REMOTE_SESSION_COLLAPSED_RAIL_TOUCH_WIDTH : 0;
 }

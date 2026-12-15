@@ -8,16 +8,18 @@ import {
   MOONLIGHT_DEFAULT_HTTPS_PORT,
   canonicalMoonlightAddress,
   moonlightAddressKey,
-  moonlightHostIsValid
+  moonlightAddressMatchesKey,
+  moonlightHostIsValid,
+  MOONLIGHT_MAX_ADDRESSES
 } from '../model/MoonlightModels';
+import { CloudStore } from './CloudStore';
 import { MoonlightRecord } from '../model/MoonlightRecord';
-import { MoonlightAppCacheEntry } from '../model/MoonlightAppCache';
 import { MoonlightAppCachePort } from './MoonlightAppCacheService';
 import { AccountSessionLease, cloneAccountSessionLease } from './AccountScopePolicy';
 import {
   MoonlightHostAddOperationKey,
   MoonlightHostAddState,
-  moonlightMergeCandidateAddresses
+  moonlightHostAddressesWithWan
 } from './MoonlightHostAddFlowPolicy';
 import {
   MoonlightRecordMeta,
@@ -33,6 +35,7 @@ import {
   MoonlightRepositoryPort,
   MoonlightRepositoryResult
 } from './MoonlightRepository';
+import { t } from './i18n/I18nService';
 
 export type MoonlightLocalHostSaveCode =
   'ok' | 'invalid_state' | 'not_ready' | 'stale_lease' | 'duplicate' |
@@ -78,7 +81,7 @@ function mutationFromRepository(written: MoonlightRepositoryResult,
   }
   if (written.localCommitted && written.code === 'readback_failed') {
     return mutationResult(true, 'pending_local_verification', hostId, true,
-      '本地修改已保存，正在后台核验');
+      t('moonlight.moonlightlocalhostservice.09b8e7', undefined, '本地修改已保存，正在后台核验'));
   }
   return mutationResult(false, written.code === 'stale_lease' ?
     'stale_lease' : 'local_write_failed', hostId,
@@ -134,13 +137,6 @@ function legacyAddressKey(value: MoonlightAddress): string {
   return value.family + '|' +
     value.host.trim().toLowerCase() + (scope === '' ? '' : '%' + scope) +
     '|' + value.port.toString();
-}
-
-function mergeAddresses(primary: MoonlightAddress,
-  candidates: MoonlightAddress[] | undefined,
-  existing: MoonlightAddress[] = []): MoonlightAddress[] {
-  return moonlightMergeCandidateAddresses(primary,
-    (candidates === undefined ? [] : candidates).concat(existing));
 }
 
 function canonicalPreferredAddressKey(
@@ -303,13 +299,11 @@ function tombstoneCandidate(
 export class MoonlightLocalHostService {
   private readonly port: MoonlightRepositoryPort;
   private readonly repository: MoonlightRepository;
-  private readonly cachePort: MoonlightAppCachePort | null;
 
   constructor(port: MoonlightRepositoryPort,
-    cachePort: MoonlightAppCachePort | null = null) {
+    _cachePort: MoonlightAppCachePort | null = null) {
     this.port = port;
     this.repository = new MoonlightRepository(port);
-    this.cachePort = cachePort;
   }
 
   updateHost(host: MoonlightHost, nowMs: number): MoonlightLocalHostMutationResult {
@@ -334,21 +328,21 @@ export class MoonlightLocalHostService {
       userOrder: host.userOrder
     };
     if (!validNow(nowMs) || !moonlightHostIsValid(normalizedHost)) {
-      return mutationResult(false, 'invalid_request', normalizedId, false, '主机配置无效');
+      return mutationResult(false, 'invalid_request', normalizedId, false, t('moonlight.moonlightlocalhostservice.b187b3', undefined, '主机配置无效'));
     }
     const lease: AccountSessionLease | null = this.port.currentAccountLease();
     if (lease === null) {
-      return mutationResult(false, 'not_ready', normalizedId, false, '当前本地数据域不可用');
+      return mutationResult(false, 'not_ready', normalizedId, false, t('moonlight.moonlightlocalhostservice.aa4a9a', undefined, '当前账号的数据不可用'));
     }
     const captured: AccountSessionLease = cloneAccountSessionLease(lease);
     const records: MoonlightRecord[] | null = this.repository.loadAll(captured);
     if (records === null) {
-      return mutationResult(false, 'stale_lease', normalizedId, false, '本地数据域已变化');
+      return mutationResult(false, 'stale_lease', normalizedId, false, t('moonlight.moonlightlocalhostservice.7218e3', undefined, '账号数据已切换'));
     }
     const current: MoonlightRecord | null = recordWithId(records, normalizedId);
     const currentHost: MoonlightHost | null = current === null ? null : hostFromRecord(current);
     if (current === null || currentHost === null) {
-      return mutationResult(false, 'not_found', normalizedId, false, '主机不存在或记录损坏');
+      return mutationResult(false, 'not_found', normalizedId, false, t('moonlight.moonlightlocalhostservice.4833a7', undefined, '主机不存在或记录损坏'));
     }
     // Pairing identity, lock state and list order have dedicated mutation
     // paths. The editor may change the complete connection configuration but
@@ -356,16 +350,16 @@ export class MoonlightLocalHostService {
     if (normalizedHost.serverUuid !== currentHost.serverUuid ||
         normalizedHost.locked !== currentHost.locked ||
         normalizedHost.userOrder !== currentHost.userOrder) {
-      return mutationResult(false, 'invalid_request', normalizedId, false, '主机身份或受保护状态已变化');
+      return mutationResult(false, 'invalid_request', normalizedId, false, t('moonlight.moonlightlocalhostservice.50a020', undefined, '主机身份或受保护状态已变化'));
     }
     const candidate: MoonlightRecord | null = buildRecord(
       'host', normalizedId, captured.ownerScopeId, captured, nowMs, current,
       businessForHost(normalizedHost));
     if (candidate === null) {
-      return mutationResult(false, 'local_write_failed', normalizedId, false, '无法生成主机记录');
+      return mutationResult(false, 'local_write_failed', normalizedId, false, t('moonlight.moonlightlocalhostservice.728a04', undefined, '无法生成主机记录'));
     }
     const written: MoonlightRepositoryResult = this.repository.upsert(captured, candidate, 1);
-    return mutationFromRepository(written, normalizedId, '主机配置保存失败');
+    return mutationFromRepository(written, normalizedId, t('moonlight.moonlightlocalhostservice.d8b84b', undefined, '主机配置保存失败'));
   }
 
   updateUserOrder(hostId: string, userOrder: number,
@@ -373,21 +367,21 @@ export class MoonlightLocalHostService {
     const normalizedId: string = hostId.trim();
     if (!validNow(nowMs) || normalizedId === '' || !Number.isSafeInteger(userOrder) ||
         userOrder < 0 || userOrder > 1000000) {
-      return mutationResult(false, 'invalid_request', normalizedId, false, '主机排序无效');
+      return mutationResult(false, 'invalid_request', normalizedId, false, t('moonlight.moonlightlocalhostservice.6540f3', undefined, '主机排序无效'));
     }
     const lease: AccountSessionLease | null = this.port.currentAccountLease();
     if (lease === null) {
-      return mutationResult(false, 'not_ready', normalizedId, false, '当前本地数据域不可用');
+      return mutationResult(false, 'not_ready', normalizedId, false, t('moonlight.moonlightlocalhostservice.aa4a9a', undefined, '当前账号的数据不可用'));
     }
     const captured: AccountSessionLease = cloneAccountSessionLease(lease);
     const records: MoonlightRecord[] | null = this.repository.loadAll(captured);
     if (records === null) {
-      return mutationResult(false, 'stale_lease', normalizedId, false, '本地数据域已变化');
+      return mutationResult(false, 'stale_lease', normalizedId, false, t('moonlight.moonlightlocalhostservice.7218e3', undefined, '账号数据已切换'));
     }
     const current: MoonlightRecord | null = recordWithId(records, normalizedId);
     const currentHost: MoonlightHost | null = current === null ? null : hostFromRecord(current);
     if (current === null || currentHost === null) {
-      return mutationResult(false, 'not_found', normalizedId, false, '主机不存在或记录损坏');
+      return mutationResult(false, 'not_found', normalizedId, false, t('moonlight.moonlightlocalhostservice.4833a7', undefined, '主机不存在或记录损坏'));
     }
     if (currentHost.userOrder === userOrder) {
       return mutationResult(true, 'unchanged', normalizedId, false);
@@ -397,10 +391,10 @@ export class MoonlightLocalHostService {
       'host', normalizedId, captured.ownerScopeId, captured, nowMs, current,
       businessForHost(currentHost));
     if (candidate === null) {
-      return mutationResult(false, 'local_write_failed', normalizedId, false, '无法生成主机排序记录');
+      return mutationResult(false, 'local_write_failed', normalizedId, false, t('moonlight.moonlightlocalhostservice.169cbe', undefined, '无法生成主机排序记录'));
     }
     const written: MoonlightRepositoryResult = this.repository.upsert(captured, candidate, 1);
-    return mutationFromRepository(written, normalizedId, '主机排序保存失败');
+    return mutationFromRepository(written, normalizedId, t('moonlight.moonlightlocalhostservice.7714bd', undefined, '主机排序保存失败'));
   }
 
   updateDisplayName(hostId: string, displayName: string,
@@ -409,24 +403,24 @@ export class MoonlightLocalHostService {
     const normalizedName: string = displayName.trim();
     if (!validNow(nowMs) || normalizedId === '' || normalizedName === '' ||
         normalizedName.length > 128) {
-      return mutationResult(false, 'invalid_request', normalizedId, false, '主机名称无效');
+      return mutationResult(false, 'invalid_request', normalizedId, false, t('moonlight.moonlightlocalhostservice.2b5dbd', undefined, '主机名称无效'));
     }
     const lease: AccountSessionLease | null = this.port.currentAccountLease();
     if (lease === null) {
-      return mutationResult(false, 'not_ready', normalizedId, false, '当前本地数据域不可用');
+      return mutationResult(false, 'not_ready', normalizedId, false, t('moonlight.moonlightlocalhostservice.aa4a9a', undefined, '当前账号的数据不可用'));
     }
     const captured: AccountSessionLease = cloneAccountSessionLease(lease);
     const records: MoonlightRecord[] | null = this.repository.loadAll(captured);
     if (records === null) {
-      return mutationResult(false, 'stale_lease', normalizedId, false, '本地数据域已变化');
+      return mutationResult(false, 'stale_lease', normalizedId, false, t('moonlight.moonlightlocalhostservice.7218e3', undefined, '账号数据已切换'));
     }
     const current: MoonlightRecord | null = recordWithId(records, normalizedId);
     if (current === null || current.recordType !== 'host') {
-      return mutationResult(false, 'not_found', normalizedId, false, '主机不存在');
+      return mutationResult(false, 'not_found', normalizedId, false, t('moonlight.moonlightlocalhostservice.52f25c', undefined, '主机不存在'));
     }
     const business: Record<string, Object> | null = moonlightRecordBusinessPayload(current);
     if (business === null) {
-      return mutationResult(false, 'local_write_failed', normalizedId, false, '主机记录损坏');
+      return mutationResult(false, 'local_write_failed', normalizedId, false, t('moonlight.moonlightlocalhostservice.6418bb', undefined, '主机记录损坏'));
     }
     const nextBusiness: Record<string, Object> = {};
     nextBusiness['schemaVersion'] = business['schemaVersion'];
@@ -443,34 +437,34 @@ export class MoonlightLocalHostService {
     const candidate: MoonlightRecord | null = buildRecord(
       'host', normalizedId, captured.ownerScopeId, captured, nowMs, current, nextBusiness);
     if (candidate === null) {
-      return mutationResult(false, 'local_write_failed', normalizedId, false, '无法生成主机记录');
+      return mutationResult(false, 'local_write_failed', normalizedId, false, t('moonlight.moonlightlocalhostservice.728a04', undefined, '无法生成主机记录'));
     }
     const written: MoonlightRepositoryResult = this.repository.upsert(captured, candidate, 1);
-    return mutationFromRepository(written, normalizedId, '主机名称保存失败');
+    return mutationFromRepository(written, normalizedId, t('moonlight.moonlighthostdetailpage.c90af4', undefined, '主机名称保存失败'));
   }
 
   updateLocked(hostId: string, locked: boolean,
     nowMs: number): MoonlightLocalHostMutationResult {
     const normalizedId: string = hostId.trim();
     if (!validNow(nowMs) || normalizedId === '' || typeof locked !== 'boolean') {
-      return mutationResult(false, 'invalid_request', normalizedId, false, '主机锁定状态无效');
+      return mutationResult(false, 'invalid_request', normalizedId, false, t('moonlight.moonlightlocalhostservice.847b6d', undefined, '主机锁定状态无效'));
     }
     const lease: AccountSessionLease | null = this.port.currentAccountLease();
     if (lease === null) {
-      return mutationResult(false, 'not_ready', normalizedId, false, '当前本地数据域不可用');
+      return mutationResult(false, 'not_ready', normalizedId, false, t('moonlight.moonlightlocalhostservice.aa4a9a', undefined, '当前账号的数据不可用'));
     }
     const captured: AccountSessionLease = cloneAccountSessionLease(lease);
     const records: MoonlightRecord[] | null = this.repository.loadAll(captured);
     if (records === null) {
-      return mutationResult(false, 'stale_lease', normalizedId, false, '本地数据域已变化');
+      return mutationResult(false, 'stale_lease', normalizedId, false, t('moonlight.moonlightlocalhostservice.7218e3', undefined, '账号数据已切换'));
     }
     const current: MoonlightRecord | null = recordWithId(records, normalizedId);
     if (current === null || current.recordType !== 'host') {
-      return mutationResult(false, 'not_found', normalizedId, false, '主机不存在');
+      return mutationResult(false, 'not_found', normalizedId, false, t('moonlight.moonlightlocalhostservice.52f25c', undefined, '主机不存在'));
     }
     const business: Record<string, Object> | null = moonlightRecordBusinessPayload(current);
     if (business === null) {
-      return mutationResult(false, 'local_write_failed', normalizedId, false, '主机记录损坏');
+      return mutationResult(false, 'local_write_failed', normalizedId, false, t('moonlight.moonlightlocalhostservice.6418bb', undefined, '主机记录损坏'));
     }
     const nextBusiness: Record<string, Object> = {};
     nextBusiness['schemaVersion'] = business['schemaVersion'];
@@ -487,25 +481,25 @@ export class MoonlightLocalHostService {
     const candidate: MoonlightRecord | null = buildRecord(
       'host', normalizedId, captured.ownerScopeId, captured, nowMs, current, nextBusiness);
     if (candidate === null) {
-      return mutationResult(false, 'local_write_failed', normalizedId, false, '无法生成主机记录');
+      return mutationResult(false, 'local_write_failed', normalizedId, false, t('moonlight.moonlightlocalhostservice.728a04', undefined, '无法生成主机记录'));
     }
     const written: MoonlightRepositoryResult = this.repository.upsert(captured, candidate, 1);
-    return mutationFromRepository(written, normalizedId, '主机锁定状态保存失败');
+    return mutationFromRepository(written, normalizedId, t('moonlight.moonlightlocalhostservice.950d51', undefined, '主机锁定状态保存失败'));
   }
 
   deleteHost(hostId: string, nowMs: number): MoonlightLocalHostMutationResult {
     const normalizedId: string = hostId.trim();
     if (!validNow(nowMs) || normalizedId === '') {
-      return mutationResult(false, 'invalid_request', normalizedId, false, '主机标识无效');
+      return mutationResult(false, 'invalid_request', normalizedId, false, t('moonlight.moonlightlocalhostservice.43b14c', undefined, '主机标识无效'));
     }
     const lease: AccountSessionLease | null = this.port.currentAccountLease();
     if (lease === null) {
-      return mutationResult(false, 'not_ready', normalizedId, false, '当前本地数据域不可用');
+      return mutationResult(false, 'not_ready', normalizedId, false, t('moonlight.moonlightlocalhostservice.aa4a9a', undefined, '当前账号的数据不可用'));
     }
     const captured: AccountSessionLease = cloneAccountSessionLease(lease);
     const records: MoonlightRecord[] | null = this.repository.loadAll(captured);
     if (records === null) {
-      return mutationResult(false, 'stale_lease', normalizedId, false, '本地数据域已变化');
+      return mutationResult(false, 'stale_lease', normalizedId, false, t('moonlight.moonlightlocalhostservice.7218e3', undefined, '账号数据已切换'));
     }
     const owned: MoonlightRecord[] = [];
     let hostFound: boolean = false;
@@ -518,7 +512,7 @@ export class MoonlightLocalHostService {
       }
     }
     if (!hostFound) {
-      return mutationResult(false, 'not_found', normalizedId, false, '主机不存在');
+      return mutationResult(false, 'not_found', normalizedId, false, t('moonlight.moonlightlocalhostservice.52f25c', undefined, '主机不存在'));
     }
     const mutations: MoonlightRepositoryBatchMutation[] = [];
     for (let index: number = 0; index < owned.length; index++) {
@@ -530,38 +524,18 @@ export class MoonlightLocalHostService {
       });
     }
     const removed: MoonlightRepositoryBatchResult =
-      this.repository.upsertBatch(captured, mutations);
+      this.repository.upsertBatch(captured, mutations, normalizedId);
     if (!removed.ok) {
       if (removed.localCommitted && removed.code === 'readback_failed') {
-        this.clearHostCache(captured, normalizedId);
         return mutationResult(true, 'pending_local_verification',
-          normalizedId, true, '主机已删除，正在后台核验');
+          normalizedId, true, t('moonlight.moonlightlocalhostservice.62bfa6', undefined, '主机已删除，正在后台核验'));
       }
       return mutationResult(false,
         removed.code === 'stale_lease' ? 'stale_lease' : 'local_write_failed',
-        normalizedId, removed.localCommitted, '删除本地记录失败');
+        normalizedId, removed.localCommitted, t('moonlight.moonlightlocalhostservice.b9d15c', undefined, '删除本地记录失败'));
     }
-    // Cache is non-authoritative and can be rebuilt. A cleanup failure must not
-    // resurrect the host or make the user repeat an already committed delete.
-    this.clearHostCache(captured, normalizedId);
     return mutationResult(true, removed.code === 'unchanged' ?
       'unchanged' : 'ok', normalizedId, removed.localCommitted);
-  }
-
-  private clearHostCache(lease: AccountSessionLease, hostId: string): boolean {
-    if (this.cachePort === null) { return true; }
-    const rows: MoonlightAppCacheEntry[] | null =
-      this.cachePort.loadMoonlightAppCacheEntries(lease, hostId);
-    if (rows === null || !this.port.isLeaseCurrent(lease)) { return false; }
-    const ids: string[] = [];
-    for (let index: number = 0; index < rows.length; index++) {
-      if (rows[index].userId !== lease.ownerScopeId || rows[index].hostId !== hostId) {
-        return false;
-      }
-      ids.push(rows[index].id);
-    }
-    return this.cachePort.commitMoonlightAppCacheRefresh(lease, hostId, [], ids) &&
-      this.port.isLeaseCurrent(lease);
   }
 
   save(
@@ -576,20 +550,20 @@ export class MoonlightLocalHostService {
         state.step !== 4 || !state.paired || state.trustState !== 'trusted' ||
         state.verification === null || state.verification.certificateChanged ||
         !/^[0-9a-fA-F]{64}$/.test(state.verification.fingerprintSha256)) {
-      return saveResult(false, 'invalid_state', false, '', '', '主机尚未完成验证与信任');
+      return saveResult(false, 'invalid_state', false, '', '', t('moonlight.moonlightlocalhostservice.99a081', undefined, '主机尚未完成验证与信任'));
     }
     const lease: AccountSessionLease | null = this.port.currentAccountLease();
-    if (lease === null) { return saveResult(false, 'not_ready', false, '', '', '当前本地数据域不可用'); }
+    if (lease === null) { return saveResult(false, 'not_ready', false, '', '', t('moonlight.moonlightlocalhostservice.aa4a9a', undefined, '当前账号的数据不可用')); }
     const captured: AccountSessionLease = cloneAccountSessionLease(lease);
     const records: MoonlightRecord[] | null = this.repository.loadAll(captured, true);
-    if (records === null) { return saveResult(false, 'stale_lease', false, '', '', '本地数据域已变化，请重试'); }
+    if (records === null) { return saveResult(false, 'stale_lease', false, '', '', t('moonlight.moonlightlocalhostservice.f0179c', undefined, '账号数据已切换，请重试')); }
 
     const verification = state.verification;
     const serverUuid: string = verification.serverUuid.trim();
     const displayName: string = (state.displayName.trim() || verification.serverName.trim());
     const address: MoonlightAddress = copyAddress(verification.address);
-    const verifiedAddresses: MoonlightAddress[] = mergeAddresses(
-      address, verification.candidateAddresses);
+    const verifiedAddresses: MoonlightAddress[] = moonlightHostAddressesWithWan(
+      address, verification.candidateAddresses, [], verification.externalAddress);
     if (serverUuid === '' || displayName === '' || !moonlightHostIsValid({
       id: 'moonlight-host|' + sha256Hex(serverUuid),
       serverUuid: serverUuid,
@@ -603,7 +577,7 @@ export class MoonlightLocalHostService {
       locked: false,
       userOrder: 0
     })) {
-      return saveResult(false, 'invalid_state', false, '', '', '主机信息不完整');
+      return saveResult(false, 'invalid_state', false, '', '', t('moonlight.moonlightlocalhostservice.fd8a97', undefined, '主机信息不完整'));
     }
 
     const canonicalHostId: string = stableId(
@@ -652,8 +626,8 @@ export class MoonlightLocalHostService {
     const currentAddresses: MoonlightAddress[] = currentHostBusiness !== null &&
       Array.isArray(currentHostBusiness['addresses']) ?
       currentHostBusiness['addresses'] as MoonlightAddress[] : [];
-    const addresses: MoonlightAddress[] = mergeAddresses(
-      address, verification.candidateAddresses, currentAddresses);
+    const addresses: MoonlightAddress[] = moonlightHostAddressesWithWan(
+      address, verification.candidateAddresses, currentAddresses, verification.externalAddress);
     const hostType: MoonlightHostType = verification.hostType;
     const host: MoonlightHost = {
       id: hostId,
@@ -669,7 +643,7 @@ export class MoonlightLocalHostService {
       userOrder: userOrder
     };
     if (!moonlightHostIsValid(host)) {
-      return saveResult(false, 'invalid_state', false, '', '', '主机信息校验失败');
+      return saveResult(false, 'invalid_state', false, '', '', t('moonlight.moonlightlocalhostservice.5e666c', undefined, '主机信息校验失败'));
     }
     const hostBusiness: Record<string, Object> = {};
     hostBusiness['schemaVersion'] = 1;
@@ -685,7 +659,7 @@ export class MoonlightLocalHostService {
     const hostRecord: MoonlightRecord | null = buildRecord(
       'host', hostId, captured.ownerScopeId, captured, nowMs, currentHost, hostBusiness);
     if (hostRecord === null) {
-      return saveResult(false, 'invalid_state', false, '', '', '无法生成主机本地记录');
+      return saveResult(false, 'invalid_state', false, '', '', t('moonlight.moonlightlocalhostservice.7d0c74', undefined, '无法生成主机本地记录'));
     }
     const trustRecordId: string = stableId('moonlight-trust|', 'v1:' + hostId);
     const currentTrust: MoonlightRecord | null = recordWithId(records, trustRecordId);
@@ -706,7 +680,7 @@ export class MoonlightLocalHostService {
       'trust', trustRecordId, hostId, captured, nowMs, currentTrust, trustBusiness);
     if (trustRecord === null) {
       return saveResult(false, 'trust_write_failed', false, hostId, trustRecordId,
-        '信任记录生成失败，未开始本地主机写入');
+        t('moonlight.moonlightlocalhostservice.dc4094', undefined, '信任记录生成失败，没有保存主机'));
     }
 
     try {
@@ -743,19 +717,19 @@ export class MoonlightLocalHostService {
       if (graph.localCommitted && graph.code === 'readback_failed') {
         return saveResult(true, 'readback_failed', true,
           hostId, trustRecordId,
-          '本地主机与信任已保存，正在后台核验', 'committed');
+          t('moonlight.moonlightlocalhostservice.0882ef', undefined, '本地主机与信任已保存，正在后台核验'), 'committed');
       }
       return saveResult(false,
         graph.code === 'stale_lease' ? 'stale_lease' :
         graph.code === 'readback_failed' ? 'readback_failed' :
           'trust_write_failed', graph.localCommitted,
         hostId, trustRecordId,
-        graph.localCommitted ? '本地主机保存发生在先前数据域，请刷新确认' :
-          '本地主机与信任未写入，请重试',
+        graph.localCommitted ? t('moonlight.moonlightlocalhostservice.966330', undefined, '主机已保存到切换前的账号数据中，请刷新确认') :
+          t('moonlight.moonlightlocalhostservice.1499db', undefined, '主机与信任没有保存，请重试'),
         graph.localCommitted ? 'uncertain' : 'not_committed');
     } catch (_error) {
       return saveResult(false, 'trust_write_failed', false,
-        hostId, trustRecordId, '本地主机与信任未写入，请重试',
+        hostId, trustRecordId, t('moonlight.moonlightlocalhostservice.1499db', undefined, '主机与信任没有保存，请重试'),
         'not_committed');
     }
   }

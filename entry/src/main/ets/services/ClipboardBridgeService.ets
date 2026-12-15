@@ -267,7 +267,7 @@ export class ClipboardBridgeService {
 
   /** A tagged empty text record explicitly clears text without losing provenance. */
   setSystemText(text: string): boolean {
-    if (!this.active() || !validateClipboardText(text, true).ok) { return false; }
+    if (!this.active() || !validateClipboardText(text, true, this.options.lease?.protocol).ok) { return false; }
     try {
       const pd: pasteboard.PasteData = pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, text);
       const property: pasteboard.PasteDataProperty = pd.getProperty();
@@ -287,6 +287,15 @@ export class ClipboardBridgeService {
   }
 
   /** Explicit paste always reads current content, even when startup only took a baseline. */
+  /** There is local text this session may read and send before a paste; without it the remote pastes its own. */
+  hasLocalTextForPaste(): boolean {
+    if (!this.active() || !this.localMonitoringEnabled || !this.localReadGranted) { return false; }
+    try {
+      const board: pasteboard.SystemPasteboard = this.systemPasteboard ?? pasteboard.getSystemPasteboard();
+      return board.hasDataSync() && board.hasDataType(pasteboard.MIMETYPE_TEXT_PLAIN);
+    } catch (_error) { return false; }
+  }
+
   async readAndSendCurrentText(): Promise<boolean> {
     if (!this.active() || !this.localMonitoringEnabled) { return false; }
     const generation: number = this.generation;
@@ -314,13 +323,13 @@ export class ClipboardBridgeService {
       if (!isCurrent()) { return false; }
       if (accepted !== null) { return accepted; }
     }
-    if (!snapshot.hasText || !validateClipboardText(snapshot.text, true).ok) { return null; }
+    if (!snapshot.hasText || !validateClipboardText(snapshot.text, true, this.options.lease?.protocol).ok) { return null; }
     const accepted: boolean = await this.sendLocalText(snapshot.text);
     return accepted && isCurrent();
   }
 
   private async sendLocalText(text: string): Promise<boolean> {
-    if (!this.active() || !this.onLocalTextChanged || !validateClipboardText(text, true).ok) { return false; }
+    if (!this.active() || !this.onLocalTextChanged || !validateClipboardText(text, true, this.options.lease?.protocol).ok) { return false; }
     try {
       // Legacy void callbacks mean accepted. New callers return explicit admission.
       const generation: number = this.generation;

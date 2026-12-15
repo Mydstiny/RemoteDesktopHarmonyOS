@@ -63,10 +63,7 @@ bool knownControllerType(MoonlightControllerType type) noexcept {
 bool validProfile(const MoonlightControllerProfile& profile) noexcept {
     return knownControllerType(profile.type) &&
         profile.supportedButtonFlags != 0U &&
-        // Physical API 23 listeners advertise their conservative subset, but
-        // virtual controls can also supply common-c Back/Select. The shared
-        // wire mapper therefore validates the official standard protocol
-        // mask instead of incorrectly imposing the platform input subset.
+        // Physical and virtual controls both map onto the standard protocol mask.
         (profile.supportedButtonFlags & ~kMoonlightControllerStandardButtonMask) == 0U;
 }
 

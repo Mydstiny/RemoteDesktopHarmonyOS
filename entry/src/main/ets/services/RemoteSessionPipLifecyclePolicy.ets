@@ -97,7 +97,7 @@ export function hasRdpRemoteSessionPipFrame(
 }
 
 /**
- * A RustDesk Pro preflight hands the authenticated protocol session to the
+ * A RustDesk preflight, or the HarmonyOS Link connecting sheet, hands the authenticated protocol session to the
  * remote page before that page owns a renderer or decoder. This special path
  * is one-shot; a normal foreground restore must never satisfy it merely
  * because the PIP renderer was released.

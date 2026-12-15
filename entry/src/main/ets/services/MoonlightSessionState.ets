@@ -17,7 +17,7 @@ export type MoonlightSessionErrorCode =
   'tls_failed' | 'certificate_changed' | 'pairing_pin_rejected' |
   'pairing_timeout' | 'host_busy' | 'app_not_found' | 'codec_unsupported' |
   'decoder_failed' | 'audio_failed' | 'input_failed' | 'stream_timeout' |
-  'owner_changed' | 'internal';
+  'owner_changed' | 'encryption_unavailable' | 'internal';
 
 export type MoonlightSessionTransitionReason =
   'applied' | 'stale_generation' | 'stale_sequence' | 'invalid_transition' |
@@ -199,6 +199,7 @@ export function moonlightSessionErrorFromNative(nativeError: string): MoonlightS
   if (normalized === 'CODEC_UNSUPPORTED') { return 'codec_unsupported'; }
   if (normalized === 'DECODER_FAILED') { return 'decoder_failed'; }
   if (normalized === 'AUDIO_FAILED') { return 'audio_failed'; }
+  if (normalized === 'ENCRYPTION_REQUIRED') { return 'encryption_unavailable'; }
   if (normalized === 'INPUT_FAILED') { return 'input_failed'; }
   if (normalized === 'STREAM_TIMEOUT' || normalized === 'FIRST_FRAME_TIMEOUT') {
     return 'stream_timeout';

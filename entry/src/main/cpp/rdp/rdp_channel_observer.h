@@ -11,7 +11,9 @@ class RdpChannelObserver {
 public:
     void reset(uint64_t generation);
     void registered(uint32_t deviceId);
-    void unavailable(const std::string& reason);
+    void unavailable(const std::string& reason, bool retireCarrier = false);
+    /** Clears the 'unavailable' latch so a hot re-mount can register again; keeps received-file facts. */
+    void reenable();
     void markUncertain() noexcept;
     void receive(const uint8_t* bytes, size_t size, uint32_t flags, size_t totalSize);
     void sent(const uint8_t* bytes, size_t size);

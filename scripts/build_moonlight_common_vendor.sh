@@ -23,7 +23,7 @@ fi
 
 python3 "$script_dir/verify_moonlight_vendor.py"
 
-for abi in arm64-v8a x86_64; do
+for abi in arm64-v8a; do
   build_dir="$build_root/$abi"
   cmake -S "$source_dir" -B "$build_dir" \
     -G Ninja \

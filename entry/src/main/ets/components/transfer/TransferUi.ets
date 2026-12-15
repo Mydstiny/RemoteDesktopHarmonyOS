@@ -1,6 +1,7 @@
 import { curves } from '@kit.ArkUI';
-import { Palette, buildDark, buildLight } from '../../common/Theme';
-import { appUiOnAccentText, appUiTint } from '../../common/AppUiColorPolicy';
+import { Palette, themePalette } from '../../common/Theme';
+import { appUiAccentInk, appUiOnAccentText, appUiTint } from '../../common/AppUiColorPolicy';
+import { t, I18N_STORAGE_REVISION_KEY } from '../../services/i18n/I18nService';
 
 /**
  * The file transfer surfaces' shared pieces: one look for status, progress, notices, actions and the remote browser
@@ -52,7 +53,7 @@ function popIn(): TransitionEffect {
 }
 
 function palette(theme: string, accent: string): Palette {
-  return theme === 'light' ? buildLight(accent) : buildDark(accent);
+  return themePalette(theme, accent);
 }
 
 /** The few symbols these surfaces use, by name ($r needs literal names). */
@@ -153,7 +154,7 @@ export struct TransferStatusCapsule {
             .width(34).height(34).color(this.accentColor)
             .backgroundColor(appUiTint(this.accentColor, '26'))
             .style({ strokeWidth: 3.5, enableSmoothEffect: true })
-          SymbolGlyph(transferSymbol('files')).fontSize(14).fontColor([this.accentColor])
+          SymbolGlyph(transferSymbol('files')).fontSize(14).fontColor([appUiAccentInk(this.accentColor, this.pal().text)])
         } else {
           LoadingProgress().width(30).height(30).color(this.accentColor)
         }
@@ -183,7 +184,7 @@ export struct TransferStatusCapsule {
         }.alignItems(HorizontalAlign.Start).layoutWeight(1)
         if (this.known()) {
           Text(this.percent().toString() + '%')
-            .fontSize(14).fontWeight(FontWeight.Medium).fontColor(this.accentColor)
+            .fontSize(14).fontWeight(FontWeight.Medium).fontColor(appUiAccentInk(this.accentColor, this.pal().text))
             .fontFeature('"tnum" on')
             .contentTransition(new NumericTextTransition({ flipDirection: FlipDirection.UP }))
         }
@@ -210,6 +211,7 @@ export struct TransferStatusCapsule {
  */
 @Component
 export struct RdpPasteHereBanner {
+  @StorageProp(I18N_STORAGE_REVISION_KEY) i18nRevision: number = 0;
   @StorageLink('currentTheme') theme: string = 'light';
   @StorageLink('accentColor') accentColor: string = '#007DFF';
   onPaste: () => void = (): void => {};
@@ -238,7 +240,7 @@ export struct RdpPasteHereBanner {
         .scale({ x: this.pulse ? 1.5 : 1, y: this.pulse ? 1.5 : 1 }).opacity(this.pulse ? 0 : 0.9)
         .animation({ duration: 1700, curve: Curve.EaseOut, iterations: -1, playMode: PlayMode.Normal })
       Circle().width(44).height(44).fill(appUiTint(this.accentColor, '26'))
-      SymbolGlyph(transferSymbol('tap')).fontSize(22).fontColor([this.accentColor])
+      SymbolGlyph(transferSymbol('tap')).fontSize(22).fontColor([appUiAccentInk(this.accentColor, this.pal().text)])
     }.width(44).height(44)
     .onAppear((): void => { this.pulse = true; })
   }
@@ -250,7 +252,7 @@ export struct RdpPasteHereBanner {
       } else {
         SymbolGlyph(transferSymbol('clipboard')).fontSize(16).fontColor([appUiOnAccentText(this.accentColor)])
       }
-      Text(this.pasting ? '正在粘贴' : '粘贴到这里')
+      Text(this.pasting ? t('common.transferui.02070b', undefined, '正在粘贴', this.i18nRevision) : t('common.transferui.883cd7', undefined, '粘贴到这里', this.i18nRevision))
         .fontSize(14).fontWeight(FontWeight.Medium).fontColor(appUiOnAccentText(this.accentColor))
     }
     .height(40).padding({ left: 16, right: 18 }).justifyContent(FlexAlign.Center)
@@ -258,7 +260,7 @@ export struct RdpPasteHereBanner {
     .borderRadius(20).backgroundColor(this.accentColor)
     .shadow({ radius: 14, color: appUiTint(this.accentColor, '59'), offsetY: 4 })
     .stateStyles({ pressed: { .opacity(0.82) }, normal: { .opacity(1) } })
-    .accessibilityText('粘贴到这里')
+    .accessibilityText(t('common.transferui.883cd7', undefined, '粘贴到这里', this.i18nRevision))
     .onClick((): void => { this.paste(); })
   }
 
@@ -267,8 +269,8 @@ export struct RdpPasteHereBanner {
       Row({ space: 12 }) {
         this.hand()
         Column({ space: 2 }) {
-          Text('文件已在远端剪贴板').fontSize(15).fontWeight(FontWeight.Medium).fontColor(this.pal().text)
-          Text('在远端点开要放文件的文件夹，再点「粘贴到这里」')
+          Text(t('common.transferui.b2a5f0', undefined, '文件已在远端剪贴板', this.i18nRevision)).fontSize(15).fontWeight(FontWeight.Medium).fontColor(this.pal().text)
+          Text(t('common.transferui.54205b', undefined, '在远端点开要放文件的文件夹，再点「粘贴到这里」', this.i18nRevision))
             .fontSize(12).fontColor(this.pal().text2).maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis })
         }.alignItems(HorizontalAlign.Start).layoutWeight(1)
         if (!this.narrow) { this.pasteButton(false) }
@@ -277,7 +279,7 @@ export struct RdpPasteHereBanner {
         }
         .width(32).height(32).padding(0).type(ButtonType.Circle)
         .backgroundColor(this.theme === 'light' ? 'rgba(0,0,0,0.06)' : 'rgba(255,255,255,0.12)')
-        .accessibilityText('不用了')
+        .accessibilityText(t('common.transferui.2b85c8', undefined, '不用了', this.i18nRevision))
         .onClick((): void => { this.onClose(); })
       }.width('100%').alignItems(VerticalAlign.Center)
       if (this.narrow) { this.pasteButton(true) }
@@ -288,6 +290,50 @@ export struct RdpPasteHereBanner {
     .borderRadius(22).border({ width: 1, color: this.pal().floatBorder })
     .shadow({ radius: 28, color: this.pal().fabShadow, offsetY: 10 })
     .onAreaChange((_old: Area, area: Area): void => { this.narrow = Number(area.width) < 440; })
+  }
+}
+
+/** Over a session whose remote copied files or a picture: nothing is downloaded until the user takes it. */
+@Component
+export struct RemoteClipboardOfferCard {
+  @StorageProp(I18N_STORAGE_REVISION_KEY) i18nRevision: number = 0;
+  @StorageLink('currentTheme') theme: string = 'light';
+  @StorageLink('accentColor') accentColor: string = '#007DFF';
+  @Prop files: boolean = true;
+  onReceive: () => void = (): void => {};
+  onClose: () => void = (): void => {};
+
+  private pal(): Palette { return palette(this.theme, this.accentColor); }
+
+  build() {
+    Row({ space: 12 }) {
+      Stack() {
+        Circle().width(34).height(34).fill(appUiTint(this.accentColor, '26'))
+        SymbolGlyph(transferSymbol(this.files ? 'files' : 'clipboard')).fontSize(16)
+          .fontColor([appUiAccentInk(this.accentColor, this.pal().text)])
+      }.width(34).height(34)
+      Text(this.files ? t('common.transferui.1ebca1', undefined, '远端复制了文件', this.i18nRevision) :
+        t('common.transferui.28a92f', undefined, '远端复制了图片', this.i18nRevision))
+        .fontSize(14).fontWeight(FontWeight.Medium).fontColor(this.pal().text)
+        .maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis }).layoutWeight(1)
+      Text(t('common.transferui.2e849f', undefined, '接收到本机', this.i18nRevision))
+        .fontSize(14).fontWeight(FontWeight.Medium).fontColor(appUiOnAccentText(this.accentColor))
+        .height(36).padding({ left: 14, right: 14 }).borderRadius(18).backgroundColor(this.accentColor)
+        .stateStyles({ pressed: { .opacity(0.82) }, normal: { .opacity(1) } })
+        .onClick((): void => { this.onReceive(); })
+      Button() {
+        SymbolGlyph(transferSymbol('close')).fontSize(14).fontColor([this.pal().text2])
+      }
+      .width(32).height(32).padding(0).type(ButtonType.Circle).focusable(false)
+      .backgroundColor(this.theme === 'light' ? 'rgba(0,0,0,0.06)' : 'rgba(255,255,255,0.12)')
+      .accessibilityText(t('common.transferui.2b85c8', undefined, '不用了', this.i18nRevision))
+      .onClick((): void => { this.onClose(); })
+    }
+    .width('100%')
+    .padding({ left: 14, right: 12, top: 10, bottom: 10 })
+    .backgroundColor(this.pal().floatBg).backdropBlur(24)
+    .borderRadius(20).border({ width: 1, color: this.pal().floatBorder })
+    .shadow({ radius: 24, color: this.pal().fabShadow, offsetY: 8 })
   }
 }
 
@@ -392,7 +438,7 @@ export struct TransferDirectionCard {
     Stack() {
       Circle().width(48).height(48)
         .fill(appUiTint(this.accentColor, '1F'))
-      SymbolGlyph(transferSymbol(this.iconName)).fontSize(24).fontColor([this.accentColor])
+      SymbolGlyph(transferSymbol(this.iconName)).fontSize(24).fontColor([appUiAccentInk(this.accentColor, this.pal().text)])
     }.width(48).height(48)
   }
 
@@ -431,7 +477,7 @@ export struct TransferDirectionCard {
       if (event.type === TouchType.Down) { this.pressed = true; }
       else if (event.type === TouchType.Up || event.type === TouchType.Cancel) { this.pressed = false; }
     })
-    .accessibilityText(this.title + '，' + this.detail)
+    .accessibilityText(this.title + t('common.punct.comma_sep', undefined, '，') + this.detail)
     .onClick((): void => { this.onTap(); })
   }
 }
@@ -494,6 +540,7 @@ export struct TransferActionTile {
  */
 @Component
 export struct TransferDropZone {
+  @StorageProp(I18N_STORAGE_REVISION_KEY) i18nRevision: number = 0;
   @StorageLink('currentTheme') theme: string = 'light';
   @StorageLink('accentColor') accentColor: string = '#007DFF';
   @Prop active: boolean = false;
@@ -503,12 +550,12 @@ export struct TransferDropZone {
   build() {
     Row({ space: 12 }) {
       SymbolGlyph(transferSymbol('drag')).fontSize(24)
-        .fontColor([this.active ? this.accentColor : this.pal().text2])
+        .fontColor([this.active ? appUiAccentInk(this.accentColor, this.pal().text) : this.pal().text2])
         .translate({ y: this.active ? -3 : 0 })
       Column({ space: 2 }) {
-        Text(this.active ? '松手即可发送' : '从文件管理器拖到这里')
-          .fontSize(14).fontWeight(FontWeight.Medium).fontColor(this.active ? this.accentColor : this.pal().text)
-        Text('文件先进入本机暂存区，再交给远端粘贴').fontSize(12).fontColor(this.pal().text2)
+        Text(this.active ? t('common.transferui.1fe3af', undefined, '松手即可发送', this.i18nRevision) : t('common.transferui.5b9bd2', undefined, '从文件管理器拖到这里', this.i18nRevision))
+          .fontSize(14).fontWeight(FontWeight.Medium).fontColor(this.active ? appUiAccentInk(this.accentColor, this.pal().text) : this.pal().text)
+        Text(t('common.transferui.77011c', undefined, '文件先进入本机暂存区，再交给远端粘贴', this.i18nRevision)).fontSize(12).fontColor(this.pal().text2)
       }.alignItems(HorizontalAlign.Start).layoutWeight(1)
     }
     .width('100%').padding({ left: 16, right: 16, top: 14, bottom: 14 }).borderRadius(18)
@@ -570,7 +617,7 @@ export struct TransferIconButton {
         LoadingProgress().width(20).height(20).color(this.accentColor)
       } else {
         SymbolGlyph(transferSymbol(this.iconName)).fontSize(17)
-          .fontColor([this.available ? this.accentColor : (this.theme === 'light' ? 'rgba(0,0,0,0.26)' :
+          .fontColor([this.available ? appUiAccentInk(this.accentColor, this.theme === 'light' ? '#1C1C1C' : '#E6E6E6') : (this.theme === 'light' ? 'rgba(0,0,0,0.26)' :
             'rgba(255,255,255,0.3)')])
       }
     }

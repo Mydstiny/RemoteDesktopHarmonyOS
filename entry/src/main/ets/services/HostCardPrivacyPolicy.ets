@@ -1,3 +1,4 @@
+import { t } from './i18n/I18nService';
 /** Device-local privacy policy for connection summaries rendered on host cards. */
 
 export const HOST_CARD_SENSITIVE_INFO_HIDDEN_KEY: string =
@@ -17,13 +18,13 @@ export function hostCardSensitiveValue(hidden: boolean, visibleValue: string): s
 export function hostCardDisplayLabel(hidden: boolean, protocol: string, label: string,
   rustdeskPeerId: string, rustdeskControlId: string): string {
   const normalizedLabel: string = label.trim();
-  if (normalizedLabel.length === 0) { return '未命名主机'; }
+  if (normalizedLabel.length === 0) { return t('rdp.hostcardprivacypolicy.44f1f3', undefined, '未命名主机'); }
   if (hidden && protocol === 'rustdesk') {
     const peerId: string = rustdeskPeerId.trim();
     const controlId: string = rustdeskControlId.trim();
     if ((peerId.length > 0 && normalizedLabel === peerId) ||
       (controlId.length > 0 && normalizedLabel === controlId)) {
-      return 'RustDesk 主机';
+      return t('rdp.remotedesktop.6f476b', undefined, 'RustDesk 主机');
     }
   }
   return label;

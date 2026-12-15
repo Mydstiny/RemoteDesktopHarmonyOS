@@ -7,6 +7,7 @@ import {
 } from '../../../main/ets/services/FocusedTestRegistrationAudit';
 import {
   configureTotpBrandResourceDecoder,
+  loadTotpBrandIndex,
   decodeTotpBrandAsset,
   TOTP_BRAND_DECODE_MAX_BYTES
 } from '../../../main/ets/services/TotpBrandResourceDecoder';
@@ -62,6 +63,7 @@ export default function totpBrandResourceIntegrationTest(): number {
       async (): Promise<void> => {
         const context: common.UIAbilityContext = testContext();
         expect(context !== undefined).assertTrue();
+        expect(await loadTotpBrandIndex(context)).assertTrue();
         configureTotpBrandResourceDecoder(context);
         TOTP_BRAND_CACHE.clear();
         const visual = totpBrandVisual('GitHub', 'alice@example.com');

@@ -15,6 +15,7 @@ import {
   rustDeskControlPlaneBindingIdentity,
   RustDeskControlPlaneCapabilityBinding
 } from './RustDeskControlPlaneCapabilityPolicy';
+import { t } from './i18n/I18nService';
 
 export type RustDeskConnectionContextCode =
   | 'ready'
@@ -50,6 +51,7 @@ export interface RustDeskConnectionContextInput {
 }
 
 export interface RustDeskConnectionContext {
+  /** False only for a context that cannot connect at all; an account problem just withholds the token. */
   ready: boolean
   code: RustDeskConnectionContextCode
   profile: RustDeskControlPlaneProfile
@@ -107,22 +109,27 @@ export function resolveRustDeskConnectionContext(
       capabilitySource === 'official_server_pro') ||
     (profile === 'third_party_control_plane' &&
       capabilitySource === 'verified_third_party');
+  // An account problem withholds the token but never blocks the
+  // connection: the Key alone is what the official client sends when it is
+  // not signed in, and most third-party panels and resold sub-panels accept
+  // it. A server that does require a login answers so, and the caller then
+  // shows this message as the reason no token was sent.
   if (input.accountId.trim() === '') {
-    return context(false, 'account_required', profile, true, '', 'none',
-      '该控制面要求绑定账号，请先登录并同步地址簿。');
+    return context(true, 'account_required', profile, true, '', 'none',
+      t('rustdesk.rustdeskconnectioncontextpol.6f8764', undefined, '这个中继还没有登录地址簿账号。'));
   }
   if (!input.accountPresent) {
-    return context(false, 'account_missing', profile, true, '', 'none',
-      '绑定账号在本机不存在，请重新登录并同步地址簿。');
+    return context(true, 'account_missing', profile, true, '', 'none',
+      t('rustdesk.rustdeskconnectioncontextpol.bf57c0', undefined, '绑定的地址簿账号在本机不存在，请重新登录。'));
   }
   if (input.accountRelayId !== input.relayId) {
-    return context(false, 'account_relay_mismatch', profile, true, '', 'none',
-      '账号与当前中继不匹配，请重新选择账号或同步地址簿。');
+    return context(true, 'account_relay_mismatch', profile, true, '', 'none',
+      t('rustdesk.rustdeskconnectioncontextpol.c92560', undefined, '绑定的账号属于另一个中继，请在这个中继上重新登录。'));
   }
   if (input.accountLoginStatus !== 'logged_in' ||
     input.accessToken.trim() === '') {
-    return context(false, 'reauthentication_required', profile, true, '', 'none',
-      '控制面登录会话已失效，请重新登录后重试。');
+    return context(true, 'reauthentication_required', profile, true, '', 'none',
+      t('rustdesk.rustdeskconnectioncontextpol.9af783', undefined, '地址簿账号的登录已失效，请重新登录。'));
   }
   const binding: RustDeskControlPlaneCapabilityBinding = {
     ownerScopeId: input.ownerScopeId,
@@ -157,8 +164,8 @@ export function resolveRustDeskConnectionContext(
   const proofMatches: boolean =
     rustDeskControlPlaneCapabilityProofMatches(
       input.capabilityProof, binding);
-  const identityVerified: boolean =
-    rustDeskControlPlaneBindingIdentity(binding).ok;
+  const identity = rustDeskControlPlaneBindingIdentity(binding);
+  const identityVerified: boolean = identity.ok;
   const proofProvided: boolean = input.capabilityProof !== undefined;
   // A missing proof may use the same-deployment binding gate.  An explicitly
   // present but untrusted proof must never be silently treated as missing.
@@ -181,9 +188,15 @@ export function resolveRustDeskConnectionContext(
     profile, false, input.accessToken,
     verified ? effectiveSource : 'none');
   if (!verified || accessToken === '') {
-    return context(false, 'capability_unverified', profile, true, '',
+    return context(true, 'capability_unverified', profile, true, '',
       effectiveSource,
-      '控制面能力证明与当前账号、API、端点或服务器身份不一致，已禁止发送地址簿令牌；请重新登录并同步验证。');
+      identity.code === 'server_identity_missing'
+        ? t('rustdesk.rustdeskconnectioncontextpol.48c402', undefined, '这个中继没有服务器 Key，无法安全携带账号。请向管理员索取服务器公钥并保存；普通免登录连接不受此要求影响。')
+        : (proofProvided
+          ? t('rustdesk.rustdeskconnectioncontextpol.253456', undefined, '本机的服务器能力记录已失效，未附带账号。请在这个中继上重新登录后重试。')
+          : (identity.code === 'endpoint_invalid'
+            ? t('rustdesk.rustdeskconnectioncontextpol.5d1dff', undefined, 'ID 服务器或中继地址无效，未附带账号。请编辑中继并检查域名、IP 和端口。')
+            : t('rustdesk.rustdeskconnectioncontextpol.00333b', undefined, '账号登录时的地址簿 API 与中继配置或本机账号状态不一致，未附带账号。请检查 API 地址，并在这个中继上重新登录。'))));
   }
   return context(true, 'ready', profile, true, accessToken,
     effectiveSource, '');

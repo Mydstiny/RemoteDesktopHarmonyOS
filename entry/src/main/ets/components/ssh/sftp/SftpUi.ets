@@ -1,4 +1,5 @@
 import { appUiOnAccentText, appUiTint } from '../../../common/AppUiColorPolicy';
+import { t, I18N_STORAGE_REVISION_KEY } from '../../../services/i18n/I18nService';
 
 /** The SSH page's colours (its skin), handed to the SFTP pieces. */
 export class SftpColors {
@@ -118,6 +119,7 @@ export struct SftpActionButton {
  */
 @Component
 export struct SftpFileRow {
+  @StorageProp(I18N_STORAGE_REVISION_KEY) i18nRevision: number = 0;
   @Prop name: string = '';
   @Prop meta: string = '';
   @Prop isDirectory: boolean = false;
@@ -157,7 +159,7 @@ export struct SftpFileRow {
         }
         .width(36).height(36).borderRadius(18)
         .onClick((): void => { if (this.usable) { this.onOpen(); } })
-        .accessibilityText('打开 ' + this.name)
+        .accessibilityText(t('ssh.sftpui.179431', undefined, '打开 ', this.i18nRevision) + this.name)
       }
     }
     .width('100%').height(this.compact ? 46 : 54)
@@ -178,7 +180,7 @@ export struct SftpFileRow {
       if (this.isDirectory && this.selected) { this.onOpen(); return; }
       this.onSelect();
     })
-    .accessibilityText((this.isDirectory ? '文件夹 ' : '文件 ') + this.name + (this.selected ? '，已选择' : ''))
+    .accessibilityText((this.isDirectory ? t('ssh.sftpui.100abe', undefined, '文件夹 ', this.i18nRevision) : t('ssh.sftpui.7dad61', undefined, '文件 ', this.i18nRevision)) + this.name + (this.selected ? t('ssh.sftpui.b4f8be', undefined, '，已选择', this.i18nRevision) : ''))
   }
 }
 
@@ -207,5 +209,45 @@ export struct SftpEmptyState {
     }
     .width('100%').height('100%').justifyContent(FlexAlign.Center).padding(16)
     .transition(TransitionEffect.OPACITY.animation({ duration: 200 }))
+  }
+}
+
+/**
+ * The file panel's channel notice: shown when the host has no SFTP and the panel runs over SCP or shell commands,
+ * or when no file channel exists at all. Tone colours come from the page palette.
+ */
+@Component
+export struct SftpChannelNotice {
+  @Prop tone: string = 'info';
+  @Prop title: string = '';
+  @Prop detail: string = '';
+  @Prop toneColor: string = '#007DFF';
+  @Prop softColor: string = 'rgba(0,125,255,0.12)';
+  @Prop textColor: string = '#F2F4F7';
+  @Prop text2Color: string = 'rgba(242,244,247,0.72)';
+  @State private expanded: boolean = false;
+
+  build() {
+    Row({ space: 10 }) {
+      SymbolGlyph(this.tone === 'info' ? $r('sys.symbol.info_circle') : $r('sys.symbol.exclamationmark_circle'))
+        .fontSize(18).fontColor([this.toneColor]).margin({ top: 1 })
+      Column({ space: 3 }) {
+        Text(this.title)
+          .fontSize(13).fontWeight(FontWeight.Medium).fontColor(this.textColor)
+          .maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis })
+        Text(this.detail)
+          .fontSize(12).lineHeight(17).fontColor(this.text2Color)
+          .maxLines(this.expanded ? 6 : 1).textOverflow({ overflow: TextOverflow.Ellipsis })
+          .animation({ duration: 200, curve: Curve.FastOutSlowIn })
+      }
+      .layoutWeight(1).alignItems(HorizontalAlign.Start)
+      SymbolGlyph(this.expanded ? $r('sys.symbol.chevron_up') : $r('sys.symbol.chevron_down'))
+        .fontSize(14).fontColor([this.text2Color]).margin({ top: 2 })
+    }
+    .width('100%').alignItems(VerticalAlign.Top)
+    .padding({ left: 12, right: 12, top: 10, bottom: 10 })
+    .borderRadius(14).backgroundColor(this.softColor)
+    .accessibilityText(this.title + t('common.punct.stop_sep', undefined, '。') + this.detail)
+    .onClick((): void => { this.expanded = !this.expanded; })
   }
 }

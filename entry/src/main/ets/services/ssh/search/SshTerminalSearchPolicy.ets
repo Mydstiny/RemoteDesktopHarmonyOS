@@ -1,3 +1,4 @@
+import { t } from '../../i18n/I18nService';
 export type SshTerminalSearchDirection = 'next' | 'previous';
 export type SshTerminalSearchErrorCode =
   | ''
@@ -55,14 +56,14 @@ export function validateSshTerminalSearchQuery(query: string,
     return {
       valid: false,
       errorCode: 'query_too_long',
-      message: '搜索内容不能超过 512 个字符'
+      message: t('ssh.sshterminalsearchpolicy.1be278', undefined, '搜索内容不能超过 512 个字符')
     };
   }
   if (options.regex) {
     try {
       new RegExp(query, options.caseSensitive ? '' : 'i');
     } catch (_err) {
-      return { valid: false, errorCode: 'invalid_regex', message: '正则表达式无效' };
+      return { valid: false, errorCode: 'invalid_regex', message: t('ssh.sshterminal.b44059', undefined, '正则表达式无效') };
     }
   }
   return { valid: true, errorCode: '', message: '' };
@@ -187,9 +188,9 @@ export function decodeSshTerminalSearchResult(raw: string,
 
 export function sshTerminalSearchResultLabel(result: SshTerminalSearchResult | null): string {
   if (result === null) { return ''; }
-  if (result.errorCode === 'invalid_regex') { return '正则无效'; }
-  if (result.errorCode === 'search_unavailable') { return '搜索不可用'; }
-  if (result.errorCode !== '') { return '搜索失败'; }
+  if (result.errorCode === 'invalid_regex') { return t('ssh.sshterminalsearchpolicy.890fe1', undefined, '正则无效'); }
+  if (result.errorCode === 'search_unavailable') { return t('ssh.sshterminalsearchpolicy.7c4ed9', undefined, '搜索不可用'); }
+  if (result.errorCode !== '') { return t('ssh.sshterminalsearchpolicy.b9786d', undefined, '搜索失败'); }
   if (!result.found || result.resultCount === 0) { return '0 / 0'; }
   const index: number = result.resultIndex >= 0 ? result.resultIndex + 1 : 1;
   const capped: string = result.resultCount >= SSH_TERMINAL_SEARCH_HIGHLIGHT_LIMIT ? '+' : '';

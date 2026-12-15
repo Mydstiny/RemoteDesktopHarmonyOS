@@ -23,7 +23,7 @@ public:
     int Init(int width, int height, CodecType codec);
     int Decode(const uint8_t* data, size_t size, uint64_t timestamp,
                bool isKeyFrame = false, bool presentOutput = true,
-               const Render::PhoneFrameReceiptPtr& phoneReceipt = {});
+               const Render::PhoneFrameReceiptPtr& phoneReceipt = {}, bool allowNative1080p = false);
     void Destroy();
 
     bool IsInitialized() const { return initialized_; }
@@ -38,7 +38,7 @@ public:
     static const char* CodecName(CodecType codec);
 
 private:
-    int renderFrame();
+    int renderFrame(bool allowNative1080p);
 
     int width_ = 0;
     int height_ = 0;

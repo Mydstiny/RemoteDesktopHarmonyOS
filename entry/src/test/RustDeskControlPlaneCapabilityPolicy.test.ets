@@ -95,6 +95,26 @@ export default function rustDeskControlPlaneCapabilityPolicyTest():
           .assertEqual('endpoint_invalid');
     });
 
+    it('carries_the_account_with_a_blank_api_field_or_without_a_key', 0, (): void => {
+      const blankApi: RustDeskControlPlaneCapabilityBinding = binding();
+      blankApi.configuredApiServer = '';
+      expect(rustDeskControlPlaneBindingIdentity(blankApi).ok).assertTrue();
+      const keyless: RustDeskControlPlaneCapabilityBinding = binding();
+      keyless.serverKey = '';
+      expect(rustDeskControlPlaneBindingIdentity(keyless).ok).assertTrue();
+    });
+
+    it('binds_a_blank_relay_to_the_hbbs_assignment', 0, (): void => {
+      const advertised: RustDeskControlPlaneCapabilityBinding = binding();
+      advertised.relayServer = '';
+      const identity = rustDeskControlPlaneBindingIdentity(advertised);
+      expect(identity.ok).assertTrue();
+      expect(identity.relayEndpointFingerprint.length > 0).assertTrue();
+      expect(identity.relayEndpointFingerprint === identity.rendezvousEndpointFingerprint).assertFalse();
+      const explicit = rustDeskControlPlaneBindingIdentity(binding());
+      expect(identity.relayEndpointFingerprint === explicit.relayEndpointFingerprint).assertFalse();
+    });
+
     it('canonicalizes_ipv6_binding_identity_without_accepting_embedded_authorities', 0, (): void => {
       const compact: RustDeskControlPlaneCapabilityBinding = binding();
       compact.idServer = '2001:db8::10';

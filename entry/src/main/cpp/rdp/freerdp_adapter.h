@@ -10,6 +10,7 @@
 #ifndef FREERDP_ADAPTER_H
 #define FREERDP_ADAPTER_H
 #include "rdp_clipboard_content.h"
+#include "rdp_multimon_policy.h"
 #include "rdp_transfer_types.h"
 
 
@@ -20,6 +21,7 @@
 #include <functional>
 #include <memory>
 #ifdef USE_REAL_FREERDP
+#include "rdp_clipboard_receive.h"
 #include <freerdp/freerdp.h>
 #include <freerdp/client.h>
 #include <freerdp/client/channels.h>
@@ -29,6 +31,9 @@
 #if defined(CHANNEL_DISP_CLIENT)
 #include <freerdp/client/disp.h>
 #endif
+#if defined(CHANNEL_RDPEI_CLIENT)
+#include <freerdp/client/rdpei.h>
+#endif
 #if defined(CHANNEL_RDPGFX_CLIENT)
 #include <freerdp/client/rdpgfx.h>
 #endif
@@ -37,6 +42,7 @@
 
 // 前向声明 — FreeRdpContext 需要引用 FreeRdpAdapter
 class FreeRdpAdapter;
+class RdpDriveRemovalResult;
 
 #ifdef USE_REAL_FREERDP
 class RdpTeardownReservations;
@@ -85,14 +91,17 @@ public:
     void            requestFrameRefresh() override;
     RdpCertificateInfo probeRdpCertificate(const std::string& host, int port,
                                            const std::string& serverName,
-                                           const std::function<bool()>& cancelled = {}) override;
+                                           const std::function<bool()>& cancelled = {},
+                                           const std::string* routingCookie = nullptr) override;
     RdpPreflightResult probeRdpCertificateRoute(const RdpPreflightRequest& request) override;
+    bool getLastRejectedCertificate(RdpCertificateInfo& out) const;
     RdpRenderStats  getRdpRenderStats() override;
     SessionTrafficSnapshot getTrafficStats() override;
     bool            acknowledgeRdpInputGeometry(uint64_t epoch, int width, int height) override;
     bool            synchronizeRendererGeometry();
     RdpDisplayLayoutResult requestDisplayLayout(const RdpDisplayLayoutRequest& request);
     bool            cancelDisplayLayout();
+    RdpRemoteMonitorLayout getRemoteMonitorLayout();
     bool            setBackgroundVideoPrewarm(bool enabled, uint32_t intervalMs);
     bool            presentCachedBackgroundFrame();
 
@@ -100,6 +109,8 @@ public:
     void sendKey(uint32_t scancode, bool pressed) override;
     bool sendLockState(uint32_t lockFlags) override;
     bool sendMouseWheelUnits(int x, int y, int units) override;
+    bool sendMouseHorizontalWheel(int x, int y, int units) override;
+    bool sendTouch(uint32_t id, uint8_t action, int x, int y, uint16_t pressure) override;
     void sendMouse(int x, int y, MouseButton button, bool pressed) override;
     void sendMouseWheel(int x, int y, int delta) override;
     void sendText(const std::string& text) override;
@@ -136,6 +147,12 @@ public:
     RdpDriveStatus getRdpDriveStatus();
     std::vector<RdpReceivedFileFact> getRdpReceivedFileFacts();
     bool disableRdpDrive();
+    bool requestDisableRdpDrive(std::shared_ptr<RdpDriveRemovalResult>& removal);
+    /** Hot mount (or re-mount with a new folder/name) while connected; false when not connected. */
+    bool enableRdpDrive(const std::string& driveName, const std::string& drivePath);
+    /** RDP-20: the main folder plus further folders, `extraPairs` = [name, path, ...] (at most 3 pairs). */
+    bool enableRdpDrives(const std::string& driveName, const std::string& drivePath,
+                         const std::vector<std::string>& extraPairs);
     RemoteClipboardFileOffer getRemoteClipboardFiles();
     /** How far the remote has read the files this side offered on its clipboard. */
     RdpFileOfferReadProgress getLocalFileOfferReadProgress();
@@ -251,7 +268,7 @@ private:
     void stopEventLoop(std::chrono::steady_clock::time_point deadline);
     void processEventLoop();
     void joinConnectThread(std::chrono::steady_clock::time_point deadline);
-    void joinDriveThread(std::chrono::steady_clock::time_point deadline);
+    void detachChannelContextsBeforeDisconnect();
     bool disconnectActiveInstance(
         std::chrono::steady_clock::time_point deadline,
         const std::shared_ptr<RdpTeardownReservations>& teardownReservations);
@@ -264,12 +281,7 @@ private:
                            uint64_t expectedNetworkGeneration,
                            const std::shared_ptr<RdpTeardownReservations>&
                                teardownReservations); // async connect worker
-    void startDriveMountAfterConnected(const std::string& driveName,
-                                       const std::string& drivePath,
-                                       uint64_t generation);
-    void mountDriveAfterConnected(const std::string& driveName,
-                                  const std::string& drivePath,
-                                  uint64_t generation);
+    void processDriveMountQueue();
     DWORD evaluateCertificate(const char* host, UINT16 port, const char* commonName,
                               const char* subject, const char* issuer,
                               const std::string& fingerprint, DWORD flags,
@@ -286,7 +298,8 @@ private:
     static BOOL cbEndPaint(rdpContext* context);
     static BOOL cbEndPaintWithExpectedToken(rdpContext* context, uint64_t expectedToken);
     static BOOL cbDesktopResize(rdpContext* context);
-    static BOOL cbSaveSessionInfo(rdpContext* context, UINT32 type, void* data);
+    static BOOL rdpCbRemoteMonitors(rdpContext* context, UINT32 count, const MONITOR_DEF* monitors);
+    static BOOL cbSaveSessionInfo(rdpContext* context, UINT32 type, const void* data);
     static BOOL cbRemoteTextRedirect(freerdp* instance);
     static void cbRemoteTextConnectionState(void* context, const ConnectionStateChangeEventArgs* e);
     static BOOL cbPointerNew(rdpContext* context, rdpPointer* pointer);
@@ -312,6 +325,8 @@ private:
     static void cbErrorInfo(void* context, const ErrorInfoEventArgs* e);
     static void cbChannelConnected(void* context, const ChannelConnectedEventArgs* e);
     static void cbChannelDisconnected(void* context, const ChannelDisconnectedEventArgs* e);
+    static void installRdpSurfaceBitsEvidenceHook(rdpUpdate* update);
+    static BOOL cbSurfaceBitsEvidence(rdpContext* context, const SURFACE_BITS_COMMAND* cmd);
 #if defined(CHANNEL_RDPGFX_CLIENT)
     static void installRdpGfxEvidenceHooks(RdpgfxClientContext* gfx);
     static UINT cbGfxSurfaceCommand(RdpgfxClientContext* context,
@@ -326,8 +341,13 @@ private:
                                      UINT32 maxMonitorAreaFactorA,
                                      UINT32 maxMonitorAreaFactorB);
 #endif
+#if defined(CHANNEL_RDPEI_CLIENT)
+    static UINT cbRdpeiSuspendTouch(RdpeiClientContext* context);
+    static UINT cbRdpeiResumeTouch(RdpeiClientContext* context);
+#endif
     bool sendRemoteClipboardRequest(CliprdrClientContext* expectedChannel,
-        uint64_t generation, const struct RdpClipboardFileRequest& request);
+        uint64_t generation, const RdpClipboardFileRequest& request,
+        const RdpClipboardReceive::SendAdmission& admit);
     void releaseRemoteClipboardLock(CliprdrClientContext* expectedChannel,
         uint64_t generation, uint32_t clipDataId);
     static BOOL cbObservedSendChannelData(freerdp*, UINT16, const BYTE*, size_t);
@@ -337,6 +357,8 @@ private:
     static UINT cbCliprdrUnlock(CliprdrClientContext*, const CLIPRDR_UNLOCK_CLIPBOARD_DATA*);
     static UINT cbCliprdrFileContentsResponse(CliprdrClientContext*, const CLIPRDR_FILE_CONTENTS_RESPONSE*);
     void dispatchClipboardPublication();
+    void processClipboardPreviewUnlockQueue();
+    void processClipboardFormatQueue();
     static UINT cbCliprdrServerFormatListResponse(CliprdrClientContext*, const CLIPRDR_FORMAT_LIST_RESPONSE*);
     static UINT cbCliprdrMonitorReady(CliprdrClientContext* context, const CLIPRDR_MONITOR_READY* ready);
     static UINT cbCliprdrServerCapabilities(CliprdrClientContext* context,

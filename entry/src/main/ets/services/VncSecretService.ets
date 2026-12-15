@@ -22,6 +22,7 @@ import {
   vncSecretStorageModeFromPayload,
   VncSecretStorageMode
 } from './VncSecretStoragePolicy';
+import { t } from './i18n/I18nService';
 
 const VNC_PREFS_NAME: string = 'RemoteDesktopVncPrefs';
 const VNC_PLAIN_CONSENT_PREFIX: string = 'vncPlainSecretConsent|';
@@ -71,7 +72,7 @@ export class VncSecretService {
       (ownerType === 'gateway' && (kind === 'repeater_token' || kind === 'gateway_token' ||
         kind === 'client_certificate'));
     if (userId.trim() === '' || ownerId.trim() === '' || !ownerKindValid || plaintext.length === 0) {
-      result.message = 'VNC 凭据字段不完整';
+      result.message = t('vnc.vncsecretservice.355121', undefined, 'VNC 凭据字段不完整');
       return result;
     }
     const crypto: DataCrypto = DataCrypto.getInstance();
@@ -106,7 +107,7 @@ export class VncSecretService {
       next.ciphertext = encodePlainVncSecret(plaintext);
       if (next.ciphertext === '') {
         result.code = 'invalid';
-        result.message = 'VNC 凭据长度或编码无效';
+        result.message = t('vnc.vncsecretservice.aad453', undefined, 'VNC 凭据长度或编码无效');
         return result;
       }
       next.envelopeVersion = VNC_PLAIN_SECRET_ENVELOPE_VERSION;
@@ -120,7 +121,7 @@ export class VncSecretService {
     next.deletedAt = 0;
     next.payloadHashSha256 = vncPayloadHashSha256(next.payload);
     if (!this.cloud.upsertVncRecord(next, localOnly)) {
-      result.message = this.cloud.getLastMutationResult().message || 'VNC 凭据保存失败';
+      result.message = this.cloud.getLastMutationResult().message || t('vnc.vncsecretservice.9925c4', undefined, 'VNC 凭据保存失败');
       return result;
     }
     if (storageMode === 'plain_explicit_v1') { this.setPlainConsent(userId, result.recordId, true); }
@@ -184,18 +185,41 @@ export class VncSecretService {
 
   /** Check presence without decrypting or materializing the secret. */
   has(userId: string, ownerId: string, kind: VncSecretKind): boolean {
-    const record: VncRecord | null = this.find(userId, this.recordId(ownerId, kind));
-    if (record === null || record.deletedAt > 0 || record.ciphertext === '') { return false; }
+    return this.configuredRevision(userId, ownerId, kind) !== null;
+  }
+
+  /** The version of the saved record, without materializing its password or using it in the version. */
+  configuredRevision(userId: string, ownerId: string, kind: VncSecretKind): string | null {
+    return this.revisionOf(this.find(userId, this.recordId(ownerId, kind)));
+  }
+
+  /**
+   * `configuredRevision` for many owners of one user from a single table read. Listing hosts used to re-read and
+   * re-validate every VNC record once per host.
+   */
+  configuredRevisionLookup(userId: string, kind: VncSecretKind): (ownerId: string) => string | null {
+    const secrets: Map<string, VncRecord> = new Map<string, VncRecord>();
+    const records: VncRecord[] = this.cloud.loadAllVncRecordsRaw(true);
+    for (let i = 0; i < records.length; i++) {
+      const record: VncRecord = records[i];
+      if (record.userId === userId && record.recordType === 'secret' && !secrets.has(record.id)) {
+        secrets.set(record.id, record);
+      }
+    }
+    return (ownerId: string): string | null => {
+      const record: VncRecord | undefined = secrets.get(this.recordId(ownerId, kind));
+      return this.revisionOf(record === undefined ? null : record);
+    };
+  }
+
+  private revisionOf(record: VncRecord | null): string | null {
+    if (record === null || record.deletedAt > 0 || record.ciphertext === '') { return null; }
     const mode: VncSecretStorageMode | '' = vncSecretStorageModeFromPayload(record.payload);
-    if (mode === 'encrypted_v3') {
-      return record.envelopeVersion === VNC_SECRET_ENVELOPE_VERSION;
-    }
-    if (mode === 'encrypted_v2') {
-      return record.envelopeVersion ===
-        VNC_LEGACY_SECRET_ENVELOPE_VERSION;
-    }
-    return mode === 'plain_explicit_v1' && record.envelopeVersion === VNC_PLAIN_SECRET_ENVELOPE_VERSION &&
-      isPlainVncSecretEnvelope(record.ciphertext);
+    const configured = (mode === 'encrypted_v3' && record.envelopeVersion === VNC_SECRET_ENVELOPE_VERSION) ||
+      (mode === 'encrypted_v2' && record.envelopeVersion === VNC_LEGACY_SECRET_ENVELOPE_VERSION) ||
+      (mode === 'plain_explicit_v1' && record.envelopeVersion === VNC_PLAIN_SECRET_ENVELOPE_VERSION &&
+        isPlainVncSecretEnvelope(record.ciphertext));
+    return configured ? JSON.stringify([record.syncVersion, record.updatedAt]) : null;
   }
 
   remove(userId: string, ownerId: string, kind: VncSecretKind,

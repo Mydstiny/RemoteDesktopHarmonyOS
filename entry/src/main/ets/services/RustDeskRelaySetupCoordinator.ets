@@ -1,3 +1,4 @@
+import { parseRustDeskTransportEndpoint, rustDeskTransportHost, rustDeskTransportAuthority } from './RustDeskTransportEndpointPolicy';
 import { RustDeskRelayConfig } from '../model/RustDeskRelayConfig';
 import {
   DataMutationResult,
@@ -18,12 +19,10 @@ import {
   RustDeskRelaySaveResult
 } from './RustDeskRelaySavePolicy';
 import { recordDiagnosticEvent } from './DiagnosticCaptureRuntime';
-import {
-  EndpointAddressResult,
-  endpointTransportHost,
-  formatEndpointHostPort,
-  parseEndpointFields
-} from './EndpointAddressPolicy';
+import { rustDeskRelayTcpEndpointInputMessage } from './RustDeskRelayHealthPolicy';
+import { normalizeRustDeskProServerUrl } from './RustDeskProApiPolicy';
+import { endpointTransportHost } from './EndpointAddressPolicy';
+import { t } from './i18n/I18nService';
 
 export type RustDeskRelaySaveOperation =
   'create' | 'update';
@@ -111,7 +110,7 @@ export class RustDeskRelaySetupCoordinator {
             resolvedAttemptId, editingId,
             DataMutationResult.failure(
               editingId, 'not_found',
-              '要编辑的服务器已不存在，请重新载入列表',
+              t('rustdesk.rustdeskrelaysetupcoordinato.4caa2e', undefined, '要编辑的服务器已不存在，请重新载入列表'),
               'validating'));
         return prepared;
       }
@@ -121,36 +120,50 @@ export class RustDeskRelaySetupCoordinator {
     }
 
     const relayId: string = draft.relayId;
-    const idEndpoint: EndpointAddressResult =
-      parseEndpointFields(draft.idServer, draft.idServerPort);
+    const idHint: string = rustDeskRelayTcpEndpointInputMessage(draft.idServer);
+    const relayHint: string = rustDeskRelayTcpEndpointInputMessage(draft.relayServer);
+    if (idHint !== '' || relayHint !== '') {
+      prepared.failure = this.validationFailure(resolvedAttemptId, relayId,
+        (idHint !== '' ? t('rustdesk.rustdeskrelaysetupcoordinato.9e072a', undefined, 'ID 服务器：') + idHint : t('rustdesk.rustdeskrelaysetupcoordinato.33fb25', undefined, '中继服务器：') + relayHint));
+      return prepared;
+    }
+    if (draft.apiServer.trim() !== '') {
+      try { draft.apiServer = normalizeRustDeskProServerUrl(draft.apiServer); } catch (err) {
+        prepared.failure = this.validationFailure(resolvedAttemptId, relayId,
+          err instanceof Error ? err.message : t('rustdesk.rustdeskrelaysetupcoordinato.c04a3f', undefined, '地址簿 API 地址格式无效'));
+        return prepared;
+      }
+    }
+    const idEndpoint =
+      parseRustDeskTransportEndpoint(draft.idServer, draft.idServerPort);
     if (!idEndpoint.ok) {
       prepared.failure = this.validationFailure(
         resolvedAttemptId, relayId,
-        idEndpoint.error === 'invalid_port' ? '服务器端口必须在 1–65535 之间' :
-          'ID 服务器必须是有效的域名、IPv4 或 IPv6 地址');
+        idEndpoint.error === 'invalid_port' ? t('rustdesk.rustdeskrelaysetupcoordinato.ae39f3', undefined, '服务器端口必须在 1–65535 之间') :
+          t('rustdesk.rustdeskrelaysetupcoordinato.1cee7b', undefined, 'ID 服务器必须是有效的域名/IP 或完整 ws://、wss:// 入口；不支持嵌入账号密码、查询参数或网页锚点'));
       return prepared;
     }
     if (idEndpoint.endpoint.scope !== '') {
       prepared.failure = this.validationFailure(
         resolvedAttemptId, relayId,
-        'RustDesk 链路本地 IPv6 尚未完成网卡作用域验证，请先使用全局 IPv6 地址');
+        t('rustdesk.rustdeskaddflow.3cfdcd', undefined, 'RustDesk 链路本地 IPv6 尚未完成网卡作用域验证，请先使用全局 IPv6 地址'));
       return prepared;
     }
     const relayInput: string = draft.relayServer === '' ?
       endpointTransportHost(idEndpoint.endpoint) : draft.relayServer;
-    const relayEndpoint: EndpointAddressResult =
-      parseEndpointFields(relayInput, draft.relayPort);
+    const relayEndpoint =
+      parseRustDeskTransportEndpoint(relayInput, draft.relayPort);
     if (!relayEndpoint.ok) {
       prepared.failure = this.validationFailure(
         resolvedAttemptId, relayId,
-        relayEndpoint.error === 'invalid_port' ? '服务器端口必须在 1–65535 之间' :
-          'Relay 服务器必须是有效的域名、IPv4 或 IPv6 地址');
+        relayEndpoint.error === 'invalid_port' ? t('rustdesk.rustdeskrelaysetupcoordinato.ae39f3', undefined, '服务器端口必须在 1–65535 之间') :
+          t('rustdesk.rustdeskrelaysetupcoordinato.7a2218', undefined, '中继服务器必须是有效的域名/IP 或完整 ws://、wss:// 入口；请向服务商核对独立的中继入口'));
       return prepared;
     }
     if (relayEndpoint.endpoint.scope !== '') {
       prepared.failure = this.validationFailure(
         resolvedAttemptId, relayId,
-        'RustDesk 链路本地 IPv6 尚未完成网卡作用域验证，请先使用全局 IPv6 地址');
+        t('rustdesk.rustdeskaddflow.3cfdcd', undefined, 'RustDesk 链路本地 IPv6 尚未完成网卡作用域验证，请先使用全局 IPv6 地址'));
       return prepared;
     }
     if (draft.controlPlaneProfile ===
@@ -158,7 +171,7 @@ export class RustDeskRelaySetupCoordinator {
       draft.apiServer.trim().length === 0) {
       prepared.failure = this.validationFailure(
         resolvedAttemptId, relayId,
-        'Server Pro 必须填写 API 地址；也可以先选择 OSS Key-only 保存');
+        t('rustdesk.rustdeskrelaysetupcoordinato.f9dbcc', undefined, '选择 Server Pro 时需要填写地址簿 API 地址；也可以在「地址簿」中选择「不使用」后保存'));
       return prepared;
     }
     const key = resolveRustDeskRelayKey(
@@ -175,18 +188,18 @@ export class RustDeskRelaySetupCoordinator {
     if (controlPlaneProfile === 'direct_ip') {
       prepared.failure = this.validationFailure(
         resolvedAttemptId, relayId,
-        'Direct IP 是主机连接方式，不能保存为中继控制面配置');
+        t('rustdesk.rustdeskrelaysetupcoordinato.368f72', undefined, 'IP 直连是主机的连接方式，不能保存为中继配置'));
       return prepared;
     }
 
     const relay = new RustDeskRelayConfig();
     relay.id = relayId;
-    relay.idServer = endpointTransportHost(idEndpoint.endpoint);
+    relay.idServer = rustDeskTransportHost(idEndpoint);
     relay.idServerPort = idEndpoint.endpoint.port;
     // Keep absence meaningful. A non-empty canonical endpoint (including
     // its port) is an explicit override, including when hbbs/hbbr share a host.
     relay.relayServer = draft.relayServer.trim() === '' ? '' :
-      formatEndpointHostPort(relayEndpoint.endpoint);
+      rustDeskTransportAuthority(relayEndpoint);
     relay.relayPort = relayEndpoint.endpoint.port;
     relay.apiServer = draft.apiServer.trim();
     relay.key = key.value;

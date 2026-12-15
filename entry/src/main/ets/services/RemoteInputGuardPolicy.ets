@@ -1,3 +1,4 @@
+import { t } from './i18n/I18nService';
 export function shouldBlockRemoteInputForBrowseMode(protocol: string, rustdeskBrowseMode: boolean): boolean {
   return protocol === 'rustdesk' && rustdeskBrowseMode;
 }
@@ -44,13 +45,19 @@ export function remoteInputWindowListenerIsCurrent(
     registrationGeneration === currentGeneration;
 }
 
+/** Protocol MouseButton values: LEFT=0, MIDDLE=1, RIGHT=2, BACK=4, FORWARD=5. */
+export function isValidRemoteMouseButton(button: number): boolean {
+  return Number.isSafeInteger(button) &&
+    (button === 0 || button === 1 || button === 2 || button === 4 || button === 5);
+}
+
 /** Track only protocol buttons whose DOWN was actually submitted. Lifecycle
  * cleanup can then release real holds without synthesizing unrelated UPs. */
 export function remoteMouseButtonsAfterEvent(current: Array<number>, button: number,
   pressed: boolean): Array<number> {
   const next: Array<number> = current.filter((value: number): boolean =>
-    Number.isSafeInteger(value) && value >= 0 && value <= 2);
-  if (!Number.isSafeInteger(button) || button < 0 || button > 2) {
+    isValidRemoteMouseButton(value));
+  if (!isValidRemoteMouseButton(button)) {
     return next;
   }
   const index: number = next.indexOf(button);
@@ -69,7 +76,7 @@ export function remoteMouseButtonsAfterEvent(current: Array<number>, button: num
 export function resolvePhysicalMouseReleaseButton(mappedButton: number,
   heldButtons: Array<number>): number {
   const validHeld: Array<number> = heldButtons.filter((value: number): boolean =>
-    Number.isSafeInteger(value) && value >= 0 && value <= 2);
+    isValidRemoteMouseButton(value));
   if (mappedButton >= 0) {
     return validHeld.indexOf(mappedButton) >= 0 ? mappedButton : -1;
   }
@@ -82,7 +89,7 @@ export function shouldReleaseAllMouseButtonsForAmbiguousUp(mappedButton: number,
     return false;
   }
   const validHeld: Array<number> = heldButtons.filter((value: number): boolean =>
-    Number.isSafeInteger(value) && value >= 0 && value <= 2);
+    isValidRemoteMouseButton(value));
   return validHeld.length > 1;
 }
 
@@ -138,7 +145,7 @@ export function shouldRecoverPointerFocusAfterMouseRelease(heldButtons: Array<nu
 
 export function remoteInputBlockedReason(protocol: string, rustdeskBrowseMode: boolean): string {
   if (shouldBlockRemoteInputForBrowseMode(protocol, rustdeskBrowseMode)) {
-    return 'RustDesk 浏览模式已开启，仅查看远端画面，不会发送键盘、鼠标或触控输入';
+    return t('rdp.remoteinputguardpolicy.bf3652', undefined, 'RustDesk 浏览模式已开启，仅查看远端画面，不会发送键盘、鼠标或触控输入');
   }
   return '';
 }

@@ -65,7 +65,7 @@ export function parseCloudDownloadTransactionEnvelope(
   raw: string,
   ownerScopeId: string,
   storeIdentity: string,
-  currentGeneration: number
+  currentGeneration?: number
 ): CloudDownloadTransactionEnvelope | null {
   if (raw === '' ||
     new util.TextEncoder().encode(raw).length >
@@ -83,8 +83,8 @@ export function parseCloudDownloadTransactionEnvelope(
         parsed.operation !== 'vnc_scope_reenable') ||
       parsed.ownerScopeId !== ownerScopeId ||
       parsed.storeIdentity !== storeIdentity ||
-      parsed.generation <= 0 ||
-      parsed.generation > currentGeneration ||
+      !Number.isSafeInteger(parsed.generation) || parsed.generation <= 0 ||
+      (currentGeneration !== undefined && parsed.generation > currentGeneration) ||
       parsed.createdAt <= 0 ||
       parsed.payloadJson === '' ||
       parsed.payloadSha256.length !== 64 ||

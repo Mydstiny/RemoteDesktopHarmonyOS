@@ -225,7 +225,14 @@ MoonlightTransportOutcome xmlResponse(std::string body) {
     return outcome;
 }
 
+const std::string kPngMagic("\x89PNG\r\n\x1a\n", 8U);
+
+// A host artwork body: PNG magic followed by the given bytes.
 MoonlightTransportOutcome assetResponse(std::string body) {
+    return xmlResponse(kPngMagic + body);
+}
+
+MoonlightTransportOutcome rawAssetResponse(std::string body) {
     return xmlResponse(std::move(body));
 }
 
@@ -456,7 +463,82 @@ RDP_TEST_CASE(moonlight_host_control_asset_requires_matching_catalog_and_known_a
     MoonlightAssetRequest valid {contextFor(4U), 42U, 1U};
     const auto result = fixture.control->asset(valid);
     RDP_ASSERT(result.ok());
-    RDP_ASSERT(std::string(result.asset.begin(), result.asset.end()) == "cover-bytes");
+    RDP_ASSERT(std::string(result.asset.begin(), result.asset.end()) == kPngMagic + "cover-bytes");
+}
+
+RDP_TEST_CASE(moonlight_host_control_asset_accepts_only_bounded_png_or_jpeg) {
+    Fixture fixture;
+    RDP_ASSERT(fixture.primeCatalog().ok());
+    std::uint64_t requestId = 2U;
+    auto load = [&](MoonlightTransportOutcome outcome) {
+        fixture.transport->push(std::move(outcome));
+        MoonlightAssetRequest request {contextFor(requestId++), 42U, 1U};
+        return fixture.control->asset(request);
+    };
+    const auto jpeg = load(rawAssetResponse(std::string("\xFF\xD8\xFF\xE0jfif-body", 13U)));
+    RDP_ASSERT(jpeg.ok());
+    RDP_ASSERT_EQ(jpeg.asset.size(), static_cast<std::size_t>(13));
+    for (const std::string& rejected : {std::string("GIF89a-not-allowed"), std::string("<html>error</html>"),
+                                        std::string("\x89PNG", 4U), std::string()}) {
+        const auto result = load(rawAssetResponse(rejected));
+        RDP_ASSERT_EQ(result.code, MoonlightHostControlCode::ProtocolFailure);
+        RDP_ASSERT(result.asset.empty());
+    }
+    // 2 MiB exactly passes; one byte more is refused even though the HTTP body budget (4 MiB) allows it.
+    const auto atLimit = load(assetResponse(std::string(kMoonlightAppAssetMaxBytes - kPngMagic.size(), 'x')));
+    RDP_ASSERT(atLimit.ok());
+    const auto over = load(assetResponse(std::string(kMoonlightAppAssetMaxBytes - kPngMagic.size() + 1U, 'x')));
+    RDP_ASSERT_EQ(over.code, MoonlightHostControlCode::ProtocolFailure);
+    RDP_ASSERT(over.asset.empty());
+}
+
+RDP_TEST_CASE(moonlight_host_control_asset_reads_are_limited_to_three_at_once) {
+    Fixture fixture;
+    RDP_ASSERT(fixture.primeCatalog().ok());
+    std::mutex mutex;
+    std::condition_variable cv;
+    std::size_t entered = 0U;
+    bool released = false;
+    fixture.access->setHandler([&](const auto&, auto, const auto&) {
+        std::unique_lock<std::mutex> lock(mutex);
+        ++entered;
+        cv.notify_all();
+        cv.wait(lock, [&]() { return released; });
+        return MoonlightHostControlAccessCode::Ready;
+    });
+    for (int index = 0; index < 3; ++index) {
+        fixture.transport->push(assetResponse("cover"));
+    }
+    std::vector<MoonlightHostControlResult> results(3U);
+    std::vector<std::thread> workers;
+    for (std::size_t index = 0U; index < 3U; ++index) {
+        workers.emplace_back([&, index]() {
+            MoonlightAssetRequest request {contextFor(10U + index), 42U, 1U};
+            results[index] = fixture.control->asset(request);
+        });
+    }
+    {
+        std::unique_lock<std::mutex> lock(mutex);
+        RDP_ASSERT(cv.wait_for(lock, 2s, [&]() { return entered == 3U; }));
+    }
+    const auto authorizedBefore = fixture.access->authorizeCount();
+    MoonlightAssetRequest fourth {contextFor(20U), 42U, 1U};
+    const auto refused = fixture.control->asset(fourth);
+    RDP_ASSERT_EQ(refused.code, MoonlightHostControlCode::Busy);
+    // Refused before any authorization or host request.
+    RDP_ASSERT_EQ(fixture.access->authorizeCount(), authorizedBefore);
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        released = true;
+    }
+    cv.notify_all();
+    for (auto& worker : workers) { worker.join(); }
+    for (const auto& result : results) { RDP_ASSERT(result.ok()); }
+    // The slots are returned: a later read is admitted again.
+    fixture.access->setHandler({});
+    fixture.transport->push(assetResponse("after"));
+    MoonlightAssetRequest later {contextFor(30U), 42U, 1U};
+    RDP_ASSERT(fixture.control->asset(later).ok());
 }
 
 RDP_TEST_CASE(moonlight_host_control_asset_failure_does_not_poison_catalog) {
@@ -594,6 +676,32 @@ RDP_TEST_CASE(moonlight_host_control_resume_only_targets_the_exact_running_app) 
     other.transport->push(xmlResponse(serverInfoXml(7U)));
     RDP_ASSERT_EQ(other.control->resume(launchRequest(2U)).code,
                   MoonlightHostControlCode::HostBusy);
+}
+
+RDP_TEST_CASE(moonlight_host_control_reports_pinned_codec_support_before_any_launch_mutation) {
+    Fixture fixture;
+    RDP_ASSERT(fixture.primeCatalog().ok());
+    std::string host = serverInfoXml();
+    const auto flags = host.find("65793");
+    RDP_ASSERT(flags != std::string::npos);
+    host.replace(flags, 5U, "262145"); // H.264 and an unrelated Sunshine format flag.
+    fixture.transport->push(xmlResponse(host));
+    MoonlightLaunchConfiguration requested;
+    requested.videoCodec = MoonlightLaunchConfiguration::VideoCodec::Hevc;
+    const auto unavailable = fixture.control->launch(launchRequest(2U, 42U, 1U, requested));
+    RDP_ASSERT_EQ(unavailable.code, MoonlightHostControlCode::CodecUnavailable);
+    RDP_ASSERT_EQ(unavailable.supportedVideoCodecMask, 1U);
+    RDP_ASSERT_EQ(unavailable.actionTruth, MoonlightHostControlTruth::NotAttempted);
+    RDP_ASSERT(!unavailable.mutationMayHaveBeenSent);
+    RDP_ASSERT_EQ(fixture.transport->count(MoonlightHostOperation::Launch), 0U);
+
+    fixture.transport->push(xmlResponse(host));
+    fixture.transport->push(xmlResponse(
+        "<root status_code=\"200\"><gamesession>1</gamesession>"
+        "<sessionUrl0>rtsp://common-codec</sessionUrl0></root>"));
+    const auto fallback = fixture.control->launch(launchRequest(3U));
+    RDP_ASSERT(fallback.ok());
+    RDP_ASSERT_EQ(fixture.transport->count(MoonlightHostOperation::Launch), 1U);
 }
 
 RDP_TEST_CASE(moonlight_host_control_action_reject_and_missing_rtsp_are_not_success) {

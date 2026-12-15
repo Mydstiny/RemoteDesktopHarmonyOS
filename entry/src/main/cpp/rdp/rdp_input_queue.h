@@ -17,6 +17,33 @@
 #include <utility>
 
 /**
+ * Modifiers as the server has them, followed from the scan codes sent in order on the one input thread. A synthesized
+ * Shift must not lift a Shift the user holds, and Pause with Ctrl down is Break (E0 46), not the E1 Pause sequence.
+ */
+class RdpWireModifierState {
+public:
+    static constexpr uint16_t kRelease = 0x8000;
+    static constexpr uint16_t kExtended = 0x0100;
+
+    void key(uint16_t flags, uint8_t code) {
+        const bool extended = (flags & kExtended) != 0;
+        uint8_t bit = 0;
+        if (code == 0x1D) { bit = extended ? 2 : 1; }
+        else if (!extended && code == 0x2A) { bit = 4; }
+        else if (!extended && code == 0x36) { bit = 8; }
+        if (bit == 0) { return; }
+        held_ = static_cast<uint8_t>((flags & kRelease) != 0 ? held_ & ~bit : held_ | bit);
+    }
+    /** MS-RDPBCGR Synchronize releases every key on the server. */
+    void synchronized() { held_ = 0; }
+    bool ctrl() const { return (held_ & 3) != 0; }
+    bool shift() const { return (held_ & 12) != 0; }
+
+private:
+    uint8_t held_ = 0;
+};
+
+/**
  * The low 9 bits of an RDP wheel pointer event for a rotation in WHEEL_DELTA units
  * (120 = one notch): a two's-complement value whose sign bit is
  * PTRFLAGS_WHEEL_NEGATIVE (0x0100). One notch down is 0x0100 | 0x88 (-120), not
@@ -27,6 +54,16 @@ inline uint16_t rdpWheelRotationBits(int units) {
         return static_cast<uint16_t>(units & 0xFF);
     }
     return static_cast<uint16_t>(0x0100 | ((0x100 + units) & 0xFF));
+}
+
+/**
+ * The vertical rotation bits for a sideways wheel event a server cannot take: Shift + wheel scrolls sideways in Windows
+ * programs. PTR_FLAGS_HWHEEL's positive rotation is right, while a positive (upward) wheel with Shift is left.
+ */
+inline uint16_t rdpShiftWheelRotationForHorizontal(uint16_t flags) {
+    const int bits = flags & 0x01FF;
+    const int units = (bits & 0x0100) != 0 ? (bits & 0xFF) - 0x100 : bits;
+    return rdpWheelRotationBits(-units);
 }
 
 /** Largest rotation one RDP wheel event carries here (one notch). */
@@ -40,7 +77,9 @@ enum class RdpInputEventType {
     Synchronize,
     TextBatch,
     Mouse,
+    ExtendedMouse,
     MouseWheel,
+    Touch,
 };
 
 struct RdpQueuedInputEvent {
@@ -49,6 +88,9 @@ struct RdpQueuedInputEvent {
     uint16_t code = 0;
     int x = 0;
     int y = 0;
+    uint32_t touchId = 0;
+    uint8_t touchAction = 0;
+    uint16_t touchPressure = 0;
     bool isMouseMove = false;
     uint64_t geometryEpoch = 0;
     int geometryWidth = 0;
@@ -104,6 +146,22 @@ struct RdpQueuedInputEvent {
         return event;
     }
 
+    static RdpQueuedInputEvent ExtendedMouse(uint16_t flags, uint16_t code, int x, int y,
+                                             uint64_t geometryEpoch = 0,
+                                             int geometryWidth = 0, int geometryHeight = 0) {
+        RdpQueuedInputEvent event;
+        event.type = RdpInputEventType::ExtendedMouse;
+        event.flags = flags;
+        event.code = code;
+        event.x = x;
+        event.y = y;
+        event.isMouseMove = false;
+        event.geometryEpoch = geometryEpoch;
+        event.geometryWidth = geometryWidth;
+        event.geometryHeight = geometryHeight;
+        return event;
+    }
+
     static RdpQueuedInputEvent MouseWheel(uint16_t flags, uint16_t code, int x, int y,
                                           uint64_t geometryEpoch = 0,
                                           int geometryWidth = 0, int geometryHeight = 0) {
@@ -111,6 +169,22 @@ struct RdpQueuedInputEvent {
         event.type = RdpInputEventType::MouseWheel;
         event.flags = flags;
         event.code = code;
+        event.x = x;
+        event.y = y;
+        event.geometryEpoch = geometryEpoch;
+        event.geometryWidth = geometryWidth;
+        event.geometryHeight = geometryHeight;
+        return event;
+    }
+
+    static RdpQueuedInputEvent Touch(uint32_t id, uint8_t action, int x, int y,
+                                     uint16_t pressure, uint64_t geometryEpoch = 0,
+                                     int geometryWidth = 0, int geometryHeight = 0) {
+        RdpQueuedInputEvent event;
+        event.type = RdpInputEventType::Touch;
+        event.touchId = id;
+        event.touchAction = action;
+        event.touchPressure = pressure;
         event.x = x;
         event.y = y;
         event.geometryEpoch = geometryEpoch;

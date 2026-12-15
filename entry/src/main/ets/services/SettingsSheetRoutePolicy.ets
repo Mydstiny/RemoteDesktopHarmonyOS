@@ -1,3 +1,4 @@
+import { t } from './i18n/I18nService';
 export const SETTINGS_SHEET_NONE: number = 0;
 export const SETTINGS_SHEET_ACCOUNT: number = 1;
 export const SETTINGS_SHEET_ACCENT_COLOR: number = 2;
@@ -9,6 +10,7 @@ export const SETTINGS_SHEET_POPUP: number = 7;
 export const SETTINGS_SHEET_RDP_CREDENTIALS: number = 8;
 export const SETTINGS_SHEET_RDP_CREDENTIAL_EDITOR: number = 9;
 export const SETTINGS_SHEET_KEY_VAULT: number = 10;
+export const SETTINGS_SHEET_FEEDBACK: number = 11;
 export const SETTINGS_SHEET_VNC_CONNECTION: number = 12;
 export const SETTINGS_SHEET_VNC_TIMEOUT: number = 13;
 export const SETTINGS_SHEET_VNC_DISPLAY: number = 14;
@@ -32,16 +34,21 @@ export const SETTINGS_SHEET_VIRTUAL_KEYBOARD: number = 32;
 export const SETTINGS_SHEET_VIRTUAL_KEYBOARD_BEHAVIOR: number = 33;
 export const SETTINGS_SHEET_VIRTUAL_KEYBOARD_SHORTCUTS: number = 34;
 export const SETTINGS_SHEET_VIRTUAL_KEYBOARD_FUNCTIONS: number = 35;
-export const SETTINGS_SHEET_VIRTUAL_KEYBOARD_CUSTOM: number = 36;
 export const SETTINGS_SHEET_SECRET_VISIBILITY: number = 37;
 export const SETTINGS_SHEET_REMOTE_WHEEL_DIRECTION: number = 38;
 export const SETTINGS_SHEET_REMOTE_PINCH_ZOOM: number = 39;
 export const SETTINGS_SHEET_SESSION_CONTROL_BAR: number = 40;
 export const SETTINGS_SHEET_HARMONY_SHORTCUT_BLOCKING: number = 41;
 export const SETTINGS_SHEET_REMOTE_PORTRAIT_DISPLAY: number = 50;
-export const SETTINGS_SHEET_SSH_SKIN: number = 56;
-/** 远端显示方案: RDP desktop size and Windows scale in one sheet. */
-export const SETTINGS_SHEET_RDP_DISPLAY_PROFILE: number = 57;
+/** 设置 → 显示与交互 → 触控板鼠标样式: one choice per protocol. */
+export const SETTINGS_SHEET_REMOTE_MOUSE_STYLE: number = 60;
+/** 设置 › 个性化 › 语言: app UI language preference (device-local, hot-switches all windows). */
+export const SETTINGS_SHEET_LANGUAGE: number = 66;
+/** 设置 › 数据安全 › 连接鉴权弹窗: per-host pre-connection authentication popup opt-out (device-local). */
+export const SETTINGS_SHEET_HOST_AUTH_POPUP: number = 69;
+
+/** 设置 › 通用 › 精简设置: what to keep; 应用 changes the home page. */
+export const SETTINGS_SHEET_LITE: number = 72;
 
 export const SETTINGS_PANEL_DISMISS_TO_LEAF_OPEN_MS: number = 360;
 
@@ -54,7 +61,7 @@ export interface MoonlightSettingsRouteSpec {
 }
 
 export type VirtualKeyboardSettingsSection =
-  'system' | 'behavior' | 'shortcuts' | 'functions' | 'custom' | 'harmonyShortcuts';
+  'system' | 'behavior' | 'shortcuts' | 'functions' | 'harmonyShortcuts';
 
 export interface VirtualKeyboardSettingsRouteSpec {
   mode: number;
@@ -80,13 +87,13 @@ export interface VirtualKeyboardSettingsContentLayout {
 
 export function moonlightSettingsRouteSpecs(): MoonlightSettingsRouteSpec[] {
   return [
-    { mode: SETTINGS_SHEET_MOONLIGHT_VIDEO, section: 'video', title: '画面', height: 820, owner: 'moonlight' },
-    { mode: SETTINGS_SHEET_MOONLIGHT_AUDIO, section: 'audio', title: '音频', height: 620, owner: 'moonlight' },
-    { mode: SETTINGS_SHEET_MOONLIGHT_INPUT, section: 'input', title: '控制与手柄', height: 680, owner: 'moonlight' },
-    { mode: SETTINGS_SHEET_MOONLIGHT_NETWORK_SECURITY, section: 'networkSecurity', title: '网络与安全', height: 820, owner: 'moonlight' },
-    { mode: SETTINGS_SHEET_MOONLIGHT_DIAGNOSTICS, section: 'diagnostics', title: '诊断', height: 560, owner: 'moonlight' },
-    { mode: SETTINGS_SHEET_MOONLIGHT_TRUST, section: 'trust', title: '配对与信任', height: 520, owner: 'moonlight' },
-    { mode: SETTINGS_SHEET_MOONLIGHT_DATA, section: 'data', title: '数据管理', height: 720, owner: 'moonlight' }
+    { mode: SETTINGS_SHEET_MOONLIGHT_VIDEO, section: 'video', title: t('settings.remotesoftkeyboardsettings.bfffd0', undefined, '画面'), height: 820, owner: 'moonlight' },
+    { mode: SETTINGS_SHEET_MOONLIGHT_AUDIO, section: 'audio', title: t('settings.settingssheetroutepolicy.461189', undefined, '音频'), height: 620, owner: 'moonlight' },
+    { mode: SETTINGS_SHEET_MOONLIGHT_INPUT, section: 'input', title: t('settings.settingssheetroutepolicy.c4584e', undefined, '控制与手柄'), height: 680, owner: 'moonlight' },
+    { mode: SETTINGS_SHEET_MOONLIGHT_NETWORK_SECURITY, section: 'networkSecurity', title: t('settings.settingssheetroutepolicy.a9af28', undefined, '网络与安全'), height: 820, owner: 'moonlight' },
+    { mode: SETTINGS_SHEET_MOONLIGHT_DIAGNOSTICS, section: 'diagnostics', title: t('settings.settingssheetroutepolicy.e0b478', undefined, '诊断'), height: 560, owner: 'moonlight' },
+    { mode: SETTINGS_SHEET_MOONLIGHT_TRUST, section: 'trust', title: t('settings.settingssheetroutepolicy.8ca705', undefined, '配对与信任'), height: 520, owner: 'moonlight' },
+    { mode: SETTINGS_SHEET_MOONLIGHT_DATA, section: 'data', title: t('settings.settingssheetroutepolicy.d97701', undefined, '数据管理'), height: 720, owner: 'moonlight' }
   ];
 }
 
@@ -132,6 +139,10 @@ export function secretVisibilitySettingsLeafSheetHeight(mode: number): number {
   return mode === SETTINGS_SHEET_SECRET_VISIBILITY ? 760 : 0;
 }
 
+export function hostAuthPopupSettingsLeafSheetHeight(mode: number): number {
+  return mode === SETTINGS_SHEET_HOST_AUTH_POPUP ? 760 : 0;
+}
+
 // These four save each change at once, so they no longer reserve room for a 取消/保存 row.
 export function remoteWheelDirectionSettingsLeafSheetHeight(mode: number): number {
   return mode === SETTINGS_SHEET_REMOTE_WHEEL_DIRECTION ? 620 : 0;
@@ -145,9 +156,15 @@ export function remotePortraitDisplaySettingsLeafSheetHeight(mode: number): numb
   return mode === SETTINGS_SHEET_REMOTE_PORTRAIT_DISPLAY ? 680 : 0;
 }
 
+export function remoteMouseStyleSettingsLeafSheetHeight(mode: number): number {
+  return mode === SETTINGS_SHEET_REMOTE_MOUSE_STYLE ? 560 : 0;
+}
+
+
 export function sessionControlBarSettingsLeafSheetHeight(mode: number): number {
   return mode === SETTINGS_SHEET_SESSION_CONTROL_BAR ? 560 : 0;
 }
+
 
 /**
  * Fit a leaf sheet's preferred height into the live window: split screen, a small PC window or a landscape
@@ -164,37 +181,31 @@ export function virtualKeyboardSettingsRouteSpecs(): VirtualKeyboardSettingsRout
     {
       mode: SETTINGS_SHEET_VIRTUAL_KEYBOARD,
       section: 'system',
-      title: '系统输入法',
+      title: t('settings.search.r25.title', undefined, '系统输入法'),
       height: 620
     },
     {
       mode: SETTINGS_SHEET_VIRTUAL_KEYBOARD_BEHAVIOR,
       section: 'behavior',
-      title: '输入行为',
+      title: t('settings.search.r26.title', undefined, '输入行为'),
       height: 560
     },
     {
       mode: SETTINGS_SHEET_VIRTUAL_KEYBOARD_SHORTCUTS,
       section: 'shortcuts',
-      title: '快捷键平台',
+      title: t('settings.search.r27.title', undefined, '快捷键平台'),
       height: 520
     },
     {
       mode: SETTINGS_SHEET_VIRTUAL_KEYBOARD_FUNCTIONS,
       section: 'functions',
-      title: '功能键与面板',
+      title: t('settings.search.r28.title', undefined, '功能键与面板'),
       height: 560
-    },
-    {
-      mode: SETTINGS_SHEET_VIRTUAL_KEYBOARD_CUSTOM,
-      section: 'custom',
-      title: '自定义组合键',
-      height: 520
     },
     {
       mode: SETTINGS_SHEET_HARMONY_SHORTCUT_BLOCKING,
       section: 'harmonyShortcuts',
-      title: '屏蔽鸿蒙快捷键',
+      title: t('settings.search.r29.title', undefined, '屏蔽鸿蒙快捷键'),
       height: 560
     }
   ];
@@ -214,12 +225,10 @@ export function isVirtualKeyboardSettingsMode(mode: number): boolean {
 }
 
 export function virtualKeyboardSettingsLeafSheetHeight(mode: number,
-  viewportHeight: number = 0, customEditorVisible: boolean = false): number {
+  viewportHeight: number = 0): number {
   const spec: VirtualKeyboardSettingsRouteSpec | null = virtualKeyboardSettingsRouteSpec(mode);
   if (spec === null) { return 0; }
-  const preferredHeight: number = mode === SETTINGS_SHEET_VIRTUAL_KEYBOARD_CUSTOM &&
-    customEditorVisible ? 820 : spec.height;
-  return settingsLeafSheetFitHeight(preferredHeight, viewportHeight);
+  return settingsLeafSheetFitHeight(spec.height, viewportHeight);
 }
 
 export function virtualKeyboardSettingsLeafUsesBottomSheet(mode: number,

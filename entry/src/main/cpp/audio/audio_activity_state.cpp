@@ -1,8 +1,19 @@
 #include "audio_activity_state.h"
 
 #include <chrono>
+#include <cmath>
 
 namespace {
+float ClampAudioVolume(float volume) {
+    if (!std::isfinite(volume) || volume <= 0.0f) {
+        return 0.0f;
+    }
+    if (volume >= 1.0f) {
+        return 1.0f;
+    }
+    return volume;
+}
+
 uint64_t AudioActivityNowMs() {
     return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::steady_clock::now().time_since_epoch()).count());
@@ -28,6 +39,14 @@ void AudioActivityState::setMuted(bool muted) {
 
 bool AudioActivityState::isMuted() const {
     return muted_.load();
+}
+
+void AudioActivityState::setVolume(float volume) {
+    volume_.store(ClampAudioVolume(volume), std::memory_order_release);
+}
+
+float AudioActivityState::volume() const {
+    return volume_.load(std::memory_order_acquire);
 }
 
 bool AudioActivityState::hasReceivedPcm() const {
@@ -68,6 +87,7 @@ void AudioActivityState::markResumed() {
 
 void AudioActivityState::reset() {
     muted_.store(false);
+    volume_.store(1.0f, std::memory_order_release);
     receivedPcm_.store(false);
     pcmFrames_.store(0);
     lastPcmAtMs_.store(0, std::memory_order_release);

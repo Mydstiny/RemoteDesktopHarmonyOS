@@ -10,9 +10,13 @@
 #include <freerdp/client/client_cliprdr_file.h>
 #include <freerdp/client/cliprdr.h>
 #include <winpr/clipboard.h>
+#include <winpr/shell.h>
 
+#include <array>
+#include <atomic>
 #include <chrono>
-#include <map>
+#include <cstdlib>
+#include <memory>
 #include <mutex>
 #include <vector>
 
@@ -26,6 +30,7 @@ public:
 
     bool attach(CliprdrClientContext* channel);
     void detach();
+    void abandonChannel();
     bool available() const;
     /** True only while a live cliprdr carrier is attached to this bridge. */
     bool attached() const;
@@ -54,15 +59,18 @@ public:
     UINT32 remoteFlags() const;
     UINT respondToFileFormatRequest(const CLIPRDR_FORMAT_DATA_REQUEST* request);
 
-    static void* ownerFromContext(CliprdrClientContext* context);
-
 private:
     bool initializeClipboardFormats();
+    bool initializeHelpersLocked();
+    bool uninitializeHelpersLocked();
+    void detachLocked(bool carrierLive);
+    void clearLocalFilesLocked();
     UINT sendCurrentFormatListLocked(bool includeText);
     void resetReadProgressLocked(uint64_t generation);
+    void publishReadProgressLocked();
+    void recordReadRequestLocked(const CLIPRDR_FILE_CONTENTS_REQUEST& request);
     bool readActiveLocked(std::chrono::milliseconds window) const;
 
-    void* owner_ = nullptr;
     mutable std::mutex mutex_;
     wClipboard* clipboard_ = nullptr;
     CliprdrFileContext* fileContext_ = nullptr;
@@ -71,16 +79,25 @@ private:
     UINT32 fileDescriptorFormatId_ = 0;
     RdpFileClipboardOffer offer_;
     bool enabled_ = true;
-    pcCliprdrServerFileContentsRequest helperRequest_ = nullptr;
-    pcCliprdrServerLockClipboardData helperLock_ = nullptr;
-    pcCliprdrServerUnlockClipboardData helperUnlock_ = nullptr;
-    pcCliprdrServerFileContentsResponse helperResponse_ = nullptr;
+    CliprdrClientContext helperChannel_ {};
+    bool helpersReady_ = false;
+    bool helperNeedsUninit_ = false;
+    using DescriptorList = std::unique_ptr<FILEDESCRIPTORW, decltype(&std::free)>;
+    DescriptorList offeredDescriptors_ {nullptr, &std::free};
+    std::vector<uint64_t> requestedEndByIndex_;
     uint64_t readGeneration_ = 0;
-    std::map<UINT32, uint64_t> requestedEndByIndex_;
-    /** Size of each offered regular file by list index (0 = unknown, e.g. inside an offered folder). */
-    std::vector<uint64_t> offeredFileSizes_;
+    uint64_t readBytes_ = 0;
     uint32_t readRequests_ = 0;
     std::chrono::steady_clock::time_point lastReadRequest_ {};
+
+    struct ReadProgressSlot {
+        std::atomic<uint64_t> generation {0};
+        std::atomic<uint64_t> bytes {0};
+        std::atomic<uint32_t> requests {0};
+        std::atomic<int64_t> lastRequestMs {0};
+    };
+    std::array<ReadProgressSlot, 2> readProgressSlots_ {};
+    std::atomic<uint64_t> publishedReadVersion_ {0};
 };
 
 #endif // USE_REAL_FREERDP

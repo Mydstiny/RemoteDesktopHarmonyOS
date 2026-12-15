@@ -119,9 +119,13 @@ void MoonlightSessionOwner::AdmissionLease::reset() noexcept {
     state_.reset();
 }
 
-MoonlightSessionOwner& MoonlightSessionOwner::process() {
-    static MoonlightSessionOwner instance;
-    return instance;
+MoonlightSessionOwner& MoonlightSessionOwner::process(MoonlightCoreSlot slot) {
+    if (slot == MoonlightCoreSlot::Secondary) {
+        static MoonlightSessionOwner secondary;
+        return secondary;
+    }
+    static MoonlightSessionOwner primary;
+    return primary;
 }
 
 #if defined(RDP_NATIVE_CALLBACK_TESTING)

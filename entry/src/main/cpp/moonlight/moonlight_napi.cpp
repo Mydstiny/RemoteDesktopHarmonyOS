@@ -1,7 +1,9 @@
 #include "render/decoder_attempt_napi.h"
+#include "audio/audio_player.h"
 #include "moonlight/moonlight_napi.h"
 
 #include "moonlight/bridge/MoonlightNativeBridge.h"
+#include "moonlight/input/MoonlightControllerTuning.h"
 #include "moonlight/runtime/MoonlightProductRuntime.h"
 #include "moonlight/runtime/MoonlightProductStreamingRuntime.h"
 #include "common/endpoint_address_policy.h"
@@ -145,7 +147,7 @@ void cleanupEnvironment(void* rawData) noexcept {
         if (state->bridge != nullptr) {
             state->bridge->shutdown();
         }
-        MoonlightProductStreamingRuntime::process().shutdown();
+        MoonlightProductStreamingRuntime::shutdownAll();
         state->releaseNetworkObserverLease();
     } catch (...) {
         // The environment is already closing; no exception may cross NAPI.
@@ -452,6 +454,8 @@ bool parseOperation(const std::string& value, MoonlightBridgeOperation& operatio
         operation = MoonlightBridgeOperation::Unpair;
     } else if (value == "delete_identity") {
         operation = MoonlightBridgeOperation::DeleteIdentity;
+    } else if (value == "serverinfo") {
+        operation = MoonlightBridgeOperation::ServerInfo;
     } else {
         return false;
     }
@@ -582,7 +586,8 @@ bool parseLaunchConfiguration(napi_env env, napi_value value,
     static const std::unordered_set<std::string> allowed {
         "width", "height", "refreshRate", "additionalStates", "sops", "hdr",
         "playAudioOnHost", "surroundAudioInfo", "remoteControllersBitmap",
-        "gamepadMask", "persistGamepads", "videoCodec", "resolutionPolicy"
+        "gamepadMask", "persistGamepads", "videoCodec", "resolutionPolicy",
+        "workspaceWithoutSurface"
     };
     if (!readExactObject(env, value, allowed, error)) {
         return false;
@@ -613,7 +618,9 @@ bool parseLaunchConfiguration(napi_env env, napi_value value,
         !readOptionalBoolean(env, value, "playAudioOnHost",
                              configuration.playAudioOnHost, error) ||
         !readOptionalBoolean(env, value, "persistGamepads",
-                             configuration.persistGamepads, error)) {
+                             configuration.persistGamepads, error) ||
+        !readOptionalBoolean(env, value, "workspaceWithoutSurface",
+                             configuration.workspaceWithoutSurface, error)) {
         error = error.empty() ? "launch configuration integer is invalid" : error;
         return false;
     }
@@ -900,6 +907,9 @@ napi_value createResult(napi_env env, const MoonlightBridgeResult& result) {
     setBoolean(env, object, "idempotent", result.idempotent);
     setBoolean(env, object, "mutationMayHaveBeenSent",
                result.mutationMayHaveBeenSent);
+    if (result.code == MoonlightBridgeCode::CodecUnavailable) {
+        setSafeInteger(env, object, "supportedVideoCodecMask", result.supportedVideoCodecMask);
+    }
     setSize(env, object, "identityExistingCount",
             result.identityExistingCount);
     setSize(env, object, "identityDeletedCount",
@@ -1263,7 +1273,7 @@ napi_value cancelOwner(napi_env env, napi_callback_info info) {
         }
         (void)state->bridge->cancelOwner(ownerToken);
     }
-    count += MoonlightProductStreamingRuntime::process().cancelOwner(ownerToken);
+    count += MoonlightProductStreamingRuntime::cancelLaunchOwner(ownerToken);
     napi_value result = nullptr;
     (void)napi_create_double(env, static_cast<double>(count), &result);
     return result;
@@ -1340,6 +1350,9 @@ bool parseProductAudioLayout(const std::string& value,
 bool parseProductEncryption(const std::string& value,
                             MoonlightStreamEncryptionPolicy& output) noexcept {
     if (value == "auto") { output = MoonlightStreamEncryptionPolicy::Auto; return true; }
+    if (value == "required") {
+        output = MoonlightStreamEncryptionPolicy::Required; return true;
+    }
     if (value == "compatible") {
         output = MoonlightStreamEncryptionPolicy::Compatible; return true;
     }
@@ -1355,7 +1368,7 @@ bool parseStreamStartRequest(napi_env env, napi_value value,
         "codecPreference", "hdr", "yuv444", "latencyMode",
         "audioEnabled", "audioChannels", "playAudioOnHost",
         "resetRemoteInputBeforeAdmission", "desktopSurfaceCompatibility",
-        "streamEncryption"
+        "workspaceWithoutSurface", "streamEncryption"
     };
     if (!readExactObject(env, value, allowed, error)) { return false; }
     bool present = false;
@@ -1377,8 +1390,10 @@ bool parseStreamStartRequest(napi_env env, napi_value value,
         !readRequiredString(env, value, "serverUuid", kMaxIdentityBytes,
                             request.serverUuid, error) ||
         !readRequiredSafeInteger(env, value, "appId", false, appId, error) ||
-        !readRequiredSafeInteger(env, value, "rendererHandle", false,
+        !readRequiredSafeInteger(env, value, "rendererHandle", true,
                                  rendererHandle, error) ||
+        !readOptionalBoolean(env, value, "workspaceWithoutSurface", request.workspaceWithoutSurface, error) ||
+        (request.workspaceWithoutSurface ? rendererHandle != 0U : rendererHandle == 0U) ||
         !readRequiredSafeInteger(env, value, "surfaceWidth", false, width, error) ||
         !readRequiredSafeInteger(env, value, "surfaceHeight", false, height, error) ||
         !readOptionalSafeInteger(env, value, "configuredBitrateKbps", false,
@@ -1419,6 +1434,77 @@ bool parseStreamStartRequest(napi_env env, napi_value value,
     return true;
 }
 
+// The live environment owns the coalescing claim. Its teardown may retire queued work
+// before the next Ability is created; an old completion must not clear a new claim.
+std::weak_ptr<MoonlightEnvState> workspaceMediaReclaimOwner;
+
+bool claimWorkspaceMediaReclaim(const std::shared_ptr<MoonlightEnvState>& state) {
+    std::lock_guard<std::mutex> lock(gEnvMutex);
+    const auto pending = workspaceMediaReclaimOwner.lock();
+    if (state->closing.load(std::memory_order_acquire) ||
+        (pending != nullptr && !pending->closing.load(std::memory_order_acquire))) {
+        return false;
+    }
+    workspaceMediaReclaimOwner = state;
+    return true;
+}
+
+void finishWorkspaceMediaReclaim(const std::shared_ptr<MoonlightEnvState>& state) {
+    std::lock_guard<std::mutex> lock(gEnvMutex);
+    if (workspaceMediaReclaimOwner.lock() == state) { workspaceMediaReclaimOwner.reset(); }
+}
+
+struct WorkspaceMediaReclaimWork final {
+    std::shared_ptr<MoonlightEnvState> state;
+    MoonlightWorkspaceMediaReclaimTargets targets;
+    napi_async_work work = nullptr;
+};
+
+napi_value reclaimDetachedWorkspaceMedia(napi_env env, napi_callback_info) {
+    napi_value result = nullptr;
+    (void)napi_get_undefined(env, &result);
+    const auto state = stateFor(env);
+    if (state == nullptr || !claimWorkspaceMediaReclaim(state)) { return result; }
+    auto data = std::unique_ptr<WorkspaceMediaReclaimWork>(new (std::nothrow) WorkspaceMediaReclaimWork());
+    if (data != nullptr) {
+        data->state = state;
+        data->targets = MoonlightProductStreamingRuntime::workspaceMediaReclaimTargets();
+        const auto hasTarget = std::any_of(data->targets.begin(), data->targets.end(),
+            [](const auto& target) { return target.launchKey.valid() && target.sessionKey.valid(); });
+        napi_value resource = nullptr;
+        if (hasTarget && napi_create_string_utf8(env, "MoonlightWorkspaceMediaReclaim", NAPI_AUTO_LENGTH,
+                                                 &resource) == napi_ok &&
+            napi_create_async_work(env, resource, resource,
+                [](napi_env, void* payload) {
+                    auto& work = *static_cast<WorkspaceMediaReclaimWork*>(payload);
+                    if (!work.state->closing.load(std::memory_order_acquire)) {
+                        MoonlightProductStreamingRuntime::reclaimWorkspaceMedia(work.targets);
+                    }
+                },
+                [](napi_env callbackEnv, napi_status, void* payload) {
+                    const auto work = std::unique_ptr<WorkspaceMediaReclaimWork>(
+                        static_cast<WorkspaceMediaReclaimWork*>(payload));
+                    (void)napi_delete_async_work(callbackEnv, work->work);
+                    finishWorkspaceMediaReclaim(work->state);
+                }, data.get(), &data->work) == napi_ok) {
+            if (napi_queue_async_work(env, data->work) == napi_ok) {
+                (void)data.release();
+                return result;
+            }
+            (void)napi_delete_async_work(env, data->work);
+        }
+    }
+    finishWorkspaceMediaReclaim(state);
+    return result;
+}
+
+napi_value availableWorkspaceSlots(napi_env env, napi_callback_info) {
+    napi_value result = nullptr;
+    (void)napi_create_int32(env, static_cast<std::int32_t>(
+        MoonlightProductStreamingRuntime::availableWorkspaceSlots()), &result);
+    return result;
+}
+
 napi_value startStream(napi_env env, napi_callback_info info) {
     std::size_t argc = 1U;
     napi_value args[1] = {nullptr};
@@ -1430,7 +1516,7 @@ napi_value startStream(napi_env env, napi_callback_info info) {
                               error.empty() ? "invalid stream start request" : error.c_str());
         return nullptr;
     }
-    const auto result = MoonlightProductStreamingRuntime::process().start(
+    const auto result = MoonlightProductStreamingRuntime::forLaunch(request.launchKey).start(
         std::move(request));
     napi_value value = nullptr;
     (void)napi_create_object(env, &value);
@@ -1442,10 +1528,39 @@ napi_value startStream(napi_env env, napi_callback_info info) {
     return value;
 }
 
+napi_value adoptWorkspaceStream(napi_env env, napi_callback_info info) {
+    MoonlightBridgeRequestKey key;
+    if (!readKeyArgument(env, info, key)) { return nullptr; }
+    auto& runtime = MoonlightProductStreamingRuntime::forLaunch(key);
+    const auto snapshot = runtime.snapshot(key);
+    bool accepted = false;
+    if (snapshot.matched && !snapshot.terminal && snapshot.transportReady && snapshot.key.valid()) {
+        const Render::DecoderSessionIdentity owner {
+            snapshot.key.sessionId, snapshot.key.generation, snapshot.key.ownerToken};
+        const int previous = AudioPlayerNapi::SetSessionFocusRequired(owner, true);
+        if (previous >= 0) {
+            {
+                auto media = Render::SharedSessionSinkOwnerLease().acquireExclusive();
+                accepted = media.shareReadyOwner(owner);
+            }
+            if (accepted) {
+                AudioPlayerNapi::ClearAudioFocusSession(owner.sessionId);
+                runtime.shareWorkspaceOwner(key);
+            } else {
+                AudioPlayerNapi::SetSessionFocusRequired(owner, previous == 1);
+            }
+        }
+    }
+    napi_value value = nullptr;
+    (void)napi_get_boolean(env, accepted, &value);
+    return value;
+}
+
 napi_value streamSnapshot(napi_env env, napi_callback_info info) {
     MoonlightBridgeRequestKey key;
     if (!readKeyArgument(env, info, key)) { return nullptr; }
-    const auto result = MoonlightProductStreamingRuntime::process().snapshot(key);
+    auto& runtime = MoonlightProductStreamingRuntime::forLaunch(key);
+    const auto result = runtime.snapshot(key);
     napi_value value = nullptr;
     (void)napi_create_object(env, &value);
     // The attempt journal survives a failed media bind / decoder destruction.
@@ -1453,7 +1568,7 @@ napi_value streamSnapshot(napi_env env, napi_callback_info info) {
     Render::SetDecoderAttemptEvidence(env, value,
         {result.key.sessionId, result.key.generation, result.key.ownerToken});
     Render::SetOrientationSelfTestEvidence(env, value);
-    const auto negotiation = MoonlightCommonCAdapter::process().snapshot(result.key);
+    const auto negotiation = MoonlightCommonCAdapter::process(runtime.slot()).snapshot(result.key);
     const auto& selected = negotiation.video;
     const int selectedCodec = !selected.has_value() ? -1 :
         (selected->profile.codec == MoonlightStreamCodec::H264 ? 0 :
@@ -1477,6 +1592,8 @@ napi_value streamSnapshot(napi_env env, napi_callback_info info) {
     setBoolean(env, value, "controllerReady", result.controllerReady);
     setBoolean(env, value, "physicalControllerReady",
                result.physicalControllerReady);
+    setSafeInteger(env, value, "controllerMenuHeldMs",
+                   result.controllerMenuHeldMs);
     setBoolean(env, value, "inputMayBeStuck", result.inputMayBeStuck);
     setBoolean(env, value, "presentationFrameReady",
                result.presentationFrameReady);
@@ -1581,7 +1698,7 @@ napi_value stopStream(napi_env env, napi_callback_info info) {
     // the session owner's terminal path retains responsibility for joins,
     // media release, secret cleanup, and final state publication.
     const bool stopRequested =
-        MoonlightProductStreamingRuntime::process().requestStop(key);
+        MoonlightProductStreamingRuntime::forLaunch(key).requestStop(key);
     napi_value value = nullptr;
     (void)napi_get_boolean(env, stopRequested, &value);
     return value;
@@ -1591,10 +1708,34 @@ napi_value suspendSurface(napi_env env, napi_callback_info info) {
     MoonlightBridgeRequestKey key;
     if (!readKeyArgument(env, info, key)) { return nullptr; }
     const bool suspended =
-        MoonlightProductStreamingRuntime::process().suspendSurface(key);
+        MoonlightProductStreamingRuntime::forLaunch(key).suspendSurface(key);
     napi_value value = nullptr;
     (void)napi_get_boolean(env, suspended, &value);
     return value;
+}
+
+napi_value updateWorkspacePresentationClaim(napi_env env, napi_callback_info info) {
+    std::size_t argc = 1U;
+    napi_value args[1] = {nullptr};
+    static const std::unordered_set<std::string> allowed {"launchKey", "generation", "claimed"};
+    MoonlightBridgeRequestKey key;
+    std::uint64_t generation = 0;
+    bool claimed = false;
+    std::string error;
+    if (napi_get_cb_info(env, info, &argc, args, nullptr, nullptr) != napi_ok ||
+        argc != 1U || !readExactObject(env, args[0], allowed, error) ||
+        !readInputLaunchKey(env, args[0], key, error) ||
+        !readRequiredSafeInteger(env, args[0], "generation", false, generation, error) ||
+        !readRequiredBoolean(env, args[0], "claimed", claimed, error)) {
+        napi_throw_type_error(env, "E-MOONLIGHT-PRESENTATION-CLAIM",
+                              error.empty() ? "invalid presentation claim" : error.c_str());
+        return nullptr;
+    }
+    const bool accepted = MoonlightProductStreamingRuntime::forLaunch(key).updatePresentationClaim(
+        key, generation, claimed);
+    napi_value result = nullptr;
+    (void)napi_get_boolean(env, accepted, &result);
+    return result;
 }
 
 napi_value rebindSurface(napi_env env, napi_callback_info info) {
@@ -1617,7 +1758,7 @@ napi_value rebindSurface(napi_env env, napi_callback_info info) {
                                               error.c_str());
         return nullptr;
     }
-    const bool rebound = MoonlightProductStreamingRuntime::process().rebindSurface(
+    const bool rebound = MoonlightProductStreamingRuntime::forLaunch(key).rebindSurface(
         key, static_cast<std::int64_t>(rendererHandle));
     napi_value value = nullptr;
     (void)napi_get_boolean(env, rebound, &value);
@@ -1643,7 +1784,7 @@ napi_value setAudioPaused(napi_env env, napi_callback_info info) {
         return nullptr;
     }
     const bool accepted =
-        MoonlightProductStreamingRuntime::process().setAudioPaused(key, paused);
+        MoonlightProductStreamingRuntime::forLaunch(key).setAudioPaused(key, paused);
     napi_value value = nullptr;
     (void)napi_get_boolean(env, accepted, &value);
     return value;
@@ -1681,7 +1822,7 @@ napi_value sendKey(napi_env env, napi_callback_info info) {
                               error.empty() ? "invalid key input" : error.c_str());
         return nullptr;
     }
-    const bool accepted = MoonlightProductStreamingRuntime::process().sendKey(
+    const bool accepted = MoonlightProductStreamingRuntime::forLaunch(key).sendKey(
         key, static_cast<std::uint32_t>(keyCode), pressed, normalized);
     napi_value result = nullptr;
     (void)napi_get_boolean(env, accepted, &result);
@@ -1704,7 +1845,7 @@ napi_value sendText(napi_env env, napi_callback_info info) {
                               error.empty() ? "invalid text input" : error.c_str());
         return nullptr;
     }
-    const bool accepted = MoonlightProductStreamingRuntime::process().sendText(
+    const bool accepted = MoonlightProductStreamingRuntime::forLaunch(key).sendText(
         key, reinterpret_cast<const std::uint8_t*>(text.data()), text.size());
     std::fill(text.begin(), text.end(), '\0');
     napi_value result = nullptr;
@@ -1794,7 +1935,7 @@ napi_value sendPointer(napi_env env, napi_callback_info info) {
                               error.empty() ? "invalid pointer input" : error.c_str());
         return nullptr;
     }
-    const bool accepted = MoonlightProductStreamingRuntime::process().sendPointer(
+    const bool accepted = MoonlightProductStreamingRuntime::forLaunch(key).sendPointer(
         key, request);
     napi_value result = nullptr;
     (void)napi_get_boolean(env, accepted, &result);
@@ -1881,7 +2022,7 @@ napi_value sendTouch(napi_env env, napi_callback_info info) {
     request.surface.content.geometryGeneration =
         static_cast<std::uint64_t>(geometryGeneration);
     request.surface.hitMapGeneration = static_cast<std::uint64_t>(hitMapGeneration);
-    const bool accepted = MoonlightProductStreamingRuntime::process().sendTouch(
+    const bool accepted = MoonlightProductStreamingRuntime::forLaunch(key).sendTouch(
         key, request);
     napi_value result = nullptr;
     (void)napi_get_boolean(env, accepted, &result);
@@ -1933,11 +2074,74 @@ napi_value setInputSuspended(napi_env env, napi_callback_info info) {
                               error.empty() ? "invalid input lifecycle request" : error.c_str());
         return nullptr;
     }
-    const bool accepted = MoonlightProductStreamingRuntime::process().setInputSuspended(
+    const bool accepted = MoonlightProductStreamingRuntime::forLaunch(key).setInputSuspended(
         key, trigger, suspended);
     napi_value result = nullptr;
     (void)napi_get_boolean(env, accepted, &result);
     return result;
+}
+
+// The pad's user settings. No launch key: they belong to the pad, not a session.
+napi_value configureController(napi_env env, napi_callback_info info) {
+    std::size_t argc = 1U;
+    napi_value args[1] = {nullptr};
+    static const std::unordered_set<std::string> allowed {
+        "type", "swapFaceAB", "swapFaceXY", "stickDeadzone", "triggerDeadzone"
+    };
+    std::string error;
+    double type = 0.0;
+    MoonlightControllerTuning tuning;
+    if (napi_get_cb_info(env, info, &argc, args, nullptr, nullptr) != napi_ok ||
+        argc != 1U || !readExactObject(env, args[0], allowed, error) ||
+        !readRequiredNumber(env, args[0], "type", 0.0, 3.0, type, error, true) ||
+        !readRequiredBoolean(env, args[0], "swapFaceAB", tuning.swapFaceAB, error) ||
+        !readRequiredBoolean(env, args[0], "swapFaceXY", tuning.swapFaceXY, error) ||
+        !readRequiredNumber(env, args[0], "stickDeadzone", 0.0, 0.5,
+                            tuning.stickDeadzone, error) ||
+        !readRequiredNumber(env, args[0], "triggerDeadzone", 0.0, 0.5,
+                            tuning.triggerDeadzone, error)) {
+        napi_throw_type_error(env, "E-MOONLIGHT-CONTROLLER",
+                              error.empty() ? "invalid controller settings" : error.c_str());
+        return nullptr;
+    }
+    tuning.type = static_cast<MoonlightControllerType>(static_cast<int>(type));
+    setMoonlightControllerTuning(tuning);
+    return nullptr;
+}
+
+napi_value readController(napi_env env, napi_callback_info) {
+    const auto live = moonlightControllerLiveState();
+    napi_value value = nullptr;
+    if (napi_create_object(env, &value) != napi_ok) {
+        return nullptr;
+    }
+    const auto number = [env, value](const char* name, double amount) {
+        napi_value item = nullptr;
+        if (napi_create_double(env, amount, &item) == napi_ok) {
+            (void)napi_set_named_property(env, value, name, item);
+        }
+    };
+    MoonlightControllerSample sample = live.sample;
+    if (sample.hasHatAxes) {
+        sample.buttonFlags |=
+            (sample.hatX < -0.5 ? kMoonlightControllerButtonLeft : 0U) |
+            (sample.hatX > 0.5 ? kMoonlightControllerButtonRight : 0U) |
+            (sample.hatY < -0.5 ? kMoonlightControllerButtonUp : 0U) |
+            (sample.hatY > 0.5 ? kMoonlightControllerButtonDown : 0U);
+    }
+    setBoolean(env, value, "connected", live.connected);
+    number("buttons", sample.buttonFlags);
+    number("leftX", sample.leftStickX);
+    number("leftY", sample.leftStickY);
+    number("rightX", sample.rightStickX);
+    number("rightY", sample.rightStickY);
+    number("leftTrigger", sample.leftTrigger);
+    number("rightTrigger", sample.rightTrigger);
+    number("lowRumble", live.lowRumble);
+    number("highRumble", live.highRumble);
+    number("leftTriggerRumble", live.leftTriggerRumble);
+    number("rightTriggerRumble", live.rightTriggerRumble);
+    return value;
 }
 
 napi_value setTouchMode(napi_env env, napi_callback_info info) {
@@ -1955,7 +2159,7 @@ napi_value setTouchMode(napi_env env, napi_callback_info info) {
                               error.empty() ? "invalid touch mode request" : error.c_str());
         return nullptr;
     }
-    const bool accepted = MoonlightProductStreamingRuntime::process().setTouchMode(
+    const bool accepted = MoonlightProductStreamingRuntime::forLaunch(key).setTouchMode(
         key, direct);
     napi_value result = nullptr;
     (void)napi_get_boolean(env, accepted, &result);
@@ -2016,7 +2220,7 @@ napi_value setVirtualControllerMode(napi_env env, napi_callback_info info) {
         return nullptr;
     }
     const bool accepted =
-        MoonlightProductStreamingRuntime::process().setVirtualControllerMode(
+        MoonlightProductStreamingRuntime::forLaunch(key).setVirtualControllerMode(
             key, enabled, editing);
     napi_value result = nullptr;
     (void)napi_get_boolean(env, accepted, &result);
@@ -2061,7 +2265,7 @@ napi_value sendVirtualController(napi_env env, napi_callback_info info) {
     }
     request.pointerId = pointerId;
     const bool accepted =
-        MoonlightProductStreamingRuntime::process().sendVirtualController(
+        MoonlightProductStreamingRuntime::forLaunch(key).sendVirtualController(
             key, request);
     napi_value result = nullptr;
     (void)napi_get_boolean(env, accepted, &result);
@@ -2106,6 +2310,10 @@ napi_value Init(napi_env env, napi_value exports) {
     }
 
     napi_property_descriptor descriptors[] = {
+        {"moonlightReclaimDetachedWorkspaceMedia", nullptr, reclaimDetachedWorkspaceMedia, nullptr, nullptr,
+         nullptr, napi_default, nullptr},
+        {"moonlightAvailableWorkspaceSlots", nullptr, availableWorkspaceSlots, nullptr, nullptr,
+         nullptr, napi_default, nullptr},
         {"moonlightGetBridgeCapabilities", nullptr, getCapabilities, nullptr, nullptr,
          nullptr, napi_default, nullptr},
         {"moonlightRequestAsync", nullptr, requestAsync, nullptr, nullptr, nullptr,
@@ -2118,11 +2326,15 @@ napi_value Init(napi_env env, napi_value exports) {
          napi_default, nullptr},
         {"moonlightStartStream", nullptr, startStream, nullptr, nullptr, nullptr,
          napi_default, nullptr},
+        {"moonlightAdoptWorkspaceStream", nullptr, adoptWorkspaceStream, nullptr, nullptr,
+         nullptr, napi_default, nullptr},
         {"moonlightGetStreamSnapshot", nullptr, streamSnapshot, nullptr, nullptr,
          nullptr, napi_default, nullptr},
         {"moonlightStopStream", nullptr, stopStream, nullptr, nullptr, nullptr,
          napi_default, nullptr},
         {"moonlightSuspendSurface", nullptr, suspendSurface, nullptr, nullptr,
+         nullptr, napi_default, nullptr},
+        {"moonlightUpdateWorkspacePresentationClaim", nullptr, updateWorkspacePresentationClaim, nullptr, nullptr,
          nullptr, napi_default, nullptr},
         {"moonlightRebindSurface", nullptr, rebindSurface, nullptr, nullptr,
          nullptr, napi_default, nullptr},
@@ -2140,6 +2352,10 @@ napi_value Init(napi_env env, napi_value exports) {
          nullptr, napi_default, nullptr},
         {"moonlightSetTouchMode", nullptr, setTouchMode, nullptr, nullptr, nullptr,
          napi_default, nullptr},
+        {"moonlightConfigureController", nullptr, configureController, nullptr,
+         nullptr, nullptr, napi_default, nullptr},
+        {"moonlightReadController", nullptr, readController, nullptr, nullptr,
+         nullptr, napi_default, nullptr},
         {"moonlightSetVirtualControllerMode", nullptr, setVirtualControllerMode,
          nullptr, nullptr, nullptr, napi_default, nullptr},
         {"moonlightSendVirtualController", nullptr, sendVirtualController,

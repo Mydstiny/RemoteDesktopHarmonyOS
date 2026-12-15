@@ -104,6 +104,19 @@ export class SshTerminalTranscriptStore {
     return values.join('');
   }
 
+  /** The newest output, at least `characters` long when there is that much, without joining the whole transcript. */
+  tail(hostId: string, characters: number): string {
+    const hostChunks: Array<SshTerminalTranscriptChunk> | undefined = this.chunks.get(hostId.trim());
+    if (hostChunks === undefined) { return ''; }
+    const values: Array<string> = [];
+    let size: number = 0;
+    for (let index: number = hostChunks.length - 1; index >= 0 && size < characters; index--) {
+      values.unshift(hostChunks[index].value);
+      size += hostChunks[index].value.length;
+    }
+    return values.join('');
+  }
+
   byteLength(hostId: string): number {
     return this.sizes.get(hostId.trim()) ?? 0;
   }

@@ -31,11 +31,10 @@ const REMOTE_HOST_DEVICE_LOCAL_KEYS: string[] = [
 
 /** Fields that ride in displayconfig/extensions but are not cloud columns. */
 const REMOTE_HOST_LOCAL_ONLY_KEYS: string[] = [
-  'rustdeskproaccountid', 'rustdeskpropeerid', 'rustdeskproplatform', 'rustdeskpromanaged',
   'rustdeskprolastseenat', 'rustdeskprosyncerror', 'localpersonalizationversion',
   'localdisplayconfig', 'locallastconnected', 'locallasthealth', 'locallastlatency',
-  'localrustdeskadaptiveorientation', 'localrustdeskdesktopflipmode',
-  'localrustdeskprolastseenat', 'localrustdeskprosyncerror'
+  'localrustdeskadaptiveorientation', 'localrustdeskdesktopflipmode', 'localsshfilechannel',
+  'localsshlegacyalgorithms', 'localsshcompression', 'localsshagentforwarding', 'localrustdeskprolastseenat', 'localrustdeskprosyncerror', 'meshprofilehint'
 ];
 
 /** The six display settings every displayconfig save writes. */

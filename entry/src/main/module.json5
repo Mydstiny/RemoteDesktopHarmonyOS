@@ -15,6 +15,7 @@
     "abilities": [
       {
         "name": "EntryAbility",
+        "continuable": false,
         "srcEntry": "./ets/entryability/EntryAbility.ets",
         "description": "$string:EntryAbility_desc",
         "icon": "$media:layered_image",
@@ -30,7 +31,9 @@
         "backgroundModes": [
           "dataTransfer",
           "multiDeviceConnection",
-          "audioPlayback"
+          "audioPlayback",
+          "audioRecording",
+          "taskKeeping"
         ],
         "metadata": [
           {
@@ -46,11 +49,12 @@
             "actions": [
               "ohos.want.action.home"
             ]
-          },
+          }
         ]
       },
       {
         "name": "RemoteSessionAbility",
+        "continuable": false,
         "srcEntry": "./ets/entryability/RemoteSessionAbility.ets",
         "description": "$string:EntryAbility_desc",
         "icon": "$media:layered_image",
@@ -68,13 +72,18 @@
         "backgroundModes": [
           "dataTransfer",
           "multiDeviceConnection",
-          "audioPlayback"
+          "audioPlayback",
+          "audioRecording",
+          "taskKeeping"
         ]
       }
     ],
     "requestPermissions": [
       {
         "name": "ohos.permission.INTERNET"
+      },
+      {
+        "name": "ohos.permission.VIBRATE"
       },
       {
         "name": "ohos.permission.GET_NETWORK_INFO"
@@ -128,6 +137,14 @@
           "when": "always"
         }
       },
+      {
+        "name": "ohos.permission.MICROPHONE",
+        "reason": "$string:microphone_reason",
+        "usedScene": {
+          "abilities": ["EntryAbility", "RemoteSessionAbility"],
+          "when": "inuse"
+        }
+      }
     ],
     "extensionAbilities": [
       {
@@ -140,7 +157,7 @@
             "name": "ohos.extension.backup",
             "resource": "$profile:backup_config"
           }
-        ],
+        ]
       }
     ]
   }

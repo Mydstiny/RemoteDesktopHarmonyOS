@@ -1,6 +1,6 @@
 # SSH terminal font provenance
 
-Bundled for the SSH terminal skins (`entry/src/main/resources/rawfile/ssh-terminal/fonts/`).
+Bundled for the SSH terminal font choices (`entry/src/main/resources/rawfile/ssh-terminal/fonts/`).
 
 - Source: npm packages `@fontsource/jetbrains-mono`, `@fontsource/fira-code`, `@fontsource/source-code-pro`, `@fontsource/ibm-plex-mono`, `@fontsource/cascadia-code`, `@fontsource/roboto-mono`, `@fontsource/inconsolata`, `@fontsource/victor-mono`, `@fontsource/fira-mono`, `@fontsource/geist-mono`, `@fontsource/space-mono`, `@fontsource/red-hat-mono`, `@fontsource/martian-mono`, `@fontsource/anonymous-pro`, `@fontsource/commit-mono`, all version `5.3.0`, fetched from
   `https://cdn.jsdelivr.net/npm/@fontsource/<family>/files/` on 2026-09-30 and 2026-10-01 with the user's approval.

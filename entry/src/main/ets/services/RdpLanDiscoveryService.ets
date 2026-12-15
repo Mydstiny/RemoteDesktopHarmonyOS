@@ -46,7 +46,7 @@ export function resolveRdpLanIdentityAmbiguity(
       addresses = new Set<string>();
       fingerprintHosts.set(fingerprint, addresses);
     }
-    addresses.add(hosts[i].host.trim() + ':' + hosts[i].port.toString());
+    addresses.add(rdpLanEndpointKey(hosts[i].host, hosts[i].port));
   }
   const result: DiscoveredRdpHost[] = [];
   for (let i = 0; i < hosts.length; i++) {
@@ -55,7 +55,7 @@ export function resolveRdpLanIdentityAmbiguity(
     const addresses: Set<string> | undefined = fingerprintHosts.get(fingerprint);
     const unique: boolean = fingerprint !== '' && addresses !== undefined && addresses.size === 1;
     result.push({
-      stableId: unique ? fingerprint : source.host.trim() + ':' + source.port.toString(),
+      stableId: unique ? fingerprint : rdpLanEndpointKey(source.host, source.port),
       deviceName: source.deviceName,
       host: source.host,
       port: source.port,
@@ -66,8 +66,14 @@ export function resolveRdpLanIdentityAmbiguity(
   return result;
 }
 
-export type RdpLanIdentityProbe =
-  (host: string, port: number) => Promise<RdpLanIdentityProbeResult>;
+export interface RdpLanIdentityProbe {
+  probe: (host: string, port: number) => Promise<RdpLanIdentityProbeResult>;
+  cancel: () => void;
+}
+
+export function rdpLanEndpointKey(host: string, port: number): string {
+  return host.trim() + ':' + port.toString();
+}
 
 export type RdpLanScanStatus = 'idle' | 'scanning' | 'completed' | 'invalid_port' |
   'no_private_network' | 'network_error' | 'no_open_port' | 'preflight_rejected' | 'cancelled';
@@ -133,33 +139,56 @@ export function rdpLanCandidateAddresses(localAddress: string, prefixLength: num
 export class RdpLanDiscoveryService {
   private generation: number = 0;
   private activeSockets: socket.TCPSocket[] = [];
+  private cancelActiveScan: (() => void) | null = null;
   private lastScanStatus: RdpLanScanStatus = 'idle';
 
   stopScan(): void {
     if (this.lastScanStatus === 'scanning') { this.lastScanStatus = 'cancelled'; }
     this.generation++;
-    const sockets: socket.TCPSocket[] = this.activeSockets.slice();
+    const cancel: (() => void) | null = this.cancelActiveScan;
+    this.cancelActiveScan = null;
+    cancel?.();
+    const sockets: socket.TCPSocket[] = this.activeSockets;
     this.activeSockets = [];
     for (let i = 0; i < sockets.length; i++) {
-      try { sockets[i].close(); } catch (_err) {}
+      this.closeSocket(sockets[i]);
     }
   }
 
   async startScan(port: number, probeIdentity: RdpLanIdentityProbe,
     onHost: (host: DiscoveredRdpHost) => void = (_host: DiscoveredRdpHost): void => {}):
     Promise<DiscoveredRdpHost[]> {
+    this.stopScan();
     if (!Number.isInteger(port) || port <= 0 || port > 65535) {
       this.lastScanStatus = 'invalid_port';
+      probeIdentity.cancel();
       return [];
     }
-    this.stopScan();
     this.lastScanStatus = 'scanning';
     const generation: number = this.generation;
-    const addresses: string[] = await this.defaultNetworkCandidates();
-    if (generation !== this.generation) {
-      this.lastScanStatus = 'cancelled';
-      return [];
+    const cancelled = new Promise<DiscoveredRdpHost[]>((resolve) => {
+      this.cancelActiveScan = (): void => {
+        try {
+          probeIdentity.cancel();
+        } finally {
+          resolve([]);
+        }
+      };
+    });
+    try {
+      return await Promise.race([this.scan(port, generation, probeIdentity, onHost), cancelled]);
+    } finally {
+      if (generation === this.generation) {
+        this.cancelActiveScan = null;
+        probeIdentity.cancel();
+      }
     }
+  }
+
+  private async scan(port: number, generation: number, probeIdentity: RdpLanIdentityProbe,
+    onHost: (host: DiscoveredRdpHost) => void): Promise<DiscoveredRdpHost[]> {
+    const addresses: string[] = await this.defaultNetworkCandidates(generation);
+    if (generation !== this.generation) { return []; }
     if (addresses.length === 0) {
       if (this.lastScanStatus === 'scanning') { this.lastScanStatus = 'no_private_network'; }
       return [];
@@ -175,21 +204,25 @@ export class RdpLanDiscoveryService {
         openPortCount++;
         if (generation !== this.generation) { return; }
         try {
-          const identity: RdpLanIdentityProbeResult = await probeIdentity(address, port);
+          const identity: RdpLanIdentityProbeResult = await probeIdentity.probe(address, port);
           if (generation !== this.generation || !identity.recognized) { continue; }
           const fingerprint: string = identity.fingerprintSha256.trim().toLowerCase();
-          const stableId: string = fingerprint !== '' ? fingerprint : address + ':' + port.toString();
           const found: DiscoveredRdpHost = {
-            stableId: stableId,
+            stableId: rdpLanEndpointKey(address, port),
             deviceName: identity.commonName.trim() !== '' ? identity.commonName.trim() : address,
             host: address,
             port: port,
             fingerprintSha256: fingerprint,
-            dynamicCapable: fingerprint !== ''
+            // A partial result is safe for a static address. Only the completed scan
+            // can tell whether another address presented the same certificate.
+            dynamicCapable: false
           };
           results.push(found);
+          onHost(found);
         } catch (err) {
-          hilog.warn(0x0001, TAG, 'identity probe failed: ' + safeError(err));
+          if (generation === this.generation) {
+            hilog.warn(0x0001, TAG, 'identity probe failed: ' + safeError(err));
+          }
         }
       }
     };
@@ -197,12 +230,8 @@ export class RdpLanDiscoveryService {
     const count: number = Math.min(MAX_CONCURRENCY, addresses.length);
     for (let i = 0; i < count; i++) { workers.push(worker()); }
     await Promise.all(workers);
-    if (generation !== this.generation) {
-      this.lastScanStatus = 'cancelled';
-      return [];
-    }
+    if (generation !== this.generation) { return []; }
     const resolved: DiscoveredRdpHost[] = resolveRdpLanIdentityAmbiguity(results);
-    for (let i = 0; i < resolved.length; i++) { onHost(resolved[i]); }
     this.lastScanStatus = resolved.length > 0 ? 'completed' :
       (openPortCount > 0 ? 'preflight_rejected' : 'no_open_port');
     return resolved;
@@ -212,9 +241,10 @@ export class RdpLanDiscoveryService {
     return this.lastScanStatus;
   }
 
-  private async defaultNetworkCandidates(): Promise<string[]> {
+  private async defaultNetworkCandidates(generation: number): Promise<string[]> {
     try {
       const net: connection.NetHandle = await connection.getDefaultNet();
+      if (generation !== this.generation) { return []; }
       const properties: connection.ConnectionProperties =
         await connection.getConnectionProperties(net);
       for (let i = 0; i < properties.linkAddresses.length; i++) {
@@ -226,8 +256,10 @@ export class RdpLanDiscoveryService {
         }
       }
     } catch (err) {
-      this.lastScanStatus = 'network_error';
-      hilog.warn(0x0001, TAG, 'network properties unavailable: ' + safeError(err));
+      if (generation === this.generation) {
+        this.lastScanStatus = 'network_error';
+        hilog.warn(0x0001, TAG, 'network properties unavailable: ' + safeError(err));
+      }
     }
     return [];
   }
@@ -246,9 +278,15 @@ export class RdpLanDiscoveryService {
     } finally {
       if (tcp !== null) {
         const index: number = this.activeSockets.indexOf(tcp);
-        if (index >= 0) { this.activeSockets.splice(index, 1); }
-        try { tcp.close(); } catch (_closeError) {}
+        if (index >= 0) {
+          this.activeSockets.splice(index, 1);
+          this.closeSocket(tcp);
+        }
       }
     }
+  }
+
+  private closeSocket(tcp: socket.TCPSocket): void {
+    try { void tcp.close().catch((): void => {}); } catch (_closeError) {}
   }
 }

@@ -1,5 +1,21 @@
-import { Palette, buildDark, buildLight } from '../../common/Theme';
+import { AppMotion, Palette, themePalette } from '../../common/Theme';
+import { AppSize, AppSpace, AppType, AppWeight } from '../../common/AppTokens';
+import { AppSettingsSwitchRow } from '../AppSettingsSwitchRow';
+import { SlidingSegment, SlidingSegmentTone } from '../SlidingSegment';
+import { AppButton, AppButtonKind, AppButtonSize } from '../ui/AppButton';
+import { AppChoiceRow } from '../ui/AppChoiceRow';
+import { AppFormField } from '../ui/AppFormField';
+import { AppGroup, AppGroupDivider, AppNote } from '../ui/AppGroup';
+import { AppIconButton, AppIconTone } from '../ui/AppIconButton';
 import { SshKey } from '../../model/SshKey';
+import { HostSyncService } from '../../services/HostSyncService';
+import {
+  SshJumpHostOption,
+  applySshJumpHostOption,
+  sshJumpHostOptionSelected,
+  sshJumpHostOptions
+} from '../../services/SshJumpHostOptionPolicy';
+import { formatUserAtHost } from '../../services/EndpointAddressPolicy';
 import {
   SshProxyEditorAuthMethod,
   SshProxyEditorKind,
@@ -8,14 +24,25 @@ import {
   defaultSshProxyEditorValue,
   defaultSshProxyHop
 } from '../../services/SshProxyEditorPolicy';
+import { t, tr, I18N_STORAGE_REVISION_KEY } from '../../services/i18n/I18nService';
+
+/** The routes in the order the capsule slider shows them. */
+const ROUTE_KINDS: SshProxyEditorKind[] = ['direct', 'http_connect', 'socks5', 'ssh_jump', 'frp_tcp'];
+const ROUTE_LABELS: string[] = ['直连', 'HTTP', 'SOCKS5', 'SSH 跳板', 'FRP'];
+const AUTH_METHODS: SshProxyEditorAuthMethod[] = ['password', 'publickey', 'kbd-interactive'];
+const AUTH_LABELS: string[] = ['密码', '私钥', '交互认证'];
+const MAX_HOPS: number = 3;
+const HOST_LIST_MAX_HEIGHT: number = 280;
 
 @Component
 export struct SshProxyEditor {
+  @StorageProp(I18N_STORAGE_REVISION_KEY) i18nRevision: number = 0;
   @StorageProp('currentTheme') theme: string = 'light';
   @StorageProp('accentColor') accentColor: string = '#007DFF';
-  @StorageProp('currentBreakpoint') breakpoint: string = 'sm';
   @Prop keys: SshKey[] = [];
   @Prop value: SshProxyEditorValue = defaultSshProxyEditorValue();
+  /** The host being edited; it cannot be its own jump host. */
+  @Prop targetHostId: string = '';
   onChange: (value: SshProxyEditorValue) => void = (_value: SshProxyEditorValue): void => {};
   @State kind: SshProxyEditorKind = 'direct';
   @State proxyHost: string = '';
@@ -24,6 +51,9 @@ export struct SshProxyEditor {
   @State proxyAuthRequired: boolean = false;
   @State hops: SshProxyHopDraft[] = [defaultSshProxyHop(0)];
   @State selectedHop: number = 0;
+  /** Saved SSH hosts a hop can be filled from. */
+  @State hostOptions: SshJumpHostOption[] = [];
+  @State hostListOpen: boolean = false;
 
   private cloneHop(hop: SshProxyHopDraft): SshProxyHopDraft {
     return {
@@ -35,7 +65,7 @@ export struct SshProxyEditor {
   }
 
   private pal(): Palette {
-    return this.theme === 'light' ? buildLight(this.accentColor) : buildDark(this.accentColor);
+    return themePalette(this.theme, this.accentColor);
   }
 
   private snapshot(): SshProxyEditorValue {
@@ -72,9 +102,10 @@ export struct SshProxyEditor {
   }
 
   private addHop(): void {
-    if (this.hops.length >= 3) { return; }
+    if (this.hops.length >= MAX_HOPS) { return; }
     this.hops = this.hops.concat([defaultSshProxyHop(this.hops.length)]);
     this.selectedHop = this.hops.length - 1;
+    this.hostListOpen = false;
     this.publish();
   }
 
@@ -83,126 +114,144 @@ export struct SshProxyEditor {
     const next: SshProxyHopDraft[] = this.hops.filter((_hop: SshProxyHopDraft, itemIndex: number): boolean =>
       itemIndex !== index).map((hop: SshProxyHopDraft, itemIndex: number): SshProxyHopDraft => {
         const cloned: SshProxyHopDraft = this.cloneHop(hop);
-        cloned.label = hop.label.trim().length === 0 ? '跳板机 ' + (itemIndex + 1).toString() : hop.label;
+        cloned.label = hop.label.trim().length === 0 ? t('ssh.sshproxyeditor.7c7605', undefined, '跳板机 ', this.i18nRevision) + (itemIndex + 1).toString() : hop.label;
         return cloned;
       });
     this.hops = next;
     this.selectedHop = Math.min(this.selectedHop, next.length - 1);
+    this.hostListOpen = false;
     this.publish();
   }
 
-  @Builder private field(title: string, value: string, hint: string, change: (value: string) => void) {
-    Column({ space: 5 }) {
-      Text(title).fontSize(12).fontColor(this.pal().text2)
-      TextInput({ text: value, placeholder: hint }).height(44).fontSize(14)
-        .fontColor(this.pal().text).placeholderColor(this.pal().text3)
-        .backgroundColor(this.pal().surface).borderRadius(10)
-        .padding({ left: 12, right: 12 }).onChange(change)
-    }.alignItems(HorizontalAlign.Start).width('100%').margin({ bottom: 12 })
+  /** The line under the route slider: what the chosen route does. */
+  private routeCaption(): string {
+    if (this.kind === 'direct') { return t('ssh.sshproxyeditor.879d41', undefined, '直接连接 SSH 主机，不经过代理或跳板。', this.i18nRevision); }
+    if (this.kind === 'frp_tcp') {
+      return t('ssh.sshproxyeditor.d0bb20', undefined, '填写外部 frpc/frps 或 Visitor 在本机或网络中开放的 TCP 入口。本应用只连接这个入口，不运行 FRP 服务。', this.i18nRevision);
+    }
+    if (this.kind === 'http_connect' || this.kind === 'socks5') { return t('ssh.sshproxyeditor.90cd51', undefined, '代理只用于建立到目标 SSH 的 TCP 连接。', this.i18nRevision); }
+    return '';
   }
 
-  @Builder private routeButton(label: string, value: SshProxyEditorKind) {
-    Button(label).width('100%').height(44).borderRadius(10).fontSize(13)
-      .backgroundColor(this.kind === value ? this.accentColor : this.pal().surface)
-      .fontColor(this.kind === value ? Color.White : this.pal().text2)
-      .onClick((): void => { this.selectKind(value); })
+  private hopLabels(): string[] {
+    return this.hops.map((_hop: SshProxyHopDraft, index: number): string => t('ssh.sshproxyeditor.f49534', undefined, '第 ', this.i18nRevision) + (index + 1).toString() + t('ssh.sshproxyeditor.d21981', undefined, ' 跳', this.i18nRevision));
   }
 
-  @Builder private compactRouteButton(label: string, value: SshProxyEditorKind) {
-    Button(label).layoutWeight(1).height(40).borderRadius(10).fontSize(11)
-      .backgroundColor(this.kind === value ? this.accentColor : this.pal().surface)
-      .fontColor(this.kind === value ? Color.White : this.pal().text2)
-      .onClick((): void => { this.selectKind(value); })
+  private selectHop(index: number): void {
+    this.getUIContext().animateTo(AppMotion.ease(AppMotion.standard), (): void => {
+      this.selectedHop = index;
+      this.hostListOpen = false;
+    });
   }
 
-  @Builder private routeSelector() {
-    Column({ space: 8 }) {
-      this.routeButton('直连', 'direct')
-      this.routeButton('HTTP CONNECT', 'http_connect')
-      this.routeButton('SOCKS5', 'socks5')
-      this.routeButton('SSH 跳板', 'ssh_jump')
-      this.routeButton('FRP TCP/Visitor', 'frp_tcp')
+  private hostOptionDetail(option: SshJumpHostOption): string {
+    const address: string = formatUserAtHost(option.username, option.host, option.port);
+    return option.fingerprintSha256.length > 0 ? address : address + '\n' +
+      t('ssh.sshproxyeditor.saved_host_untrusted', undefined, '还没确认主机密钥，请先连接一次这台主机，再回来选择', this.i18nRevision);
+  }
+
+  private pickHost(index: number, option: SshJumpHostOption): void {
+    this.getUIContext().animateTo(AppMotion.ease(AppMotion.standard), (): void => {
+      this.updateHop(index, (hop: SshProxyHopDraft): void => { applySshJumpHostOption(hop, option); });
+      this.hostListOpen = false;
+    });
+  }
+
+  @Builder private hostPicker(index: number) {
+    Column({ space: AppSpace.sm }) {
+      AppButton({ label: t('ssh.sshproxyeditor.choose_saved_host', undefined, '选择已有主机', this.i18nRevision),
+        kind: AppButtonKind.TONAL, stretch: true,
+        onTap: (): void => {
+          this.getUIContext().animateTo(AppMotion.ease(AppMotion.standard), (): void => {
+            this.hostListOpen = !this.hostListOpen;
+          });
+        } })
+      if (this.hostListOpen) {
+        Scroll() {
+          AppGroup() {
+            ForEach(this.hostOptions, (option: SshJumpHostOption, optionIndex: number): void => {
+              if (optionIndex > 0) { AppGroupDivider({ pal: this.pal() }) }
+              AppChoiceRow({ title: option.label, detail: this.hostOptionDetail(option),
+                selected: sshJumpHostOptionSelected(this.hops[index], option),
+                isEnabled: option.fingerprintSha256.length > 0,
+                onTap: (): void => { this.pickHost(index, option); } })
+            }, (option: SshJumpHostOption): string => 'jump-host-' + option.hostId)
+          }
+        }
+        .width('100%').constraintSize({ maxHeight: HOST_LIST_MAX_HEIGHT }).scrollBar(BarState.Auto)
+        .nestedScroll({ scrollForward: NestedScrollMode.SELF_FIRST, scrollBackward: NestedScrollMode.SELF_FIRST })
+        .transition(AppMotion.fadeTransition())
+      }
     }.width('100%')
   }
 
-  @Builder private authButtons(index: number, hop: SshProxyHopDraft) {
-    Row({ space: 8 }) {
-      ForEach(['password', 'publickey', 'kbd-interactive'], (method: string): void => {
-        Button(method === 'password' ? '密码' : (method === 'publickey' ? '私钥' : '交互认证'))
-          .layoutWeight(1).height(38).borderRadius(9).fontSize(12)
-          .backgroundColor(hop.authMethod === method ? this.accentColor : this.pal().surface)
-          .fontColor(hop.authMethod === method ? Color.White : this.pal().text2)
-          .onClick((): void => {
-            this.updateHop(index, (next: SshProxyHopDraft): void => {
-              next.authMethod = method as SshProxyEditorAuthMethod;
-            });
-          })
-      }, (method: string): string => method)
-    }.width('100%').margin({ bottom: 12 })
-  }
-
-  @Builder private keyPicker(index: number, hop: SshProxyHopDraft) {
-    Column({ space: 6 }) {
-      Text('跳板机私钥').fontSize(12).fontColor(this.pal().text2).width('100%')
+  @Builder private keyPicker(index: number) {
+    Column({ space: AppSpace.sm }) {
+      Text(t('ssh.sshproxyeditor.9d4119', undefined, '跳板机私钥', this.i18nRevision)).fontSize(AppType.footnote.size).fontWeight(AppWeight.medium).fontColor(this.pal().text2)
+        .width('100%')
       if (this.keys.length === 0) {
-        Text('密钥库为空，请先在 SSH 密钥中添加。').fontSize(12).fontColor(this.pal().text3)
-          .width('100%').padding(12).backgroundColor(this.pal().surface).borderRadius(10)
+        AppNote({ pal: this.pal(), text: t('ssh.sshproxyeditor.dd31c9', undefined, '密钥库为空，请先在「SSH 密钥」中添加。', this.i18nRevision) })
       } else {
-        ForEach(this.keys, (key: SshKey): void => {
-          Row() {
-            Column({ space: 2 }) {
-              Text(key.label).fontSize(13).fontColor(this.pal().text).maxLines(1)
-              Text(key.fingerprint).fontSize(10).fontColor(this.pal().text3).maxLines(1)
-            }.alignItems(HorizontalAlign.Start).layoutWeight(1)
-            if (hop.keyId === key.id) {
-              SymbolGlyph($r('sys.symbol.checkmark')).fontSize(16).fontColor([this.accentColor])
-            }
-          }.width('100%').height(52).padding({ left: 12, right: 12, top: 7, bottom: 7 })
-            .backgroundColor(this.pal().surface).borderRadius(10)
-            .onClick((): void => { this.updateHop(index, (next: SshProxyHopDraft): void => { next.keyId = key.id; }); })
-        }, (key: SshKey): string => 'proxy-key-' + key.id)
+        AppGroup() {
+          ForEach(this.keys, (key: SshKey, keyIndex: number): void => {
+            if (keyIndex > 0) { AppGroupDivider({ pal: this.pal() }) }
+            AppChoiceRow({ title: key.label, detail: key.fingerprint,
+              selected: this.hops[index].keyId === key.id,
+              onTap: (): void => { this.updateHop(index, (next: SshProxyHopDraft): void => { next.keyId = key.id; }); } })
+          }, (key: SshKey): string => 'proxy-key-' + key.id + (this.hops[index].keyId === key.id ? ':on' : ''))
+        }
       }
-    }.width('100%').margin({ bottom: 12 })
+    }.width('100%')
   }
 
   @Builder private hopEditor(index: number) {
     if (index >= 0 && index < this.hops.length) {
-      Column() {
-        Row() {
-          Text('第 ' + (index + 1).toString() + ' 跳').fontSize(16).fontWeight(FontWeight.Bold)
+      Column({ space: AppSpace.lg }) {
+        Row({ space: AppSpace.md }) {
+          Text(t('ssh.sshproxyeditor.f49534', undefined, '第 ', this.i18nRevision) + (index + 1).toString() + t('ssh.sshproxyeditor.d21981', undefined, ' 跳', this.i18nRevision)).fontSize(AppType.callout.size).lineHeight(AppType.callout.lineHeight)
+            .fontWeight(AppWeight.semibold)
             .fontColor(this.pal().text).layoutWeight(1)
           if (this.hops.length > 1) {
-            Button('删除').height(36).width(64).borderRadius(9).fontSize(12)
-              .backgroundColor(this.pal().surface).fontColor(this.pal().danger)
-              .onClick((): void => { this.removeHop(index); })
+            AppButton({ label: t('ssh.sshproxyeditor.3755f5', undefined, '删除', this.i18nRevision), kind: AppButtonKind.DANGER, buttonSize: AppButtonSize.SM,
+              symbol: $r('sys.symbol.trash'), a11yLabel: t('ssh.sshproxyeditor.d1117f', undefined, '删除第 ', this.i18nRevision) + (index + 1).toString() + t('ssh.sshproxyeditor.d21981', undefined, ' 跳', this.i18nRevision),
+              onTap: (): void => { this.removeHop(index); } })
           }
-        }.width('100%').margin({ bottom: 12 })
-        this.field('名称', this.hops[index].label, '例如：入口跳板机', (value: string): void => {
-          this.updateHop(index, (hop: SshProxyHopDraft): void => { hop.label = value; });
-        })
-        this.field('地址', this.hops[index].host, 'bastion.example.com', (value: string): void => {
-          this.updateHop(index, (hop: SshProxyHopDraft): void => { hop.host = value; });
-        })
-        Row({ space: 12 }) {
-          Column() {
-            this.field('端口', this.hops[index].portText, '22', (value: string): void => {
-              this.updateHop(index, (hop: SshProxyHopDraft): void => { hop.portText = value; });
-            })
-          }.layoutWeight(1)
-          Column() {
-            this.field('用户名', this.hops[index].username, 'jump-user', (value: string): void => {
-              this.updateHop(index, (hop: SshProxyHopDraft): void => { hop.username = value; });
-            })
-          }.layoutWeight(2)
         }.width('100%')
-        this.authButtons(index, this.hops[index])
-        if (this.hops[index].authMethod === 'publickey') { this.keyPicker(index, this.hops[index]) }
-        this.field('Host key 指纹（必填）',
-          this.hops[index].expectedHostKeyFingerprintSha256, 'SHA256:...', (value: string): void => {
+        if (this.hostOptions.length > 0) { this.hostPicker(index) }
+        AppFormField({ label: t('ssh.sshproxyeditor.1be7ae', undefined, '名称', this.i18nRevision), value: this.hops[index].label, placeholder: t('ssh.sshproxyeditor.693626', undefined, '例如：入口跳板机', this.i18nRevision),
+          onChange: (value: string): void => {
+            this.updateHop(index, (hop: SshProxyHopDraft): void => { hop.label = value; });
+          } })
+        AppFormField({ label: t('ssh.sshproxyeditor.67d2d7', undefined, '地址', this.i18nRevision), value: this.hops[index].host, placeholder: 'bastion.example.com',
+          onChange: (value: string): void => {
+            this.updateHop(index, (hop: SshProxyHopDraft): void => { hop.host = value; });
+          } })
+        Row({ space: AppSpace.lg }) {
+          AppFormField({ label: t('ssh.sshproxyeditor.6cbb73', undefined, '端口', this.i18nRevision), value: this.hops[index].portText, placeholder: '22',
+            onChange: (value: string): void => {
+              this.updateHop(index, (hop: SshProxyHopDraft): void => { hop.portText = value; });
+            } }).layoutWeight(1)
+          AppFormField({ label: t('ssh.sshproxyeditor.a1aaf3', undefined, '用户名', this.i18nRevision), value: this.hops[index].username, placeholder: 'jump-user',
+            onChange: (value: string): void => {
+              this.updateHop(index, (hop: SshProxyHopDraft): void => { hop.username = value; });
+            } }).layoutWeight(2)
+        }.width('100%').alignItems(VerticalAlign.Top)
+        SlidingSegment({
+          labels: AUTH_LABELS.map((label: string): string => tr(label, this.i18nRevision)), selected: Math.max(0, AUTH_METHODS.indexOf(this.hops[index].authMethod)),
+          tone: SlidingSegmentTone.ACCENT, a11yPrefix: t('ssh.sshproxyeditor.e69ae7', undefined, '跳板机认证', this.i18nRevision),
+          onSelect: (choice: number): void => {
+            this.updateHop(index, (next: SshProxyHopDraft): void => { next.authMethod = AUTH_METHODS[choice]; });
+          }
+        })
+        if (this.hops[index].authMethod === 'publickey') {
+          Column() { this.keyPicker(index) }.width('100%').transition(AppMotion.fadeTransition())
+        }
+        AppFormField({ label: t('ssh.sshproxyeditor.0af413', undefined, '主机密钥指纹（必填）', this.i18nRevision), value: this.hops[index].expectedHostKeyFingerprintSha256,
+          placeholder: 'SHA256:...', onChange: (value: string): void => {
             this.updateHop(index, (hop: SshProxyHopDraft): void => {
               hop.expectedHostKeyFingerprintSha256 = value;
             });
-          })
+          } })
       }.width('100%')
     }
   }
@@ -210,56 +259,52 @@ export struct SshProxyEditor {
   @Builder private jumpContent() {
     // Keep every form factor on one predictable vertical flow. This avoids
     // the route selector changing shape between phone, tablet, and PC sheets.
-    Column() {
-      Row({ space: 8 }) {
-        ForEach(this.hops, (hop: SshProxyHopDraft, index: number): void => {
-          Button((index + 1).toString()).width(44).height(44).borderRadius(10)
-            .backgroundColor(this.selectedHop === index ? this.accentColor : this.pal().surface)
-            .fontColor(this.selectedHop === index ? Color.White : this.pal().text2)
-            .onClick((): void => { this.selectedHop = index; })
-        }, (hop: SshProxyHopDraft): string => hop.hopId)
-        if (this.hops.length < 3) {
-          Button('+').width(44).height(44).borderRadius(10).backgroundColor(this.pal().surface)
-            .fontColor(this.accentColor).onClick((): void => { this.addHop(); })
+    Column({ space: AppSpace.lg }) {
+      Row({ space: AppSpace.md }) {
+        Column() {
+          SlidingSegment({ labels: this.hopLabels(), selected: this.selectedHop, a11yPrefix: t('ssh.sshproxyeditor.c54a27', undefined, '跳板机', this.i18nRevision),
+            onSelect: (index: number): void => { this.selectHop(index); } })
+        }.layoutWeight(1)
+        if (this.hops.length < MAX_HOPS) {
+          AppIconButton({ symbol: $r('sys.symbol.plus'), label: t('ssh.sshproxyeditor.d7a425', undefined, '添加跳板机', this.i18nRevision), tone: AppIconTone.SURFACE, diameter: AppSize.controlMd,
+            onTap: (): void => { this.getUIContext().animateTo(AppMotion.ease(AppMotion.standard), (): void => { this.addHop(); }); } })
         }
-      }.width('100%').margin({ bottom: 14 })
-      this.hopEditor(this.selectedHop)
+      }.width('100%')
+      // Each hop is its own block: switching, adding or removing one fades the editor over.
+      Stack({ alignContent: Alignment.Top }) {
+        ForEach([this.selectedHop], (index: number): void => {
+          Column() { this.hopEditor(index) }.width('100%').transition(AppMotion.fadeTransition())
+        }, (index: number): string => index < this.hops.length ? this.hops[index].hopId : 'none')
+      }.width('100%')
     }.width('100%')
   }
 
   @Builder private details() {
-    Column() {
-      if (this.kind === 'direct') {
-        Text('直接连接 SSH 主机，不经过代理或跳板。').fontSize(13)
-          .fontColor(this.pal().text2).width('100%').padding(16)
-          .backgroundColor(this.pal().surface).borderRadius(12)
-      } else if (this.kind === 'ssh_jump') {
+    Column({ space: AppSpace.lg }) {
+      if (this.kind === 'ssh_jump') {
         this.jumpContent()
-      } else {
-        Text(this.kind === 'frp_tcp' ? '填写外部 frpc/frps 或 Visitor 已在本机/网络中暴露的 TCP 入口；App 只连接该入口，不运行 FRP 控制面。' :
-          '代理只用于建立到目标 SSH 的 TCP 连接。')
-          .fontSize(12).fontColor(this.pal().text2).width('100%').margin({ bottom: 12 })
-        this.field(this.kind === 'frp_tcp' ? '外部 FRP TCP/Visitor 入口' : '代理地址', this.proxyHost,
-          this.kind === 'frp_tcp' ? '127.0.0.1 或 frps.example.com' : 'proxy.example.com', (value: string): void => {
-            this.proxyHost = value; this.publish();
-          })
-        this.field('端口', this.proxyPortText, this.kind === 'frp_tcp' ? '60022' :
-          (this.kind === 'socks5' ? '1080' : '8080'), (value: string): void => {
-            this.proxyPortText = value; this.publish();
-          })
+      } else if (this.kind !== 'direct') {
+        AppFormField({ label: this.kind === 'frp_tcp' ? t('ssh.sshproxyeditor.694dfa', undefined, '外部 FRP TCP/Visitor 入口', this.i18nRevision) : t('ssh.sshproxyeditor.903f8d', undefined, '代理地址', this.i18nRevision), value: this.proxyHost,
+          placeholder: this.kind === 'frp_tcp' ? t('ssh.sshproxyeditor.0125ee', undefined, '127.0.0.1 或 frps.example.com', this.i18nRevision) : 'proxy.example.com',
+          onChange: (value: string): void => { this.proxyHost = value; this.publish(); } })
+        AppFormField({ label: t('ssh.sshproxyeditor.6cbb73', undefined, '端口', this.i18nRevision), value: this.proxyPortText,
+          placeholder: this.kind === 'frp_tcp' ? '60022' : (this.kind === 'socks5' ? '1080' : '8080'),
+          onChange: (value: string): void => { this.proxyPortText = value; this.publish(); } })
         if (this.kind === 'http_connect' || this.kind === 'socks5') {
-          Row() {
-            Column({ space: 3 }) {
-              Text('代理认证').fontSize(13).fontColor(this.pal().text)
-              Text('密码仅在连接时询问，不保存。').fontSize(11).fontColor(this.pal().text3)
-            }.alignItems(HorizontalAlign.Start).layoutWeight(1)
-            Toggle({ type: ToggleType.Switch, isOn: this.proxyAuthRequired }).selectedColor(this.accentColor)
-              .onChange((enabled: boolean): void => { this.proxyAuthRequired = enabled; this.publish(); })
-          }.width('100%').height(52).margin({ bottom: 12 })
+          AppGroup() {
+            AppSettingsSwitchRow({ title: t('ssh.sshproxyeditor.99892b', undefined, '代理认证', this.i18nRevision), detail: t('ssh.sshproxyeditor.fdc62e', undefined, '密码仅在连接时询问，不保存。', this.i18nRevision),
+              isOn: this.proxyAuthRequired,
+              onChange: (enabled: boolean): void => {
+                this.getUIContext().animateTo(AppMotion.ease(AppMotion.standard), (): void => {
+                  this.proxyAuthRequired = enabled;
+                });
+                this.publish();
+              } })
+          }
           if (this.proxyAuthRequired) {
-            this.field('代理用户名', this.proxyUsername, 'proxy-user', (value: string): void => {
-              this.proxyUsername = value; this.publish();
-            })
+            AppFormField({ label: t('ssh.sshproxyeditor.b6f6ca', undefined, '代理用户名', this.i18nRevision), value: this.proxyUsername, placeholder: 'proxy-user',
+              onChange: (value: string): void => { this.proxyUsername = value; this.publish(); } })
+              .transition(AppMotion.fadeTransition())
           }
         }
       }
@@ -275,31 +320,35 @@ export struct SshProxyEditor {
     this.hops = this.value.hops.map((hop: SshProxyHopDraft): SshProxyHopDraft => this.cloneHop(hop));
     if (this.hops.length === 0) { this.hops = [defaultSshProxyHop(0)]; }
     this.selectedHop = 0;
+    this.hostOptions = sshJumpHostOptions(HostSyncService.getInstance().getAllHosts(), this.targetHostId);
     this.publish();
   }
 
   build() {
-    Column({ space: 12 }) {
-      Row() {
-        Column({ space: 3 }) {
-          Text('连接方式').fontSize(16).fontWeight(FontWeight.Bold).fontColor(this.pal().text)
-          Text('路由与认证相互独立').fontSize(11).fontColor(this.pal().text3)
-        }.alignItems(HorizontalAlign.Start).layoutWeight(1)
+    Column({ space: AppSpace.lg }) {
+      Column({ space: AppSpace.xxs }) {
+        Text(t('ssh.sshproxyeditor.999365', undefined, '连接方式', this.i18nRevision)).fontSize(AppType.callout.size).lineHeight(AppType.callout.lineHeight)
+          .fontWeight(AppWeight.semibold).fontColor(this.pal().text)
+          .width('100%')
+        Text(t('ssh.sshproxyeditor.5a9225', undefined, '路由与认证相互独立', this.i18nRevision)).fontSize(AppType.caption.size).lineHeight(AppType.caption.lineHeight)
+          .fontColor(this.pal().text3).width('100%')
+      }.alignItems(HorizontalAlign.Start).width('100%')
+      Column({ space: AppSpace.sm }) {
+        SlidingSegment({
+          labels: ROUTE_LABELS.map((label: string): string => tr(label, this.i18nRevision)), selected: Math.max(0, ROUTE_KINDS.indexOf(this.kind)),
+          tone: SlidingSegmentTone.ACCENT, a11yPrefix: t('ssh.sshproxyeditor.999365', undefined, '连接方式', this.i18nRevision),
+          onSelect: (index: number): void => {
+            this.getUIContext().animateTo(AppMotion.ease(AppMotion.standard), (): void => {
+              this.selectKind(ROUTE_KINDS[index]);
+            });
+          }
+        })
+        if (this.routeCaption().length > 0) {
+          Text(this.routeCaption()).fontSize(AppType.caption.size).lineHeight(AppType.caption.lineHeight)
+            .fontColor(this.pal().text2).width('100%').padding({ left: AppSpace.xs, right: AppSpace.xs })
+        }
       }.width('100%')
-      // Keep the phone-style compact selector on phone, tablet, and PC.
-      Column({ space: 8 }) {
-        Row({ space: 8 }) {
-          this.compactRouteButton('直连', 'direct')
-          this.compactRouteButton('HTTP CONNECT', 'http_connect')
-          this.compactRouteButton('SOCKS5', 'socks5')
-        }.width('100%')
-        Row({ space: 8 }) {
-          this.compactRouteButton('SSH 跳板', 'ssh_jump')
-          this.compactRouteButton('FRP TCP', 'frp_tcp')
-          Blank().layoutWeight(1)
-        }.width('100%')
-      }.width('100%').margin({ bottom: 2 })
       this.details()
-    }.width('100%').padding(16).borderRadius(12).backgroundColor(this.pal().card)
+    }.width('100%')
   }
 }

@@ -1,3 +1,4 @@
+import { parseRustDeskTransportEndpoint, rustDeskIsWebSocket, rustDeskTransportHost, rustDeskTransportAuthority } from './RustDeskTransportEndpointPolicy';
 /**
  * RustDeskHostConfigPolicy — RustDesk host add/edit pure rules
  */
@@ -10,6 +11,7 @@ import {
   parseEndpointAuthority,
   parseEndpointFields
 } from './EndpointAddressPolicy';
+import { t } from './i18n/I18nService';
 
 export interface RustDeskHostEndpoint {
   host: string;
@@ -45,7 +47,7 @@ export function rustDeskServerKeyError(value: string, required: boolean = false,
   // Import/manual-entry flows call resolveRustDeskRelayKey directly, allowing
   // an administrator's literal shared `1:` Key.
   if (mode !== 'shared_access_key' && value.trimStart().startsWith('1:')) {
-    return 'RustDesk 中继服务器密钥已加密且当前未解锁，请先解锁数据';
+    return t('rustdesk.rustdeskhostconfigpolicy.fddc44', undefined, 'RustDesk 中继服务器密钥已加密且当前未解锁，请先解锁数据');
   }
   return resolveRustDeskRelayKey(value, mode, required).error;
 }
@@ -58,20 +60,20 @@ export function rustDeskServerKeyError(value: string, required: boolean = false,
 export function rustDeskConnectionError(input: RustDeskConnectionCheckInput): string {
   if (input.directEnabled) {
     const direct: EndpointAddressResult = parseEndpointFields(input.directHost, input.directPort);
-    if (!direct.ok) { return direct.error === 'invalid_port' ? 'RustDesk 直连端口无效' : 'RustDesk 直连地址无效'; }
-    if (direct.endpoint.scope !== '') { return 'RustDesk 直连链路本地 IPv6 尚未支持'; }
+    if (!direct.ok) { return direct.error === 'invalid_port' ? t('rustdesk.rustdeskhostconfigpolicy.ff9648', undefined, 'RustDesk 直连端口无效') : t('rustdesk.rustdeskhostconfigpolicy.fa9b09', undefined, 'RustDesk 直连地址无效'); }
+    if (direct.endpoint.scope !== '') { return t('rustdesk.rustdeskhostconfigpolicy.0fd1ae', undefined, 'RustDesk 直连链路本地 IPv6 尚未支持'); }
     return '';
   }
   if (input.relayId.trim().length === 0) {
-    return 'RustDesk 中继连接未绑定中继配置';
+    return t('rustdesk.rustdeskhostconfigpolicy.ad9d75', undefined, 'RustDesk 中继连接未绑定中继配置');
   }
   if (!input.relayExists) {
-    return 'RustDesk 绑定的中继配置不存在，请重新选择';
+    return t('rustdesk.rustdeskhostconfigpolicy.a786d4', undefined, 'RustDesk 绑定的中继配置不存在，请重新选择');
   }
-  const relay: EndpointAddressResult = parseEndpointFields(input.relayHost, input.relayPort);
+  const relay: EndpointAddressResult = parseRustDeskTransportEndpoint(input.relayHost, input.relayPort);
   if (!relay.ok) { return relay.error === 'invalid_port' ?
-    'RustDesk 中继 ID 服务器端口无效' : 'RustDesk 中继配置缺少有效的 ID 服务器地址'; }
-  if (relay.endpoint.scope !== '') { return 'RustDesk 中继链路本地 IPv6 尚未支持'; }
+    t('rustdesk.rustdeskhostconfigpolicy.8a45b4', undefined, 'RustDesk 中继 ID 服务器端口无效') : t('rustdesk.rustdeskhostconfigpolicy.e723bd', undefined, 'RustDesk 中继配置缺少有效的 ID 服务器地址'); }
+  if (relay.endpoint.scope !== '') { return t('rustdesk.rustdeskhostconfigpolicy.62abfc', undefined, 'RustDesk 中继链路本地 IPv6 尚未支持'); }
   const serverKeyError: string = rustDeskServerKeyError(input.relayKey, input.proManaged,
     input.relayKeyMode ?? 'auto');
   if (serverKeyError !== '') {
@@ -89,8 +91,8 @@ export function rustDeskConnectionError(input: RustDeskConnectionCheckInput): st
 export function rustDeskAddControlIdError(directEnabled: boolean, useLan: boolean,
   controlId: string): string {
   if (controlId.trim() !== '') { return ''; }
-  if (!directEnabled) { return '请输入 RustDesk 控制 ID'; }
-  return useLan ? '局域网直连需要已选择设备 ID' : '';
+  if (!directEnabled) { return t('rustdesk.rustdeskhostconfigpolicy.827843', undefined, '请输入 RustDesk 控制 ID'); }
+  return useLan ? t('rustdesk.rustdeskhostconfigpolicy.0c1196', undefined, '局域网直连需要已选择设备 ID') : '';
 }
 
 /**
@@ -114,12 +116,17 @@ export function normalizeRustDeskPort(port: number, fallback: number = RUSTDESK_
  */
 export function rustDeskRelayFallbackPort(relay: RustDeskRelayConfig | null): number {
   if (relay === null) { return RUSTDESK_RELAY_PORT; }
+  if (rustDeskIsWebSocket(relay.relayServer)) { return parseRustDeskTransportEndpoint(relay.relayServer, relay.relayPort).endpoint.port; }
   return normalizeRustDeskPort(relay.relayPort, RUSTDESK_RELAY_PORT);
 }
 
 /** Empty means the hbbs advertised relay host remains authoritative. */
 export function rustDeskRelayOverrideHost(relay: RustDeskRelayConfig | null): string {
   if (relay === null || relay.relayServer.trim() === '') { return ''; }
+  if (rustDeskIsWebSocket(relay.relayServer)) {
+    const transport = parseRustDeskTransportEndpoint(relay.relayServer, relay.relayPort);
+    return transport.ok ? rustDeskTransportAuthority(transport) : relay.relayServer.trim();
+  }
   const id = parseEndpointFields(relay.idServer, normalizeRustDeskPort(relay.idServerPort));
   const configured = parseEndpointAuthority(relay.relayServer, normalizeRustDeskPort(relay.relayPort));
   if (!configured.ok) { return relay.relayServer.trim(); }
@@ -150,6 +157,7 @@ export function rustDeskCardEndpoint(directEnabled: boolean, directHost: string,
   const endpoint: RustDeskHostEndpoint = !directEnabled && relay === null ?
     { host: host.trim(), port: normalizeRustDeskPort(port) } :
     resolveRustDeskHostEndpoint(relay, host, directEnabled, directHost, directPort);
+  if (rustDeskIsWebSocket(endpoint.host)) { return endpoint.host; }
   const parsed: EndpointAddressResult = parseEndpointFields(endpoint.host, endpoint.port);
   return parsed.ok ? formatEndpointHostPort(parsed.endpoint) : endpoint.host + ':' + endpoint.port;
 }
@@ -170,10 +178,9 @@ export function resolveRustDeskHostEndpoint(relay: RustDeskRelayConfig | null, f
     };
   }
   if (relay !== null) {
-    const parsed: EndpointAddressResult = parseEndpointFields(
-      relay.idServer, normalizeRustDeskPort(relay.idServerPort));
+    const parsed = parseRustDeskTransportEndpoint(relay.idServer, normalizeRustDeskPort(relay.idServerPort));
     return {
-      host: parsed.ok ? endpointTransportHost(parsed.endpoint) : relay.idServer.trim(),
+      host: parsed.ok ? rustDeskTransportHost(parsed) : relay.idServer.trim(),
       port: parsed.ok ? parsed.endpoint.port : normalizeRustDeskPort(relay.idServerPort)
     };
   }

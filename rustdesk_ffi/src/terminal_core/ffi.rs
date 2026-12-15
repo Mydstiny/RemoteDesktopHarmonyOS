@@ -50,20 +50,24 @@ pub struct FfiTerminalSnapshot {
 
 #[no_mangle]
 pub extern "C" fn terminal_core_create(cols: usize, rows: usize) -> *mut TerminalHandle {
-    #[cfg(feature = "alacritty_terminal")]
-    let terminal = AlacrittyTerminal::new(cols, rows, AlacrittyTerminalConfig::default());
+    crate::ffi_guard::guard_isolated(std::ptr::null_mut(), || {
+        #[cfg(feature = "alacritty_terminal")]
+        let terminal = AlacrittyTerminal::new(cols, rows, AlacrittyTerminalConfig::default());
 
-    #[cfg(not(feature = "alacritty_terminal"))]
-    let terminal = Terminal::new(cols, rows);
+        #[cfg(not(feature = "alacritty_terminal"))]
+        let terminal = Terminal::new(cols, rows);
 
-    Box::into_raw(Box::new(terminal))
+        Box::into_raw(Box::new(terminal))
+    })
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn terminal_core_destroy(handle: *mut TerminalHandle) {
-    if !handle.is_null() {
-        let _ = Box::from_raw(handle);
-    }
+    crate::ffi_guard::guard_isolated((), || {
+        if !handle.is_null() {
+            let _ = Box::from_raw(handle);
+        }
+    })
 }
 
 #[no_mangle]
@@ -72,11 +76,13 @@ pub unsafe extern "C" fn terminal_core_write(
     data: *const u8,
     len: usize,
 ) {
-    if handle.is_null() || data.is_null() {
-        return;
-    }
-    let bytes = slice::from_raw_parts(data, len);
-    (*handle).write(bytes);
+    crate::ffi_guard::guard_isolated((), || {
+        if handle.is_null() || data.is_null() {
+            return;
+        }
+        let bytes = slice::from_raw_parts(data, len);
+        (*handle).write(bytes);
+    })
 }
 
 #[no_mangle]
@@ -85,9 +91,11 @@ pub unsafe extern "C" fn terminal_core_resize(
     cols: usize,
     rows: usize,
 ) {
-    if !handle.is_null() {
-        (*handle).resize(cols, rows);
-    }
+    crate::ffi_guard::guard_isolated((), || {
+        if !handle.is_null() {
+            (*handle).resize(cols, rows);
+        }
+    })
 }
 
 #[no_mangle]
@@ -95,16 +103,20 @@ pub unsafe extern "C" fn terminal_core_scroll_view(
     handle: *mut TerminalHandle,
     delta_lines: isize,
 ) {
-    if !handle.is_null() {
-        (*handle).scroll_view(delta_lines);
-    }
+    crate::ffi_guard::guard_isolated((), || {
+        if !handle.is_null() {
+            (*handle).scroll_view(delta_lines);
+        }
+    })
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn terminal_core_scroll_to_bottom(handle: *mut TerminalHandle) {
-    if !handle.is_null() {
-        (*handle).scroll_to_bottom();
-    }
+    crate::ffi_guard::guard_isolated((), || {
+        if !handle.is_null() {
+            (*handle).scroll_to_bottom();
+        }
+    })
 }
 
 /// Applies the user-configured default foreground color to the active core.
@@ -116,53 +128,61 @@ pub unsafe extern "C" fn terminal_core_set_default_foreground(
     handle: *mut TerminalHandle,
     foreground: u32,
 ) {
-    if handle.is_null() {
-        return;
-    }
+    crate::ffi_guard::guard_isolated((), || {
+        if handle.is_null() {
+            return;
+        }
 
-    #[cfg(feature = "alacritty_terminal")]
-    (*handle).set_default_foreground(foreground);
+        #[cfg(feature = "alacritty_terminal")]
+        (*handle).set_default_foreground(foreground);
 
-    #[cfg(not(feature = "alacritty_terminal"))]
-    let _ = foreground;
+        #[cfg(not(feature = "alacritty_terminal"))]
+        let _ = foreground;
+    })
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn terminal_core_snapshot(
     handle: *const TerminalHandle,
 ) -> *mut FfiTerminalSnapshot {
-    if handle.is_null() {
-        return ptr::null_mut();
-    }
-    snapshot_to_ffi((*handle).snapshot())
+    crate::ffi_guard::guard_isolated(std::ptr::null_mut(), || {
+        if handle.is_null() {
+            return ptr::null_mut();
+        }
+        snapshot_to_ffi((*handle).snapshot())
+    })
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn terminal_core_dirty_snapshot(
     handle: *mut TerminalHandle,
 ) -> *mut FfiTerminalSnapshot {
-    if handle.is_null() {
-        return ptr::null_mut();
-    }
-    snapshot_to_ffi((*handle).dirty_snapshot())
+    crate::ffi_guard::guard_isolated(std::ptr::null_mut(), || {
+        if handle.is_null() {
+            return ptr::null_mut();
+        }
+        snapshot_to_ffi((*handle).dirty_snapshot())
+    })
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn terminal_core_free_snapshot(snapshot: *mut FfiTerminalSnapshot) {
-    if snapshot.is_null() {
-        return;
-    }
-    let snapshot = Box::from_raw(snapshot);
-    if !snapshot.cells_ptr.is_null() && snapshot.cells_len > 0 {
-        let _ = Vec::from_raw_parts(snapshot.cells_ptr, snapshot.cells_len, snapshot.cells_len);
-    }
-    if !snapshot.dirty_rows_ptr.is_null() && snapshot.dirty_rows_len > 0 {
-        let _ = Vec::from_raw_parts(
-            snapshot.dirty_rows_ptr,
-            snapshot.dirty_rows_len,
-            snapshot.dirty_rows_len,
-        );
-    }
+    crate::ffi_guard::guard_isolated((), || {
+        if snapshot.is_null() {
+            return;
+        }
+        let snapshot = Box::from_raw(snapshot);
+        if !snapshot.cells_ptr.is_null() && snapshot.cells_len > 0 {
+            let _ = Vec::from_raw_parts(snapshot.cells_ptr, snapshot.cells_len, snapshot.cells_len);
+        }
+        if !snapshot.dirty_rows_ptr.is_null() && snapshot.dirty_rows_len > 0 {
+            let _ = Vec::from_raw_parts(
+                snapshot.dirty_rows_ptr,
+                snapshot.dirty_rows_len,
+                snapshot.dirty_rows_len,
+            );
+        }
+    })
 }
 
 fn snapshot_to_ffi(snapshot: TerminalSnapshot) -> *mut FfiTerminalSnapshot {

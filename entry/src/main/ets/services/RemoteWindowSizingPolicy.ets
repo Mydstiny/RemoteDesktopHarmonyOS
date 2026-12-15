@@ -1,3 +1,4 @@
+import { t } from './i18n/I18nService';
 /**
  * PC session window sizing for a manually chosen remote resolution.
  *
@@ -19,16 +20,16 @@ export function normalizeRemoteWindowSizingMode(value: string | undefined | null
 
 export function remoteWindowSizingLabel(mode: string): string {
   const normalized: RemoteWindowSizingMode = normalizeRemoteWindowSizingMode(mode);
-  if (normalized === 'fitScaled') { return '适配远端（系统缩放）'; }
-  if (normalized === 'fitPixels') { return '适配远端（1:1 像素）'; }
-  return '默认';
+  if (normalized === 'fitScaled') { return t('common.remotewindowsizingpolicy.160f1a', undefined, '适配远端（系统缩放）'); }
+  if (normalized === 'fitPixels') { return t('common.remotewindowsizingpolicy.8e7bad', undefined, '适配远端（1:1 像素）'); }
+  return t('common.state.default', undefined, '默认');
 }
 
 export function remoteWindowSizingDescription(mode: string): string {
   const normalized: RemoteWindowSizingMode = normalizeRemoteWindowSizingMode(mode);
-  if (normalized === 'fitScaled') { return '窗口按远端分辨率与系统缩放调整大小，和本机应用同等大小'; }
-  if (normalized === 'fitPixels') { return '窗口按远端分辨率逐像素显示，最清晰；高分屏上会偏小'; }
-  return '窗口保持当前大小，画面缩放适应窗口';
+  if (normalized === 'fitScaled') { return t('common.remotewindowsizingpolicy.1f1656', undefined, '窗口按远端分辨率与系统缩放调整大小，和本机应用同等大小'); }
+  if (normalized === 'fitPixels') { return t('common.remotewindowsizingpolicy.e551d7', undefined, '窗口按远端分辨率逐像素显示，最清晰；高分屏上会偏小'); }
+  return t('common.remotewindowsizingpolicy.f67213', undefined, '窗口保持当前大小，画面缩放适应窗口');
 }
 
 export interface RemoteWindowSizingInput {

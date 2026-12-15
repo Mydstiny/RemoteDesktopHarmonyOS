@@ -4,6 +4,7 @@
 #include <atomic>
 #include <cerrno>
 #include <condition_variable>
+#include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
 #include <memory>
@@ -15,9 +16,12 @@
 namespace remotedesk::net {
 namespace {
 
+// Callers that wait on a lookup at once. A caller that gives up (deadline, cancel) hands its slot back at once, so a
+// resolver that hangs in getaddrinfo cannot starve the others (NET-09).
 constexpr int kMaxConcurrentResolvers = 8;
+// Lookup threads alive at once, abandoned ones included: the hard ceiling on threads a DNS outage can pin.
+constexpr int kMaxResolverThreads = 32;
 constexpr std::chrono::milliseconds kCancellationSlice{50};
-
 struct ResolveState final {
     std::mutex mutex;
     std::condition_variable condition;
@@ -34,32 +38,48 @@ struct ActiveSocket final {
 };
 
 std::atomic<int> gActiveResolvers{0};
+std::atomic<int> gResolverThreads{0};
 
-class ResolverPermit final {
+#if defined(RDP_TESTS_ONLY)
+ResolverHookForTest gResolverHook;
+#endif
+
+int SystemGetAddrInfo(const char* host, const char* service, const addrinfo* hints, addrinfo** out) {
+#if defined(RDP_TESTS_ONLY)
+    if (gResolverHook) { return gResolverHook(host, service, hints, out); }
+#endif
+    return ::getaddrinfo(host, service, hints, out);
+}
+
+// One counted slot of `counter`, at most `limit` at once; released on destruction or by release().
+class CountedSlot final {
 public:
-    ResolverPermit() = default;
-
-    bool acquire() noexcept {
-        const int previous = gActiveResolvers.fetch_add(1, std::memory_order_acq_rel);
-        if (previous >= kMaxConcurrentResolvers) {
-            gActiveResolvers.fetch_sub(1, std::memory_order_acq_rel);
-            return false;
+    CountedSlot(std::atomic<int>& counter, int limit) noexcept : counter_(counter) {
+        const int previous = counter_.fetch_add(1, std::memory_order_acq_rel);
+        if (previous >= limit) {
+            counter_.fetch_sub(1, std::memory_order_acq_rel);
+            return;
         }
-        acquired_ = true;
-        return true;
+        held_ = true;
     }
 
-    ~ResolverPermit() {
-        if (acquired_) {
-            gActiveResolvers.fetch_sub(1, std::memory_order_acq_rel);
+    ~CountedSlot() { release(); }
+
+    bool held() const noexcept { return held_; }
+
+    void release() noexcept {
+        if (held_) {
+            held_ = false;
+            counter_.fetch_sub(1, std::memory_order_acq_rel);
         }
     }
 
-    ResolverPermit(const ResolverPermit&) = delete;
-    ResolverPermit& operator=(const ResolverPermit&) = delete;
+    CountedSlot(const CountedSlot&) = delete;
+    CountedSlot& operator=(const CountedSlot&) = delete;
 
 private:
-    bool acquired_ = false;
+    std::atomic<int>& counter_;
+    bool held_ = false;
 };
 
 class ScopedDescriptor final {
@@ -335,17 +355,25 @@ ResolveResult ResolveTcpAddresses(
         return output;
     }
 
+    // The waiting slot is this caller's; the thread slot goes with the worker and is freed when getaddrinfo returns,
+    // even long after this caller gave up.
+    CountedSlot waiting(gActiveResolvers, kMaxConcurrentResolvers);
+    if (!waiting.held()) {
+        output.status = ResolveStatus::ResourceExhausted;
+        output.gaiError = EAI_AGAIN;
+        return output;
+    }
     std::shared_ptr<ResolveState> state;
-    std::shared_ptr<ResolverPermit> resolverPermit;
+    std::shared_ptr<CountedSlot> threadSlot;
     try {
         state = std::make_shared<ResolveState>();
-        resolverPermit = std::make_shared<ResolverPermit>();
+        threadSlot = std::make_shared<CountedSlot>(gResolverThreads, kMaxResolverThreads);
     } catch (...) {
         output.status = ResolveStatus::ResourceExhausted;
         output.gaiError = EAI_MEMORY;
         return output;
     }
-    if (!resolverPermit->acquire()) {
+    if (!threadSlot->held()) {
         output.status = ResolveStatus::ResourceExhausted;
         output.gaiError = EAI_AGAIN;
         return output;
@@ -353,8 +381,8 @@ ResolveResult ResolveTcpAddresses(
 
     std::thread worker;
     try {
-        worker = std::thread([state, resolverPermit, host, service, family, maxCandidates]() {
-            (void)resolverPermit;
+        worker = std::thread([state, threadSlot, host, service, family, maxCandidates]() {
+            (void)threadSlot;
             addrinfo hints{};
             hints.ai_family = family;
             hints.ai_socktype = SOCK_STREAM;
@@ -363,7 +391,7 @@ ResolveResult ResolveTcpAddresses(
             int error = EAI_FAIL;
             std::vector<ResolvedAddress> copied;
             try {
-                error = ::getaddrinfo(host.c_str(), service.c_str(), &hints, &raw);
+                error = SystemGetAddrInfo(host.c_str(), service.c_str(), &hints, &raw);
                 if (error == 0 && raw != nullptr) {
                     copyResolved(raw, maxCandidates, copied);
                     copied = InterleaveAddresses(copied, maxCandidates);
@@ -567,6 +595,12 @@ ConnectResult ConnectTcpCandidates(
         return result;
     }
 }
+
+#if defined(RDP_TESTS_ONLY)
+void SetResolverHookForTest(ResolverHookForTest hook) { gResolverHook = std::move(hook); }
+int ActiveResolversForTest() { return gActiveResolvers.load(); }
+int ResolverThreadsForTest() { return gResolverThreads.load(); }
+#endif
 
 ResolveResult ResolveAndConnectTcp(
     const std::string& host,
