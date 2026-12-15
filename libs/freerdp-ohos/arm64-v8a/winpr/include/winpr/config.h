@@ -12,16 +12,21 @@
 /* #undef WINPR_HAVE_SYS_SOCKIO_H */
 #define WINPR_HAVE_SYS_EVENTFD_H
 #define WINPR_HAVE_SYS_TIMERFD_H
+#define WINPR_HAVE_SYS_XATTR_H /**< @since version 3.31.0 */
+#define WINPR_HAVE_LINUX_MSDOS_FS_H /**< @since version 3.31.0 */
 #define WINPR_HAVE_TM_GMTOFF
 #define WINPR_HAVE_AIO_H
 #define WINPR_HAVE_POLL_H
 #define WINPR_HAVE_SYSLOG_H
 /* #undef WINPR_HAVE_JOURNALD_H */
 #define WINPR_HAVE_PTHREAD_MUTEX_TIMEDLOCK
-#define WINPR_HAVE_EXECINFO_H
+/* #undef WINPR_HAVE_EXECINFO_H */
 #define WINPR_HAVE_GETLOGIN_R
 #define WINPR_HAVE_GETPWUID_R
 #define WINPR_HAVE_STRNDUP
+/* #undef WINPR_HAVE_STRNSTR */
+#define WINPR_HAVE_PIPE2   /** @since version 3.31.0 */
+#define WINPR_HAVE_ACCEPT4 /** @since version 3.31.0 */
 #define WINPR_HAVE_UNWIND_H
 #define WINPR_HAVE_SSIZE_T
 /* #undef WINPR_HAVE_WIN_SSIZE_T */
@@ -37,6 +42,7 @@
 /* #undef WITH_INTERNAL_MD5 */
 
 /* #undef WITH_WINPR_JSON */
+/* #undef WITH_WINPR_I18N */
 
 /* #undef WITH_DEBUG_NTLM */
 /* #undef WITH_DEBUG_THREADS */
@@ -54,5 +60,7 @@
 #if !defined(WITH_WINPR_DEPRECATED)
 /* #undef WITH_WINPR_DEPRECATED */
 #endif
+
+/* #undef DISABLE_SUPPORTED_ARCH_CHECKS */
 
 #endif /* WINPR_CONFIG_H */

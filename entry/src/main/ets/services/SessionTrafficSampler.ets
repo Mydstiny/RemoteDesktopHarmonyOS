@@ -1,3 +1,4 @@
+import { t } from './i18n/I18nService';
 export interface SessionTrafficSnapshot {
   available: boolean;
   sessionId: number;
@@ -82,8 +83,10 @@ export function formatTrafficBytes(bytes: number): string {
 }
 
 export function trafficScopeLabel(scope: string): string {
-  if (scope === 'rdp-tcp-payload') { return 'RDP TCP（含 TLS/网关封装）'; }
-  if (scope === 'rustdesk-peer-udp-payload') { return '主串流 UDP（含 KCP 重传）'; }
-  if (scope === 'rustdesk-peer-tcp-payload') { return '主串流 TCP（含协议加密）'; }
-  return '统计不可用';
+  if (scope === 'rdp-tcp-payload+udp-wire') { return t('common.sessiontrafficsampler.868b05', undefined, 'RDP TCP 封装 + UDP 数据报（不含 IP 开销）'); }
+  if (scope === 'rdp-tcp-payload') { return t('common.sessiontrafficsampler.81e420', undefined, 'RDP TCP（含 TLS/网关封装）'); }
+  if (scope === 'rustdesk-peer-udp-payload') { return t('common.sessiontrafficsampler.ca84e3', undefined, '主串流 UDP（含 KCP 重传）'); }
+  if (scope === 'rustdesk-peer-tcp-payload') { return t('common.sessiontrafficsampler.69159b', undefined, '主串流 TCP（含协议加密）'); }
+  if (scope === 'rustdesk-peer-websocket-payload') { return t('common.sessiontrafficsampler.9c2a9b', undefined, '主串流 WS/WSS 消息（不含 TLS/网络开销）'); }
+  return t('common.sessiontrafficsampler.f0ab03', undefined, '统计不可用');
 }

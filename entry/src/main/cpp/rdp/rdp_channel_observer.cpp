@@ -46,12 +46,22 @@ void RdpChannelObserver::registered(uint32_t deviceId) {
     if (devices_.size() >= 32 && !devices_.count(deviceId)) { incomplete(); return; }
     (void)devices_[deviceId]; updatePhase();
 }
-void RdpChannelObserver::unavailable(const std::string& reason) {
+void RdpChannelObserver::unavailable(const std::string& reason, bool retireCarrier) {
     std::lock_guard<std::mutex> lock(mutex_);
     status_.phase = "unavailable"; status_.diagnosticCode = reason; unavailable_ = true;
-    if (status_.deviceId) devices_[status_.deviceId].removed = true;
+    if (retireCarrier) {
+        status_.deviceId = 0;
+        devices_.clear();
+    } else if (status_.deviceId) {
+        devices_[status_.deviceId].removed = true;
+    }
     requests_.clear(); handles_.clear(); prefix_.clear(); fragmenting_ = false;
     for (auto& item : facts_) { item.second.uncertain = true; item.second.remoteClosed = false; }
+}
+void RdpChannelObserver::reenable() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    unavailable_ = false;
+    status_.phase = "waitingChannel"; status_.diagnosticCode = ""; status_.deviceId = 0;
 }
 void RdpChannelObserver::markUncertain() noexcept {
     std::lock_guard<std::mutex> lock(mutex_); incomplete();

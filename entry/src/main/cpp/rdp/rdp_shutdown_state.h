@@ -55,6 +55,14 @@ constexpr bool CanStartTransportDisconnect(bool eventWorkerDone) {
     return eventWorkerDone;
 }
 
+constexpr bool CanStartTransportDisconnect(bool eventWorkerDone, bool connectWorkerDone) {
+    return eventWorkerDone && connectWorkerDone;
+}
+
+constexpr bool ShouldInvokeFreeRdpDisconnect(bool connectCallEntered, bool connectSucceeded) {
+    return connectCallEntered && connectSucceeded;
+}
+
 constexpr bool IsForwardTransition(Phase from, Phase to) {
     return (from == Phase::Running && to == Phase::Quiescing) ||
         (from == Phase::Quiescing && to == Phase::TransportDisconnecting) ||

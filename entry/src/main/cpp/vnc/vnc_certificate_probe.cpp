@@ -2,6 +2,7 @@
  * vnc_certificate_probe.cpp - bounded POSIX/OpenSSL VNC TLS probe.
  */
 #include "vnc_certificate_probe.h"
+#include "vnc_vencrypt.h"
 
 #include "common/safe_log.h"
 #include "common/happy_eyeballs_connector.h"
@@ -433,7 +434,8 @@ std::string vncCertificateProbeErrorMessage(int errorCode) {
 
 std::string vncRedactCertificateMessageForLog(const std::string& message) {
     std::string redacted = message;
-    constexpr const char* kMarkers[] = {"VNC_TRUST_REQUIRED:", "VNC_CERT_CHANGED:"};
+    constexpr const char* kMarkers[] = {"VNC_TRUST_REQUIRED:", "VNC_CERT_CHANGED:",
+                                        "VNC_RA2_TRUST_REQUIRED:", "VNC_RA2_KEY_CHANGED:"};
     for (const char* marker : kMarkers) {
         const size_t markerLength = std::strlen(marker);
         const size_t markerPosition = redacted.find(marker);
@@ -450,9 +452,9 @@ std::string vncRedactCertificateMessageForLog(const std::string& message) {
     return redacted;
 }
 
-VncCertificateInfo probeVncCertificate(const VncCertificateProbeConfig& config) {
-    const int timeoutMs = boundedTimeout(config.timeoutMs);
-    const ProbeDeadline deadline {Clock::now() + std::chrono::milliseconds(timeoutMs)};
+static VncCertificateInfo probeWithDeadline(const VncCertificateProbeConfig& config,
+                                            const ProbeDeadline& deadline,
+                                            bool requireRfb) {
     std::string verifyName;
     bool sendSni = false;
     if (!validAsciiEndpoint(config.host) || config.port < 1 || config.port > 65535 ||
@@ -468,6 +470,11 @@ VncCertificateInfo probeVncCertificate(const VncCertificateProbeConfig& config) 
     }
 
     const std::string portText = std::to_string(config.port);
+    remotedesk::net::ConnectOptions options;
+    options.deadline = deadline.value;
+    options.cancelled = [token = config.cancelled]() { return isCancelled(token); };
+    options.restoreBlocking = false;
+    remotedesk::net::ConnectResult connection;
     std::vector<remotedesk::net::ResolvedAddress> addresses;
     int lookup = EAI_FAIL;
     const WaitStatus resolveStatus = resolveAddresses(config.host, portText, deadline,
@@ -485,13 +492,7 @@ VncCertificateInfo probeVncCertificate(const VncCertificateProbeConfig& config) 
                     SafeLog::MaskHost(config.host).c_str(), config.port);
         return errorResult(config, VncCertificateProbeErrorCode::ResolveFailed);
     }
-
-    remotedesk::net::ConnectOptions options;
-    options.deadline = deadline.value;
-    options.cancelled = [token = config.cancelled]() { return isCancelled(token); };
-    options.restoreBlocking = false;
-    const remotedesk::net::ConnectResult connection =
-        remotedesk::net::ConnectTcpCandidates(addresses, options);
+    connection = remotedesk::net::ConnectTcpCandidates(addresses, options);
     if (connection.status == remotedesk::net::ConnectStatus::Cancelled) {
         return errorResult(config, VncCertificateProbeErrorCode::Cancelled);
     }
@@ -503,6 +504,50 @@ VncCertificateInfo probeVncCertificate(const VncCertificateProbeConfig& config) 
         return errorResult(config, VncCertificateProbeErrorCode::ConnectFailed);
     }
     int socketFd = connection.descriptor;
+    const ProbeDeadline greeting{requireRfb ? deadline.value :
+        VncVeNCrypt::GreetingDeadline(deadline.value)};
+    const auto greetingStatus = waitForFd(socketFd, POLLIN, greeting, config.cancelled);
+    const bool startsWithRfb = greetingStatus == WaitStatus::Ready && VncVeNCrypt::HasRfbGreetingPrefix(socketFd);
+    if (greetingStatus == WaitStatus::Cancelled || (requireRfb && !startsWithRfb)) {
+        closeSocket(socketFd);
+        return errorResult(config, greetingStatus == WaitStatus::Cancelled ? VncCertificateProbeErrorCode::Cancelled :
+            greetingStatus == WaitStatus::TimedOut ? VncCertificateProbeErrorCode::TlsTimeout :
+            VncCertificateProbeErrorCode::TlsHandshakeFailed);
+    }
+    if (startsWithRfb) {
+        WaitStatus protocolStatus = WaitStatus::Ready;
+        const auto exchange = [&](short events, size_t length, auto syscall) {
+            for (size_t offset = 0; offset < length;) {
+                protocolStatus = waitForFd(socketFd, events, deadline, config.cancelled);
+                if (protocolStatus != WaitStatus::Ready) return false;
+                const auto bytes = syscall(offset, length - offset);
+                if (bytes > 0) {
+                    offset += static_cast<size_t>(bytes);
+                } else if (bytes == 0 || (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK)) {
+                    protocolStatus = WaitStatus::Failed;
+                    return false;
+                }
+            }
+            return true;
+        };
+        const auto read = [&](uint8_t* bytes, size_t size, std::string&) {
+            return exchange(POLLIN, size, [&](size_t offset, size_t remaining) {
+                return recv(socketFd, bytes + offset, remaining, 0);
+            });
+        };
+        const auto write = [&](const uint8_t* bytes, size_t size, std::string&) {
+            return exchange(POLLOUT, size, [&](size_t offset, size_t remaining) {
+                return send(socketFd, bytes + offset, remaining, MSG_NOSIGNAL);
+            });
+        };
+        std::string protocolError;
+        if (!VncVeNCrypt::PrepareCertificateProbe(read, write, protocolError)) {
+            closeSocket(socketFd);
+            return errorResult(config, protocolStatus == WaitStatus::Cancelled ? VncCertificateProbeErrorCode::Cancelled :
+                protocolStatus == WaitStatus::TimedOut ? VncCertificateProbeErrorCode::TlsTimeout :
+                VncCertificateProbeErrorCode::TlsHandshakeFailed);
+        }
+    }
 
     SSL_CTX* context = SSL_CTX_new(TLS_client_method());
     if (context == nullptr || SSL_CTX_set_min_proto_version(context, TLS1_2_VERSION) != 1) {
@@ -577,6 +622,9 @@ VncCertificateInfo probeVncCertificate(const VncCertificateProbeConfig& config) 
         SSL_free(ssl);
         SSL_CTX_free(context);
         closeSocket(socketFd);
+        if (!requireRfb && !startsWithRfb && noPeerCertificate && VncVeNCrypt::UnexpectedTlsFraming(handshakeError)) {
+            return probeWithDeadline(config, deadline, true);
+        }
         return errorResult(config, code);
     }
 
@@ -671,4 +719,9 @@ VncCertificateInfo probeVncCertificate(const VncCertificateProbeConfig& config) 
                 result.rootTrusted ? "true" : "false", result.hostMismatch ? "true" : "false",
                 SafeLog::HashForLog(result.fingerprintSha256).c_str());
     return result;
+}
+
+VncCertificateInfo probeVncCertificate(const VncCertificateProbeConfig& config) {
+    const ProbeDeadline deadline{Clock::now() + std::chrono::milliseconds(boundedTimeout(config.timeoutMs))};
+    return probeWithDeadline(config, deadline, false);
 }

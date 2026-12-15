@@ -1,5 +1,6 @@
 #include "moonlight/input/MoonlightCommonCInputPort.h"
 #include "moonlight/input/MoonlightCommonCInputResult.h"
+#include "moonlight/media/MoonlightCommonCoreApi.h"
 
 #include "moonlight/input/MoonlightControllerMapper.h"
 #include "moonlight/input/MoonlightKeyboardMapper.h"
@@ -14,6 +15,8 @@ namespace {
 
 class CommonCInputPort final : public MoonlightInputPort {
   public:
+    explicit CommonCInputPort(const MoonlightCommonCoreApi& core) noexcept : core_(core) {}
+
     MoonlightInputPortStatus send(const MoonlightInputEvent& event) noexcept override {
         switch (event.kind) {
             case MoonlightInputCommandKind::Keyboard: return sendKeyboard(event);
@@ -40,7 +43,7 @@ class CommonCInputPort final : public MoonlightInputPort {
             request.monotonicTimestampUs == 0U) {
             return false;
         }
-        const int result = LiSendTouchEvent(
+        const int result = core_.sendTouchEvent(
             LI_TOUCH_EVENT_CANCEL_ALL, 0U, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F,
             LI_ROT_UNKNOWN);
         // A host without direct-touch support has no touch state to clear.
@@ -79,7 +82,7 @@ class CommonCInputPort final : public MoonlightInputPort {
         while (recoveryResetStep_ < terminalStep) {
             int result = 0;
             if (recoveryResetStep_ == kTouchStep) {
-                result = LiSendTouchEvent(
+                result = core_.sendTouchEvent(
                     LI_TOUCH_EVENT_CANCEL_ALL, 0U, 0.0F, 0.0F, 0.0F,
                     0.0F, 0.0F, LI_ROT_UNKNOWN);
                 if (result == LI_ERR_UNSUPPORTED) {
@@ -89,13 +92,13 @@ class CommonCInputPort final : public MoonlightInputPort {
             } else if (recoveryResetStep_ < kPointerFirstStep) {
                 const auto virtualKey = static_cast<std::uint16_t>(
                     recoveryResetStep_ - kKeyboardFirstStep + 1U);
-                result = LiSendKeyboardEvent2(
+                result = core_.sendKeyboardEvent(
                     static_cast<short>(kMoonlightKeyboardKeyPrefix | virtualKey),
                     static_cast<char>(kMoonlightKeyboardActionUp), 0, 0);
             } else if (recoveryResetStep_ < kControllerFirstStep) {
                 const auto button = static_cast<int>(
                     recoveryResetStep_ - kPointerFirstStep + 1U);
-                result = LiSendMouseButtonEvent(
+                result = core_.sendMouseButtonEvent(
                     static_cast<char>(kMoonlightPointerActionRelease), button);
             } else {
                 const auto controller = static_cast<std::uint8_t>(
@@ -105,7 +108,7 @@ class CommonCInputPort final : public MoonlightInputPort {
                     ++recoveryResetStep_;
                     continue;
                 }
-                result = LiSendMultiControllerEvent(
+                result = core_.sendMultiControllerEvent(
                     static_cast<short>(controller),
                     static_cast<short>(recoveryResetActiveGamepadMask_),
                     0, 0U, 0U, 0, 0, 0, 0);
@@ -118,20 +121,20 @@ class CommonCInputPort final : public MoonlightInputPort {
     }
 
   private:
-    static MoonlightInputPortStatus sendKeyboard(
+    MoonlightInputPortStatus sendKeyboard(
         const MoonlightInputEvent& event) noexcept {
         MoonlightKeyboardWireCommand command;
         if (!decodeMoonlightKeyboardCommand(event, command)) {
             return MoonlightInputPortStatus::Failed;
         }
-        return moonlightCommonCInputResult(LiSendKeyboardEvent2(
+        return moonlightCommonCInputResult(core_.sendKeyboardEvent(
             static_cast<short>(command.protocolKeyCode),
             static_cast<char>(command.action),
             static_cast<char>(command.modifiers),
             static_cast<char>(command.flags)));
     }
 
-    static MoonlightInputPortStatus sendText(
+    MoonlightInputPortStatus sendText(
         const MoonlightInputEvent& event) noexcept {
         if (event.commandVersion != 1U || event.payloadSize == 0U ||
             event.payloadSize > static_cast<std::size_t>(
@@ -139,78 +142,78 @@ class CommonCInputPort final : public MoonlightInputPort {
             !validateMoonlightUtf8Text(event.payload.data(), event.payloadSize)) {
             return MoonlightInputPortStatus::Failed;
         }
-        return moonlightCommonCInputResult(LiSendUtf8TextEvent(
+        return moonlightCommonCInputResult(core_.sendUtf8TextEvent(
             reinterpret_cast<const char*>(event.payload.data()),
             static_cast<unsigned int>(event.payloadSize)));
     }
 
-    static MoonlightInputPortStatus sendRelativePointer(
+    MoonlightInputPortStatus sendRelativePointer(
         const MoonlightInputEvent& event) noexcept {
         MoonlightRelativePointerWireCommand command;
         if (!decodeMoonlightRelativePointerCommand(event, command)) {
             return MoonlightInputPortStatus::Failed;
         }
         return moonlightCommonCInputResult(
-            LiSendMouseMoveEvent(command.deltaX, command.deltaY));
+            core_.sendMouseMoveEvent(command.deltaX, command.deltaY));
     }
 
-    static MoonlightInputPortStatus sendAbsolutePointer(
+    MoonlightInputPortStatus sendAbsolutePointer(
         const MoonlightInputEvent& event) noexcept {
         MoonlightAbsolutePointerWireCommand command;
         if (!decodeMoonlightAbsolutePointerCommand(event, command)) {
             return MoonlightInputPortStatus::Failed;
         }
-        return moonlightCommonCInputResult(LiSendMousePositionEvent(
+        return moonlightCommonCInputResult(core_.sendMousePositionEvent(
             command.x, command.y, static_cast<short>(command.referenceWidth),
             static_cast<short>(command.referenceHeight)));
     }
 
-    static MoonlightInputPortStatus sendPointerButton(
+    MoonlightInputPortStatus sendPointerButton(
         const MoonlightInputEvent& event) noexcept {
         MoonlightPointerButtonWireCommand command;
         if (!decodeMoonlightPointerButtonCommand(event, command)) {
             return MoonlightInputPortStatus::Failed;
         }
-        return moonlightCommonCInputResult(LiSendMouseButtonEvent(
+        return moonlightCommonCInputResult(core_.sendMouseButtonEvent(
             static_cast<char>(command.action), static_cast<int>(command.button)));
     }
 
-    static MoonlightInputPortStatus sendScroll(
+    MoonlightInputPortStatus sendScroll(
         const MoonlightInputEvent& event) noexcept {
         MoonlightPointerScrollWireCommand command;
         if (!decodeMoonlightPointerScrollCommand(event, command)) {
             return MoonlightInputPortStatus::Failed;
         }
         return moonlightCommonCInputResult(command.horizontal
-            ? LiSendHighResHScrollEvent(command.amount)
-            : LiSendHighResScrollEvent(command.amount));
+            ? core_.sendHorizontalScrollEvent(command.amount)
+            : core_.sendVerticalScrollEvent(command.amount));
     }
 
-    static MoonlightInputPortStatus sendTouch(
+    MoonlightInputPortStatus sendTouch(
         const MoonlightInputEvent& event) noexcept {
         MoonlightTouchWireCommand command;
         if (!decodeMoonlightTouchCommand(event, command)) {
             return MoonlightInputPortStatus::Failed;
         }
-        return moonlightCommonCInputResult(LiSendTouchEvent(
+        return moonlightCommonCInputResult(core_.sendTouchEvent(
             command.eventType, command.pointerId, command.x, command.y,
             command.pressureOrDistance, command.contactAreaMajor,
             command.contactAreaMinor, command.rotation));
     }
 
-    static MoonlightInputPortStatus sendController(
+    MoonlightInputPortStatus sendController(
         const MoonlightInputEvent& event) noexcept {
         MoonlightControllerWireCommand command;
         if (!decodeMoonlightControllerCommand(event, command)) {
             return MoonlightInputPortStatus::Failed;
         }
         if (command.operation == MoonlightControllerCommandOperation::Arrival) {
-            return moonlightCommonCInputResult(LiSendControllerArrivalEvent(
+            return moonlightCommonCInputResult(core_.sendControllerArrivalEvent(
                 command.controllerNumber, command.activeGamepadMask,
                 static_cast<std::uint8_t>(command.type),
                 command.supportedButtonFlags, command.capabilities));
         }
-        return moonlightCommonCInputResult(LiSendMultiControllerEvent(
+        return moonlightCommonCInputResult(core_.sendMultiControllerEvent(
             static_cast<short>(command.controllerNumber),
             static_cast<short>(command.activeGamepadMask),
             static_cast<int>(command.state.buttonFlags),
@@ -219,6 +222,7 @@ class CommonCInputPort final : public MoonlightInputPort {
             command.state.rightStickX, command.state.rightStickY));
     }
 
+    const MoonlightCommonCoreApi& core_;
     bool recoveryResetBound_ = false;
     MoonlightInputIdentity recoveryResetIdentity_{};
     std::uint64_t recoveryResetOperationGeneration_ = 0U;
@@ -229,16 +233,21 @@ class CommonCInputPort final : public MoonlightInputPort {
 
 } // namespace
 
-std::shared_ptr<MoonlightInputPort> createMoonlightCommonCInputPort() noexcept {
+std::shared_ptr<MoonlightInputPort> createMoonlightCommonCInputPort(MoonlightCoreSlot slot) noexcept {
+    const auto* core = moonlightCommonCoreApi(slot);
+    if (core == nullptr) {
+        return nullptr;
+    }
     try {
-        return std::shared_ptr<MoonlightInputPort>(new (std::nothrow) CommonCInputPort());
+        return std::shared_ptr<MoonlightInputPort>(new (std::nothrow) CommonCInputPort(*core));
     } catch (...) {
         return nullptr;
     }
 }
 
-bool moonlightCommonCDirectTouchAvailable() noexcept {
-    return (LiGetHostFeatureFlags() & LI_FF_PEN_TOUCH_EVENTS) != 0U;
+bool moonlightCommonCDirectTouchAvailable(MoonlightCoreSlot slot) noexcept {
+    const auto* core = moonlightCommonCoreApi(slot);
+    return core != nullptr && (core->getHostFeatureFlags() & LI_FF_PEN_TOUCH_EVENTS) != 0U;
 }
 
 } // namespace remotedesk::moonlight

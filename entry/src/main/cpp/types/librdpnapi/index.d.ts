@@ -11,63 +11,27 @@ export interface SystemKeyCaptureEvent {
 export interface SystemKeyCaptureResult { status: number; token: number; }
 export function startSystemKeyCapture(callback: (event: SystemKeyCaptureEvent) => void): SystemKeyCaptureResult;
 export function stopSystemKeyCapture(token: number): number;
+export interface SystemLockKeyStateResult {
+  capsLockKnown: boolean;
+  capsLock: boolean;
+  numLockKnown: boolean;
+  numLock: boolean;
+  scrollLockKnown: boolean;
+  scrollLock: boolean;
+}
+export function querySystemLockKeys(): SystemLockKeyStateResult;
 
 import { NativeVideoDiagnosticEvidence } from '../../../ets/types/VideoDiagnosticEvidence';
 
-export interface ProFidoNativePoll {
-  status: number;
-  requestId: number;
-  timeoutMs: number;
-  write: boolean;
-  data: Uint8Array;
-}
-/** Debug-only capability probe. Release returns false/zero/invalid and has no worker. */
-export function proFidoProbeAvailable(): boolean;
-export function proFidoProbeStart(): number;
-export function proFidoProbePoll(operationId: number): ProFidoNativePoll;
-export function proFidoProbeReply(operationId: number, requestId: number, data: Uint8Array, success: boolean): boolean;
-export function proFidoProbeCancel(operationId: number): void;
-/** RDP security-key redirection (MS-RDPEWA); false in Release, which links no FIDO code. */
-export function rdpSecurityKeyAvailable(): boolean;
-/** Watches a session across reconnects; returns the watch ID, or 0 when the session has no broker. */
-export function rdpSecurityKeyWatch(sessionId: number, onRequest: () => void): number;
-/** True when watchId was still the session's watcher (a newer page may have taken over). */
-export function rdpSecurityKeyUnwatch(sessionId: number, watchId: number): boolean;
-export interface RdpSecurityKeyRequest {
-  id: number;
-  /** 1 confirm, 2 select key, 3 PIN, 4 touch prompt, 5 write report, 6 read report, 7 release key,
-   *  8 dismiss: id names a prompt that ended unanswered, 9 passkey for the phone */
-  kind: number;
-  /** Confirm: relying party ID. */
-  text: string;
-  /** Confirm: 1 register, 2 sign in. Touch: 1 show, 0 hide. */
-  operation: number;
-  /** PIN: remaining attempts, or -1 when unknown. */
-  retries: number;
-  timeoutMs: number;
-  /** Write: the 64-byte output report. */
-  report: Uint8Array;
-  /** Passkey (kind 9): the CTAP command byte and CBOR request for the paired phone. */
-  payload: Uint8Array;
-}
-export function rdpSecurityKeyPoll(sessionId: number): RdpSecurityKeyRequest | null;
-export function rdpSecurityKeyRespond(sessionId: number, id: number, ok: boolean,
-  report: Uint8Array | null, text: string | null): boolean;
-export function rdpSecurityKeyCancel(sessionId: number): void;
-/** ArkTS released the session's key on its own; the next request asks for a key again. */
-export function rdpSecurityKeyReleased(sessionId: number): void;
-/** Passkey replies carry the phone's CTAP response; Select replies name the authenticator (1 USB key, 2 phone). */
-export function rdpSecurityKeyRespondEx(sessionId: number, id: number, ok: boolean, payload: Uint8Array | null,
-  authenticator: number): boolean;
 export type MoonlightNativeOperation =
   'pair' | 'catalog' | 'asset' | 'launch' | 'resume' | 'quit' | 'unpair' |
-  'delete_identity';
+  'delete_identity' | 'serverinfo';
 export type MoonlightNativeCode =
   'ok' | 'invalid_argument' | 'busy' | 'runtime_proof_required' | 'unavailable' |
   'unpaired' | 'app_not_found' | 'invalid_catalog' | 'resume_required' |
   'host_busy' | 'confirmation_required' | 'action_rejected' | 'outcome_unknown' |
   'cancelled' | 'stale' | 'deadline_exceeded' | 'transport_failure' |
-  'protocol_failure' | 'repair_required' | 'shutting_down';
+  'protocol_failure' | 'repair_required' | 'shutting_down' | 'codec_unavailable';
 export type MoonlightNativeTruth =
   'not_attempted' | 'confirmed' | 'failed' | 'unknown';
 export type MoonlightNativeTerminalStage = 'complete' | 'failed' | 'cancelled';
@@ -118,6 +82,7 @@ export interface MoonlightNativeLaunchConfiguration {
   remoteControllersBitmap?: number;
   gamepadMask?: number;
   persistGamepads?: boolean;
+  workspaceWithoutSurface?: boolean;
   videoCodec?: 'h264' | 'hevc' | 'av1';
   resolutionPolicy?: 'exact' | 'hostCapability';
 }
@@ -140,6 +105,7 @@ export interface MoonlightNativeStreamStartRequest {
   playAudioOnHost: boolean;
   resetRemoteInputBeforeAdmission: boolean;
   desktopSurfaceCompatibility: boolean;
+  workspaceWithoutSurface?: boolean;
   streamEncryption: 'auto' | 'required' | 'compatible';
 }
 
@@ -163,6 +129,8 @@ export interface MoonlightNativeStreamSnapshot extends NativeVideoDiagnosticEvid
   inputReady: boolean;
   controllerReady: boolean;
   physicalControllerReady: boolean;
+  /** How long the pad's Start and Select have been held together; 0 when they are not. */
+  controllerMenuHeldMs?: number;
   inputMayBeStuck: boolean;
   presentationFrameReady: boolean;
   firstFrameReady: boolean;
@@ -355,6 +323,7 @@ export interface MoonlightNativeResult {
   observedAtMs: number;
   idempotent: boolean;
   mutationMayHaveBeenSent: boolean;
+  supportedVideoCodecMask?: number;
   identityExistingCount: number;
   identityDeletedCount: number;
   identityRemainingCount: number;
@@ -387,6 +356,7 @@ export interface MoonlightNativeEvent {
 }
 
 export function moonlightGetBridgeCapabilities(): MoonlightBridgeCapabilities;
+export function moonlightAvailableWorkspaceSlots(): number;
 export function moonlightRequestAsync(request: MoonlightNativeRequest):
   Promise<MoonlightNativeResult> & MoonlightNativeRequestKey;
 export function moonlightCancelRequest(key: MoonlightNativeRequestKey): boolean;
@@ -395,10 +365,17 @@ export function moonlightPollEvents(ownerToken: number, afterSequence?: number,
   limit?: number): MoonlightNativeEvent[];
 export function moonlightStartStream(request: MoonlightNativeStreamStartRequest):
   MoonlightNativeStreamStartResult;
+export function moonlightAdoptWorkspaceStream(key: MoonlightNativeRequestKey): boolean;
 export function moonlightGetStreamSnapshot(key: MoonlightNativeRequestKey):
   MoonlightNativeStreamSnapshot;
 export function moonlightStopStream(key: MoonlightNativeRequestKey): boolean;
 export function moonlightSuspendSurface(key: MoonlightNativeRequestKey): boolean;
+export function moonlightReclaimDetachedWorkspaceMedia(): void;
+export function moonlightUpdateWorkspacePresentationClaim(request: {
+  launchKey: MoonlightNativeRequestKey;
+  generation: number;
+  claimed: boolean;
+}): boolean;
 export function moonlightRebindSurface(request: MoonlightSurfaceRebindRequest): boolean;
 export function moonlightSetAudioPaused(request: MoonlightAudioLifecycleRequest): boolean;
 export function moonlightSendKey(request: MoonlightKeyInputRequest): boolean;
@@ -406,6 +383,31 @@ export function moonlightSendText(request: MoonlightTextInputRequest): boolean;
 export function moonlightSendPointer(request: MoonlightPointerInputRequest): boolean;
 export function moonlightSendTouch(request: MoonlightTouchInputRequest): boolean;
 export function moonlightSetInputSuspended(request: MoonlightInputLifecycleRequest): boolean;
+/** The connected pad's user settings; `type` 0 follows the pad, 1 Xbox, 2 PlayStation, 3 Nintendo. */
+export interface MoonlightControllerSettings {
+  type: number;
+  swapFaceAB: boolean;
+  swapFaceXY: boolean;
+  stickDeadzone: number;
+  triggerDeadzone: number;
+}
+/** What the pad reports now, before those settings, and the vibration the host last asked for (0-65535). */
+export interface MoonlightControllerReading {
+  connected: boolean;
+  buttons: number;
+  leftX: number;
+  leftY: number;
+  rightX: number;
+  rightY: number;
+  leftTrigger: number;
+  rightTrigger: number;
+  lowRumble: number;
+  highRumble: number;
+  leftTriggerRumble: number;
+  rightTriggerRumble: number;
+}
+export function moonlightConfigureController(settings: MoonlightControllerSettings): void;
+export function moonlightReadController(): MoonlightControllerReading;
 export function moonlightSetTouchMode(request: MoonlightTouchModeRequest): boolean;
 export function moonlightSetVirtualControllerMode(
   request: MoonlightVirtualControllerModeRequest): boolean;
@@ -416,7 +418,7 @@ export const VERSION: SessionVersionInfo;
 
   export function listProtocols(): ProtocolInfo[];
 
-  export function connect(config: SessionConfig): number;
+  export function connect(config: SessionConfig, workspaceWithoutSurface?: boolean): number;
   /** The native Promise carries the reserved session identity before it settles. */
   export function connectSshAsync(config: SessionConfig, foreground?: boolean): Promise<number> & {
     sessionId: number;
@@ -435,6 +437,7 @@ export const VERSION: SessionVersionInfo;
   export function disconnectAll(rendererHandle?: number, decoderHandle?: number,
     audioHandle?: number): number;
   export function getDisconnectState(requestId: number): number;
+  export function getPublishedSessionDisconnectRequest(sessionId: number): number;
 
   export function sendKey(sessionId: number, scancode: number, pressed: boolean): void;
 
@@ -448,14 +451,44 @@ export const VERSION: SessionVersionInfo;
   export function sendRustDeskTouchpadWheel(sessionId: number, x: number, y: number): boolean;
   /** Smooth wheel in WHEEL_DELTA units (120 = one notch; positive scrolls up). */
   export function sendMouseWheelUnits(sessionId: number, x: number, y: number, units: number): boolean;
+  /** Horizontal scroll, positive scrolls right: WHEEL_DELTA units for RDP, RFB clicks for VNC. */
+  export function sendMouseHorizontalWheel(sessionId: number, x: number, y: number, amount: number): boolean;
+  /** Combined 2D smooth wheel with gesture phase (HarmonyOS Link). */
+  export function sendMouseWheelEx(sessionId: number, x: number, y: number, dx: number, dy: number, phase: number): boolean;
+  /** Direct touch forwarding (HarmonyOS Link). */
+  export function sendTouch(sessionId: number, id: number, action: number, x: number, y: number, pressure: number): boolean;
+  /** Each record is [pointerId, action, x, y, pressure], with up to 32 records. */
+  export function sendTouchesBatch(sessionId: number, packedInt32: Int32Array): boolean;
   /** RustDesk MOUSE_TYPE_TRACKPAD scroll: units (Windows peer) or pixels (macOS peer). */
   export function sendRustDeskTrackpadScroll(sessionId: number, x: number, y: number): boolean;
   export function setRustDeskImageQuality(sessionId: number, quality: number): boolean;
   export function setRustDeskCustomFps(sessionId: number, fps: number): boolean;
   export function sendRustDeskCtrlAltDel(sessionId: number): boolean;
-  export function toggleRustDeskPrivacyMode(sessionId: number, on: boolean): boolean;
+  export function getRustDeskWindowsSessions(sessionId: number): string;
+  export function selectRustDeskWindowsSession(sessionId: number, sid: number): boolean;
+  export function toggleRustDeskPrivacyMode(sessionId: number, on: boolean, impl?: number): boolean;
   export function toggleRustDeskVirtualDisplay(sessionId: number, display: number, on: boolean): boolean;
   export function setRustDeskStreamOptions(sessionId: number, codec: number, audioEnabled: boolean): boolean;
+  /** 语音对讲: request (true) or hang up (false). */
+  export function rustDeskVoiceCall(sessionId: number, connect: boolean): boolean;
+  /** 0 idle, 1 requesting, 2 active, 3 rejected, 4 ended by peer, 5 failed. */
+  export function getRustDeskVoiceCallState(sessionId: number): number;
+  /** Peer-initiated voice call: its request timestamp (ms), 0 when none. Unanswered: refused after 30 s (5 s unseen). */
+  export function getRustDeskIncomingVoiceCall(sessionId: number): number;
+  export function answerRustDeskVoiceCall(sessionId: number, accept: boolean, reqTimestamp: number): boolean;
+  /** Misc.chat_message to the peer (non-blank, at most 4096 UTF-8 bytes). */
+  export function sendRustDeskChatMessage(sessionId: number, text: string): boolean;
+  /** Oldest chat text from the peer; '' when none. */
+  export function takeRustDeskChatMessage(sessionId: number): string;
+  /** Needs the peer's explicitly granted restart permission. */
+  export function restartRustDeskRemote(sessionId: number): boolean;
+  /** Needs the peer's explicitly granted block-input permission. */
+  export function toggleRustDeskBlockInput(sessionId: number, on: boolean): boolean;
+  /** Microphone uplink (RDP audin, RustDesk voice call): mute stops the platform capture for that session. */
+  export interface SessionMicState { open: boolean; capturing: boolean; muted: boolean; failed: boolean; }
+  export function setSessionMicMuted(sessionId: number, muted: boolean, onlyConfigured?: boolean): boolean;
+  export function getSessionMicState(sessionId: number): SessionMicState;
+  export function forgetSessionMic(sessionId: number): void;
   export function sendText(sessionId: number, text: string): void;
   export function sendTextAccepted(sessionId: number, text: string): boolean;
   export function enqueueSshTerminalInput(sessionId: number, text: string,
@@ -465,6 +498,26 @@ export const VERSION: SessionVersionInfo;
   export function writeRemoteFileChunk(sessionId: number, remotePath: string, data: ArrayBuffer, offset: number, truncate: boolean): number;
   export function writeRemoteFileChunkAsync(sessionId: number, remotePath: string, data: ArrayBuffer,
     offset: number, truncate: boolean, expectedGeneration?: number): Promise<SftpWriteAsyncResult>;
+  export function setSshFileChannelPreference(sessionId: number, preference: number): boolean;
+  export function getSshFileChannelAsync(sessionId: number,
+    expectedGeneration?: number): Promise<SshFileChannelAsyncResult>;
+  export function statRemotePathAsync(sessionId: number, remotePath: string,
+    expectedGeneration?: number): Promise<SftpStatAsyncResult>;
+  export function setRemotePermissionsAsync(sessionId: number, remotePath: string, mode: number,
+    expectedGeneration: number): Promise<SftpMutationAsyncResult>;
+  export function readRemoteSymlinkAsync(sessionId: number, remotePath: string,
+    expectedGeneration: number): Promise<SftpSymlinkAsyncResult>;
+  export function openSftpTransferStreamAsync(sessionId: number, remotePath: string, upload: boolean,
+    size: number, offset: number, expectedGeneration?: number, verifiedTransportGeneration?: number,
+    verifiedPartialMtime?: number): Promise<RemoteStreamOpenAsyncResult>;
+  export function openRemoteStreamAsync(sessionId: number, remotePath: string, upload: boolean,
+    size: number, expectedGeneration?: number): Promise<RemoteStreamOpenAsyncResult>;
+  export function writeRemoteStreamAsync(sessionId: number, streamId: number, data: ArrayBuffer,
+    expectedGeneration?: number): Promise<SftpWriteAsyncResult>;
+  export function readRemoteStreamAsync(sessionId: number, streamId: number, maxLen: number,
+    expectedGeneration?: number): Promise<SftpReadAsyncResult>;
+  export function closeRemoteStreamAsync(sessionId: number, streamId: number, commit: boolean,
+    expectedGeneration?: number): Promise<SftpMutationAsyncResult>;
   export function listRemoteDir(sessionId: number, remotePath: string): SftpFileEntry[];
   export function listRemoteDirAsync(sessionId: number, remotePath: string,
     expectedGeneration?: number): Promise<SftpListAsyncResult>;
@@ -505,6 +558,7 @@ export const VERSION: SessionVersionInfo;
     requestId: number): boolean;
   export function getSshSessionSnapshot(sessionId: number,
     sessionGeneration: number): SshSessionSnapshot;
+  export function setSshLifecycleListener(listener: ((updates: SshLifecycleNotice[]) => void) | null): boolean;
   export function getSshSessionEvents(sessionId: number, channelId: string,
     sessionGeneration: number, afterSequence?: number): SshSessionEventsResult;
   export function configureSshForwarding(sessionId: number, sessionGeneration: number,
@@ -532,9 +586,12 @@ export const VERSION: SessionVersionInfo;
   export function getConnectionLastMessage(sessionId: number): string;
   export function submitRustDesk2FA(sessionId: number, code: string): boolean;
   export function getRustDeskLastError(): string;
-  export function probeRdpCertificate(host: string, port: number, serverName: string): RdpCertificateInfo;
-  export function probeRdpCertificateAsync(host: string, port: number,
-    serverName: string): Promise<RdpCertificateInfo>;
+  export function probeRdpCertificate(host: string, port: number, serverName: string,
+    identity?: RdpProbeIdentity): RdpCertificateInfo;
+  export function probeRdpCertificateAsync(host: string, port: number, serverName: string,
+    identity?: RdpProbeIdentity, groupId?: number): Promise<RdpCertificateInfo>;
+  export function beginRdpCertificateProbeGroup(): number;
+  export function cancelRdpCertificateProbeGroup(groupId: number): boolean;
   export function probeRdpCertificateRouteAsync(
     request: RdpPreflightRequest): Promise<RdpPreflightResult>;
   export function cancelAllRdpPreflightProbes(): number;
@@ -545,6 +602,22 @@ export const VERSION: SessionVersionInfo;
     peerId: string, token: string, direct: boolean, keyMode: number,
     timeoutMs?: number): RustDeskPresenceProbePromise;
   export function cancelRustDeskPresenceProbe(requestId: number): boolean;
+  // RustDesk shared connection layer (tunnel/terminal): what this build offers and what the library can serve.
+  // Opens no connection. See RustDeskChannelCapabilities.
+  export function getRustDeskChannelCapabilities(): RustDeskChannelCapabilities;
+  // RustDesk native terminal (N-2). Opens the session and returns its id (> 0), or a negative channel code
+  // (-2 channel_unavailable in a build that does not offer the terminal). Everything else arrives through `onEvent`.
+  export function rustDeskTerminalOpen(config: RustDeskTerminalOpenConfig,
+    onEvent: (event: RustDeskTerminalEvent) => void): number;
+  export function rustDeskTerminalSubmitAuth(sessionId: number, challengeId: number, kind: number,
+    value: string): boolean;
+  /** 0, or a negative channel code. The text is sent as UTF-8, never compressed. */
+  export function rustDeskTerminalWrite(sessionId: number, text: string): number;
+  export function rustDeskTerminalResize(sessionId: number, rows: number, cols: number): number;
+  /** Asynchronous: the session's `ended` (or `failed`) event is the confirmation. */
+  export function rustDeskTerminalClose(sessionId: number): boolean;
+  export function rustDeskTerminalExists(sessionId: number): boolean;
+  export function rustDeskTerminalCloseAll(): number;
   export function probeVncCertificateAsync(host: string, port: number,
     serverName: string, timeoutMs?: number): VncCertificateProbePromise;
   export function cancelVncCertificateProbe(requestId: number): boolean;
@@ -554,13 +627,22 @@ export const VERSION: SessionVersionInfo;
     storeIdentityFingerprint: string, endpointBindingFingerprint: string,
     accountGeneration: number, enabled: boolean): VncGatewayDeepHealthPromise;
   export function cancelVncGatewayDeep(requestId: number): boolean;
+  /** Whether this build lets the user turn reliable RDP-UDP on (Debug, or a release configured for it). */
+  export function rdpUdpBuildAllowed(): boolean;
+  /** Whether this build honours the per-host RDP graphics mode (Debug, or a release configured for it). */
+  export function rdpGraphicsModeBuildAllowed(): boolean;
+  export function getRdpLastRejectedCertificate(sessionId: number): RdpCertificateInfo | null;
   export function getRdpRenderStats(sessionId: number): RdpRenderStats;
   export function acknowledgeRdpInputGeometry(sessionId: number, epoch: number,
     width: number, height: number): boolean;
   export function synchronizeRdpRendererGeometry(sessionId: number): boolean;
+  export function getRdpRemoteMonitorRects(sessionId: number): RdpRemoteMonitorRect[];
   export function requestRdpDisplayLayout(sessionId: number,
     request: RdpDisplayLayoutRequest): RdpDisplayLayoutResult;
   export function cancelRdpDisplayLayout(sessionId: number): boolean;
+  /** Mac 高性能: the view's drawing area in device pixels; the Mac's virtual display follows it. */
+  export function requestVncViewSize(sessionId: number, widthPx: number, heightPx: number,
+    retina: boolean): VncViewSizeResult;
   export function getSessionDiagnostics(sessionId: number): RustDeskDiagnosticsSnapshot;
   export function getRustDeskDiagnostics(sessionId: number): RustDeskDiagnosticsSnapshot;
   export function replayPendingRustDeskFrame(sessionId: number): boolean;
@@ -570,7 +652,7 @@ export const VERSION: SessionVersionInfo;
   export function attachRustDeskMultiCanvasPreview(sessionId: number, display: number,
     surfaceId: string, surfaceWidth: number, surfaceHeight: number, sourceWidth: number,
     sourceHeight: number, codec: number, visualFlipX?: boolean,
-    visualFlipY?: boolean): RustDeskMultiCanvasPreviewSnapshot;
+    visualFlipY?: boolean, keepOtherPreviews?: boolean): RustDeskMultiCanvasPreviewSnapshot;
   export function setRustDeskMultiCanvasPreviewTransform(sessionId: number, display: number,
     visualFlipX: boolean, visualFlipY: boolean): boolean;
   export function detachRustDeskMultiCanvasPreview(sessionId: number, display: number): boolean;
@@ -619,8 +701,13 @@ export const VERSION: SessionVersionInfo;
   export function resizePty(sessionId: number, cols: number, rows: number): void;
   export function measureSshLatency(sessionId: number): number;
   export function measureSshLatencyAsync(sessionId: number): Promise<number>;
+  /** BGW-13: active TCP liveness (1 alive, 0 unknown, -1 half-open, -2 dead, -3 unsupported); budget 200-2000 ms. */
+  export function probeSessionLivenessAsync(sessionId: number, budgetMs: number, retireHalfOpen: boolean): Promise<number>;
   export function setOnDataCallback(sessionId: number, cb: ((data: ArrayBuffer) => void) | null): void;
+  /** Stop or resume reading the shell while the page catches up; the server is slowed down, nothing is dropped. */
+  export function setSshOutputPaused(sessionId: number, paused: boolean): void;
   export function detachSshSession(sessionId: number): boolean;
+  export function isolateDetachedSshSession(sessionId: number, generation: number, ownerToken: number): boolean;
   export function resumeSshSession(sessionId: number): boolean;
   export function setHelperSocketPath(socketPath: string, binPath: string): void;
 
@@ -628,6 +715,9 @@ export const VERSION: SessionVersionInfo;
   export function generateSshKeyPair(keyType: string, bits: number, comment: string, passphrase: string): GeneratedSshKeyPair;
   export function inspectSshPrivateKey(privateKeyPem: string, passphrase: string): SshPrivateKeyInfo;
   export function changeSshPrivateKeyPassphrase(privateKeyPem: string, oldPassphrase: string, newPassphrase: string): string;
+  export function generateSshKeyPairAsync(keyType: string, bits: number, comment: string, passphrase: string): Promise<GeneratedSshKeyPair>;
+  export function inspectSshPrivateKeyAsync(privateKeyPem: string, passphrase: string): Promise<SshPrivateKeyInfo>;
+  export function changeSshPrivateKeyPassphraseAsync(privateKeyPem: string, oldPassphrase: string, newPassphrase: string): Promise<string>;
   export function validatePublicKeyForAuthorizedKeys(publicKeyOpenSsh: string): boolean;
   export function probeSshHostKeyOperationAsync(config: SessionConfig, operationId: number,
     timeoutMs: number): Promise<SshHostKeyInfo> & { operationId: number };
@@ -635,6 +725,9 @@ export const VERSION: SessionVersionInfo;
     timeoutMs: number): Promise<SshAuthTestResult> & { operationId: number };
   export function installSshPublicKeyOperationAsync(config: SessionConfig, publicKey: string,
     operationId: number, timeoutMs: number): Promise<SshPublicKeyInstallResult> & { operationId: number };
+  /** Wake-on-LAN sent by a saved SSH host inside the target LAN (authenticated, trusted host key only). */
+  export function sendWakeOnLanRelayOperationAsync(config: SessionConfig, mac: string, commandTemplate: string,
+    operationId: number, timeoutMs: number): Promise<SshWakeRelayResult> & { operationId: number };
   export function cancelSshOperation(operationId: number): boolean;
 
   // ownerSessionId: > 0 the page's live session; < 0 a session not live yet (pending renderer).
@@ -643,15 +736,22 @@ export const VERSION: SessionVersionInfo;
   export function renderFrame(handle: number, textureId: number): void;
   export function renderRawBGRA(handle: number, data: ArrayBuffer, width: number, height: number, stride: number): void;
   export function resizeRenderer(handle: number, width: number, height: number): void;
-  /** 截屏: the next presented remote frame at its own size (≤4096 long edge), RGBA top row first. */
+  /** Reads a picture of a session no page shows; 0 when a page shows it or it is gone. Destroy it like any renderer. */
+  export function createSessionPictureRenderer(sessionId: number): number;
+  /** 截屏 (Pro): the next presented remote frame at its own size (≤4096 long edge), RGBA top row first. */
   export interface RendererFrameCapture {
     width: number;
     height: number;
     pixels: ArrayBuffer;
   }
-  export function captureRendererFrame(handle: number, timeoutMs?: number): Promise<RendererFrameCapture>;
+  export function captureRendererFrame(handle: number, timeoutMs?: number, maxEdge?: number): Promise<RendererFrameCapture>;
   export function setRendererCanvasTransform(handle: number, scale: number, panX: number, panY: number,
     rotationQuarterTurns?: number, flipX?: boolean, flipY?: boolean): number;
+  /** Picture transitions drawn over the presented frame; display only, input geometry is unchanged. */
+  export function holdRendererFrameReveal(handle: number): boolean;
+  export function startRendererFrameReveal(handle: number, originX: number, originY: number, depth: boolean): boolean;
+  export function armRendererResolutionReveal(handle: number, originX: number, originY: number): boolean;
+  export function cancelRendererFrameMotion(handle: number): boolean;
   export function testRender(handle: number): void;
   export function registerNativeXComponent(): boolean;
   export function setXComponentSurfaceId(surfaceId: string, width: number, height: number): boolean;
@@ -661,13 +761,17 @@ export const VERSION: SessionVersionInfo;
   export function claimProcessSurface(pageToken: number): boolean;
   export function releaseProcessSurface(pageToken: number): void;
   export function requestFrameRefresh(sessionId?: number): void;
+  export function setWorkspaceVncScreenActive(active: boolean): void;
+  export function setWorkspaceVncFrameDemand(sessionId: number, generation: number, ownerToken: number,
+    enabled: boolean): boolean;
   export function getRendererViewport(handle: number): RendererViewport | null;
   export function bindRendererToSession(rendererHandle: number, sessionId: number): boolean;
   // Live RDP, RustDesk and VNC sessions in this process (every window).
   export function getLivePictureSessionCount(): number;
 
   export function initDecoder(width: number, height: number, codecType: number,
-    rendererHandle?: number, desktopSurfaceCompatibility?: boolean, ownerSessionId?: number): number;
+    rendererHandle?: number, desktopSurfaceCompatibility?: boolean, ownerSessionId?: number,
+    rustDeskBootstrap?: boolean): number;
   export function destroyDecoder(handle: number): void;
   export function decodeFrame(handle: number, data: ArrayBuffer, size: number, timestamp: number): number;
   export function getTextureId(handle: number): number;
@@ -713,17 +817,17 @@ export const VERSION: SessionVersionInfo;
   export function destroyAudioPlayer(handle: number): void;
   export function setAudioMute(handle: number, mute: boolean): void;
   export function setActiveAudioMute(mute: boolean, sessionId?: number): void;
+  export function setActiveAudioVolume(volume: number, sessionId?: number): boolean;
+  export function getActiveAudioVolume(sessionId?: number): number;
   export function isAudioPlaybackActive(sessionId?: number): boolean;
   // Only the focused window's picture session plays sound while several are live; 0 lets every session play.
   export function setAudioFocusSession(sessionId: number): void;
-  export function isVideoPlaybackActive(): boolean;
+  export function clearAudioFocusSession(sessionId: number): void;
+  export function setSessionAudioFocusRequired(sessionId: number, generation: number,
+    ownerToken: number, required: boolean): number;
+  export function isVideoPlaybackActive(sessionId?: number): boolean;
 
-  export function handleKeyEvent(scancode: number, pressed: boolean, keyCode: number, modifiers: number): void;
-  export function handleMouseEvent(x: number, y: number, button: number, pressed: boolean, wheelDelta: number): void;
-  export function handleTouchEvent(data: object): void;
 
-  export function getClipboardText(): string;
-  export function setClipboardText(text: string): void;
 
   export function terminalCoreCreate(cols: number, rows: number): number;
   export function terminalCoreDestroy(handle: number): void;
@@ -734,27 +838,6 @@ export const VERSION: SessionVersionInfo;
   export function terminalCoreScrollToBottom(handle: number): void;
   export function terminalCoreSnapshot(handle: number): TerminalCoreSnapshot;
   export function terminalCoreDirtySnapshot(handle: number): TerminalCoreSnapshot;
-
-  export function sshTerminalRendererCreate(surfaceId: string, widthPx: number,
-    heightPx: number, cols: number, rows: number, cellWidthPx: number,
-    cellHeightPx: number, fontSizePx: number, foreground: number, background: number,
-    viewportHeightPx: number, visibleHeightPx: number, bottomAlign: boolean): number;
-  export function sshTerminalRendererDestroy(handle: number): void;
-  export function sshTerminalRendererBindSurface(handle: number, surfaceId: string,
-    widthPx: number, heightPx: number): number;
-  export function sshTerminalRendererHasSurfaceFlushFailure(handle: number): boolean;
-  export function sshTerminalRendererWriteBytes(handle: number, data: ArrayBuffer): void;
-  export function sshTerminalRendererRefresh(handle: number): boolean;
-  export function sshTerminalRendererResize(handle: number, cols: number, rows: number,
-    cellWidthPx: number, cellHeightPx: number, fontSizePx: number): void;
-  export function sshTerminalRendererSetAppearance(handle: number, fontSizePx: number,
-    foreground: number, background: number): void;
-  export function sshTerminalRendererSetViewport(handle: number, viewportHeightPx: number,
-    visibleHeightPx: number, bottomAlign: boolean): void;
-  export function sshTerminalRendererScrollView(handle: number, deltaLines: number): void;
-  export function sshTerminalRendererScrollToBottom(handle: number): void;
-  export function sshTerminalRendererContent(handle: number): string;
-  export function sshTerminalRendererMode(handle: number): TerminalCoreMode;
 
 interface SessionVersionInfo {
   moduleName: string;
@@ -779,6 +862,13 @@ export interface RendererViewport {
   transformVersion: number;
   /** EGL swap succeeded for this exact geometry/version; zero while pending. */
   presentedTransformVersion: number;
+  /** Texture dimensions and viewport scale for the last successful draw at this geometry. */
+  outputWidth?: number;
+  outputHeight?: number;
+  outputScalePercent?: number;
+  /** Software-decoded frame size before local scaling. */
+  decodedWidth?: number;
+  decodedHeight?: number;
   sourceWidth: number;
   sourceHeight: number;
   surfaceWidth: number;
@@ -812,6 +902,25 @@ export interface RdpCertificateInfo {
   tlsProtocol?: string;
   /** Numeric address the probe reached (runtime only). */
   connectedAddress?: string;
+  /** Why the default TLS handshake failed: OpenSSL reason code (0 none), alert received (-1 none), SSL error kind. */
+  tlsFailureReason?: number;
+  tlsFailureAlert?: number;
+  tlsFailureSslError?: number;
+  /** RdpTlsProbePolicy flags: 1 peer ended the handshake, 2 timeout, 4 legacy retried, 8 legacy ok,
+   *  16 only ciphers this client cannot offer, 32 no secure renegotiation. */
+  tlsEvidenceFlags?: number;
+  tlsLegacyFailureReason?: number;
+  tlsLegacyFailureAlert?: number;
+}
+
+/**
+ * The identity the real connection will use, so the probe sends the same
+ * mstshash cookie (the normalized user name; never a password).
+ */
+export interface RdpProbeIdentity {
+  username: string;
+  domain: string;
+  identityMode: number;
 }
 
 export type RdpPreflightStatus = 'completed' | 'inconclusive' | 'unavailable' | 'transportFailed';
@@ -836,7 +945,14 @@ export interface RdpPreflightRequest {
   username?: string;
   password?: string;
   domain?: string;
+  /** RDP-20: probe the RD Gateway with its own account (default: the account above). */
+  gatewaySeparateCredentials?: boolean;
+  gatewayUsername?: string;
+  gatewayPassword?: string;
+  gatewayDomain?: string;
   targetRestrictedAdmin?: boolean;
+  /** Existing per-host and route permission for the Gateway TLS profile. */
+  allowLegacyTls?: boolean;
   expectedTargetFingerprintSha256?: string;
   expectedGatewayFingerprintSha256?: string;
   targetAllowUntrustedRoot?: boolean;
@@ -904,6 +1020,72 @@ export interface RustDeskPresenceProbePromise extends Promise<RustDeskPresenceRe
   requestId: number;
 }
 
+/**
+ * Result of getRustDeskChannelCapabilities. The masks use bit 0 = port-forward tunnel, bit 1 = terminal.
+ * offeredMask is what this build allows (0 in a release build), implementedMask what the native library can
+ * serve, effectiveMask their intersection: the only value a screen may act on. Until the tunnel and terminal
+ * consumers exist in the library (RustDesk SSH/terminal work packages T and N) effectiveMask is 0 in every build.
+ */
+export interface RustDeskChannelCapabilities {
+  abiVersion: number;
+  offeredMask: number;
+  implementedMask: number;
+  effectiveMask: number;
+  maxPerDevice: number;
+  maxTotal: number;
+}
+
+/** The parameters of rustDeskTerminalOpen. Secrets are used for the one open and cleared natively afterwards. */
+export interface RustDeskTerminalOpenConfig {
+  serverHost: string;
+  serverPort: number;
+  relayHost?: string;
+  relayPort?: number;
+  serverKey?: string;
+  token?: string;
+  peerId?: string;
+  password?: string;
+  direct?: boolean;
+  sharedAccessKey?: boolean;
+  requestApproval?: boolean;
+  allowInteractive?: boolean;
+  rows: number;
+  cols: number;
+  /** 0 first use, 1 expected (pinKey set), 2 the record could not be read. */
+  pinState: number;
+  /** The recorded identity key, 64 hex digits, when pinState is 1. */
+  pinKey?: string;
+  osUser?: string;
+  osPassword?: string;
+}
+
+/**
+ * One event of a native terminal session. `type`: progress (stage), auth (challengeId, kind, attemptsRemaining,
+ * expiresInMs), security (encrypted, verified, identityPk), opened, failed (code, name, detail, retryAfterSeconds),
+ * output (data), notice (text), ended (endKind 1 shell exited / 2 closed / 3 failed, value, overflow).
+ * Exactly one of failed or ended is the last event.
+ */
+export interface RustDeskTerminalEvent {
+  type: string;
+  stage?: number;
+  challengeId?: number;
+  kind?: number;
+  attemptsRemaining?: number;
+  expiresInMs?: number;
+  encrypted?: boolean;
+  verified?: boolean;
+  identityPk?: string;
+  code?: number;
+  name?: string;
+  detail?: string;
+  retryAfterSeconds?: number;
+  data?: ArrayBuffer;
+  text?: string;
+  endKind?: number;
+  value?: number;
+  overflow?: boolean;
+}
+
 export interface VncCertificateInfo {
   ok: boolean;
   host: string;
@@ -928,7 +1110,29 @@ export interface VncCertificateProbePromise extends Promise<VncCertificateInfo> 
   requestId: number;
 }
 
+export interface RdpUdpStats {
+  buildSupported: boolean;
+  experimentalAllowed: boolean;
+  policyRequested: boolean;
+  routeEligible: boolean;
+  serverOffered: boolean;
+  failedAfterReady: boolean;
+  tunnelState: number;
+  fallbackReason: number;
+  udpVersion: number;
+  channelMigrations: number;
+  wireBytesSent: number;
+  wireBytesReceived: number;
+  channelBytesSent: number;
+  channelBytesReceived: number;
+  /** Classes that moved to the tunnel: 1 graphics, 2 audio, 4 other, 8 bridged static channel. */
+  channelMask: number;
+  /** Milliseconds since the last valid UDP datagram; 0 unless the tunnel is ready. */
+  silenceMs: number;
+}
+
 export interface RdpRenderStats {
+  udp?: RdpUdpStats;
   paintCount: number;
   renderedPaintCount: number;
   firstPaintMs: number;
@@ -991,6 +1195,7 @@ export interface RdpRenderStats {
   desktopResizeInProgress: boolean;
   gfxChannelConnected: boolean;
   displayControlReady: boolean;
+  touchInputReady?: boolean;
   displayControlDisabled: boolean;
   displayRequestedWidth: number;
   displayRequestedHeight: number;
@@ -1014,6 +1219,16 @@ export interface RdpRenderStats {
   graphicsMode: string;
   /** Absent on native builds that predate graphics evidence. */
   gfxEvidence?: RdpGfxEvidenceStats;
+  /** Client H.264 capability checks. The actual wire codec is reported in gfxEvidence. */
+  h264Avc420Enabled?: boolean;
+  h264Avc444Enabled?: boolean;
+  h264DirectTextureEnabled?: boolean;
+  h264PerformanceEvidenceAvailable?: boolean;
+  h264PerformanceGainPermille?: number;
+  h264RequiredPerformanceGainPermille?: number;
+  h264Avc420Reason?: string;
+  h264Avc444Reason?: string;
+  h264DirectTextureReason?: string;
 }
 
 /**
@@ -1024,6 +1239,8 @@ export interface RdpRenderStats {
  */
 export interface RdpGfxEvidenceStats {
   requestedApplied: boolean;
+  /** The graphics mode choice this build honoured: 'auto', 'classic' or 'compat'. */
+  userGraphicsMode: string;
   compiledGfx: boolean;
   compiledH264: boolean;
   h264PathSafe: boolean;
@@ -1043,8 +1260,35 @@ export interface RdpGfxEvidenceStats {
   surfaceCommandBytes: number;
   avcSurfaceCommands: number;
   unknownCodecCommands: number;
+  /** Bit n: RDPGFX codec id n seen; bit 16: classic RemoteFX seen through SurfaceBits. */
   wireCodecMask: number;
+  /** Codec with the most commands across RDPGFX and classic RemoteFX; 'none' before any. */
   wireCodec: string;
+  /** SurfaceBits commands carrying a codec other than classic RemoteFX (NSCodec, raw bitmap). */
+  surfaceBitsOtherCommands: number;
+  /**
+   * One row per observed codec: commands, payload bytes, time spent in FreeRDP's
+   * decoder and failures. Classic RemoteFX (SurfaceBits, not RDPGFX) is the
+   * 'classic_remotefx' row; 'progressive_v2' rows count frames FreeRDP never draws.
+   */
+  codecs: RdpWireCodecStats[];
+}
+
+export interface RdpWireCodecStats {
+  codec: string;
+  commands: number;
+  bytes: number;
+  decodeUs: number;
+  decodeMaxUs: number;
+  failures: number;
+}
+
+export interface RdpRemoteMonitorRect {
+  left: number;
+  top: number;
+  right: number;
+  bottom: number;
+  primary: boolean;
 }
 
 export interface RdpDisplayLayoutRequest {
@@ -1061,6 +1305,11 @@ export interface RdpDisplayLayoutResult {
   accepted: boolean;
   code: string;
   message: string;
+}
+
+export interface VncViewSizeResult {
+  accepted: boolean;
+  code: string;
 }
 
 export interface RustDeskDiagnosticsSnapshot {
@@ -1089,7 +1338,10 @@ export interface RustDeskDiagnosticsSnapshot {
   qualityAppliedGeneration: number;
   qualityUpdateStatus: number;
   /** RustDesk peer extras (PeerInfo.platform_additions) and the last privacy-mode answer. */
+  /** true only when peerInstalledState === 1 (kept for older readers; false also means "unknown"). */
   peerInstalled?: boolean;
+  /** platform_additions.is_installed: 0 unknown (key absent, e.g. macOS peers), 1 installed, 2 not installed. */
+  peerInstalledState?: number;
   /** PeerInfo.sas_enabled: 0 unknown, 1 the peer runs as SYSTEM, 2 it does not (lock screen unreachable). */
   peerSasState?: number;
   /** 0 whole notches, 1 WHEEL_DELTA units (Windows peer), 2 pixels (macOS peer). */
@@ -1103,6 +1355,11 @@ export interface RustDeskDiagnosticsSnapshot {
   /** BackNotification.PrivacyModeState (0 unknown, 4 on, 8 off, 3 unsupported, 5 denied …) and its counter. */
   privacyState?: number;
   privacyGeneration?: number;
+  /** Listed privacy implementations: bit n-1 for code n (1 mag, 2 exclude-from-capture, 3 virtual display, 4 macOS). */
+  privacyImplMask?: number;
+  /** The implementation code of the last answer and why it failed (0 none … 15 other; see RustDeskLiveOptionsPolicy). */
+  privacyAnswerImpl?: number;
+  privacyDetailsCode?: number;
   videoMessages: number;
   receivedFrames: number;
   keyframes: number;
@@ -1166,6 +1423,35 @@ export interface RustDeskDiagnosticsSnapshot {
   queueDepth: number;
   queueMax: number;
   droppedFrames: number;
+  /** VNC decoder snapshots and queue admission; dequeue is not presentation proof. */
+  vncServerMessages?: number;
+  vncFramebufferUpdates?: number;
+  vncFramebufferRequests?: number;
+  vncDeferredRequests?: number;
+  vncServerTimeouts?: number;
+  vncRequestReissues?: number;
+  vncSecurityTypesOffered?: string;
+  vncSecurityType?: number;
+  vncSourceEncoding?: number;
+  vncPhase?: string;
+  vncRfbMinor?: number;
+  vncAppleRfb?: boolean;
+  vncFirstPixelOverdue?: boolean;
+  vncFirstFrameSamples?: number;
+  vncFirstFrameLitSamples?: number;
+  vncFlowAdvertised?: boolean;
+  vncFlowMode?: number;
+  vncFlowPeerContinuous?: boolean;
+  vncFlowFenceConfirmed?: boolean;
+  vncRawQueueAvailable?: boolean;
+  vncRawQueueSubmitted?: number;
+  vncRawQueueDequeued?: number;
+  vncRawQueueSuperseded?: number;
+  vncRawQueueRejected?: number;
+  vncRawQueueCopiedBytes?: number;
+  vncRawQueuePendingBytes?: number;
+  vncRawQueueInFlightBytes?: number;
+  vncRawQueuePeakOwnedBytes?: number;
   decoderBackend: string;
 }
 
@@ -1190,6 +1476,7 @@ export interface RustDeskDisplayInfo {
 }
 
 export interface VncDisplayCapabilities {
+  peerResizeSupported?: boolean;
   supported: boolean;
   mode: 'serverSelection' | 'unsupported';
   monitorCount: number;
@@ -1274,6 +1561,7 @@ export interface RemoteCursorSnapshot {
   height: number;
   hotX: number;
   hotY: number;
+  systemStyle?: number;
   /** True only for the RustDesk controller-side bootstrap arrow. */
   fallbackShape: boolean;
   protocolShapeAvailable: boolean;
@@ -1376,6 +1664,12 @@ export interface SessionRdpDrive {
 export const getSessionRdpDrive: (sessionId: number, generation: number) => SessionRdpDrive;
 export const getSessionRdpFileOfferProgress: (sessionId: number, generation: number) => SessionRdpFileOfferProgress;
 export const disableSessionRdpDrive: (sessionId: number, generation: number) => boolean;
+export const disableSessionRdpDriveAsync: (sessionId: number, generation: number) => Promise<boolean>;
+/** Hot mount 共享文件夹 (or replace the mounted folder/name) while the RDP session is connected. */
+export const enableSessionRdpDrive: (sessionId: number, generation: number, path: string, name: string) => boolean;
+/** RDP-20: main folder plus further folders, `extras` = [name, path, name, path, ...] (at most 3 pairs). */
+export const enableSessionRdpDrives: (sessionId: number, generation: number, path: string, name: string,
+  extras: string[]) => boolean;
 
 /** Only accepts a directory FD already opened through the authorized local provider. */
 export const openExclusiveTransferDirectory: (parentFd: number, leaf: string) => number;
@@ -1446,6 +1740,8 @@ export const renameSessionRemotePath: (sessionId: number, generation: number, pa
   newName: string) => number;
 export const getSessionRemoteDirectory: (sessionId: number, generation: number, transferId: number) => SessionRemoteDirectory;
 export const downloadSessionFileToFd: (sessionId: number, generation: number, path: string, fd: number, size: number, modifiedTime: number) => number;
+/** RDK-03: keep RustDesk file resume records in root/scope; an empty scope removes all of them. */
+export const configureRustDeskFileResume: (root: string, scope: string) => boolean;
 
 export interface SessionTransferPermissions {
   available: boolean;
@@ -1476,6 +1772,13 @@ export interface SessionTransferStatus {
 }
 
 export interface SessionConfig {
+  vncImageQualityPreset?: string;
+  vncPreferredEncoding?: string;
+  vncColorDepth?: string;
+  vncFrameRateLimit?: number;
+  /** Requested 0..9; used only by an available Tight/JPEG decoder. */
+  vncJpegQuality?: number;
+  vncJpegEnabled?: boolean;
   protocol: string;
   host: string;
   port: number;
@@ -1488,7 +1791,20 @@ export interface SessionConfig {
   gatewayPort: number;
   rdpEndpointMode?: RdpEndpointMode;
   rdpGatewayTransport?: RdpGatewayTransport;
+  /** Experimental, device-local opt-in. Native Release always uses TCP. */
+  rdpTransportPolicy?: 'tcp' | 'auto';
+  /**
+   * Graphics mode for this RDP host: 'auto' (negotiated default), 'classic' (RDPGFX off, classic RemoteFX on)
+   * or 'compat' (RDPGFX and RemoteFX off). Unknown values are rejected. Release builds treat anything but
+   * 'auto' as 'auto'; `gfxEvidence.userGraphicsMode` reports the value actually honoured.
+   */
+  rdpGraphicsMode?: 'auto' | 'classic' | 'compat';
   rdpGatewayServerName?: string;
+  /** RDP-20: the RD Gateway signs in with its own account instead of the host's (default false). */
+  rdpGatewaySeparateCredentials?: boolean;
+  rdpGatewayUsername?: string;
+  rdpGatewayPassword?: string;
+  rdpGatewayDomain?: string;
   domain: string;
   codec: string;
   multiMonitor: boolean;
@@ -1503,8 +1819,6 @@ export interface SessionConfig {
   rdpDesktopPhysicalWidthMm?: number;
   rdpDesktopPhysicalHeightMm?: number;
   rdpDesktopOrientation?: number;
-  /** Debug only: load the MS-RDPEWA channel so the remote session can use a local USB security key. */
-  rdpSecurityKeyRedirect?: boolean;
   rdpAuthIdentityMode?: number; // 0=MicrosoftAccount\email, 1=domain MicrosoftAccount, 2=bare email, 3=.\AzureAD\email, 4=domain AzureAD
   rdpAuthMode?: 'password' | 'blank_password' | 'restricted_admin';
   rdpRestrictedAdminSecretSource?: 'ntlm_hash';
@@ -1517,11 +1831,14 @@ export interface SessionConfig {
   /** Optional LANG sent as an SSH channel environment request before PTY/shell startup. */
   sshLocale?: string;
   sshProxyType?: 'direct' | 'http_connect' | 'socks5' | 'frp_tcp' | 'frp_visitor' |
-    'frp_stcp' | 'frp_sudp' | 'frp_xtcp' | 'ssh_jump' | 'legacy_gateway';
+    'frp_stcp' | 'frp_sudp' | 'frp_xtcp' | 'ssh_jump' | 'rustdesk_port_forward' | 'legacy_gateway';
   sshProxyHost?: string;
   sshProxyPort?: number;
   sshProxyUsername?: string;
   sshProxyPassword?: string;
+  /** rustdesk_port_forward only: the rendezvous server key (public key, or shared access key) and Server Pro token. Transient. */
+  sshRustDeskServerKey?: string;
+  sshRustDeskToken?: string;
   sshProxyAuthMethod?: 'password' | 'publickey' | 'kbd-interactive';
   sshProxyPrivateKeyPem?: string;
   sshProxyPrivateKeyPassphrase?: string;
@@ -1531,7 +1848,14 @@ export interface SessionConfig {
   expectedHostKeyRawBase64?: string;
   expectedHostKeyFingerprintSha256?: string;
   sshHostKeyPromptEnabled?: boolean;
+  sshTargetHostKeyStrict?: boolean;
   sshTrustHostId?: string;
+  /** Per-host 「兼容老旧设备」: also offer SHA-1 key exchange, ssh-rsa/ssh-dss host keys and hmac-sha1. */
+  sshLegacyAlgorithms?: boolean;
+  /** Per-host zlib@openssh.com compression. */
+  sshCompression?: boolean;
+  /** Per-host built-in SSH agent forwarding of this host's key (interactive sessions only). */
+  sshAgentForwarding?: boolean;
   sshHostKeyRouteIdentity?: string;
   sshJumpHostKeyRawBase64?: string;
   sshJumpHostKeyFingerprintSha256?: string;
@@ -1562,9 +1886,12 @@ export interface SessionConfig {
   rdLanDiscovery?: boolean;  // LAN发现
   rdPrivacyMode?: boolean;   // 隐私模式
   rdAudioEnabled?: boolean;   // 远端音频
+  micEnabled?: boolean;       // RDP/RustDesk: 本机麦克风发往远端（须已有麦克风权限）
   rdClipboardEnabled?: boolean; // RDP 剪贴板重定向
   rdDriveName?: string;       // RDP Windows 侧共享盘名称
   rdDrivePath?: string;       // RDP 本地重定向盘路径
+  /** RDP-20: further shared folders, [name, path, name, path, ...] (at most 3 pairs). */
+  rdDriveExtras?: string[];
   rdPasswordMode?: number;   // 0=一次性, 1=永久
   rdAuthMode?: number;       // 0=设备密码, 1=请求被控端点击批准
   rdPasswordLength?: number; // 临时密码长度 (6/8/10)
@@ -1581,7 +1908,7 @@ export interface SessionConfig {
 }
 
 export type SshRouteType = 'direct' | 'http_connect' | 'socks5' | 'frp_tcp' |
-  'ssh_jump' | 'frp_visitor' | 'frp_stcp' | 'frp_sudp' | 'frp_xtcp';
+  'ssh_jump' | 'frp_visitor' | 'frp_stcp' | 'frp_sudp' | 'frp_xtcp' | 'rustdesk_port_forward';
 
 export interface SshJumpHop {
   host: string;
@@ -1609,6 +1936,31 @@ export interface SshRoute {
   hops: SshJumpHop[];
   controlId?: string;
   connectTimeoutMs: number;
+  /** Present exactly when type is 'rustdesk_port_forward'. */
+  rustdesk?: SshRustDeskRoute;
+}
+
+/**
+ * Where an SSH-over-RustDesk tunnel goes. Non-secret metadata only. endpointHost/host of the connection are the
+ * placeholder 'rustdesk-tunnel.invalid'; the real target is targetHost:targetPort here and nowhere else.
+ */
+export interface SshRustDeskRoute {
+  peerId: string;
+  direct: boolean;
+  serverHost: string;
+  serverPort: number;
+  relayHost?: string;
+  relayPort?: number;
+  /** 0 auto, 1 server public key, 2 shared access key. */
+  serverKeyMode: number;
+  targetHost: string;
+  targetPort: number;
+  /** The caller can show questions (device password, 2FA code, approval, plain-channel notice). */
+  allowInteractive: boolean;
+  /** The user already accepted sending credentials over an unencrypted channel. */
+  allowUnverifiedLogin: boolean;
+  /** Log in by asking the device's user to accept; no password is sent. */
+  requestApproval: boolean;
 }
 
 export interface SftpFileEntry {
@@ -1625,28 +1977,62 @@ export interface SftpFileEntry {
   mtime: number;
 }
 
+export interface SftpStatAsyncResult {
+  entry: SftpFileEntry | null;
+  errorCode: number;
+  transportLost?: boolean;
+  transportGeneration?: number;
+}
+export interface SftpSymlinkAsyncResult {
+  errorCode: number;
+  transportLost?: boolean;
+  target: string;
+}
+
 export interface SftpListAsyncResult {
   errorCode: number;
   transportLost?: boolean;
+  fileChannel?: number;
+  truncated?: boolean;
   entries: SftpFileEntry[];
 }
 
 export interface SftpReadAsyncResult {
   errorCode: number;
   transportLost?: boolean;
+  fileChannel?: number;
   data: ArrayBuffer;
 }
 
 export interface SftpWriteAsyncResult {
   errorCode: number;
   transportLost?: boolean;
+  fileChannel?: number;
   bytesWritten: number;
   durability?: 'durable' | 'unsupported' | 'failed';
 }
 
-export interface SftpMutationAsyncResult {
+/** 0=unknown 1=sftp 2=scp 3=shell(cat) 4=none — see ssh_file_fallback.h */
+export interface SshFileChannelAsyncResult {
   errorCode: number;
   transportLost?: boolean;
+  fileChannel: number;
+}
+
+export interface RemoteStreamOpenAsyncResult {
+  errorCode: number;
+  transportLost?: boolean;
+  fileChannel?: number;
+  streamId: number;
+  /** SCP downloads report the remote size; shell streams report -1. */
+  remoteSize: number;
+}
+
+export interface SftpMutationAsyncResult {
+  fsyncDegraded?: boolean;
+  errorCode: number;
+  transportLost?: boolean;
+  fileChannel?: number;
   atomic?: boolean;
 }
 
@@ -1684,7 +2070,8 @@ export interface SshAuthPromptRequest {
   instruction: string;
   prompts: SshAuthPrompt[];
   expiresAtMs: number;
-  kind: 'keyboard_interactive' | 'host_key';
+  kind: 'keyboard_interactive' | 'host_key' | 'rustdesk_password' | 'rustdesk_2fa' | 'rustdesk_approval' |
+    'rustdesk_security_notice';
   trustHostId: string;
   routeIdentity: string;
   endpointHost: string;
@@ -1696,6 +2083,8 @@ export interface SshAuthPromptRequest {
   hostKeyRawBase64: string;
   expectedHostKeyFingerprintSha256: string;
   hostKeyChanged: boolean;
+  /** rustdesk_* questions: wrong answers left before the device login fails (0 otherwise). */
+  attemptsRemaining?: number;
 }
 
 export interface SshAuthPromptResponse {
@@ -1720,6 +2109,8 @@ export interface SshSessionSnapshot {
   port: number;
   backgroundLimited: boolean;
   lastEventType: string;
+  /** SSH over RustDesk: 0 not a tunnel / unknown, 1 unencrypted, 2 encrypted, 3 encrypted + device identity verified. */
+  rustdeskChannelSecurity?: number;
 }
 
 export interface SshEventEnvelope {
@@ -1734,6 +2125,11 @@ export interface SshEventEnvelope {
   priority: number;
   type: string;
   payloadJson?: string;
+}
+
+export interface SshLifecycleNotice {
+  sessionId: number;
+  generation: number;
 }
 
 export interface SshSessionEventsResult {
@@ -1871,7 +2267,9 @@ export enum ConnectionState {
 export enum MouseButton {
   LEFT = 0,
   MIDDLE = 1,
-  RIGHT = 2
+  RIGHT = 2,
+  BACK = 4,
+  FORWARD = 5
 }
 
 export interface TerminalCoreCell {
@@ -1934,6 +2332,14 @@ export interface SshPrivateKeyInfo {
   error: string;
 }
 
+export interface SshWakeRelayResult {
+  ok: boolean;
+  /** Tool that sent the packet on the relay (wakeonlan, python3, etherwake, ...). */
+  tool: string;
+  code: number;
+  message: string;
+}
+
 export interface SshPublicKeyInstallResult {
   ok: boolean;
   alreadyInstalled: boolean;
@@ -1974,22 +2380,31 @@ export interface SshHostKeyInfo {
   errorMessage: string;
 }
 
-export interface AiTlsRequestOptions {
-  id: string;
-  address: string;
-  serverName: string;
-  port: number;
-  ca: string;
-  /** Compact invite: SHA-256 (base64url) of the CA to take from the server's chain; path must be /v1/ca. */
-  caSha256?: string;
-  certificate?: string;
-  privateKey?: string;
-  path: string;
-  body?: string;
-  timeoutMs: number;
-}
-export interface AiTlsResponse { status: number; body: ArrayBuffer; }
-export interface AiGeneratedIdentity { csr: string; privateKey: string; }
-export function aiTlsRequest(options: AiTlsRequestOptions, onChunk?: (data: ArrayBuffer) => void): Promise<AiTlsResponse>;
-export function aiGenerateIdentity(request: { id: string }): Promise<AiGeneratedIdentity>;
-export function aiCancelRequest(request: { id: string }): void;
+/** Debug-only fixed synthetic media fixtures; Release resolves a disabled stub. */
+export function runVncMediaProbe(): Promise<string>;
+export function runVncSoftwareProbe(): Promise<string>;
+export function runOwnedPlanarProbe(): Promise<string>;
+export function runPlanarGlColorProbe(): Promise<string>;
+export function runVncPlatformSamplesProbe(): Promise<string>;
+
+/** A page turning behind a wave (精简设置): see cpp/render/page_sweep.h. Sizes in vp unless they say px; colours are 4 x r, g, b. Returns the sweep's id, 0 when nothing can play. */
+export function pageSweepStart(surfaceId: string, bufferWidthPx: number, bufferHeightPx: number, width: number, height: number,
+  sourceX: number, sourceY: number, sourceWidth: number, sourceHeight: number, gatherMs: number, colors: number[],
+  oldPage: ArrayBuffer, oldWidthPx: number, oldHeightPx: number, eraseSource: boolean): number;
+/** A width and height of 0: the page under it is the same one. */
+export function pageSweepReveal(sweep: number, newPage: ArrayBuffer, widthPx: number, heightPx: number): boolean;
+/** -1 failed, 0 starting, 1 covering, 2 running, 3 cleared, 4 done. */
+export function pageSweepState(sweep: number): number;
+export function pageSweepStop(sweep: number): void;
+/** Readies the GPU ahead of a sweep that may come, and lets go of it when none did. */
+export function pageSweepWarm(): void;
+export function pageSweepCool(): void;
+/** A glass control (kind 0 a slider, 1 a switch, 2 a checkbox, 3 tabs) on a surface: see cpp/render/glass_control.h for what `params` are. 0 when it cannot be drawn. */
+export function glassCreate(surfaceId: string, kind: number, widthPx: number, heightPx: number, params: number[]): number;
+export function glassSet(id: number, params: number[]): void;
+/** The labels of tabs, over the whole of their canvas. */
+export function glassLabels(id: number, rgba: ArrayBuffer, widthPx: number, heightPx: number): void;
+export function glassDrawn(id: number): boolean;
+/** Gets ready to draw glass controls, off this thread. */
+export function glassWarm(): void;
+export function glassDestroy(id: number): void;

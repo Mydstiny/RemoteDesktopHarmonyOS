@@ -19,6 +19,22 @@ export function isHarmonySystemKeyEvent(keyCode: number, keyText: string | undef
   return name !== undefined && keyText !== undefined && keyText !== null && keyText.toUpperCase() === name;
 }
 
+const LOCAL_FULLSCREEN_REPEAT_GAP_MS: number = 700;
+
+/** The F11 that toggles the local window: pressed alone, and once per press however long it is held. */
+export class LocalFullscreenKeyGate {
+  private lastDownAt: number = 0;
+
+  /** A key that repeats arrives well inside the gap; an Up lost with the window's focus only delays the next press. */
+  pressed(nowMs: number): boolean {
+    const repeated: boolean = this.lastDownAt > 0 && nowMs - this.lastDownAt < LOCAL_FULLSCREEN_REPEAT_GAP_MS;
+    this.lastDownAt = nowMs;
+    return !repeated;
+  }
+
+  released(): void { this.lastDownAt = 0; }
+}
+
 /**
  * Search (9), media stop (11) and mute (22) are forwarded as those keys; Android/DOM tables
  * reuse the numbers (Tab, digits, D-pad Right), so forward them only when the event names

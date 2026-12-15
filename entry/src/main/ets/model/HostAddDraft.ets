@@ -1,5 +1,6 @@
 /** HostAddDraft — state owned by the modern add-host wizard until final save. */
 import { RemoteHost } from './RemoteHost';
+import { t } from '../services/i18n/I18nService';
 
 export class HostAddDraft {
   step: number = 0;
@@ -55,13 +56,13 @@ export class HostAddDraft {
   }
 
   validateCurrentStep(): string {
-    if (this.protocol === '') { return '请选择连接协议'; }
-    if (this.step >= 1 && this.label.trim() === '') { return '请输入主机名称'; }
+    if (this.protocol === '') { return t('nav_hosts.hostadddraft.d292fa', undefined, '请选择连接协议'); }
+    if (this.step >= 1 && this.label.trim() === '') { return t('nav_hosts.hostadddraft.a228ca', undefined, '请输入主机名称'); }
     if (this.step >= 1 && this.protocol !== 'rustdesk' && this.host.trim() === '') {
-      return '请输入主机地址';
+      return t('nav_hosts.hostadddraft.35bade', undefined, '请输入主机地址');
     }
     if (this.step >= 1 && this.protocol !== 'rustdesk' && (this.port <= 0 || this.port > 65535)) {
-      return '端口必须在 1-65535 之间';
+      return t('nav_hosts.hostadddraft.8f1a75', undefined, '端口必须在 1–65535 之间');
     }
     return '';
   }

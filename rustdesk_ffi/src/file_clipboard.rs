@@ -314,162 +314,33 @@ fn parse_descriptors(bytes: &[u8]) -> io::Result<Vec<ClipboardFileEntry>> {
     Ok(entries)
 }
 
-// The upstream field is a one-level JSON dictionary. Parse tokens, rather than searching inside
-// unrelated strings, so a nested/quoted has_file_clipboard value cannot enable a capability.
 fn json_file_capability(input: &str) -> bool {
-    fn whitespace(b: &[u8], p: &mut usize) {
-        while *p < b.len() && b[*p].is_ascii_whitespace() {
-            *p += 1;
-        }
-    }
-    fn string<'a>(b: &'a [u8], p: &mut usize) -> Option<&'a [u8]> {
-        if b.get(*p) != Some(&b'"') {
-            return None;
-        }
-        *p += 1;
-        let start = *p;
-        while let Some(&v) = b.get(*p) {
-            if v == b'"' {
-                let out = &b[start..*p];
-                *p += 1;
-                return Some(out);
-            }
-            if v < 0x20 {
-                return None;
-            }
-            if v == b'\\' {
-                *p += 1;
-                let escaped = *b.get(*p)?;
-                if escaped == b'u' {
-                    for _ in 0..4 {
-                        *p += 1;
-                        if !b.get(*p)?.is_ascii_hexdigit() {
-                            return None;
-                        }
-                    }
-                } else if !matches!(
-                    escaped,
-                    b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't'
-                ) {
-                    return None;
-                }
-            }
-            *p += 1;
-        }
-        None
-    }
-    fn value(b: &[u8], p: &mut usize, depth: usize) -> Option<()> {
-        if depth > 16 {
-            return None;
-        }
-        whitespace(b, p);
-        match *b.get(*p)? {
-            b'"' => {
-                string(b, p)?;
-            }
-            b'{' | b'[' => {
-                let object = b[*p] == b'{';
-                let close = if object { b'}' } else { b']' };
-                *p += 1;
-                whitespace(b, p);
-                if b.get(*p) == Some(&close) {
-                    *p += 1;
-                    return Some(());
-                }
-                loop {
-                    if object {
-                        whitespace(b, p);
-                        string(b, p)?;
-                        whitespace(b, p);
-                        if b.get(*p) != Some(&b':') {
-                            return None;
-                        }
-                        *p += 1;
-                    }
-                    value(b, p, depth + 1)?;
-                    whitespace(b, p);
-                    if b.get(*p) == Some(&close) {
-                        *p += 1;
-                        break;
-                    }
-                    if b.get(*p) != Some(&b',') {
-                        return None;
-                    }
-                    *p += 1;
-                }
-            }
-            _ => {
-                let start = *p;
-                while *p < b.len()
-                    && !matches!(b[*p], b',' | b']' | b'}' | b' ' | b'\r' | b'\n' | b'\t')
-                {
-                    *p += 1;
-                }
-                let token = std::str::from_utf8(&b[start..*p]).ok()?;
-                if !matches!(token, "true" | "false" | "null") && token.parse::<f64>().is_err() {
-                    return None;
-                }
-            }
-        }
-        Some(())
-    }
-    if input.len() > 65536 {
-        return false;
-    }
-    let b = input.as_bytes();
-    let mut p = 0;
-    whitespace(b, &mut p);
-    if b.get(p) != Some(&b'{') {
-        return false;
-    }
-    p += 1;
-    let mut found = None;
-    loop {
-        whitespace(b, &mut p);
-        if b.get(p) == Some(&b'}') {
-            p += 1;
-            break;
-        }
-        let Some(key) = string(b, &mut p) else {
-            return false;
-        };
-        whitespace(b, &mut p);
-        if b.get(p) != Some(&b':') {
-            return false;
-        }
-        p += 1;
-        whitespace(b, &mut p);
-        let start = p;
-        if value(b, &mut p, 0).is_none() {
-            return false;
-        }
-        if key == b"has_file_clipboard" {
-            if found.is_some() {
-                return false;
-            }
-            found = Some(&b[start..p] == b"true");
-        }
-        whitespace(b, &mut p);
-        if b.get(p) == Some(&b'}') {
-            p += 1;
-            break;
-        }
-        if b.get(p) != Some(&b',') {
-            return false;
-        }
-        p += 1;
-    }
-    whitespace(b, &mut p);
-    p == b.len() && found == Some(true)
+    crate::platform_additions::parse(input).is_some_and(|additions| {
+        matches!(additions.get("has_file_clipboard"), Some(crate::platform_additions::Value::Bool(true)))
+    })
 }
 fn version_at_least(version: &str, minimum: (u32, u32, u32)) -> bool {
-    let parts = version
-        .split('.')
-        .take(3)
-        .map(|v| v.parse::<u32>().ok())
-        .collect::<Option<Vec<_>>>();
-    parts.is_some_and(|v| v.len() == 3 && (v[0], v[1], v[2]) >= minimum)
+    let core = version.trim_start_matches(['v', 'V']).split(['-', '+']).next().unwrap_or_default();
+    let mut parts = core.split('.');
+    let mut next = || {
+        let part = parts.next()?;
+        if !part.bytes().all(|ch| ch.is_ascii_digit()) { return None; }
+        crate::protocol::numeric_version_component(part)
+    };
+    matches!((next(), next(), next()), (Some(a), Some(b), Some(c)) if (a, b, c) >= minimum)
 }
+
+#[cfg(test)]
+#[test]
+fn clipboard_version_accepts_supported_prereleases_and_rejects_incomplete_versions() {
+    for version in ["1.4.0-nightly", "1.3.9-1", "v1.3.9+build.4", "1.3.9"] {
+        assert!(version_at_least(version, (1, 3, 9)), "{version}");
+    }
+    for version in ["1.3.8-2", "2.0", "1.3.x", "1.4.0bad", "1.foo.9"] {
+        assert!(!version_at_least(version, (1, 3, 9)), "{version}");
+    }
+}
+
 impl FileClipboard {
     pub fn new(clipboard: Arc<Mutex<crate::ClipboardSnapshot>>) -> Self {
         Self {
@@ -1625,14 +1496,26 @@ mod tests {
         assert!(controls.file_clipboard.configure(true));
         assert_eq!(controls.file_clipboard.snapshot().enabled, 0);
         let mut peer = PeerInfo::new();
-        peer.set_platform("Mac OS".into());
-        peer.set_version("1.3.8".into());
-        peer.set_platform_additions("{\"has_file_clipboard\":true}".into());
-        controls.file_clipboard.update_peer(&peer);
-        assert_eq!(controls.file_clipboard.snapshot().capable, 0);
-        peer.set_version("1.3.9".into());
-        controls.file_clipboard.update_peer(&peer);
-        assert_eq!(controls.file_clipboard.snapshot().enabled, 1);
+        let advertised = r#"{"has_file_clipboard":true}"#;
+        for (platform, version, additions, expected) in [
+            ("Mac OS", "1.3.8-nightly", advertised, false),
+            ("Mac OS", "1.3.9-1", advertised, true),
+            ("Windows", "v1.3.8+build.4", advertised, true),
+            ("Linux", "1.3.8-nightly", advertised, true),
+            ("MacOS", "1.4.0-nightly", advertised, true),
+            ("Android", "1.4.0-nightly", advertised, false),
+            ("Linux", "2.0", advertised, false),
+            ("Windows", "1.4.0-nightly", "{}", false),
+            ("Linux", "1.4.0-nightly", r#"{"has_file_clipboard":"true"}"#, false),
+        ] {
+            peer.set_platform(platform.into());
+            peer.set_version(version.into());
+            peer.set_platform_additions(additions.into());
+            controls.file_clipboard.update_peer(&peer);
+            let snapshot = controls.file_clipboard.snapshot();
+            assert_eq!(snapshot.capable, expected as u32, "{platform} {version} {additions}");
+            assert_eq!(snapshot.enabled, expected as u32, "{platform} {version} {additions}");
+        }
     }
     #[test]
     fn cliprdr_source_sequence_is_shared_and_stale_descriptor_responses_are_drained() {

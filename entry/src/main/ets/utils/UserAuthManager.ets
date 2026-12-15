@@ -7,6 +7,7 @@ import {
   showLockGateWithKinds
 } from '../components/LockGate';
 import { LockGateAuthKind } from '../services/LockGateAuthPolicy';
+import { t } from '../services/i18n/I18nService';
 
 export class UserAuthManager {
   authTypes: userAuth.UserAuthType[] = [
@@ -56,10 +57,12 @@ export class UserAuthManager {
       }
     }
     if (requestedKinds.length === 0) {
-      return Promise.reject(new Error('[UserAuth] 未指定可用的系统身份认证方式'));
+      return Promise.reject(new Error(t('common.userauthmanager.ed0d29', undefined, '[UserAuth] 未指定可用的系统身份认证方式')));
     }
     return showLockGateWithKinds(
-      this.widgetParam.title,
+      this.widgetParam.title === '请验证系统身份'
+        ? t('common.auth.verify_system_identity', undefined, '请验证系统身份')
+        : this.widgetParam.title,
       requestedKinds,
       this.authTrustLevel)
       .then((result: LockGateResult): userAuth.UserAuthResult => {
@@ -81,20 +84,20 @@ export class UserAuthManager {
 
   formatAuthErrorCode(code: number): string {
     switch (code) {
-      case 12500000: return '认证成功';
-      case 12500001: return '认证失败';
-      case 12500002: return '通用操作失败';
-      case 12500003: return '操作取消';
-      case 12500004: return '操作超时';
-      case 12500005: return '不支持的认证类型';
-      case 12500006: return '不支持的认证等级';
-      case 12500007: return '系统繁忙';
-      case 12500008: return '参数错误';
-      case 12500009: return '认证器已锁定';
-      case 12500010: return '用户未录入认证信息';
-      case 12500011: return '用户切换到自定义认证';
-      case 12500013: return 'PIN码已过期';
-      default: return '未知错误 (' + code + ')';
+      case 12500000: return t('common.auth.status.success', undefined, '认证成功');
+      case 12500001: return t('common.auth.status.fail', undefined, '认证失败');
+      case 12500002: return t('common.auth.status.general_error', undefined, '认证操作失败');
+      case 12500003: return t('common.auth.status.canceled', undefined, '已取消认证');
+      case 12500004: return t('common.auth.status.timeout', undefined, '操作超时');
+      case 12500005: return t('common.auth.status.type_not_support', undefined, '不支持的认证类型');
+      case 12500006: return t('common.auth.status.trust_level_not_support', undefined, '不支持的认证等级');
+      case 12500007: return t('common.auth.status.busy', undefined, '系统繁忙');
+      case 12500008: return t('common.auth.status.general_error', undefined, '参数错误');
+      case 12500009: return t('common.auth.status.locked', undefined, '认证器已锁定');
+      case 12500010: return t('common.auth.status.not_enrolled', undefined, '用户未录入认证信息');
+      case 12500011: return t('common.auth.status.canceled_from_widget', undefined, '用户切换到自定义认证');
+      case 12500013: return t('common.auth.status.pin_expired', undefined, 'PIN码已过期');
+      default: return t('common.auth.status.unknown', [{ key: 'code', value: code }], '未知错误 (' + code + ')');
     }
   }
 }

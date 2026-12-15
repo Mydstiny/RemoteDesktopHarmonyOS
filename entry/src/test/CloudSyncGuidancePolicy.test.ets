@@ -6,14 +6,14 @@ export default function cloudSyncGuidancePolicyTest(): void {
     it('describes_ready_cloud_without_claiming_system_switch_state', 0, (): void => {
       const detail = cloudSyncDetailSpec(true);
       expect(detail.statusAvailable).assertTrue();
-      expect(detail.statusText).assertEqual('应用端云数据库已就绪');
+      expect(detail.statusText).assertEqual('应用的云端连接已就绪');
       expect(detail.prerequisites.length).assertEqual(4);
     });
 
     it('describes_unavailable_cloud_as_an_app_connection_state', 0, (): void => {
       const detail = cloudSyncDetailSpec(false);
       expect(detail.statusAvailable).assertFalse();
-      expect(detail.statusText).assertEqual('应用暂未建立端云连接，请检查使用条件');
+      expect(detail.statusText).assertEqual('应用暂未连接到云端，请检查使用条件');
       expect(detail.statusText.indexOf('已关闭')).assertEqual(-1);
     });
 

@@ -206,13 +206,26 @@ export class MoonlightSessionRecoveryStore {
     if (next === null) { return null; }
     const unchanged: boolean = encodeMoonlightSessionRecoveryMarker(next) ===
       encodeMoonlightSessionRecoveryMarker(this.current);
-    if (!unchanged && !this.persist(next)) { return null; }
+    if (unchanged ? !this.storedValueIsCurrent() : !this.persist(next)) { return null; }
     this.current = next;
     return this.clone(next);
   }
 
+  isCurrentMarker(expected: MoonlightSessionRecoveryMarker): boolean {
+    return this.readyToMutate() && this.current !== null &&
+      encodeMoonlightSessionRecoveryMarker(this.current) === encodeMoonlightSessionRecoveryMarker(expected) &&
+      this.storedValueIsCurrent();
+  }
+
+  replaceCurrentMarker(expected: MoonlightSessionRecoveryMarker, next: MoonlightSessionRecoveryMarker): boolean {
+    if (!this.isCurrentMarker(expected) || this.binding === null || next.hostId !== this.hostId ||
+        !moonlightSessionRecoveryMarkerMatchesBinding(next, this.binding) || !this.persist(next)) { return false; }
+    this.current = this.clone(next);
+    return true;
+  }
+
   clear(sessionId: string = ''): boolean {
-    if (!this.readyToMutate()) { return false; }
+    if (!this.readyToMutate() || !this.storedValueIsCurrent()) { return false; }
     const expected: string = sessionId.trim().toLowerCase();
     if (expected.length > 0 &&
         (this.current === null || this.current.sessionId !== expected)) { return false; }
@@ -220,12 +233,12 @@ export class MoonlightSessionRecoveryStore {
     // If an upgrade successfully established the v2 host key but could not
     // remove its matching v1 shadow, clear the shadow first. Otherwise a
     // later bind could resurrect the already-finished session from v1.
-    if (this.migratedLegacyShadowRaw.length > 0 &&
-        !recoveryPreferenceAdapter.remove(
-          this.context as common.Context,
-          MOONLIGHT_SESSION_RECOVERY_PREFERENCES_NAME,
-          this.legacyPreferenceKey)) {
-      return false;
+    if (this.migratedLegacyShadowRaw.length > 0) {
+      const context = this.context as common.Context;
+      const legacy = recoveryPreferenceAdapter.read(context, MOONLIGHT_SESSION_RECOVERY_PREFERENCES_NAME,
+        this.legacyPreferenceKey);
+      if (!legacy.ok || (legacy.value === this.migratedLegacyShadowRaw && !recoveryPreferenceAdapter.remove(
+        context, MOONLIGHT_SESSION_RECOVERY_PREFERENCES_NAME, this.legacyPreferenceKey))) { return false; }
     }
     this.migratedLegacyShadowRaw = '';
     if (!recoveryPreferenceAdapter.remove(
@@ -252,6 +265,13 @@ export class MoonlightSessionRecoveryStore {
     this.readable = true;
     this.decodeCode = 'absent';
     return true;
+  }
+
+  private storedValueIsCurrent(): boolean {
+    if (this.context === null || this.preferenceKey.length === 0) { return false; }
+    const current = recoveryPreferenceAdapter.read(this.context, MOONLIGHT_SESSION_RECOVERY_PREFERENCES_NAME,
+      this.preferenceKey);
+    return current.ok && current.value === this.persistedRaw;
   }
 
   private readyToMutate(): boolean {
@@ -305,7 +325,7 @@ export class MoonlightSessionRecoveryStore {
 
   private persist(marker: MoonlightSessionRecoveryMarker): boolean {
     const raw: string = encodeMoonlightSessionRecoveryMarker(marker);
-    if (raw.length === 0 || this.context === null) { return false; }
+    if (raw.length === 0 || this.context === null || !this.storedValueIsCurrent()) { return false; }
     if (recoveryPreferenceAdapter.write(
       this.context, MOONLIGHT_SESSION_RECOVERY_PREFERENCES_NAME,
       this.preferenceKey, raw)) {

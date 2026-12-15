@@ -1,8 +1,15 @@
-import { SEARCH_CAPSULE_HEIGHT, SEARCH_CAPSULE_RADIUS, SEARCH_CAPSULE_TEXT, searchGlassShadow, searchGlassSheen } from '../../../common/SearchBarSurface';
+import { Palette, themePalette } from '../../../common/Theme';
+import { AppRadius, AppSize, AppSpace, AppType } from '../../../common/AppTokens';
+import { AppSettingsSwitchRow } from '../../AppSettingsSwitchRow';
+import { AppButton, AppButtonKind, AppButtonSize } from '../../ui/AppButton';
+import { AppGroup, AppGroupDivider } from '../../ui/AppGroup';
+import { AppIconButton, AppIconTone } from '../../ui/AppIconButton';
+import { SshSheetEmpty, SshSheetHeader, SshSheetSearch } from '../SshSheetParts';
 import {
   SshSessionLogDocumentV1,
   SshSessionLogSearchHitV1
 } from '../../../services/ssh/log/SshSessionLogPolicy';
+import { t, I18N_STORAGE_REVISION_KEY } from '../../../services/i18n/I18nService';
 
 /**
  * Local SSH session-log surface. It only renders sanitized policy output and
@@ -10,15 +17,15 @@ import {
  */
 @Component
 export struct SshSessionLogSheet {
+  @StorageProp('currentTheme') theme: string = 'light';
+  @StorageProp(I18N_STORAGE_REVISION_KEY) i18nRevision: number = 0;
   @StorageProp('accentColor') accentColor: string = '#007DFF';
-  @Prop sheetBackgroundColor: string = '#171D25';
-  // > 0: the sheet sizes to its content and only the body scrolls past this height.
-  @Prop maxBodyHeightVp: number = 0;
-  private fitContent(): boolean { return this.maxBodyHeightVp > 0; }
-  private bodyMaxHeight(): number { return this.fitContent() ? this.maxBodyHeightVp : 100000; }
+  /** The sheet sizes to its content and only the body scrolls past this height. */
+  @Prop maxBodyHeightVp: number = 600;
   @Prop document: SshSessionLogDocumentV1;
   @Prop results: Array<SshSessionLogSearchHitV1>;
   @Prop ready: boolean = false;
+  @Prop readOnly: boolean = false;
   @Prop hostLabel: string = '';
   @Prop query: string = '';
   @State bookmarkNote: string = '';
@@ -30,92 +37,103 @@ export struct SshSessionLogSheet {
     (_hit: SshSessionLogSearchHitV1, _note: string): void => {};
   onExport: () => void = (): void => {};
 
-  @Builder
-  private SettingRow(label: string, detail: string, enabled: boolean,
-    onChange: (value: boolean) => void) {
-    Row() {
-      Column() {
-        Text(label).fontSize(12).fontColor('#F2F4F7')
-        Text(detail).fontSize(10).fontColor('rgba(242,244,247,0.48)').margin({ top: 3 })
-      }.alignItems(HorizontalAlign.Start).layoutWeight(1)
-      Toggle({ type: ToggleType.Switch, isOn: enabled })
-        .selectedColor(this.accentColor).onChange(onChange)
+  private pal(): Palette { return themePalette(this.theme, this.accentColor); }
+
+  private directionLabel(direction: string): string {
+    return direction === 'input' ? t('ssh.ui.log_input', undefined, '输入', this.i18nRevision) :
+      t('ssh.ui.log_output', undefined, '输出', this.i18nRevision);
+  }
+
+  private emptyMessage(): string {
+    if (!this.ready) { return t('ssh.sshsessionlogsheet.ab1ed5', undefined, '加密存储未解锁，日志功能已禁用', this.i18nRevision); }
+    if (this.readOnly) {
+      return t('ssh.sshsessionlogsheet.4b080f', undefined, '加密已关闭：已有日志可以查看，新内容不再记录。', this.i18nRevision);
     }
-    .width('100%').constraintSize({ minHeight: 48 })
-    .padding({ left: 12, right: 8, top: 6, bottom: 6 })
-    .borderRadius(10).backgroundColor('rgba(255,255,255,0.055)')
+    return t('ssh.sshsessionlogsheet.4f54b2', undefined, '没有匹配的日志', this.i18nRevision);
   }
 
   @Builder
-  private ResultList() {
-    Column({ space: 6 }) {
-      ForEach(this.results.slice(0, 80), (hit: SshSessionLogSearchHitV1): void => {
-        Row({ space: 8 }) {
-          Column() {
-            Text(hit.record.text).fontSize(11).fontFamily('monospace')
-              .fontColor('#F2F4F7').maxLines(3)
-              .textOverflow({ overflow: TextOverflow.Ellipsis }).width('100%')
-            Text(new Date(hit.record.timestamp).toLocaleTimeString() + ' · ' + hit.record.direction)
-              .fontSize(9).fontColor('rgba(242,244,247,0.45)').margin({ top: 3 })
-          }.alignItems(HorizontalAlign.Start).layoutWeight(1)
-          Button(hit.bookmarked ? '取消书签' : '书签').height(32).fontSize(10)
-            .padding({ left: 8, right: 8 }).backgroundColor('rgba(255,255,255,0.08)')
-            .onClick((): void => {
-              this.onToggleBookmark(hit, this.bookmarkNote.slice(0, 256));
-              this.bookmarkNote = '';
-            })
-        }.width('100%').constraintSize({ minHeight: 52 }).padding({ left: 10, right: 7 })
-          .borderRadius(8).backgroundColor('rgba(255,255,255,0.035)')
-      }, (hit: SshSessionLogSearchHitV1): string => hit.record.id)
-      if (this.results.length === 0) {
-        Text(this.ready ? '暂无匹配日志；日志默认关闭。' : '加密存储未解锁，日志功能已禁用')
-          .fontSize(10).fontColor('rgba(242,244,247,0.45)').padding(10)
+  private HeaderActions() {
+    AppButton({ label: t('ssh.sshsessionlogsheet.a2ce7c', undefined, '保存日志', this.i18nRevision),
+      kind: AppButtonKind.SECONDARY, buttonSize: AppButtonSize.SM,
+      isEnabled: this.document.chunks.length > 0, onTap: (): void => { this.onExport(); } })
+  }
+
+  @Builder
+  private SettingRows() {
+    AppSettingsSwitchRow({
+      title: t('ssh.sshsessionlogsheet.d8ffd9', undefined, '记录会话日志', this.i18nRevision),
+      detail: t('ssh.sshsessionlogsheet.c61457', undefined, '只在本机加密保存；认证、输入密码和全屏程序运行时自动暂停', this.i18nRevision),
+      isOn: this.document.settings.enabled,
+      onChange: (value: boolean): void => { this.onToggleEnabled(value); } })
+    AppGroupDivider({ pal: this.pal() })
+    AppSettingsSwitchRow({
+      title: t('ssh.sshsessionlogsheet.29483f', undefined, '暂停记录', this.i18nRevision),
+      detail: t('ssh.sshsessionlogsheet.c565ee', undefined, '暂停期间不写入新内容，已有日志仍可搜索', this.i18nRevision),
+      isOn: this.document.settings.paused, isEnabled: this.document.settings.enabled,
+      onChange: (value: boolean): void => { this.onTogglePaused(value); } })
+  }
+
+  @Builder
+  private ResultRows() {
+    ForEach(this.results.slice(0, 80), (hit: SshSessionLogSearchHitV1, index: number): void => {
+      if (index > 0) { AppGroupDivider({ pal: this.pal() }) }
+      Row({ space: AppSpace.md }) {
+        Column({ space: AppSpace.xxs }) {
+          Text(hit.record.text).fontSize(AppType.footnote.size).lineHeight(AppType.footnote.lineHeight)
+            .fontFamily('monospace').fontColor(this.pal().text).maxLines(3)
+            .textOverflow({ overflow: TextOverflow.Ellipsis }).width('100%')
+          Text(new Date(hit.record.timestamp).toLocaleTimeString() + ' · ' + this.directionLabel(hit.record.direction))
+            .fontSize(AppType.caption.size).fontColor(this.pal().text3).fontFeature('"tnum" on')
+        }.alignItems(HorizontalAlign.Start).layoutWeight(1)
+        AppIconButton({
+          symbol: hit.bookmarked ? $r('sys.symbol.bookmark_fill') : $r('sys.symbol.bookmark'),
+          label: hit.bookmarked ? t('ssh.sshsessionlogsheet.1deb7a', undefined, '取消书签', this.i18nRevision) :
+            t('ssh.sshsessionlogsheet.820f5b', undefined, '加书签', this.i18nRevision),
+          tone: hit.bookmarked ? AppIconTone.ACCENT : AppIconTone.PLAIN, selected: hit.bookmarked,
+          onTap: (): void => {
+            this.onToggleBookmark(hit, this.bookmarkNote.slice(0, 256));
+            this.bookmarkNote = '';
+          } })
       }
-    }.width('100%')
+      .width('100%').constraintSize({ minHeight: AppSize.settingsRowMinHeight })
+      .padding({ left: AppSpace.lg, right: AppSpace.sm, top: AppSpace.sm, bottom: AppSpace.sm })
+    }, (hit: SshSessionLogSearchHitV1): string => hit.record.id + (hit.bookmarked ? '1' : '0'))
+    if (this.results.length === 0) {
+      SshSheetEmpty({ symbol: $r('sys.symbol.doc_text'), message: this.emptyMessage() })
+    }
   }
 
   build() {
-    Column() {
-      Row() {
-        Column() {
-          Text('会话日志').fontSize(18).fontWeight(FontWeight.Medium).fontColor('#F2F4F7')
-          Text(this.hostLabel.length > 0 ? this.hostLabel : '本地加密 · 默认关闭')
-            .fontSize(10).fontColor('rgba(242,244,247,0.50)').margin({ top: 3 })
-        }.alignItems(HorizontalAlign.Start).layoutWeight(1)
-        Button('关闭').height(36).fontSize(11).backgroundColor('rgba(255,255,255,0.08)')
-          .onClick((): void => { this.onClose(); })
-      }.width('100%').padding({ left: 16, right: 16, top: 14, bottom: 10 })
-      TextInput({ text: this.query, placeholder: '搜索当前主机的脱敏日志' })
-        .height(SEARCH_CAPSULE_HEIGHT).fontSize(SEARCH_CAPSULE_TEXT).fontColor('#F2F4F7').placeholderFont({ size: SEARCH_CAPSULE_TEXT })
-        .padding({ left: 16, right: 16 })
-        .placeholderColor('rgba(242,244,247,0.40)')
-        .borderRadius(SEARCH_CAPSULE_RADIUS).backgroundColor('rgba(255,255,255,0.07)').linearGradient(searchGlassSheen(true)).backgroundBlurStyle(BlurStyle.Regular).shadow(searchGlassShadow(true))
-        .margin({ left: 16, right: 16, bottom: 10 })
-        .enableAutoFill(false)
-        .onChange((value: string): void => { this.onSearchChange(value.slice(0, 256)); })
+    Column({ space: AppSpace.lg }) {
+      SshSheetHeader({
+        title: t('ssh.sshsessionlogsheet.21bdf8', undefined, '会话日志', this.i18nRevision),
+        subtitle: this.hostLabel.length > 0 ? this.hostLabel :
+          t('ssh.sshsessionlogsheet.bac586', undefined, '本机加密保存，默认关闭', this.i18nRevision),
+        trailing: (): void => { this.HeaderActions() },
+        onClose: (): void => { this.onClose(); }
+      })
+      SshSheetSearch({ text: this.query,
+        placeholder: t('ssh.sshsessionlogsheet.a7254b', undefined, '搜索当前主机的日志', this.i18nRevision),
+        onChange: (value: string): void => { this.onSearchChange(value); } })
       Scroll() {
-        Column({ space: 10 }) {
-          Row({ space: 8 }) {
-            Button('保存脱敏日志').height(40).fontSize(11).layoutWeight(1)
-              .backgroundColor('rgba(255,255,255,0.08)').onClick(this.onExport)
-            Text(this.document.chunks.length.toString() + ' 个分块')
-              .fontSize(10).fontColor('rgba(242,244,247,0.48)')
-          }.width('100%')
-          TextInput({ text: this.bookmarkNote, placeholder: '书签备注（可选）' })
-            .height(38).fontSize(11).fontColor('#F2F4F7')
-            .placeholderColor('rgba(242,244,247,0.40)')
-            .backgroundColor('rgba(255,255,255,0.07)').borderRadius(9)
-            .onChange((value: string): void => { this.bookmarkNote = value.slice(0, 256); })
-          this.SettingRow('记录会话日志', '仅本机加密保存；认证、密码和 raw/fullscreen 会自动暂停',
-            this.document.settings.enabled, this.onToggleEnabled)
-          this.SettingRow('暂停记录', '暂停期间不写入新内容，已有日志仍可搜索',
-            this.document.settings.paused, this.onTogglePaused)
-          Text('日志结果').fontSize(12).fontWeight(FontWeight.Medium).fontColor('#F2F4F7')
-            .width('100%')
-          this.ResultList()
-        }.width('100%').padding({ left: 16, right: 16, bottom: 18 })
-      }.layoutWeight(this.fitContent() ? 0 : 1).constraintSize({ maxHeight: this.bodyMaxHeight() })
-        .width('100%').scrollBar(BarState.Auto)
-    }.width('100%').height(this.fitContent() ? 'auto' : '100%').backgroundColor(this.sheetBackgroundColor)
+        Column({ space: AppSpace.xl }) {
+          AppGroup() { this.SettingRows() }
+          if (this.results.length > 0) {
+            TextInput({ text: this.bookmarkNote,
+              placeholder: t('ssh.sshsessionlogsheet.ee1a46', undefined, '书签备注（可选）', this.i18nRevision) })
+              .width('100%').height(AppSize.minTouchTarget).fontSize(AppType.body.size).fontColor(this.pal().text)
+              .placeholderColor(this.pal().text3).caretColor(this.accentColor)
+              .backgroundColor(this.pal().surface).borderRadius(AppRadius.lg).enableAutoFill(false)
+              .onChange((value: string): void => { this.bookmarkNote = value.slice(0, 256); })
+          }
+          AppGroup({ title: t('ssh.sshsessionlogsheet.f524c4', undefined, '日志', this.i18nRevision) }) { this.ResultRows() }
+        }.width('100%').padding({ bottom: AppSpace.xxl })
+      }
+      .width('100%').constraintSize({ maxHeight: Math.max(160, this.maxBodyHeightVp) }).align(Alignment.Top)
+      .scrollBar(BarState.Auto).edgeEffect(EdgeEffect.Spring, { alwaysEnabled: false })
+    }
+    .width('100%')
+    .padding({ left: AppSpace.sheetPadding, right: AppSpace.sheetPadding, top: AppSpace.md })
   }
 }

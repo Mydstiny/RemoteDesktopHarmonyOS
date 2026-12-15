@@ -1,3 +1,4 @@
+import { t } from './i18n/I18nService';
 /**
  * Explicit remote-platform choice used when the native peer does not expose
  * PeerInfo yet.  The choice is deliberately session/generation scoped: a
@@ -65,7 +66,7 @@ export function remoteKeyboardLayoutForSession(selection: RemoteKeyboardLayoutSe
 }
 
 export function remoteKeyboardLayoutChoiceLabel(choice: RemoteKeyboardLayoutChoice): string {
-  if (choice === 'command') { return 'Command（手动选择）'; }
-  if (choice === 'ctrl') { return 'Ctrl（手动选择）'; }
-  return '未知平台（安全默认 Ctrl，未检测到 Windows）';
+  if (choice === 'command') { return t('settings.remotekeyboardlayoutselectio.805baf', undefined, 'Command（手动选择）'); }
+  if (choice === 'ctrl') { return t('settings.remotekeyboardlayoutselectio.8915f1', undefined, 'Ctrl（手动选择）'); }
+  return t('settings.remotekeyboardlayoutselectio.89002d', undefined, '未知平台（安全默认 Ctrl，未检测到 Windows）');
 }

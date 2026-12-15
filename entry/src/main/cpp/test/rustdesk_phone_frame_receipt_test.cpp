@@ -166,7 +166,7 @@ RDP_TEST_CASE(phone_callback_absence_and_failed_swap_do_not_acknowledge_a_frame)
     RDP_ASSERT_EQ(h.receipts, 0);
     bool swapSucceeded = false;
     callback.Set([&](const uint8_t*, size_t, int w, int height, int,
-                     const Render::PhoneDecodedFramePtr& actual) {
+                     const Render::PhoneDecodedFramePtr& actual, Render::PresentationGeometrySize) {
         if (swapSucceeded && actual) actual->presented(w, height);
         return swapSucceeded ? 0 : -1;
     });

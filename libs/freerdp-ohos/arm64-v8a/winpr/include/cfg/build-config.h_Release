@@ -7,6 +7,7 @@
 
 #define WINPR_INSTALL_PREFIX "/opt/freerdp-ohos/arm64-v8a"
 #define WINPR_INSTALL_SYSCONFDIR "/etc/opt/freerdp-ohos/arm64-v8a"
+#define WINPR_INSTALL_LOCALEDIR "/opt/freerdp-ohos/arm64-v8a/share/locale"
 
 #define WINPR_LIBRARY_PATH ""
 

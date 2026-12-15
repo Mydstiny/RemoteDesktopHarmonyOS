@@ -1,13 +1,25 @@
+import { parseRustDeskTransportEndpoint, rustDeskTransportHost } from './RustDeskTransportEndpointPolicy';
 /**
  * HostSyncService.ets — 远程主机配置管理 (CloudStore RDB + 端云自动同步)
  */
 import { relayEndpointSignature } from './RelayDirectoryPolicy';
 import { ConnectionHealth, RemoteHost } from '../model/RemoteHost';
+import { AccountSessionLease } from './AccountScopePolicy';
+import { rustDeskTunnelHostBridge } from './rustdesktunnel/RustDeskTunnelHostBridge';
+import { isRustDeskTunnelHostId } from './rustdesktunnel/RustDeskTunnelRoutePolicy';
 import { RustDeskRelayConfig } from '../model/RustDeskRelayConfig';
 import { RdpCredential } from '../model/RdpCredential';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { common } from '@kit.AbilityKit';
-import { CloudStore } from './CloudStore';
+import {
+  CloudSnapshotChangeReason,
+  CloudStore,
+  HostsSnapshotLoadResult,
+  RdpCredentialsSnapshotLoadResult,
+  RelaysSnapshotLoadResult
+} from './CloudStore';
+import { DataCrypto } from './DataCrypto';
+import { SensitiveDataBarrier } from './SensitiveDataBarrier';
 import { normalizeGroupId } from './HostWorkspacePolicy';
 import { RustDeskProPeer } from '../model/RustDeskProModels';
 import { reconcileRustDeskProHosts, RustDeskProReconcileResult } from './RustDeskProSyncPolicy';
@@ -29,6 +41,8 @@ import {
   rustDeskRelayIdFingerprint
 } from './RustDeskRelaySavePolicy';
 import {
+  HostSyncSnapshotRow,
+  hostSyncSnapshotRowsChanged,
   serializedSnapshotChanged,
   shouldKeepDeletedHost,
   shouldKeepLocalHostConfig
@@ -44,6 +58,7 @@ import {
 } from './LanHostAddressPolicy';
 import { KeyVaultService } from './KeyVaultService';
 import { AccountSessionCoordinator } from './AccountSessionCoordinator';
+import { ConnectionJournal } from './ConnectionJournal';
 import {
   hydrateRustDeskPeerTwoFactorHost,
   RUSTDESK_PEER_2FA_BINDING_VERSION,
@@ -59,6 +74,7 @@ import {
   RustDeskPeerTwoFactorLegacySource
 } from './RustDeskPeerTwoFactorLegacyMigration';
 import { RustDeskAuthDraftStore } from './RustDeskAuthDraftStore';
+import { HostDeletionCascadeService } from './HostDeletionCascadeService';
 import {
   EndpointAddressResult,
   EndpointServerIdentityResult,
@@ -67,6 +83,12 @@ import {
   parseEndpointServerIdentity
 } from './EndpointAddressPolicy';
 import { normalizeRdpClientHostname } from './RdpConnectionIdentityPolicy';
+
+interface HostSyncVisibleSnapshot {
+  hosts: Map<string, HostSyncSnapshotRow>;
+  credentials: Map<string, HostSyncSnapshotRow>;
+  relays: Map<string, HostSyncSnapshotRow>;
+}
 
 export class HostSyncService {
   private static instance: HostSyncService;
@@ -79,6 +101,7 @@ export class HostSyncService {
   private dataChangeListeners: Array<() => void> = [];
   private localHostObservationAt: Map<string, number> = new Map();
   private localHostConfigObservationAt: Map<string, number> = new Map();
+  private localRustDeskCredentialVersions: Map<string, number> = new Map();
   private deletedHostAt: Map<string, number> = new Map();
   private localRdpCredentialObservationAt: Map<string, number> = new Map();
   private deletedRdpCredentialAt: Map<string, number> = new Map();
@@ -90,6 +113,8 @@ export class HostSyncService {
   private readonly peerTwoFactorBindings: RustDeskPeerTwoFactorBindingStore =
     RustDeskPeerTwoFactorBindingStore.getInstance();
   private keyVaultListenerBound: boolean = false;
+  private cryptoStateListenerBound: boolean = false;
+  private cloudListenersBound: boolean = false;
 
   /** Canonicalizes every persisted endpoint before any endpoint-bound secret is written. */
   prepareHostNetworkEndpoints(host: RemoteHost): boolean {
@@ -102,7 +127,9 @@ export class HostSyncService {
       sourceHost = host.rustdeskDirectHost === '' ? host.host : host.rustdeskDirectHost;
       sourcePort = host.rustdeskDirectPort;
     }
-    const endpoint: EndpointAddressResult = parseEndpointFields(sourceHost, sourcePort);
+    const transport = host.protocol === 'rustdesk' && !host.rustdeskDirectEnabled
+      ? parseRustDeskTransportEndpoint(sourceHost, sourcePort) : null;
+    const endpoint: EndpointAddressResult = transport !== null ? transport : parseEndpointFields(sourceHost, sourcePort);
     const sshInterfaceScope: boolean = endpoint.ok && host.protocol === 'ssh' &&
       endpoint.endpoint.scopeKind === 'interface' && endpoint.endpoint.scope !== '';
     if (!endpoint.ok || (endpoint.endpoint.scope !== '' && !sshInterfaceScope)) {
@@ -111,7 +138,7 @@ export class HostSyncService {
         rustDeskRelayIdFingerprint(host.id));
       return false;
     }
-    const canonicalHost: string = endpointTransportHost(endpoint.endpoint);
+    const canonicalHost: string = transport !== null ? rustDeskTransportHost(transport) : endpointTransportHost(endpoint.endpoint);
     const canonicalPort: number = endpoint.endpoint.port;
     let canonicalGatewayHost: string = host.gatewayHost;
     let canonicalGatewayPort: number = host.gatewayPort;
@@ -207,6 +234,76 @@ export class HostSyncService {
     await this.initPromise;
   }
 
+  private clearLocalObservationGuards(): void {
+    this.localHostObservationAt.clear();
+    this.localHostConfigObservationAt.clear();
+    this.deletedHostAt.clear();
+    this.localRdpCredentialObservationAt.clear();
+    this.deletedRdpCredentialAt.clear();
+    this.localRelayObservationAt.clear();
+    this.deletedRelayAt.clear();
+  }
+
+  /** Synchronously zeroes decrypted secrets held in memory when E2EE locks (P0-3). */
+  private scrubInMemorySecretsOnLock(): void {
+    this.clearLocalObservationGuards();
+    RustDeskAuthDraftStore.getInstance().clearAll();
+    let changed: boolean = false;
+    this.hosts.forEach((host: RemoteHost): void => {
+      if (host.password !== '') {
+        host.passwordConfigured = true;
+        host.password = '';
+        changed = true;
+      }
+      if (host.sshKeyData !== '') {
+        host.sshKeyDataConfigured = true;
+        host.sshKeyData = '';
+        changed = true;
+      }
+      if (host.sshKeyPassphrase !== '') {
+        host.sshKeyPassphraseConfigured = true;
+        host.sshKeyPassphrase = '';
+        changed = true;
+      }
+      if (host.sshProxyPassword !== '') {
+        host.sshProxyPasswordConfigured = true;
+        host.sshProxyPassword = '';
+        changed = true;
+      }
+      if (host.sshProxyKeyPassphrase !== '') {
+        host.sshProxyKeyPassphraseConfigured = true;
+        host.sshProxyKeyPassphrase = '';
+        changed = true;
+      }
+    });
+    this.rdpCredentials.forEach((credential: RdpCredential): void => {
+      if (credential.password !== '') {
+        credential.passwordConfigured = true;
+        credential.password = '';
+        changed = true;
+      }
+    });
+    this.relays.forEach((relay: RustDeskRelayConfig): void => {
+      if (relay.apiPassword !== '') {
+        relay.apiPassword = '';
+        changed = true;
+      }
+      if (relay.key !== '') {
+        relay.key = '';
+        changed = true;
+      }
+      for (let i = 0; i < relay.accounts.length; i++) {
+        if (relay.accounts[i].password !== '') {
+          relay.accounts[i].password = '';
+          changed = true;
+        }
+      }
+    });
+    if (changed) {
+      this.emitDataChange();
+    }
+  }
+
   private async doInit(context: common.Context): Promise<void> {
     try {
       this.context = context;
@@ -215,26 +312,33 @@ export class HostSyncService {
         hilog.warn(0x0001, 'CloudSync',
           'RustDesk Peer 2FA 本机绑定仓库未就绪；绑定保持安全关闭');
       }
+      SensitiveDataBarrier.getInstance().ensureCryptoLockListenerBound();
       // CloudStore also publishes Moonlight local-overlay/cache changes.
       // Those rows are intentionally outside this service's ordinary host
       // signature, so force one downstream notification after a successful
       // reload event and let every host-card owner refresh its own protocol.
-      this.cloud.onCloudChange(() => { this.loadFromCloud(true); });
-      this.cloud.onCryptoReset(() => {
-        RustDeskAuthDraftStore.getInstance().clearAll();
-        this.hosts.clear();
-        this.localHostConfigObservationAt.clear();
-        this.deletedHostAt.clear();
-        this.rdpCredentials.clear();
-        this.relays.clear();
-        this.localRdpCredentialObservationAt.clear();
-        this.deletedRdpCredentialAt.clear();
-        this.localRelayObservationAt.clear();
-        this.deletedRelayAt.clear();
-        this.lastCloudSnapshotLoadedAt = 0;
-        this.emitDataChange();
-        hilog.info(0x0001, 'CloudSync', 'HostSyncService: 收到加密重置通知, 内存数据已清空');
-      });
+      if (!this.cloudListenersBound) {
+        this.cloudListenersBound = true;
+        this.cloud.onCloudChange((reason: CloudSnapshotChangeReason) => { this.loadFromCloud(true, reason); });
+        this.cloud.onCryptoReset(() => {
+          RustDeskAuthDraftStore.getInstance().clearAll();
+          this.hosts.clear();
+          this.rdpCredentials.clear();
+          this.relays.clear();
+          this.clearLocalObservationGuards();
+          this.lastCloudSnapshotLoadedAt = 0;
+          this.emitDataChange();
+          hilog.info(0x0001, 'CloudSync', 'HostSyncService: 收到加密重置通知, 内存数据已清空');
+        });
+      }
+      if (!this.cryptoStateListenerBound) {
+        this.cryptoStateListenerBound = true;
+        DataCrypto.getInstance().onStateChange((ready: boolean, configured: boolean): void => {
+          if (!ready && configured) {
+            this.scrubInMemorySecretsOnLock();
+          }
+        });
+      }
       this.ready = true;
       if (!this.keyVaultListenerBound) {
         this.keyVaultListenerBound = true;
@@ -245,40 +349,52 @@ export class HostSyncService {
         });
       }
       // 先恢复本地持久化缓存；云服务关闭/失败时也不能把 UI 变成空列表。
-      this.loadFromCloud();
-      this.debugDump('HostSyncService');
+      this.loadFromCloud(false, 'scope_change');
     } catch (err) {
+      this.ready = false;
       this.initPromise = null;
       hilog.error(0x0001, 'CloudSync', "HostSyncService init 失败: " + JSON.stringify(err));
     }
   }
 
-  private loadFromCloud(forceEmit: boolean = false): void {
+  private loadFromCloud(forceEmit: boolean = false, reason: CloudSnapshotChangeReason = 'cloud_event'): void {
+    const authoritative: boolean = reason !== 'cloud_event';
+    if (authoritative) {
+      this.clearLocalObservationGuards();
+    }
     if (!this.cloud.isReady()) { return; }
-    const beforeSignature: string = this.visibleDataSignature();
+    const before: HostSyncVisibleSnapshot | null = !forceEmit && !authoritative
+      ? this.visibleDataSnapshot() : null;
     const previousSnapshotAt: number = this.lastCloudSnapshotLoadedAt;
     try {
       const previousHosts: Map<string, RemoteHost> = new Map();
-      this.hosts.forEach((host: RemoteHost, hostId: string): void => {
-        previousHosts.set(hostId, host);
-      });
-      const list: RemoteHost[] = this.cloud.loadAllHosts();
+      if (!authoritative) {
+        this.hosts.forEach((host: RemoteHost, hostId: string): void => {
+          previousHosts.set(hostId, host);
+        });
+      }
+      const hostSnapshot: HostsSnapshotLoadResult = this.cloud.loadHostsSnapshot();
+      const dynamicSnapshot: HostsSnapshotLoadResult = this.cloud.loadDynamicLanHostsSnapshot();
+      if (!hostSnapshot.ok || !dynamicSnapshot.ok) {
+        throw new Error('current account host snapshot is unavailable');
+      }
+      const list: RemoteHost[] = hostSnapshot.hosts;
       hilog.info(0x0001, 'CloudSync', "HostSyncService.loadFromCloud: 主机=" + list.length.toString() + "条");
       this.hosts.clear();
       for (let i = 0; i < list.length; i++) {
         const next: RemoteHost = list[i];
-        const deletedAt: number = this.deletedHostAt.get(next.id) ?? 0;
-        if (shouldKeepDeletedHost(deletedAt, previousSnapshotAt)) { continue; }
+        const deletedAt: number = authoritative ? 0 : (this.deletedHostAt.get(next.id) ?? 0);
+        if (!authoritative && shouldKeepDeletedHost(deletedAt, previousSnapshotAt)) { continue; }
         if (deletedAt > 0) { this.deletedHostAt.delete(next.id); }
-        const local: RemoteHost | undefined = previousHosts.get(next.id);
-        const configObservedAt: number = this.localHostConfigObservationAt.get(next.id) ?? 0;
-        const observedAt: number = this.localHostObservationAt.get(next.id) ?? 0;
-        if (local !== undefined && shouldKeepLocalHostConfig(configObservedAt, previousSnapshotAt)) {
+        const local: RemoteHost | undefined = authoritative ? undefined : previousHosts.get(next.id);
+        const configObservedAt: number = authoritative ? 0 : (this.localHostConfigObservationAt.get(next.id) ?? 0);
+        const observedAt: number = authoritative ? 0 : (this.localHostObservationAt.get(next.id) ?? 0);
+        if (!authoritative && local !== undefined && shouldKeepLocalHostConfig(configObservedAt, previousSnapshotAt)) {
           // 主机新增/编辑是本地配置写入，云回调可能紧跟着带回旧快照。
           this.hosts.set(next.id, local.runtimeClone());
           continue;
         }
-        if (local !== undefined && observedAt > previousSnapshotAt) {
+        if (!authoritative && local !== undefined && observedAt > previousSnapshotAt) {
           // lastHealth/lastLatency 是本机连接观测，云回调不能用旧快照覆盖当前 UI。
           next.lastConnected = local.lastConnected;
           next.lastHealth = local.lastHealth;
@@ -291,7 +407,7 @@ export class HostSyncService {
         }
         this.hosts.set(next.id, next);
       }
-      const dynamicLanHosts: RemoteHost[] = this.cloud.loadAllDynamicLanHosts();
+      const dynamicLanHosts: RemoteHost[] = dynamicSnapshot.hosts;
       for (let i = 0; i < dynamicLanHosts.length; i++) {
         const dynamicHost: RemoteHost = dynamicLanHosts[i];
         if (this.hosts.has(dynamicHost.id)) {
@@ -300,20 +416,22 @@ export class HostSyncService {
             rustDeskRelayIdFingerprint(dynamicHost.id));
           continue;
         }
-        const deletedAt: number = this.deletedHostAt.get(dynamicHost.id) ?? 0;
-        if (!shouldKeepDeletedHost(deletedAt, previousSnapshotAt)) {
+        const deletedAt: number = authoritative ? 0 : (this.deletedHostAt.get(dynamicHost.id) ?? 0);
+        if (authoritative || !shouldKeepDeletedHost(deletedAt, previousSnapshotAt)) {
           this.hosts.set(dynamicHost.id, dynamicHost);
         }
       }
       // 本地新增后云快照可能暂时还没有该行；在没有更晚删除的情况下保留它。
-      previousHosts.forEach((local: RemoteHost, hostId: string): void => {
-        const configObservedAt: number = this.localHostConfigObservationAt.get(hostId) ?? 0;
-        const deletedAt: number = this.deletedHostAt.get(hostId) ?? 0;
-        if (!this.hosts.has(hostId) && shouldKeepLocalHostConfig(configObservedAt, previousSnapshotAt) &&
-          !shouldKeepDeletedHost(deletedAt, previousSnapshotAt)) {
-          this.hosts.set(hostId, local.runtimeClone());
-        }
-      });
+      if (!authoritative) {
+        previousHosts.forEach((local: RemoteHost, hostId: string): void => {
+          const configObservedAt: number = this.localHostConfigObservationAt.get(hostId) ?? 0;
+          const deletedAt: number = this.deletedHostAt.get(hostId) ?? 0;
+          if (!this.hosts.has(hostId) && shouldKeepLocalHostConfig(configObservedAt, previousSnapshotAt) &&
+            !shouldKeepDeletedHost(deletedAt, previousSnapshotAt)) {
+            this.hosts.set(hostId, local.runtimeClone());
+          }
+        });
+      }
       // 旧版本把 RustDesk 直连 peer 端口默认写成 ID server 的 21116。
       // 官方 peer TCP 入口是 21118；仅迁移“直连开关开启且两个端口都仍为旧默认”的记录。
       let migratedDirectHosts: boolean = false;
@@ -326,7 +444,7 @@ export class HostSyncService {
         next.port = RUSTDESK_PEER_TCP_PORT;
         next.rustdeskDirectPort = RUSTDESK_PEER_TCP_PORT;
         const localOnly: boolean = lanHostUsesLocalOnlyStorage(next);
-        const persisted: boolean = !this.ready || (localOnly
+        const persisted: boolean = this.ready && (localOnly
           ? this.cloud.updateDynamicLanHost(next) : this.cloud.updateHost(next));
         if (!persisted) {
           hilog.warn(0x0001, 'CloudSync',
@@ -345,64 +463,79 @@ export class HostSyncService {
     // 同时加载中继服务器配置
     try {
       const previousCredentials: Map<string, RdpCredential> = new Map();
-      this.rdpCredentials.forEach((credential: RdpCredential, credentialId: string): void => {
-        previousCredentials.set(credentialId, credential);
-      });
-      const credentials: RdpCredential[] = this.cloud.loadAllRdpCredentials();
+      if (!authoritative) {
+        this.rdpCredentials.forEach((credential: RdpCredential, credentialId: string): void => {
+          previousCredentials.set(credentialId, credential);
+        });
+      }
+      const credentialSnapshot: RdpCredentialsSnapshotLoadResult =
+        this.cloud.loadRdpCredentialsSnapshot();
+      if (!credentialSnapshot.ok) {
+        throw new Error('current account RDP credential snapshot is unavailable');
+      }
+      const credentials: RdpCredential[] = credentialSnapshot.credentials;
       hilog.info(0x0001, 'CloudSync', 'HostSyncService.loadFromCloud: RDP凭据=' + credentials.length.toString() + '条');
       this.rdpCredentials.clear();
       const loadedCredentialIds: Set<string> = new Set<string>();
       for (let i = 0; i < credentials.length; i++) {
         const cloudCredential: RdpCredential = credentials[i];
-        const deletedAt: number = this.deletedRdpCredentialAt.get(cloudCredential.id) ?? 0;
-        if (deletedAt > previousSnapshotAt) { continue; }
-        const localCredential: RdpCredential | undefined = previousCredentials.get(cloudCredential.id);
-        const observedAt: number = this.localRdpCredentialObservationAt.get(cloudCredential.id) ?? 0;
-        const next: RdpCredential = localCredential !== undefined && observedAt > previousSnapshotAt
+        const deletedAt: number = authoritative ? 0 : (this.deletedRdpCredentialAt.get(cloudCredential.id) ?? 0);
+        if (!authoritative && deletedAt > previousSnapshotAt) { continue; }
+        const localCredential: RdpCredential | undefined = authoritative ? undefined : previousCredentials.get(cloudCredential.id);
+        const observedAt: number = authoritative ? 0 : (this.localRdpCredentialObservationAt.get(cloudCredential.id) ?? 0);
+        const next: RdpCredential = !authoritative && localCredential !== undefined && observedAt > previousSnapshotAt
           ? localCredential.runtimeClone() : cloudCredential;
         this.rdpCredentials.set(next.id, next);
         loadedCredentialIds.add(next.id);
       }
       // 云端回调可能紧跟在本地写入之后；在本地观测更新的情况下，保留暂时缺失的行。
-      previousCredentials.forEach((credential: RdpCredential, credentialId: string): void => {
-        const observedAt: number = this.localRdpCredentialObservationAt.get(credentialId) ?? 0;
-        const deletedAt: number = this.deletedRdpCredentialAt.get(credentialId) ?? 0;
-        if (!loadedCredentialIds.has(credentialId) && observedAt > previousSnapshotAt &&
-          deletedAt <= previousSnapshotAt) {
-          this.rdpCredentials.set(credentialId, credential.runtimeClone());
-        }
-      });
+      if (!authoritative) {
+        previousCredentials.forEach((credential: RdpCredential, credentialId: string): void => {
+          const observedAt: number = this.localRdpCredentialObservationAt.get(credentialId) ?? 0;
+          const deletedAt: number = this.deletedRdpCredentialAt.get(credentialId) ?? 0;
+          if (!loadedCredentialIds.has(credentialId) && observedAt > previousSnapshotAt &&
+            deletedAt <= previousSnapshotAt) {
+            this.rdpCredentials.set(credentialId, credential.runtimeClone());
+          }
+        });
+      }
     } catch (err) {
       hilog.error(0x0001, 'CloudSync', 'HostSyncService.loadRdpCredentials 失败: ' + JSON.stringify(err));
     }
 
     // 同时加载中继服务器配置
     try {
-      const relays: RustDeskRelayConfig[] = this.cloud.loadAllRelays();
+      const relaySnapshot: RelaysSnapshotLoadResult = this.cloud.loadRelaysSnapshot();
+      if (!relaySnapshot.ok) {
+        throw new Error('current account relay snapshot is unavailable');
+      }
+      const relays: RustDeskRelayConfig[] = relaySnapshot.relays;
       hilog.info(0x0001, 'CloudSync', "HostSyncService.loadFromCloud: 中继=" + relays.length.toString() + "组");
       // Health probes are local observations. A distributed-table callback can
       // arrive with the previous cloud snapshot immediately after a local
       // probe was saved, so never roll a newer local result back to an older
       // health timestamp.
       const localRelays = new Map<string, RustDeskRelayConfig>();
-      this.relays.forEach((relay: RustDeskRelayConfig): void => { localRelays.set(relay.id, relay); });
+      if (!authoritative) {
+        this.relays.forEach((relay: RustDeskRelayConfig): void => { localRelays.set(relay.id, relay); });
+      }
       this.relays.clear();
       const loadedRelayIds: Set<string> = new Set<string>();
       for (let i = 0; i < relays.length; i++) {
         const next = RustDeskRelayConfig.fromJSON(relays[i].toJSON());
-        const deletedAt: number = this.deletedRelayAt.get(next.id) ?? 0;
-        if (shouldKeepDeletedRelay(deletedAt, next.updatedAt, previousSnapshotAt)) {
+        const deletedAt: number = authoritative ? 0 : (this.deletedRelayAt.get(next.id) ?? 0);
+        if (!authoritative && shouldKeepDeletedRelay(deletedAt, next.updatedAt, previousSnapshotAt)) {
           continue;
         }
         if (deletedAt > 0 && next.updatedAt >= deletedAt) {
           this.deletedRelayAt.delete(next.id);
         }
-        const local = localRelays.get(next.id);
-        const observedAt: number = this.localRelayObservationAt.get(next.id) ?? 0;
+        const local = authoritative ? undefined : localRelays.get(next.id);
+        const observedAt: number = authoritative ? 0 : (this.localRelayObservationAt.get(next.id) ?? 0);
         let chosen: RustDeskRelayConfig = next;
-        if (local && shouldKeepLocalRelayConfig(local.updatedAt, next.updatedAt, observedAt, previousSnapshotAt)) {
+        if (!authoritative && local && shouldKeepLocalRelayConfig(local.updatedAt, next.updatedAt, observedAt, previousSnapshotAt)) {
           chosen = RustDeskRelayConfig.fromJSON(local.toJSON());
-        } else if (local && local.healthCheckedAt > next.healthCheckedAt) {
+        } else if (!authoritative && local && local.healthCheckedAt > next.healthCheckedAt) {
           // 健康探测属于本机观测，即便云端配置更新，也不能把卡片状态回滚。
           chosen.healthStatus = local.healthStatus;
           chosen.healthLatency = local.healthLatency;
@@ -412,14 +545,16 @@ export class HostSyncService {
         loadedRelayIds.add(chosen.id);
       }
       // 本地保存后云回调可能暂时缺少该行；在没有更晚删除的情况下保留本地配置。
-      localRelays.forEach((local: RustDeskRelayConfig, relayId: string): void => {
-        const observedAt: number = this.localRelayObservationAt.get(relayId) ?? 0;
-        const deletedAt: number = this.deletedRelayAt.get(relayId) ?? 0;
-        if (!loadedRelayIds.has(relayId) && observedAt > previousSnapshotAt && deletedAt <= previousSnapshotAt) {
-          this.relays.set(relayId, RustDeskRelayConfig.fromJSON(local.toJSON()));
-        }
-      });
-      // Migrate older imports that were created before the relay endpoint
+      if (!authoritative) {
+        localRelays.forEach((local: RustDeskRelayConfig, relayId: string): void => {
+          const observedAt: number = this.localRelayObservationAt.get(relayId) ?? 0;
+          const deletedAt: number = this.deletedRelayAt.get(relayId) ?? 0;
+          if (!loadedRelayIds.has(relayId) && observedAt > previousSnapshotAt && deletedAt <= previousSnapshotAt) {
+            this.relays.set(relayId, RustDeskRelayConfig.fromJSON(local.toJSON()));
+          }
+        });
+      }
+      // Migrate older Pro imports that were created before the relay endpoint
       // was stored on the host record. Keep explicit direct-connect hosts
       // untouched; managed rendezvous hosts inherit the bound ID server.
       let migratedProHosts = false;
@@ -432,10 +567,11 @@ export class HostSyncService {
         const next = host.runtimeClone();
         next.host = relay.idServer;
         next.port = relay.idServerPort;
-        if (this.ready && !this.cloud.updateHost(next)) {
+        if (!this.ready || !this.cloud.updateHost(next)) {
           hilog.warn(0x0001, 'CloudSync',
             'Pro 主机路由迁移写入失败 hostId=' +
             rustDeskRelayIdFingerprint(hostId));
+          return;
         }
         this.hosts.set(hostId, next);
         migratedProHosts = true;
@@ -452,32 +588,34 @@ export class HostSyncService {
       hilog.error(0x0001, 'CloudSync', "HostSyncService.loadRelays 失败: " + JSON.stringify(err));
     }
     this.lastCloudSnapshotLoadedAt = Date.now();
-    const changed: boolean = serializedSnapshotChanged(beforeSignature, this.visibleDataSignature());
-    if (changed || forceEmit) {
+    if (before === null || this.visibleDataChanged(before)) {
       this.emitDataChange();
     } else {
       hilog.info(0x0001, 'CloudSync', 'HostSyncService.loadFromCloud: visible snapshot unchanged');
     }
   }
 
-  private visibleDataSignature(): string {
-    const hosts: string[] = [];
-    const credentials: string[] = [];
-    const relays: string[] = [];
-    this.hosts.forEach((host: RemoteHost): void => {
-      hosts.push(JSON.stringify(host.toJSON()) + '\n--runtime-secrets--\n' +
-        host.runtimeSecretStateSignature());
+  private visibleDataSnapshot(): HostSyncVisibleSnapshot {
+    const hosts: Map<string, HostSyncSnapshotRow> = new Map();
+    const credentials: Map<string, HostSyncSnapshotRow> = new Map();
+    const relays: Map<string, HostSyncSnapshotRow> = new Map();
+    this.hosts.forEach((host: RemoteHost, id: string): void => {
+      hosts.set(id, { values: host.toJSON(), runtimeSecretState: host.runtimeSecretStateSignature() });
     });
-    this.rdpCredentials.forEach((credential: RdpCredential): void => {
-      credentials.push(JSON.stringify(credential.toJSON()) + '\n--runtime-secrets--\n' +
-        credential.runtimeSecretStateSignature());
+    this.rdpCredentials.forEach((credential: RdpCredential, id: string): void => {
+      credentials.set(id, { values: credential.toJSON(), runtimeSecretState: credential.runtimeSecretStateSignature() });
     });
-    this.relays.forEach((relay: RustDeskRelayConfig): void => { relays.push(JSON.stringify(relay.toJSON())); });
-    hosts.sort();
-    credentials.sort();
-    relays.sort();
-    return hosts.join('\n') + '\n--credentials--\n' + credentials.join('\n') +
-      '\n--relays--\n' + relays.join('\n');
+    this.relays.forEach((relay: RustDeskRelayConfig, id: string): void => {
+      relays.set(id, { values: relay.toJSON(), runtimeSecretState: '' });
+    });
+    return { hosts, credentials, relays };
+  }
+
+  private visibleDataChanged(before: HostSyncVisibleSnapshot): boolean {
+    const after: HostSyncVisibleSnapshot = this.visibleDataSnapshot();
+    return hostSyncSnapshotRowsChanged(before.hosts, after.hosts) ||
+      hostSyncSnapshotRowsChanged(before.credentials, after.credentials) ||
+      hostSyncSnapshotRowsChanged(before.relays, after.relays);
   }
 
   isReady(): boolean {
@@ -492,6 +630,7 @@ export class HostSyncService {
     this.rdpCredentials.clear();
     this.localHostObservationAt.clear();
     this.localHostConfigObservationAt.clear();
+    this.localRustDeskCredentialVersions.clear();
     this.deletedHostAt.clear();
     this.localRdpCredentialObservationAt.clear();
     this.deletedRdpCredentialAt.clear();
@@ -510,7 +649,7 @@ export class HostSyncService {
       hilog.warn(0x0001, 'CloudSync',
         '账号切换后 RustDesk Peer 2FA 本机绑定仓库未就绪');
     }
-    this.loadFromCloud();
+    this.loadFromCloud(true, 'scope_change');
   }
 
   async whenReady(): Promise<void> {
@@ -713,7 +852,16 @@ export class HostSyncService {
   }
 
   getHost(id: string): RemoteHost | undefined {
-    return this.hosts.get(id);
+    const found: RemoteHost | undefined = this.hosts.get(id);
+    if (found !== undefined || !isRustDeskTunnelHostId(id)) { return found; }
+    // An `rdssh:` host is not in the map (so none of the forEach-over-all-hosts code can reach it and no observation
+    // write can put it in remotehosts). It is projected, per account, from the device-local tunnel table.
+    const bridge = rustDeskTunnelHostBridge();
+    return bridge === null ? undefined : bridge.projectedHost(id);
+  }
+
+  rustDeskTerminalCredentialVersion(id: string): number {
+    return this.localRustDeskCredentialVersions.get(id) ?? 0;
   }
 
   /**
@@ -730,6 +878,15 @@ export class HostSyncService {
   }
 
   addHost(host: RemoteHost): boolean {
+    if (!this.ready) {
+      hilog.warn(0x0001, 'CloudSync', 'HostSyncService.addHost refused: service not ready');
+      return false;
+    }
+    // Same for SSH-over-RustDesk hosts: they are created only by RustDeskTunnelHostService.
+    if (isRustDeskTunnelHostId(host.id)) {
+      hilog.error(0x0001, 'CloudSync', 'HostSyncService.addHost refused a RustDesk tunnel host');
+      return false;
+    }
     if (!host.id) { host.id = RemoteHost.generateId(); }
     if (!this.prepareHostNetworkEndpoints(host)) { return false; }
     host.createdAt = Date.now();
@@ -737,18 +894,16 @@ export class HostSyncService {
     this.localHostConfigObservationAt.set(host.id, observedAt);
     this.deletedHostAt.delete(host.id);
     const localOnly: boolean = lanHostUsesLocalOnlyStorage(host);
-    if (this.ready) {
-      const ok: boolean = localOnly
-        ? this.cloud.insertDynamicLanHost(host) : this.cloud.insertHost(host);
-      if (!ok) {
-        this.localHostConfigObservationAt.delete(host.id);
-        hilog.error(0x0001, 'CloudSync',
-          'HostSyncService.addHost: CloudStore 写入失败 hostId=' +
-          rustDeskRelayIdFingerprint(host.id));
-        return false;
-      }
-      if (!localOnly) { this.cloud.pushTable('remotehosts'); }
+    const ok: boolean = localOnly
+      ? this.cloud.insertDynamicLanHost(host) : this.cloud.insertHost(host);
+    if (!ok) {
+      this.localHostConfigObservationAt.delete(host.id);
+      hilog.error(0x0001, 'CloudSync',
+        'HostSyncService.addHost: CloudStore 写入失败 hostId=' +
+        rustDeskRelayIdFingerprint(host.id));
+      return false;
     }
+    if (!localOnly) { this.cloud.pushTable('remotehosts'); }
     scrubRustDeskPeerTwoFactorRuntime(host);
     if (host.protocol === 'rustdesk' && this.peerTwoFactorBindings.isLoaded()) {
       const endpoint: string = rustDeskPeerTwoFactorEndpointIdentity(host);
@@ -767,6 +922,16 @@ export class HostSyncService {
   }
 
   updateHost(host: RemoteHost): boolean {
+    if (!this.ready) {
+      hilog.warn(0x0001, 'CloudSync', 'HostSyncService.updateHost refused: service not ready');
+      return false;
+    }
+    if (isRustDeskTunnelHostId(host.id)) {
+      // Not refused: the host-key writer and the list's edit code save through here. Only the white-listed
+      // fields are taken, into the device-local tunnel table (never remotehosts, the cloud or localextensions).
+      const bridge = rustDeskTunnelHostBridge();
+      return bridge !== null && bridge.applyProjection(host);
+    }
     const current: RemoteHost | undefined = this.hosts.get(host.id);
     if (!current) { return false; }
     if (!this.prepareHostNetworkEndpoints(host)) { return false; }
@@ -819,35 +984,55 @@ export class HostSyncService {
     // cleared while its plaintext is unavailable. They must use the full
     // sensitive write path (and its unlock gate), not a personalization-only
     // update that would leave the encrypted column untouched.
+    const explicitClearFields: Set<string> = new Set<string>();
+    if (current.passwordConfigured && !host.passwordConfigured && host.password === '') {
+      explicitClearFields.add('passward');
+      explicitClearFields.add('password');
+    }
+    if (current.sshKeyDataConfigured && !host.sshKeyDataConfigured && host.sshKeyData === '') {
+      explicitClearFields.add('sshkeydata');
+    }
+    if (current.sshKeyPassphraseConfigured && !host.sshKeyPassphraseConfigured && host.sshKeyPassphrase === '') {
+      explicitClearFields.add('sshkeypassphrase');
+    }
+    if (current.sshProxyPasswordConfigured && !host.sshProxyPasswordConfigured && host.sshProxyPassword === '') {
+      explicitClearFields.add('sshproxypassword');
+    }
+    if (current.sshProxyKeyPassphraseConfigured && !host.sshProxyKeyPassphraseConfigured && host.sshProxyKeyPassphrase === '') {
+      explicitClearFields.add('sshproxykeypassphrase');
+    }
+    const clearArg: Set<string> | undefined = explicitClearFields.size > 0 ? explicitClearFields : undefined;
     const cloudBaseChanged: boolean = remoteHostCloudBaseChanged(current, host) ||
       current.runtimeSecretStateSignature() !== host.runtimeSecretStateSignature();
-    if (this.ready) {
-      const ok: boolean = storageScopeChanged
-        ? (nextLocalOnly ? this.cloud.moveSshHostToDeviceLocal(host) :
-          this.cloud.moveSshHostToCloud(host))
-        : (nextLocalOnly ? this.cloud.updateDynamicLanHost(host) :
-          (cloudBaseChanged ? this.cloud.updateHost(host) :
-            this.cloud.updateHostLocalPersonalization(host)));
-      if (!ok) {
-        if (removedPeerBinding !== null &&
-          !this.peerTwoFactorBindings.save(removedPeerBinding)) {
-          hilog.error(0x0001, 'CloudSync',
-            'failed to restore Peer 2FA binding after host update rollback hostId=' +
-            rustDeskRelayIdFingerprint(host.id));
-        }
-        if (!this.peerTwoFactorBindings.isLoaded() &&
-          this.refreshRustDeskPeerTwoFactorRuntime(false)) {
-          this.emitDataChange();
-        }
-        this.localHostConfigObservationAt.delete(host.id);
+    const ok: boolean = storageScopeChanged
+      ? (nextLocalOnly ? this.cloud.moveSshHostToDeviceLocal(host, clearArg) :
+        this.cloud.moveSshHostToCloud(host, clearArg))
+      : (nextLocalOnly ? this.cloud.updateDynamicLanHost(host, clearArg) :
+        (cloudBaseChanged ? this.cloud.updateHost(host, clearArg) :
+          this.cloud.updateHostLocalPersonalization(host)));
+    if (!ok) {
+      if (removedPeerBinding !== null &&
+        !this.peerTwoFactorBindings.save(removedPeerBinding)) {
         hilog.error(0x0001, 'CloudSync',
-          'HostSyncService.updateHost: CloudStore 写入失败 hostId=' +
+          'failed to restore Peer 2FA binding after host update rollback hostId=' +
           rustDeskRelayIdFingerprint(host.id));
-        return false;
       }
-      if (storageScopeChanged || (!nextLocalOnly && cloudBaseChanged)) {
-        this.cloud.pushTable('remotehosts');
+      if (!this.peerTwoFactorBindings.isLoaded() &&
+        this.refreshRustDeskPeerTwoFactorRuntime(false)) {
+        this.emitDataChange();
       }
+      this.localHostConfigObservationAt.delete(host.id);
+      hilog.error(0x0001, 'CloudSync',
+        'HostSyncService.updateHost: CloudStore 写入失败 hostId=' +
+        rustDeskRelayIdFingerprint(host.id));
+      return false;
+    }
+    if (host.protocol === 'rustdesk' && (current.password !== host.password ||
+      (current.passwordConfigured || current.password.length > 0) !== (host.passwordConfigured || host.password.length > 0))) {
+      this.localRustDeskCredentialVersions.set(host.id, this.rustDeskTerminalCredentialVersion(host.id) + 1);
+    }
+    if (storageScopeChanged || (!nextLocalOnly && cloudBaseChanged)) {
+      this.cloud.pushTable('remotehosts');
     }
     scrubRustDeskPeerTwoFactorRuntime(host);
     if (nextPeerEndpoint !== '' && this.peerTwoFactorBindings.isLoaded()) {
@@ -864,6 +1049,7 @@ export class HostSyncService {
 
   /** Accept only the fields an exact LAN discovery match is allowed to refresh. */
   updateDynamicLanAddress(host: RemoteHost): boolean {
+    if (!this.ready) { return false; }
     const current: RemoteHost | undefined = this.hosts.get(host.id);
     if (current === undefined || !lanHostUsesDynamicAddressStorage(current) ||
       !lanHostUsesDynamicAddressStorage(host) || current.protocol !== host.protocol ||
@@ -885,7 +1071,7 @@ export class HostSyncService {
         'HostSyncService.updateDynamicLanAddress: non-address change rejected');
       return false;
     }
-    if (this.ready && !this.cloud.updateDynamicLanHostAddress(expected)) {
+    if (!this.cloud.updateDynamicLanHostAddress(expected)) {
       return false;
     }
     this.hosts.set(expected.id, expected);
@@ -911,8 +1097,15 @@ export class HostSyncService {
   }
 
   removeHost(id: string): boolean {
+    if (!this.ready) {
+      hilog.warn(0x0001, 'CloudSync', 'HostSyncService.removeHost refused: service not ready');
+      return false;
+    }
     const current: RemoteHost | undefined = this.hosts.get(id);
     if (!current) { return false; }
+    const cascade: HostDeletionCascadeService = HostDeletionCascadeService.getInstance();
+    const observedAt: number = Date.now();
+    const sshDeletedAt: number = current.protocol === 'ssh' ? observedAt : 0;
     if (current.protocol === 'rustdesk' && !this.peerTwoFactorBindings.isLoaded()) {
       hilog.warn(0x0001, 'CloudSync',
         'RustDesk host deletion blocked because Peer 2FA store is unavailable hostId=' +
@@ -931,11 +1124,10 @@ export class HostSyncService {
       return false;
     }
     const localOnly: boolean = lanHostUsesLocalOnlyStorage(current);
-    const observedAt: number = Date.now();
     this.deletedHostAt.set(id, observedAt);
     this.localHostConfigObservationAt.delete(id);
-    if (this.ready && !(localOnly
-      ? this.cloud.deleteDynamicLanHost(id) : this.cloud.deleteHost(id))) {
+    if (!(localOnly
+      ? this.cloud.deleteDynamicLanHost(id, sshDeletedAt) : this.cloud.deleteHost(id, sshDeletedAt))) {
       for (let i = 0; i < removedBindings.length; i++) {
         if (!this.peerTwoFactorBindings.save(removedBindings[i])) {
           hilog.error(0x0001, 'CloudSync',
@@ -953,11 +1145,11 @@ export class HostSyncService {
     const result: boolean = this.hosts.delete(id);
     if (result) {
       this.localHostObservationAt.delete(id);
-      RustDeskAuthDraftStore.getInstance().clearHost(id);
+      cascade.afterRemoteHostDeleted(current, this.context);
       this.pendingPeerTwoFactorLegacyCandidates.delete(id);
+      if (!localOnly) { this.cloud.pushTable('remotehosts'); }
+      this.emitDataChange();
     }
-    if (result && this.ready && !localOnly) { this.cloud.pushTable('remotehosts'); }
-    if (result) { this.emitDataChange(); }
     return result;
   }
 
@@ -972,14 +1164,27 @@ export class HostSyncService {
   }
 
   async updateLastConnected(hostId: string): Promise<void> {
+    if (isRustDeskTunnelHostId(hostId)) {
+      const bridge = rustDeskTunnelHostBridge();
+      if (bridge !== null) { bridge.observe(hostId, Date.now(), 0, -1); }
+      return;
+    }
     const host = this.hosts.get(hostId);
     if (!host) { return; }
     const next: RemoteHost = host.runtimeClone();
     next.lastConnected = Date.now();
+    ConnectionJournal.connected(hostId, host.label, host.protocol);
     this.persistLocalHostObservation(hostId, next, true);
   }
 
   async updateConnectionHealth(hostId: string, latencyMs: number, markConnected: boolean = false): Promise<void> {
+    if (isRustDeskTunnelHostId(hostId)) {
+      const bridge = rustDeskTunnelHostBridge();
+      if (bridge !== null) {
+        bridge.observe(hostId, markConnected ? Date.now() : 0, latencyMs >= 0 ? Math.max(1, Math.floor(latencyMs)) : 0, -1);
+      }
+      return;
+    }
     const host = this.hosts.get(hostId);
     if (!host) { return; }
     const next: RemoteHost = host.runtimeClone();
@@ -1000,6 +1205,7 @@ export class HostSyncService {
     }
     if (markConnected) {
       next.lastConnected = Date.now();
+      ConnectionJournal.connected(hostId, host.label, host.protocol);
     }
     if (!markConnected && next.lastHealth === host.lastHealth && next.lastLatency === host.lastLatency) {
       return;
@@ -1013,6 +1219,11 @@ export class HostSyncService {
    * pending/online/offline transitions as one atomic UI observation.
    */
   updateLocalHostObservation(host: RemoteHost): void {
+    if (isRustDeskTunnelHostId(host.id)) {
+      const bridge = rustDeskTunnelHostBridge();
+      if (bridge !== null) { bridge.observe(host.id, host.lastConnected, host.lastLatency, host.lastHealth); }
+      return;
+    }
     if (!this.hosts.has(host.id)) { return; }
     const next: RemoteHost = host.runtimeClone();
     this.persistLocalHostObservation(host.id, next, false);
@@ -1064,37 +1275,54 @@ export class HostSyncService {
   }
 
   addRdpCredential(credential: RdpCredential): boolean {
+    if (!this.ready) {
+      hilog.warn(0x0001, 'CloudSync', 'HostSyncService.addRdpCredential refused: service not ready');
+      return false;
+    }
     if (!credential.id) { credential.id = RdpCredential.generateId(); }
     credential.createdAt = Date.now();
-    if (this.ready && !this.cloud.insertRdpCredential(credential)) { return false; }
+    if (!this.cloud.insertRdpCredential(credential)) { return false; }
     this.rdpCredentials.set(credential.id, credential);
     this.localRdpCredentialObservationAt.set(credential.id, Date.now());
     this.deletedRdpCredentialAt.delete(credential.id);
-    if (this.ready) { this.cloud.pushTable('rdpcredentials'); }
+    this.cloud.pushTable('rdpcredentials');
     this.emitDataChange();
     return true;
   }
 
   updateRdpCredential(credential: RdpCredential): boolean {
-    if (!this.rdpCredentials.has(credential.id)) { return false; }
-    if (this.ready && !this.cloud.updateRdpCredential(credential)) { return false; }
+    if (!this.ready) {
+      hilog.warn(0x0001, 'CloudSync', 'HostSyncService.updateRdpCredential refused: service not ready');
+      return false;
+    }
+    const currentCred: RdpCredential | undefined = this.rdpCredentials.get(credential.id);
+    if (currentCred === undefined) { return false; }
+    const allowExplicitClearPassword: boolean =
+      currentCred.passwordConfigured && !credential.passwordConfigured && credential.password === '';
+    if (!this.cloud.updateRdpCredential(credential, allowExplicitClearPassword)) { return false; }
     this.rdpCredentials.set(credential.id, credential);
     this.localRdpCredentialObservationAt.set(credential.id, Date.now());
     this.deletedRdpCredentialAt.delete(credential.id);
-    if (this.ready) { this.cloud.pushTable('rdpcredentials'); }
+    this.cloud.pushTable('rdpcredentials');
     this.emitDataChange();
     return true;
   }
 
   removeRdpCredential(id: string): boolean {
+    if (!this.ready) {
+      hilog.warn(0x0001, 'CloudSync', 'HostSyncService.removeRdpCredential refused: service not ready');
+      return false;
+    }
     if (!this.rdpCredentials.has(id)) { return false; }
     const detachedOriginals: RemoteHost[] = [];
     let detached: boolean = true;
     this.hosts.forEach((host: RemoteHost): void => {
-      if (host.rdpCredentialId === id) {
+      if (host.rdpCredentialId === id || host.rdpGatewayCredentialId === id) {
         const original: RemoteHost = host.runtimeClone();
         const next: RemoteHost = host.runtimeClone();
-        next.rdpCredentialId = '';
+        if (next.rdpCredentialId === id) { next.rdpCredentialId = ''; }
+        // A deleted Gateway credential returns the Gateway to the host's own account, as for any older host.
+        if (next.rdpGatewayCredentialId === id) { next.rdpGatewayCredentialId = ''; }
         if (this.updateHost(next)) { detachedOriginals.push(original); }
         else { detached = false; }
       }
@@ -1103,7 +1331,7 @@ export class HostSyncService {
       for (let i = 0; i < detachedOriginals.length; i++) { this.updateHost(detachedOriginals[i]); }
       return false;
     }
-    if (this.ready && !this.cloud.deleteRdpCredential(id)) {
+    if (!this.cloud.deleteRdpCredential(id)) {
       for (let i = 0; i < detachedOriginals.length; i++) { this.updateHost(detachedOriginals[i]); }
       return false;
     }
@@ -1111,7 +1339,7 @@ export class HostSyncService {
     if (!result) { return false; }
     this.localRdpCredentialObservationAt.delete(id);
     this.deletedRdpCredentialAt.set(id, Date.now());
-    if (this.ready) { this.cloud.pushTable('rdpcredentials'); }
+    this.cloud.pushTable('rdpcredentials');
     this.emitDataChange();
     return true;
   }
@@ -1157,6 +1385,7 @@ export class HostSyncService {
    * 只有 endpoint+port 唯一命中时才迁移；多个同 endpoint 配置保持未绑定，交给用户选择。
    */
   private bindUniqueUnboundRustDeskHost(relay: RustDeskRelayConfig): boolean {
+    if (!this.ready) { return false; }
     const relayHost: string = relay.idServer.trim().toLowerCase();
     if (relayHost.length === 0) { return false; }
     const relayPort: number = normalizeRustDeskPort(relay.idServerPort);
@@ -1180,7 +1409,7 @@ export class HostSyncService {
     next.rustdeskRelayId = relay.id;
     const observedAt: number = Date.now();
     this.localHostConfigObservationAt.set(next.id, observedAt);
-    if (this.ready && !this.cloud.updateHost(next)) {
+    if (!this.cloud.updateHost(next)) {
       this.localHostConfigObservationAt.delete(next.id);
       hilog.warn(0x0001, 'CloudSync',
         'RustDesk 旧主机 relay 绑定写入失败 hostId=' +
@@ -1193,11 +1422,25 @@ export class HostSyncService {
 
   /**
    * 将 Server Pro 地址簿 reconcile 到统一主机列表。
-   * 只创建/更新 sourceType=rustdesk_pro 的记录，绝不接管同 ID 的手动主机，
-   * 也不因一次同步缺少设备而删除已有记录。
+   * 同一中继、同一远程 ID 的手动中继主机直接由 Pro 接管（保留其 ID、名称、密码、分组），不再另建一张卡；
+   * 之前同步重复建出、且用户从未动过的 Pro 副本并入该主机后删除。不因一次同步缺少设备而删除已有记录。
+   * isReferenced 报告页面侧（分组、标签、工作区）是否引用某主机；被引用的副本不会被并掉。
    */
   reconcileRustDeskProHosts(relayId: string, accountId: string, peers: RustDeskProPeer[],
-    syncedAt: number = Date.now(), relayHost: string = '', relayPort: number = 21116): RustDeskProReconcileResult {
+    syncedAt: number = Date.now(), relayHost: string = '', relayPort: number = 21116,
+    isReferenced: (hostId: string) => boolean = (_hostId: string): boolean => true): RustDeskProReconcileResult {
+    if (!this.ready) {
+      hilog.warn(0x0001, 'CloudSync', 'HostSyncService.reconcileRustDeskProHosts refused: service not ready');
+      return {
+        hosts: this.getAllHosts(),
+        addedIds: [],
+        updatedIds: [],
+        missingIds: [],
+        adoptedIds: [],
+        removedIds: [],
+        mergedIntoIds: []
+      };
+    }
     let endpointHost = relayHost;
     let endpointPort = relayPort;
     if (endpointHost.length === 0) {
@@ -1208,7 +1451,9 @@ export class HostSyncService {
       }
     }
     const result = reconcileRustDeskProHosts(this.getAllHosts(), relayId, accountId, peers, syncedAt,
-      endpointHost, endpointPort);
+      endpointHost, endpointPort, (hostId: string): boolean => isReferenced(hostId) ||
+        !this.peerTwoFactorBindings.isLoaded() || this.peerTwoFactorBindings.list().some(
+          (binding: RustDeskPeerTwoFactorBinding): boolean => binding.hostId === hostId));
     const changedIds: Set<string> = new Set<string>();
     result.addedIds.forEach((id: string): void => { changedIds.add(id); });
     result.updatedIds.forEach((id: string): void => { changedIds.add(id); });
@@ -1223,7 +1468,7 @@ export class HostSyncService {
       this.localHostConfigObservationAt.set(id, observedAt);
       this.deletedHostAt.delete(id);
       if (!current) {
-        if (this.ready && !this.cloud.insertHost(next)) {
+        if (!this.cloud.insertHost(next)) {
           this.localHostConfigObservationAt.delete(id);
           hilog.error(0x0001, 'CloudSync', 'Pro 主机写入失败: ' + id);
           return;
@@ -1235,9 +1480,9 @@ export class HostSyncService {
       }
       const cloudBaseChanged: boolean = remoteHostCloudBaseChanged(current, next) ||
         current.runtimeSecretStateSignature() !== next.runtimeSecretStateSignature();
-      const persisted: boolean = !this.ready ||
-        (cloudBaseChanged ? this.cloud.updateHost(next) :
-          this.cloud.updateHostLocalPersonalization(next));
+      const persisted: boolean = cloudBaseChanged
+        ? this.cloud.updateHost(next)
+        : this.cloud.updateHostLocalPersonalization(next);
       if (!persisted) {
         this.localHostConfigObservationAt.delete(id);
         hilog.error(0x0001, 'CloudSync', 'Pro 主机更新失败: ' + id);
@@ -1247,8 +1492,15 @@ export class HostSyncService {
       changed = true;
       cloudChanged = cloudChanged || cloudBaseChanged;
     });
-    if (cloudChanged && this.ready) { this.cloud.pushTable('remotehosts'); }
+    if (cloudChanged) { this.cloud.pushTable('remotehosts'); }
     if (changed) { this.emitDataChange(); }
+    // Fold untouched duplicate Pro records only after the manual host they merge into has been saved as managed.
+    result.removedIds.forEach((id: string, index: number): void => {
+      const kept: RemoteHost | undefined = this.hosts.get(result.mergedIntoIds[index]);
+      if (kept === undefined || !kept.rustdeskProManaged || !this.removeHost(id)) {
+        hilog.warn(0x0001, 'CloudSync', 'Pro 重复主机未合并，保留两条记录: ' + rustDeskRelayIdFingerprint(id));
+      }
+    });
     return result;
   }
 
@@ -1542,6 +1794,10 @@ export class HostSyncService {
   }
 
   removeRelay(id: string): boolean {
+    if (!this.ready) {
+      hilog.warn(0x0001, 'CloudSync', 'HostSyncService.removeRelay refused: service not ready');
+      return false;
+    }
     if (!this.relays.has(id)) { return false; }
     const affected: RemoteHost[] = [];
     let allReferencesDetached: boolean = true;
@@ -1557,7 +1813,7 @@ export class HostSyncService {
       for (let i = 0; i < affected.length; i++) { this.updateHost(affected[i]); }
       return false;
     }
-    if (this.ready && !this.cloud.deleteRelay(id)) {
+    if (!this.cloud.deleteRelay(id)) {
       for (let i = 0; i < affected.length; i++) { this.updateHost(affected[i]); }
       return false;
     }

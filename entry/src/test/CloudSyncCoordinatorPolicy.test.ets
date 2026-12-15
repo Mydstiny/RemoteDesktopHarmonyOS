@@ -23,12 +23,15 @@ import {
   classifyCloudSyncFailure,
   classifyCloudSyncProgressCode,
   cloudSyncFailureMessage,
+  cloudSyncProgressFailureMessage,
+  CloudNetworkStrategyResetResult,
   coalesceAutomaticPush,
   exclusiveCloudOperationLeaseValid,
   exclusiveVncSelectionAdmissionAllowed,
   nextCloudSyncRetryDelayMs,
   mergeMutationRevisionMaps,
   mutationRevisionsAfterAcknowledgement,
+  resetCloudNetworkStrategyWithFallback,
   retryTablesStillSelected,
   retryVncTablesStillSelected,
   snapshotCloudSyncTables,
@@ -37,6 +40,7 @@ import {
   shouldProtectMoonlightBeforeEmptyCloudMaterialization,
   shouldRejectAutomaticEmptyCloudSnapshot,
   shouldDeferAutomaticPushDuringBootstrap,
+  shouldDeferAutomaticPushDuringDownload,
   shouldUseCloudFirstForInitialBootstrap,
   upsertAutomaticRetryRecord
 } from '../main/ets/services/CloudSyncCoordinatorPolicy';
@@ -206,7 +210,51 @@ export default function cloudSyncCoordinatorPolicyTest(): void {
       expect(classifyCloudSyncProgressCode(7)).assertEqual('network');
       expect(classifyCloudSyncProgressCode(3)).assertEqual('cloud_service');
       expect(classifyCloudSyncProgressCode(5)).assertEqual('cloud_service');
+      expect(classifyCloudSyncProgressCode(8)).assertEqual('cloud_service');
       expect(classifyCloudSyncProgressCode(1)).assertEqual('unknown');
+    });
+
+    it('formats_specific_messages_for_progress_codes_3_through_8', 0, (): void => {
+      expect(cloudSyncProgressFailureMessage(7, 'remotehosts', 'network')).assertContain('进度码 7');
+      expect(cloudSyncProgressFailureMessage(8, 'remotehosts', 'cloud_service')).assertContain('进度码 8');
+      expect(cloudSyncProgressFailureMessage(6, 'remotehosts', 'cloud_service')).assertContain('remotehosts');
+      expect(cloudSyncProgressFailureMessage(5, 'sshkeys', 'cloud_service')).assertContain('sshkeys');
+      expect(cloudSyncProgressFailureMessage(4, 'usersettings', 'cloud_service')).assertContain('usersettings');
+      expect(cloudSyncProgressFailureMessage(3, 'remotehosts', 'cloud_service')).assertContain('系统已关闭华为云空间同步');
+      expect(cloudSyncProgressFailureMessage(-1, '', 'network')).assertEqual(cloudSyncFailureMessage('network'));
+      expect(cloudSyncProgressFailureMessage(7, 'remotehosts', 'none')).assertEqual('');
+      // Higher-priority failure kinds must never be masked by a mismatched ProgressCode.
+      expect(cloudSyncProgressFailureMessage(4, 'usersettings', 'indeterminate'))
+        .assertEqual(cloudSyncFailureMessage('indeterminate'));
+      expect(cloudSyncProgressFailureMessage(7, 'remotehosts', 'unsafe_payload'))
+        .assertEqual(cloudSyncFailureMessage('unsafe_payload'));
+      expect(cloudSyncProgressFailureMessage(6, 'remotehosts', 'empty_snapshot'))
+        .assertEqual(cloudSyncFailureMessage('empty_snapshot'));
+    });
+
+    it('resets_cloud_network_strategy_with_wifi_cellular_fallback', 0, async (): Promise<void> => {
+      let defaultCalls: number = 0;
+      let fallbackCalls: number = 0;
+      const first: CloudNetworkStrategyResetResult = await resetCloudNetworkStrategyWithFallback(
+        async (): Promise<void> => { defaultCalls++; },
+        async (): Promise<void> => { fallbackCalls++; }
+      );
+      expect(first).assertEqual('default');
+      expect(defaultCalls).assertEqual(1);
+      expect(fallbackCalls).assertEqual(0);
+
+      const second: CloudNetworkStrategyResetResult = await resetCloudNetworkStrategyWithFallback(
+        async (): Promise<void> => { throw new Error('401'); },
+        async (): Promise<void> => { fallbackCalls++; }
+      );
+      expect(second).assertEqual('wifi_cellular_fallback');
+      expect(fallbackCalls).assertEqual(1);
+
+      const third: CloudNetworkStrategyResetResult = await resetCloudNetworkStrategyWithFallback(
+        async (): Promise<void> => { throw new Error('401'); },
+        async (): Promise<void> => { throw new Error('801'); }
+      );
+      expect(third).assertEqual('unchanged');
     });
 
     it('rejects_a_suspicious_empty_startup_snapshot_without_blocking_explicit_download', 0, (): void => {
@@ -334,6 +382,14 @@ export default function cloudSyncCoordinatorPolicyTest(): void {
       expect(shouldUseCloudFirstForInitialBootstrap(true)).assertFalse();
       expect(shouldDeferAutomaticPushDuringBootstrap('pending')).assertTrue();
       expect(shouldDeferAutomaticPushDuringBootstrap('ready')).assertFalse();
+    });
+
+    it('defers_pushes_requested_by_a_cloud_first_apply_instead_of_dropping_them', 0, (): void => {
+      expect(shouldDeferAutomaticPushDuringDownload('download_in_progress')).assertTrue();
+      expect(shouldDeferAutomaticPushDuringDownload('bootstrap_in_progress')).assertTrue();
+      expect(shouldDeferAutomaticPushDuringDownload('ready')).assertFalse();
+      expect(shouldDeferAutomaticPushDuringDownload('restore_quarantine')).assertFalse();
+      expect(shouldDeferAutomaticPushDuringDownload('blocked')).assertFalse();
     });
 
     it('never_marks_a_restore_quarantine_as_a_successful_startup_pull',

@@ -269,7 +269,7 @@ export default function moonlightHostAddFlowPolicyTest(): void {
       let begin: MoonlightHostAddBeginResult = beginMoonlightHostAddOperation(state, 'pair');
       state = setMoonlightHostAddPairingPin(begin.state, begin.key, '4821', 30000, 1000);
       expect(moonlightHostAddPinDigits(state).join('')).assertEqual('4821');
-      state = completeMoonlightHostAddPairing(state, begin.key, true, 2000);
+      state = completeMoonlightHostAddPairing(state, begin.key, true);
       expect(state.paired).assertTrue();
       expect(state.pairingPin).assertEqual('');
 
@@ -314,14 +314,14 @@ export default function moonlightHostAddFlowPolicyTest(): void {
       state = advanceMoonlightHostAddStep(state).state;
       let begin: MoonlightHostAddBeginResult = beginMoonlightHostAddOperation(state, 'pair');
       state = setMoonlightHostAddPairingPin(begin.state, begin.key, '4821', 30000, 1000);
-      state = completeMoonlightHostAddPairing(state, begin.key, true, 2000);
+      state = completeMoonlightHostAddPairing(state, begin.key, true);
       begin = beginMoonlightHostAddOperation(state, 'trust');
       state = completeMoonlightHostAddTrust(begin.state, begin.key, true);
       state = advanceMoonlightHostAddStep(state).state;
       begin = beginMoonlightHostAddOperation(state, 'save');
       state = completeMoonlightHostAddSave(
         begin.state, begin.key, true,
-        '本地主机已保存，但未返回稳定 ID；请在主机列表刷新后打开');
+        '主机已保存，请刷新主机列表后打开');
       expect(state.savedLocally).assertTrue();
       expect(state.errorText.indexOf('未返回稳定 ID') >= 0).assertTrue();
       expect(moonlightHostAddSaveCanBegin(state)).assertFalse();
@@ -333,7 +333,7 @@ export default function moonlightHostAddFlowPolicyTest(): void {
       state = advanceMoonlightHostAddStep(state).state;
       let begin: MoonlightHostAddBeginResult = beginMoonlightHostAddOperation(state, 'pair');
       state = setMoonlightHostAddPairingPin(begin.state, begin.key, '4821', 30000, 1000);
-      state = completeMoonlightHostAddPairing(state, begin.key, true, 2000);
+      state = completeMoonlightHostAddPairing(state, begin.key, true);
       begin = beginMoonlightHostAddOperation(state, 'trust');
       state = completeMoonlightHostAddTrust(begin.state, begin.key, true);
       state = advanceMoonlightHostAddStep(state).state;
@@ -351,7 +351,7 @@ export default function moonlightHostAddFlowPolicyTest(): void {
       state = cancelMoonlightHostAddOperation(begin.state);
       expect(moonlightHostAddOperationIsCurrent(state, begin.key)).assertFalse();
       const late: MoonlightHostAddState = completeMoonlightHostAddPairing(
-        state, begin.key, true, 2000);
+        state, begin.key, true);
       expect(late.paired).assertFalse();
 
       const anotherOwner: MoonlightHostAddState = createMoonlightHostAddState(8);
@@ -366,8 +366,8 @@ export default function moonlightHostAddFlowPolicyTest(): void {
       state = setMoonlightHostAddPairingPin(begin.state, begin.key, '4821', 2000, 1000);
       state = expireMoonlightHostAddPairingPin(state, 2000);
       expect(state.pairingPin).assertEqual('');
-      expect(state.activeOperation).assertEqual('none');
-      expect(state.errorText.indexOf('失效') >= 0).assertTrue();
+      expect(state.pairingPinExpired).assertTrue();
+      expect(moonlightHostAddPinDigits(state).length).assertEqual(0);
 
       state = verifiedStepTwo('', true);
       transition = advanceMoonlightHostAddStep(state);
@@ -379,8 +379,45 @@ export default function moonlightHostAddFlowPolicyTest(): void {
         beginMoonlightHostAddOperation(state, 'pair');
       state = setMoonlightHostAddPairingPin(
         changedBegin.state, changedBegin.key, '4821', 3000, 1000);
-      state = completeMoonlightHostAddPairing(state, changedBegin.key, true, 2000);
+      state = completeMoonlightHostAddPairing(state, changedBegin.key, true);
       expect(state.trustState).assertEqual('changed');
+    });
+
+    it('expired_pin_lets_an_accepted_pairing_finish_and_can_still_be_cancelled', 0, (): void => {
+      let state: MoonlightHostAddState = advanceMoonlightHostAddStep(verifiedStepTwo()).state;
+      const accepted: MoonlightHostAddBeginResult = beginMoonlightHostAddOperation(state, 'pair');
+      state = setMoonlightHostAddPairingPin(accepted.state, accepted.key, '4821', 2000, 1000);
+      state = expireMoonlightHostAddPairingPin(state, 2000);
+      expect(moonlightHostAddOperationIsCurrent(state, accepted.key)).assertTrue();
+      expect(state.activeOperation).assertEqual('pair');
+      expect(state.errorText).assertEqual('');
+
+      const finished: MoonlightHostAddState =
+        completeMoonlightHostAddPairing(state, accepted.key, true);
+      expect(finished.paired).assertTrue();
+      expect(finished.pairingPinExpired).assertFalse();
+      expect(finished.activeOperation).assertEqual('none');
+
+      const failed: MoonlightHostAddState =
+        completeMoonlightHostAddPairing(state, accepted.key, false, '配对码已失效，请重新生成');
+      expect(failed.paired).assertFalse();
+      expect(failed.pairingPinExpired).assertFalse();
+      expect(failed.errorText).assertEqual('配对码已失效，请重新生成');
+
+      const cancelled: MoonlightHostAddState = cancelMoonlightHostAddOperation(state);
+      expect(cancelled.pairingPinExpired).assertFalse();
+      expect(moonlightHostAddOperationIsCurrent(cancelled, accepted.key)).assertFalse();
+      expect(completeMoonlightHostAddPairing(cancelled, accepted.key, true).paired).assertFalse();
+    });
+
+    it('a_pairing_that_finishes_between_countdown_ticks_is_not_treated_as_expired', 0, (): void => {
+      let state: MoonlightHostAddState = advanceMoonlightHostAddStep(verifiedStepTwo()).state;
+      const begin: MoonlightHostAddBeginResult = beginMoonlightHostAddOperation(state, 'pair');
+      state = setMoonlightHostAddPairingPin(begin.state, begin.key, '4821', 2000, 1000);
+      // The PIN's time has passed, but the one-second countdown has not fired yet.
+      state = completeMoonlightHostAddPairing(state, begin.key, true);
+      expect(state.paired).assertTrue();
+      expect(state.pairingPin).assertEqual('');
     });
 
     it('never_trusts_without_a_valid_sha256_fingerprint', 0, (): void => {
@@ -424,7 +461,7 @@ export default function moonlightHostAddFlowPolicyTest(): void {
       state = advanceMoonlightHostAddStep(state).state;
       let begin: MoonlightHostAddBeginResult = beginMoonlightHostAddOperation(state, 'pair');
       state = setMoonlightHostAddPairingPin(begin.state, begin.key, '4821', 3000, 1000);
-      state = completeMoonlightHostAddPairing(state, begin.key, true, 2000);
+      state = completeMoonlightHostAddPairing(state, begin.key, true);
 
       begin = beginMoonlightHostAddOperation(state, 'trust');
       state = failMoonlightHostAddTrust(begin.state, begin.key);
@@ -448,7 +485,7 @@ export default function moonlightHostAddFlowPolicyTest(): void {
       state = advanceMoonlightHostAddStep(state).state;
       const begin: MoonlightHostAddBeginResult = beginMoonlightHostAddOperation(state, 'pair');
       state = setMoonlightHostAddPairingPin(begin.state, begin.key, '4821', 2000, 1000);
-      state = completeMoonlightHostAddPairing(state, begin.key, true, 2000);
+      state = completeMoonlightHostAddPairing(state, begin.key, true);
       expect(state.paired).assertFalse();
       expect(state.pairingPin).assertEqual('');
       expect(state.activeOperation).assertEqual('none');

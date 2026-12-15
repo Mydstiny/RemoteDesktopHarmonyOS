@@ -115,7 +115,7 @@ export async function resolveRdpHostCandidates(
   return finish(local, local.length > 0 ? 'local' : '');
 }
 
-/** How a name resolved, for log reading: counts and step codes only, never the name or an address. */
+/** How a name resolved, for the AI's log reading: counts and step codes only, never the name or an address. */
 function recordRdpNameResolution(found: number, via: RdpNameResolutionVia, tried: number, elapsedMs: number): void {
   const viaCode: number = via === 'dns' ? 1 : via === 'dns-suffix' ? 2 : via === 'local' ? 3 : 0;
   try {

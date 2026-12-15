@@ -14,7 +14,6 @@ import {
   moonlightSelectedHostAddress,
   moonlightWifiReceiveLinkSpeedMbps
 } from '../main/ets/services/MoonlightRuntimeContextFactory';
-
 function host(): MoonlightHost {
   return {
     id: 'host-record-1', serverUuid: 'server-1', displayName: 'Sunshine',
@@ -173,6 +172,13 @@ export default function moonlightRuntimeContextFactoryTest(): void {
       const third: number = allocator.next(999);
       expect(second > first).assertTrue();
       expect(third > second).assertTrue();
+    });
+
+    it('the_endpoint_is_direct', 0, (): void => {
+      const direct = moonlightRuntimeContext(host(), lease(), 11, 2,
+        'a'.repeat(64), defaultMoonlightSettings(), 5000) as MoonlightHostContext;
+      expect(direct.pinnedCertificateSha256).assertEqual('a'.repeat(64));
+      expect(direct.endpoint.allowHttpPairingCandidate).assertFalse();
     });
   });
 }

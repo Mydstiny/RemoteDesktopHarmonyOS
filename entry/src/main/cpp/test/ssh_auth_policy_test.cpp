@@ -38,8 +38,37 @@ RDP_TEST_CASE(ssh_keyboard_interactive_password_fallback_requires_hidden_prompt)
 }
 
 RDP_TEST_CASE(ssh_keyboard_interactive_password_fallback_is_single_use) {
-    RDP_ASSERT(sshKeyboardInteractivePasswordFallbackCanAutofill(1, false, false));
-    RDP_ASSERT(!sshKeyboardInteractivePasswordFallbackCanAutofill(1, true, false));
-    RDP_ASSERT(!sshKeyboardInteractivePasswordFallbackCanAutofill(2, false, false));
-    RDP_ASSERT(!sshKeyboardInteractivePasswordFallbackCanAutofill(1, false, true));
+    RDP_ASSERT(sshKeyboardInteractivePasswordFallbackCanAutofill(1, false, false, "Password: "));
+    RDP_ASSERT(!sshKeyboardInteractivePasswordFallbackCanAutofill(1, true, false, "Password: "));
+    RDP_ASSERT(!sshKeyboardInteractivePasswordFallbackCanAutofill(2, false, false, "Password: "));
+    RDP_ASSERT(!sshKeyboardInteractivePasswordFallbackCanAutofill(1, false, true, "Password: "));
+}
+
+RDP_TEST_CASE(ssh_keyboard_interactive_password_is_not_sent_to_a_verification_code_question) {
+    for (const char* text : {"Password: ", "(user@host) Password:", "Enter your LDAP password:", "密码：", "Passwort:"}) {
+        RDP_ASSERT(sshKeyboardInteractivePasswordFallbackCanAutofill(1, false, false, text));
+    }
+    for (const char* text : {"Verification code: ", "One-time password (OATH) for `user': ", "Passcode or option (1-3): ",
+                             "Password & verification code: ", "动态密码：", "请输入验证码", "New password:", "", "Response:",
+                             "Einmalpasswort:", "短信密码："}) {
+        RDP_ASSERT(!sshKeyboardInteractivePasswordFallbackCanAutofill(1, false, false, text));
+    }
+    RDP_ASSERT(!sshKeyboardInteractivePasswordFallbackCanAutofill(
+        1, false, false, "Password:", "Enter the one-time code"));
+}
+
+RDP_TEST_CASE(ssh_accepted_key_that_needs_a_second_factor_is_recognised) {
+    RDP_ASSERT(sshPublicKeyPartiallyAccepted("publickey", "keyboard-interactive"));
+    RDP_ASSERT(sshPublicKeyPartiallyAccepted("publickey,password", "password"));
+    RDP_ASSERT(!sshPublicKeyPartiallyAccepted("publickey,password", "publickey,password"));
+    RDP_ASSERT(!sshPublicKeyPartiallyAccepted("password", "password"));
+    RDP_ASSERT(!sshPublicKeyPartiallyAccepted("publickey", ""));
+}
+
+RDP_TEST_CASE(ssh_mesh_jump_route_stops_on_changed_target_key) {
+    // Over a virtual network through a jump host: the hops may prompt, a changed target key stops.
+    RDP_ASSERT(!sshHostKeyMayPrompt(true, true, -1));
+    RDP_ASSERT(sshHostKeyMayPrompt(true, true, 0));
+    RDP_ASSERT(sshHostKeyMayPrompt(true, false, -1));
+    RDP_ASSERT(!sshHostKeyMayPrompt(false, false, 0));
 }

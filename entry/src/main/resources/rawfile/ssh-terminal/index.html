@@ -219,7 +219,7 @@
     }
     :root {
       color-scheme: dark;
-      background: #0d0d0d;
+      background: #12161f;
       --ssh-terminal-bottom-inset: 10px;
     }
     html, body, #terminal {
@@ -228,7 +228,7 @@
       margin: 0;
       padding: 0;
       overflow: hidden;
-      background: #0d0d0d;
+      background: #12161f;
     }
     body {
       overscroll-behavior: none;
@@ -262,6 +262,19 @@
       color: transparent !important;
       background: transparent !important;
     }
+    /* The cursor is an element of its own (terminal_cursor.js) while the canvas renderer draws the screen. */
+    #terminal.rd-own-cursor .xterm-cursor-layer { display: none; }
+    @keyframes rd-cursor-breathe {
+      0%, 45% { opacity: 1; }
+      60%, 85% { opacity: 0; }
+      100% { opacity: 1; }
+    }
+    .rd-overlay { position: absolute; left: 0; top: 0; width: 100%; height: 0; pointer-events: none; z-index: 8; }
+    .rd-cursor-rest { animation: rd-cursor-breathe 1.15s ease-in-out infinite; }
+    @media (pointer: coarse) {
+      .xterm .xterm-viewport { scrollbar-width: none; }
+      .xterm .xterm-viewport::-webkit-scrollbar { width: 0; }
+    }
     @keyframes ssh-terminal-unfocused-cursor-blink {
       0%, 49% { opacity: 1; }
       50%, 100% { opacity: 0; }
@@ -278,11 +291,18 @@
   </style>
 </head>
 <body>
-  <div id="terminal" role="application" aria-label="SSH 终端"></div>
+  <div id="terminal" role="application" aria-label="SSH Terminal"></div>
   <script src="./vendor/xterm-5.3.0.js"></script>
   <script src="./vendor/xterm-addon-fit-0.8.0.js"></script>
   <script src="./vendor/xterm-addon-search-0.13.0.js"></script>
+  <script src="./vendor/xterm-addon-canvas-0.5.0.js"></script>
   <script src="./caret_geometry.js"></script>
+  <script src="./terminal_width.js"></script>
+  <script src="./touch_scroll.js"></script>
+  <script src="./terminal_links.js"></script>
+  <script src="./terminal_motion.js"></script>
+  <script src="./terminal_smooth.js"></script>
+  <script src="./terminal_cursor.js"></script>
   <script>
     (function () {
       'use strict';
@@ -295,6 +315,13 @@
       var state = {
         terminal: null,
         fitAddon: null,
+        smooth: null,
+        cursor: null,
+        holder: null,
+        lift: 0,
+        liftMoves: [],
+        insetPx: 10,
+        insetFinish: null,
         searchAddon: null,
         searchResults: { resultIndex: -1, resultCount: 0 },
         lastModeSignature: '',
@@ -319,13 +346,16 @@
           lineHeight: 1.12,
           fontFamily: 'monospace',
           fontWeight: 'normal',
-          foreground: '#33ff33',
-          background: '#0d0d0d',
+          foreground: '#e4e8ee',
+          background: '#12161f',
           palette: [],
           cursorStyle: 'bar',
           cursorBlink: true,
           scrollback: 10000,
           bellStyle: 'none',
+          linkHandling: false,
+          mouseReporting: true,
+          renderer: 'canvas',
           reverseWheel: false,
           wheelSpeed: 1,
           bottomAlignSparseContent: false,
@@ -548,17 +578,19 @@
           var active = state.terminal.buffer && state.terminal.buffer.active;
           if (!modes || typeof modes.mouseTrackingMode !== 'string' ||
               typeof modes.applicationCursorKeysMode !== 'boolean' ||
-              typeof modes.applicationKeypadMode !== 'boolean' || !active ||
+              typeof modes.applicationKeypadMode !== 'boolean' ||
+              typeof modes.bracketedPasteMode !== 'boolean' || !active ||
               (active.type !== 'normal' && active.type !== 'alternate')) return false;
           var mouseTracking = modes.mouseTrackingMode !== 'none';
           var applicationCursorKeys = modes.applicationCursorKeysMode === true;
           var applicationKeypad = modes.applicationKeypadMode === true;
           var alternateBuffer = active.type === 'alternate';
+          var bracketedPaste = modes.bracketedPasteMode === true;
           var signature = [mouseTracking, applicationCursorKeys,
-            applicationKeypad, alternateBuffer].join(':');
+            applicationKeypad, alternateBuffer, bracketedPaste].join(':');
           if (force !== true && signature === state.lastModeSignature) return true;
           if (!bridgeCall('onMode', [mouseTracking, applicationCursorKeys,
-              applicationKeypad, alternateBuffer])) return false;
+              applicationKeypad, alternateBuffer, bracketedPaste])) return false;
           state.lastModeSignature = signature;
           return true;
         } catch (_) {
@@ -630,6 +662,92 @@
         retryFit(currentAttempt);
       }
 
+      function insetOf(value) {
+        var px = Number(value);
+        return Math.max(0, Math.min(4000, Math.floor(isFinite(px) ? px : 10)));
+      }
+
+      // The software keyboard and the key bar lie over the bottom of this page; only the padding there changes, never
+      // the page's own size. Opening: the text glides up first and the grid shrinks once it has arrived. Closing: the
+      // grid grows first, its text still where it was, and glides down.
+      var INSET_CURVE = 'cubic-bezier(.2,.8,.2,1)';
+
+      function finishInsetMotion() {
+        if (!state.insetFinish) return;
+        var finish = state.insetFinish;
+        state.insetFinish = null;
+        finish();
+      }
+
+      function drawNow() {
+        try { state.terminal._core._renderService._renderRows(0, state.terminal.rows - 1); } catch (_) { refreshTerminal(); }
+        if (state.cursor) { state.cursor.follow(); }
+      }
+
+      function applyInset(px) {
+        document.documentElement.style.setProperty('--ssh-terminal-bottom-inset', px + 'px');
+        fitTerminal();
+      }
+
+      function setBottomInset(value, time) {
+        var px = insetOf(value);
+        state.config.bottomInsetPx = px;
+        finishInsetMotion();
+        if (px === state.insetPx) return;
+        var opening = px > Number(state.insetPx);
+        state.insetPx = px;
+        var term = state.terminal;
+        var xterm = term && term.element;
+        var screen = xterm && xterm.querySelector('.xterm-screen');
+        var active = term && term.buffer.active;
+        if (state.smooth) { state.smooth.cancel(); }
+        if (!screen || !(screen.offsetHeight > 0) || !(time > 0) || active.type !== 'normal' ||
+            active.viewportY !== active.baseY) {
+          applyInset(px);
+          scheduleFit(0);
+          return;
+        }
+        var cell = screen.offsetHeight / term.rows;
+        var moved = 0;
+        function visualBottom() {
+          var row = state.config.bottomAlignSparseContent === true ? lastUsedRow(term) : term.buffer.active.cursorY;
+          return state.lift + (row + 1) * cell;
+        }
+        function glide(from, to) {
+          xterm.style.transition = 'none';
+          xterm.style.transform = 'translate3d(0,' + from + 'px,0)';
+          void xterm.offsetHeight;
+          xterm.style.transition = 'transform ' + time + 'ms ' + INSET_CURVE;
+          xterm.style.transform = 'translate3d(0,' + to + 'px,0)';
+        }
+        function settle(after) {
+          var timer = window.setTimeout(function () { if (state.insetFinish === done) { finishInsetMotion(); } }, time + 20);
+          function done() {
+            window.clearTimeout(timer);
+            xterm.style.transition = 'none';
+            xterm.style.transform = '';
+            after();
+          }
+          state.insetFinish = done;
+        }
+        if (opening) {
+          var room = xterm.clientHeight - screen.offsetTop - px;
+          var rows = Math.max(1, Math.floor(room / cell));
+          moved = Math.max(0, visualBottom() - (state.config.bottomAlignSparseContent === true ? rows :
+            Math.min(rows, active.cursorY + 1)) * cell);
+          if (moved > 0) { glide(0, -moved); }
+          settle(function () { applyInset(px); setLift(liftFor(term, screen), false); drawNow(); scheduleAlign(); });
+          return;
+        }
+        var before = visualBottom();
+        applyInset(px);
+        setLift(liftFor(term, screen), false);
+        drawNow();
+        moved = visualBottom() - before;
+        if (moved > 0) { glide(-moved, 0); }
+        settle(scheduleAlign);
+      }
+
       function refreshTerminal() {
         if (!state.terminal) return;
         try {
@@ -676,17 +794,16 @@
         var lineHeight = Number(state.config.lineHeight);
         if (!isFinite(lineHeight)) lineHeight = 1.12;
         lineHeight = Math.max(1, Math.min(1.6, lineHeight));
-        var bottomInsetPx = Number(state.config.bottomInsetPx);
-        if (!isFinite(bottomInsetPx)) bottomInsetPx = 10;
-        bottomInsetPx = Math.max(0, Math.min(32, Math.floor(bottomInsetPx)));
+        finishInsetMotion();
+        state.insetPx = insetOf(state.config.bottomInsetPx);
         try {
           document.documentElement.style.setProperty(
-            '--ssh-terminal-bottom-inset', bottomInsetPx + 'px');
-          document.documentElement.style.backgroundColor = state.config.background || '#0d0d0d';
-          document.body.style.backgroundColor = state.config.background || '#0d0d0d';
+            '--ssh-terminal-bottom-inset', state.insetPx + 'px');
+          document.documentElement.style.backgroundColor = state.config.background || '#12161f';
+          document.body.style.backgroundColor = state.config.background || '#12161f';
           var terminalRoot = document.getElementById('terminal');
           if (terminalRoot) {
-            terminalRoot.style.backgroundColor = state.config.background || '#0d0d0d';
+            terminalRoot.style.backgroundColor = state.config.background || '#12161f';
             terminalRoot.classList.toggle('ssh-cursor-blink-enabled',
               state.config.cursorBlink !== false);
           }
@@ -695,10 +812,10 @@
           var palette = Array.isArray(state.config.palette) && state.config.palette.length === 16
             ? state.config.palette : [];
           var terminalTheme = {
-            foreground: state.config.foreground || '#33ff33',
-            background: state.config.background || '#0d0d0d',
-            cursor: state.config.cursor || state.config.foreground || '#33ff33',
-            cursorAccent: state.config.background || '#0d0d0d',
+            foreground: state.config.foreground || '#e4e8ee',
+            background: state.config.background || '#12161f',
+            cursor: state.config.cursor || state.config.foreground || '#e4e8ee',
+            cursorAccent: state.config.background || '#12161f',
             selectionBackground: state.config.selection || 'rgba(90, 140, 255, 0.42)'
           };
           var paletteNames = ['black', 'red', 'green', 'yellow', 'blue', 'magenta', 'cyan', 'white',
@@ -737,6 +854,8 @@
           terminal.options.scrollSensitivity = wheelSensitivity();
           terminal.options.theme = terminalTheme;
         } catch (_) {}
+        if (state.smooth) { state.smooth.cancel(); }
+        if (state.cursor) { state.cursor.restyle(); }
         applyBottomSafeInset();
         var fitted = fitTerminal();
         if (!fitted && state.config.cols && state.config.rows &&
@@ -754,13 +873,47 @@
       // sits on the bottom edge. Once scrollback or an alternate screen exists
       // the normal xterm coordinates are restored, so history/TUI interaction
       // is not affected.
+      /** The last row with anything on it, or the cursor's row when that is lower. */
+      function lastUsedRow(term) {
+        var active = term.buffer.active;
+        for (var row = term.rows - 1; row > active.cursorY; row--) {
+          var line = active.getLine(active.baseY + row);
+          if (line && line.translateToString(true).length > 0) return row;
+        }
+        return active.cursorY;
+      }
+
+      /** 「提示行贴近键盘」: how far a screen that is not yet full is moved down so that its last row is at the bottom. */
+      function liftFor(term, screen) {
+        var active = term.buffer.active;
+        if (state.config.bottomAlignSparseContent !== true || active.type !== 'normal' || active.baseY > 0 ||
+            !(screen.offsetHeight > 0)) return 0;
+        return Math.round((term.rows - 1 - lastUsedRow(term)) * (screen.offsetHeight / term.rows));
+      }
+
+      /** Text and cursor layers move as one; a stream of output moves them without the glide. */
+      function setLift(px, animate) {
+        if (px === state.lift) return;
+        var now = performance.now();
+        state.liftMoves.push(now);
+        while (state.liftMoves.length && now - state.liftMoves[0] > 160) state.liftMoves.shift();
+        var glide = animate === true && state.lift !== 0 && state.liftMoves.length < 4 && !state.insetFinish;
+        state.lift = px;
+        var screen = state.terminal.element.querySelector('.xterm-screen');
+        [screen, overlayHolder()].forEach(function (node) {
+          node.style.transition = glide ? 'transform 130ms cubic-bezier(.22,.8,.3,1)' : 'none';
+          node.style.transform = px > 0 ? 'translate3d(0,' + px + 'px,0)' : '';
+        });
+      }
+
       function alignSparseContent() {
         if (!state.terminal || !state.terminal.element) return;
         var screen = state.terminal.element.querySelector('.xterm-screen');
         if (!screen) return;
-        var offset = 0;
+        var wantedLift = 0;
         var geometry = null;
         try {
+          wantedLift = liftFor(state.terminal, screen);
           var active = state.terminal.buffer && state.terminal.buffer.active;
           var cursorY = active ? Number(active.cursorY) : state.terminal.rows - 1;
           var baseY = active ? Number(active.baseY) : 1;
@@ -773,20 +926,16 @@
               viewportY: Number(active.viewportY), cols: Number(state.terminal.cols), rows: Number(state.terminal.rows),
               cellWidth: Number(screen.offsetWidth || screenRect.width) / Math.max(1, Number(state.terminal.cols)),
               cellHeight: Number(screen.offsetHeight || screenRect.height) / Math.max(1, Number(state.terminal.rows)),
-              screenLeft: screenRect.left - container.left,
-              screenTop: screenRect.top - container.top - (parseFloat(screen.style.top) || 0),
+              screenLeft: screen.offsetLeft,
+              screenTop: screen.offsetTop + wantedLift,
               width: container.width, height: container.height, alternate: alternate,
-              sparse: state.config.bottomAlignSparseContent === true,
-              avoid: state.config.keyboardCaretAvoidance === true,
+              sparse: false,
+              avoid: false,
               near: state.config.keyboardCaretNearBottom !== false, gap: Number(state.config.keyboardCaretGap)
             });
-            if (geometry) offset = geometry.offset;
           }
         } catch (_) {}
-        var nextTop = Math.round(offset) + 'px';
-        if (screen.style.top !== nextTop) {
-          screen.style.top = nextTop;
-        }
+        setLift(wantedLift, true);
         if (geometry) {
           var signature = [geometry.x, geometry.y, geometry.width, geometry.height, geometry.viewportWidth,
             geometry.viewportHeight, geometry.visible, geometry.followingBottom, geometry.alternateBuffer].join('|');
@@ -802,6 +951,89 @@
             }, 48);
           }
         }
+      }
+
+      // Geometry reads force a layout; output, cursor and scroll events come many times a frame, one read is enough.
+      function scheduleAlign() {
+        if (state.alignFrame) return;
+        state.alignFrame = window.requestAnimationFrame(function () {
+          state.alignFrame = 0;
+          alignSparseContent();
+        });
+      }
+
+      // Canvas draws whole frames with far less work than one DOM row per line. A lost or failing canvas (the system
+      // reclaimed its memory, the surface went away) falls back to the DOM renderer for the rest of this document.
+      function useDomRenderer() {
+        state.canvasFailed = true;
+        if (state.smooth) { state.smooth.cancel(); }
+        if (state.cursor) { state.cursor.remove(); state.cursor = null; }
+        if (!state.canvasAddon) return;
+        try { state.canvasAddon.dispose(); } catch (_) {}
+        state.canvasAddon = null;
+        refreshTerminal();
+        scheduleAlign();
+      }
+
+      function useCanvasRenderer() {
+        if (state.canvasAddon || state.canvasFailed || !state.terminal ||
+            !window.CanvasAddon || typeof window.CanvasAddon.CanvasAddon !== 'function') return;
+        var addon = new window.CanvasAddon.CanvasAddon();
+        if (!loadAddonSafely(addon, 'canvas')) { state.canvasFailed = true; return; }
+        state.canvasAddon = addon;
+        var root = document.getElementById('terminal');
+        var layers = root ? root.querySelectorAll('canvas') : [];
+        Array.prototype.forEach.call(layers, function (layer) {
+          layer.addEventListener('contextlost', useDomRenderer);
+        });
+        useSmoothSurface();
+      }
+
+      /** Pixel scrolling and the gliding cursor, both on top of what the canvas renderer draws. */
+      function useSmoothSurface() {
+        if (state.smooth || !window.RemoteDeskTerminalSmooth || !window.RemoteDeskTerminalCursor) return;
+        var terminal = state.terminal;
+        var root = document.getElementById('terminal');
+        state.smooth = window.RemoteDeskTerminalSmooth.create({
+          terminal: terminal, element: root, holder: overlayHolder,
+          background: function () { return state.config.background || '#12161f'; },
+          foreground: function () { return state.config.foreground || '#e4e8ee'; },
+          onMove: function () { if (state.cursor) state.cursor.follow(); },
+          onEnd: function () { if (state.cursor) state.cursor.follow(); scheduleAlign(); }
+        });
+        state.cursor = window.RemoteDeskTerminalCursor.create({
+          terminal: terminal, element: root, holder: overlayHolder,
+          scrollTop: function () { return state.smooth.position(); },
+          scrolling: function () { return state.smooth.scrolling(); },
+          color: function () { return state.config.cursor || state.config.foreground || '#e4e8ee'; },
+          background: function () { return state.config.background || '#12161f'; }
+        });
+        root.classList.add('rd-own-cursor');
+        function moved() { if (state.cursor) state.cursor.update(); }
+        terminal.onRender(moved);
+        terminal.onCursorMove(moved);
+        terminal.onScroll(moved);
+        terminal.onResize(function () { state.smooth.cancel(); moved(); });
+        terminal.onWriteParsed(function () { state.smooth.contentChanged(performance.now()); moved(); });
+        terminal.buffer.onBufferChange(function () { state.smooth.cancel(); moved(); });
+        moved();
+      }
+
+      /** The layers over the screen; they are lifted together with it (see alignSparseContent). */
+      function overlayHolder() {
+        if (!state.holder) {
+          state.holder = document.createElement('div');
+          state.holder.className = 'rd-overlay';
+          state.terminal.element.appendChild(state.holder);
+        }
+        return state.holder;
+      }
+
+      function smoothScrolls() {
+        if (!state.smooth || !state.terminal) return false;
+        var modes = state.terminal.modes;
+        return state.smooth.scrolling() ||
+          (state.smooth.available() && !(modes && modes.mouseTrackingMode !== 'none'));
       }
 
       function loadAddonSafely(addon, name) {
@@ -859,9 +1091,9 @@
             fastScrollModifier: 'alt',
             macOptionIsMeta: true,
             theme: {
-              foreground: state.config.foreground || '#33ff33',
-              background: state.config.background || '#0d0d0d',
-              cursor: state.config.foreground || '#33ff33',
+              foreground: state.config.foreground || '#e4e8ee',
+              background: state.config.background || '#12161f',
+              cursor: state.config.foreground || '#e4e8ee',
               selectionBackground: 'rgba(90, 140, 255, 0.42)'
             }
           });
@@ -872,6 +1104,31 @@
           }
           var terminalElement = document.getElementById('terminal');
           terminal.open(terminalElement);
+          if (window.RemoteDeskTerminalLinks) {
+            window.RemoteDeskTerminalLinks.install(terminal,
+              function () { return state.config.linkHandling === true; },
+              function (url) { bridgeCall('onOpenLink', [url]); });
+          }
+          // A profile that keeps the mouse for itself: a program's request for mouse reports is not honoured.
+          terminal.parser.registerCsiHandler({ prefix: '?', final: 'h' }, function (params) {
+            if (state.config.mouseReporting !== false) return false;
+            return params.length > 0 && Array.prototype.every.call(params, function (mode) {
+              return [9, 1000, 1001, 1002, 1003, 1005, 1006, 1015, 1016].indexOf(Number(mode)) >= 0;
+            });
+          });
+          terminalElement.addEventListener('wheel', function (event) {
+            if (!event || state.redispatchingWheel === true || event.ctrlKey || event.altKey || event.shiftKey ||
+                !smoothScrolls()) return;
+            var pixels = (Number(event.deltaY) || 0) * wheelSensitivity() * (state.config.reverseWheel === true ? -1 : 1);
+            if (Number(event.deltaMode) === 1) { pixels *= (Number(state.config.fontSize) || 16) * 1.2; }
+            if (pixels === 0) return;
+            // A trackpad reports small steps that are already motion; a wheel notch is a jump to ease into.
+            var notch = Number(event.deltaMode) === 1 || Math.abs(Number(event.deltaY)) >= 40;
+            var handled = notch ? state.smooth.wheel(pixels, performance.now()) : state.smooth.pan(pixels, performance.now());
+            if (!handled) return;
+            if (event.cancelable) event.preventDefault();
+            event.stopImmediatePropagation();
+          }, { capture: true, passive: false });
           terminalElement.addEventListener('wheel', function (event) {
             if (!event || state.config.reverseWheel !== true ||
                 state.redispatchingWheel === true) return;
@@ -914,18 +1171,127 @@
           }, { capture: true, passive: false });
           var touchPointerId = -1;
           var touchLastY = 0;
-          var touchScrollRemainder = 0;
           var touchMoved = false;
+          var touchFlinging = false;
+          var touchStartY = 0;
+          var touchPinched = false;
+          var touchScroll = window.RemoteDeskTouchScroll.create({
+            cellHeight: function () {
+              var screen = terminalElement.querySelector('.xterm-screen');
+              var rows = state.terminal ? state.terminal.rows : 0;
+              return screen && rows > 0 && screen.offsetHeight > 0 ? screen.offsetHeight / rows : 20;
+            },
+            // Returns false at either end of the buffer, so a fling stops there.
+            scroll: function (lines, x, y) {
+              var term = state.terminal;
+              if (!term) return false;
+              var modes = term.modes;
+              var active = term.buffer.active;
+              if (active.type === 'alternate' || (modes && modes.mouseTrackingMode !== 'none')) {
+                // A full-screen program scrolls itself: xterm turns the wheel into its mouse reports or arrow keys.
+                var target = document.elementFromPoint(x, y) || terminalElement;
+                // A finger drags the content; 设置 › 远程滚轮 only reverses wheels.
+                state.redispatchingWheel = true;
+                for (var i = 0; i < Math.abs(lines); i++) {
+                  target.dispatchEvent(new WheelEvent('wheel', { bubbles: true, cancelable: true, composed: true,
+                    view: window, clientX: x, clientY: y, deltaY: lines < 0 ? -1 : 1, deltaMode: 1 }));
+                }
+                state.redispatchingWheel = false;
+                return true;
+              }
+              var before = active.viewportY;
+              try { term.scrollLines(lines); } catch (_) { return false; }
+              return active.viewportY !== before;
+            }
+          });
+          // Touch has no native xterm selection. In select mode a finger drag marks text cell by cell, a tap marks
+          // the word under it, and dragging past the top or bottom edge scrolls the buffer.
+          var selectionAnchor = null;
+          function selectionCellAt(event) {
+            var term = state.terminal;
+            if (!term || !term.buffer || !term.buffer.active) return null;
+            var screen = terminalElement.querySelector('.xterm-screen') || terminalElement;
+            var rect = screen.getBoundingClientRect();
+            if (!(rect.width > 0) || !(rect.height > 0)) return null;
+            var x = Number(event.clientX) || 0;
+            var y = Number(event.clientY) || 0;
+            if (y < rect.top) { try { term.scrollLines(-1); } catch (_) {} }
+            else if (y > rect.bottom) { try { term.scrollLines(1); } catch (_) {} }
+            var col = Math.floor((x - rect.left) / rect.width * term.cols);
+            var row = Math.floor((y - rect.top) / rect.height * term.rows);
+            return {
+              col: Math.max(0, Math.min(term.cols - 1, col)),
+              row: Math.max(0, Math.min(term.rows - 1, row)) + term.buffer.active.viewportY
+            };
+          }
+          function selectCellRange(anchor, cell) {
+            var term = state.terminal;
+            if (!term || !anchor || !cell) return;
+            var forward = cell.row > anchor.row || (cell.row === anchor.row && cell.col >= anchor.col);
+            var start = forward ? anchor : cell;
+            var end = forward ? cell : anchor;
+            // A selection starting on a wide character's right half would lose that character.
+            var startLine = term.buffer.active.getLine(start.row);
+            var startCell = startLine && startLine.getCell(start.col);
+            var startCol = startCell && startCell.getWidth() === 0 && start.col > 0 ? start.col - 1 : start.col;
+            try {
+              term.select(startCol, start.row, (end.row - start.row) * term.cols + end.col - startCol + 1);
+            } catch (_) {}
+          }
+          function selectWordAt(cell) {
+            var term = state.terminal;
+            var line = term && cell && term.buffer.active.getLine(cell.row);
+            if (!line) return;
+            // Columns, not string positions: a wide character takes two columns and one position.
+            function inWord(col) {
+              var at = line.getCell(col);
+              return !!at && (at.getWidth() === 0 || at.getChars().trim() !== '');
+            }
+            var from = cell.col;
+            var to = cell.col;
+            if (!inWord(cell.col)) {
+              selectCellRange(cell, cell);
+              return;
+            }
+            while (from > 0 && inWord(from - 1)) from--;
+            while (to < term.cols - 1 && inWord(to + 1)) to++;
+            selectCellRange({ col: from, row: cell.row }, { col: to, row: cell.row });
+          }
+          terminalElement.addEventListener('contextmenu', function (event) {
+            if (event && event.cancelable) event.preventDefault();
+          }, true);
+          terminalElement.addEventListener('pointerup', function (event) {
+            // A right click copies a selection or pastes, unless a program has asked for mouse events.
+            if (!event || event.pointerType !== 'mouse' || Number(event.button) !== 2 || !state.terminal) return;
+            var modes = state.terminal.modes;
+            if (modes && modes.mouseTrackingMode !== 'none') return;
+            // Where the menu opens, in the page's own units (the surface's vp).
+            bridgeCall('onSecondaryClick', [Math.round(Number(event.clientX) || 0), Math.round(Number(event.clientY) || 0)]);
+          }, true);
           terminalElement.addEventListener('pointerdown', function (event) {
             if (event && event.pointerType === 'touch') {
+              if (touchPointerId !== -1 && Number(event.pointerId) !== touchPointerId) {
+                // A second finger: a pinch, not a scroll.
+                touchMoved = true;
+                touchScroll.stop();
+                if (state.smooth) { state.smooth.cancel(); }
+                touchPinched = true;
+                return;
+              }
               touchPointerId = Number(event.pointerId);
               touchLastY = Number(event.clientY) || 0;
-              touchScrollRemainder = 0;
+              touchStartY = touchLastY;
               touchMoved = false;
+              touchPinched = false;
+              touchFlinging = touchScroll.begin(Number(event.clientX) || 0, touchLastY, performance.now());
+              if (smoothScrolls() && state.selectMode !== true && state.smooth.press(touchLastY, performance.now())) {
+                touchFlinging = true;
+              }
               try { terminalElement.setPointerCapture(event.pointerId); } catch (_) {}
               // Prevent xterm's helper textarea from taking focus before we
               // know whether this touch is a tap or a scroll gesture.
               if (event.cancelable) event.preventDefault();
+              if (state.selectMode === true) selectionAnchor = selectionCellAt(event);
               return;
             }
             // Mouse/pen enters input focus immediately. Touch waits until
@@ -938,26 +1304,46 @@
             var nextY = Number(event.clientY) || touchLastY;
             var delta = touchLastY - nextY;
             if (Math.abs(delta) >= 2) touchMoved = true;
-            var fontSize = Math.max(12, Math.min(32,
-              Number(state.config.fontSize) || 18));
-            var lineHeight = Math.max(1, Math.min(1.6,
-              Number(state.config.lineHeight) || 1.12));
-            var cellHeight = Math.max(8, fontSize * lineHeight);
-            var accumulated = touchScrollRemainder + delta;
-            var lines = accumulated < 0 ? Math.ceil(accumulated / cellHeight) :
-              Math.floor(accumulated / cellHeight);
-            if (lines !== 0) {
-              try { state.terminal.scrollLines(lines); } catch (_) {}
-              touchScrollRemainder = accumulated - lines * cellHeight;
+            if (state.selectMode === true) {
+              if (touchMoved && selectionAnchor) selectCellRange(selectionAnchor, selectionCellAt(event));
+              if (event.cancelable) event.preventDefault();
+              return;
+            }
+            if (touchPinched) return;
+            if (smoothScrolls()) {
+              // A few pixels of slop, so a tap never moves the text; the drag then starts under the finger.
+              if (!state.smooth.scrolling() && Math.abs(nextY - touchStartY) < 6) { touchMoved = false; touchLastY = nextY; return; }
+              touchMoved = true;
+              state.smooth.drag(nextY, performance.now(), nextY);
             } else {
-              touchScrollRemainder = accumulated;
+              touchScroll.move(Number(event.clientX) || 0, nextY, performance.now());
             }
             touchLastY = nextY;
             if (touchMoved && event.cancelable) event.preventDefault();
           }, true);
           function finishTouchPointer(event) {
             if (!event || Number(event.pointerId) !== touchPointerId) return;
-            if (!touchMoved && event.type === 'pointerup') {
+            // A flick so quick that no move was reported is still a flick, not a tap.
+            var liftY = Number(event.clientY) || touchLastY;
+            if (!touchMoved && state.selectMode !== true && Math.abs(liftY - touchStartY) >= 12) {
+              touchMoved = true;
+              if (smoothScrolls()) {
+                state.smooth.drag(liftY, performance.now(), touchStartY);
+              } else {
+                touchScroll.move(Number(event.clientX) || 0, liftY, performance.now());
+              }
+            }
+            if (state.selectMode === true) {
+              if (!touchMoved && event.type === 'pointerup') selectWordAt(selectionAnchor);
+            } else if (state.smooth && state.smooth.scrolling()) {
+              state.smooth.release(performance.now());
+            } else if (touchPinched) {
+              // The pinch ended; not a tap.
+            } else if (touchMoved && event.type === 'pointerup') {
+              touchScroll.end(performance.now());
+            } else if (!touchMoved && touchFlinging) {
+              // This tap only stopped the fling.
+            } else if (!touchMoved && event.type === 'pointerup') {
               // ArkUI is the sole HarmonyOS IME owner. Report the user tap but
               // do not focus xterm's helper textarea: ArkWeb cannot reliably
               // attach the phone/Pad software keyboard to that hidden field.
@@ -965,8 +1351,9 @@
             }
             try { terminalElement.releasePointerCapture(event.pointerId); } catch (_) {}
             touchPointerId = -1;
-            touchScrollRemainder = 0;
             touchMoved = false;
+            touchFlinging = false;
+            selectionAnchor = null;
           }
           terminalElement.addEventListener('pointerup', finishTouchPointer, true);
           terminalElement.addEventListener('pointercancel', finishTouchPointer, true);
@@ -991,21 +1378,23 @@
             }
           }
 
-          // Keep xterm's DOM renderer as the stable device path. CanvasAddon
-          // can leave ArkWeb with only a cursor after a GPU surface loss.
+          // The page's own textarea never has focus (ArkUI owns the keyboard), but the cursor is the active one.
+          try {
+            Object.defineProperty(terminal._core._coreBrowserService, 'isFocused', { get: function () { return true; } });
+            // xterm shows its cursor from the first focus on, which never comes here.
+            terminal._core.coreService.isCursorInitialized = true;
+          } catch (_) {}
+          if (window.RemoteDeskTerminalWidth) { window.RemoteDeskTerminalWidth.install(terminal); }
+          if (state.config.renderer !== 'dom') { useCanvasRenderer(); }
           terminal.onData(function (data) {
             terminalInput(data);
           });
           terminal.onResize(function (size) {
             terminalResize(Number(size.cols), Number(size.rows));
           });
-          terminal.onRender(function () {
-            alignSparseContent();
-          });
-          terminal.onScroll(function () {
-            alignSparseContent();
-          });
-          terminal.onCursorMove(function () { alignSparseContent(); });
+          terminal.onRender(scheduleAlign);
+          terminal.onScroll(scheduleAlign);
+          terminal.onCursorMove(scheduleAlign);
           terminal.onSelectionChange(function () {
             bridgeCall('onSelection', [terminal.getSelection() || '']);
           });
@@ -1067,6 +1456,7 @@
         notifyReady();
       };
 
+      var WRITE_SLICE_CHARS = 8192;
       window.__sshXtermWriteBatch = function (values, batchSequence, portMode) {
         var sequence = Number(batchSequence) || 0;
         if (!Array.isArray(values)) {
@@ -1107,8 +1497,8 @@
         function completeBatch() {
           if (completed) return;
           completed = true;
-          refreshTerminal();
-          alignSparseContent();
+          window.__sshXtermLastBatch = sequence;
+          scheduleAlign();
           notifyTerminalMode();
           if (portMode === true) {
             sendWebMessage('ack', JSON.stringify({ batchSequence: sequence }), false);
@@ -1116,55 +1506,52 @@
             bridgeCall('onFrame', [sequence]);
           }
         }
-        var nextIndex = 0;
         function failBatch() {
           if (completed) return;
           completed = true;
-          // Only the prefix whose callbacks completed is owned by xterm. The
-          // ArkTS side requeues the unconsumed suffix before reloading this
-          // document, preserving the global SSH FIFO without reordering it.
-          refreshTerminal();
-          alignSparseContent();
+          // write() throws before it takes anything, so ArkTS requeues the whole batch before reloading this document,
+          // preserving the global SSH FIFO without reordering it.
           if (portMode === true) {
             sendWebMessage('error', JSON.stringify({ batchSequence: sequence,
-              consumedCount: nextIndex }), false);
+              consumedCount: 0 }), false);
           } else {
-            bridgeCall('onFrameError', [sequence, nextIndex]);
+            bridgeCall('onFrameError', [sequence, 0]);
           }
         }
-        function writeNext() {
-          if (completed) return;
-          if (nextIndex >= texts.length) {
-            completeBatch();
-            return;
-          }
-          var callbackCalled = false;
-          var text = texts[nextIndex];
-          try {
-            state.terminal.write(text, function () {
-              if (callbackCalled || completed) return;
-              callbackCalled = true;
-              nextIndex += 1;
-              writeNext();
-            });
-          } catch (_) {
-            if (callbackCalled || completed) return;
-            callbackCalled = true;
-            failBatch();
-          }
-        }
-        // xterm's write callback is the only success boundary. A missing
-        // callback deliberately lets the ArkTS watchdog recover the complete
+        // xterm parses the writes in its own time slices. The last one's
+        // callback is the only success boundary. A missing callback
+        // deliberately lets the ArkTS watchdog recover the complete
         // unconfirmed batch instead of acknowledging output that may still be
         // queued in the Web document.
-        writeNext();
+        try {
+          var text = texts.length === 1 ? texts[0] : texts.join('');
+          // In slices: between them xterm lets the screen draw, so a flood of output still moves.
+          for (var from = 0; from < text.length; from += WRITE_SLICE_CHARS) {
+            var slice = text.substr(from, WRITE_SLICE_CHARS);
+            if (from + WRITE_SLICE_CHARS >= text.length) state.terminal.write(slice, completeBatch);
+            else state.terminal.write(slice);
+          }
+        } catch (_) {
+          failBatch();
+        }
       };
 
+      window.__sshXtermInset = function (px, time) { setBottomInset(px, Number(time) || 0); };
       window.__sshXtermReset = function () {
         if (state.terminal) {
+          if (state.smooth) { state.smooth.cancel(); }
           try { state.terminal.reset(); } catch (_) {}
           alignSparseContent();
           notifyTerminalMode(true);
+        }
+      };
+
+      window.__sshXtermClear = function () {
+        if (state.terminal) {
+          if (state.smooth) { state.smooth.cancel(); }
+          try { state.terminal.clear(); } catch (_) {}
+          try { state.terminal.clearSelection(); } catch (_) {}
+          alignSparseContent();
         }
       };
 
@@ -1185,6 +1572,7 @@
 
       window.__sshXtermScrollToBottom = function () {
         if (state.terminal) {
+          if (state.smooth) { state.smooth.cancel(); }
           try { state.terminal.scrollToBottom(); } catch (_) {}
           alignSparseContent();
         }
@@ -1192,6 +1580,7 @@
 
       window.__sshXtermScrollLines = function (lines) {
         if (state.terminal) {
+          if (state.smooth) { state.smooth.cancel(); }
           try { state.terminal.scrollLines(Number(lines) || 0); } catch (_) {}
           alignSparseContent();
         }
@@ -1199,6 +1588,39 @@
 
       window.__sshXtermGetSelection = function () {
         return state.terminal ? (state.terminal.getSelection() || '') : '';
+      };
+
+      // 全选并复制: the whole buffer including scrollback, leaving no selection behind.
+      window.__sshXtermGetAllText = function () {
+        if (!state.terminal) return '';
+        try {
+          state.terminal.selectAll();
+          var text = state.terminal.getSelection() || '';
+          state.terminal.clearSelection();
+          return text.replace(/\s+$/, '');
+        } catch (_) {
+          return '';
+        }
+      };
+
+      window.__sshXtermSetSelectMode = function (enabled) {
+        state.selectMode = enabled === true;
+        if (!state.selectMode && state.terminal) {
+          try { state.terminal.clearSelection(); } catch (_) {}
+        }
+      };
+
+      // 屏幕文字交给 AI (Pro): the rows now on screen, trailing blanks trimmed.
+      window.__sshXtermGetScreenText = function () {
+        var terminal = state.terminal;
+        if (!terminal) return '';
+        var buffer = terminal.buffer.active;
+        var lines = [];
+        for (var i = 0; i < terminal.rows; i++) {
+          var line = buffer.getLine(buffer.viewportY + i);
+          lines.push(line ? line.translateToString(true) : '');
+        }
+        return lines.join('\n').replace(/\s+$/, '');
       };
 
       window.__sshXtermSearch = function (request, legacyForward) {

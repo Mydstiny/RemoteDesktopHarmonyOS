@@ -17,6 +17,7 @@ import {
   cloneRustDeskControlPlaneCapabilityProof,
   rustDeskControlPlaneCapabilityProofFromObject
 } from '../model/RustDeskControlPlaneCapabilityModels';
+import { DataCrypto } from './DataCrypto';
 
 const STORE_NAME: string = 'RustDeskProCredentials';
 const ACCOUNTS_KEY: string = 'accounts';
@@ -32,6 +33,31 @@ export class RustDeskProCredentialStore {
   private loaded: boolean = false;
   private scopeId: string = 'device-local';
   private dataChangeListeners: Array<() => void> = [];
+  private cryptoListenerRegistered: boolean = false;
+
+  private isCryptoLocked(): boolean {
+    const crypto: DataCrypto = DataCrypto.getInstance();
+    return crypto.isSetupComplete() && !crypto.isReady();
+  }
+
+  private ensureCryptoLockListener(): void {
+    if (this.cryptoListenerRegistered) { return; }
+    this.cryptoListenerRegistered = true;
+    DataCrypto.getInstance().onStateChange((ready: boolean): void => {
+      if (!ready && DataCrypto.getInstance().isSetupComplete()) {
+        // D2 P1-4: Scrub plaintext accessToken values from memory immediately on E2EE lock.
+        for (let i = 0; i < this.accounts.length; i++) {
+          this.accounts[i].accessToken = '';
+        }
+        this.emitDataChange();
+      } else if (ready && this.context !== null) {
+        // Reload tokens cleanly from AssetStore after unlock.
+        this.loaded = false;
+        this.load();
+        this.emitDataChange();
+      }
+    });
+  }
 
   static getInstance(): RustDeskProCredentialStore {
     if (!RustDeskProCredentialStore.instance) {
@@ -41,11 +67,13 @@ export class RustDeskProCredentialStore {
   }
 
   init(context: common.Context): void {
+    this.ensureCryptoLockListener();
     this.context = context;
     if (!this.loaded) { this.load(); }
   }
 
   bindScope(context: common.Context, scopeId: string): void {
+    this.ensureCryptoLockListener();
     const normalized: string = scopeId.trim().length > 0 ? scopeId.trim() : 'device-local';
     this.context = context;
     if (this.loaded && this.scopeId === normalized) { return; }
@@ -237,7 +265,7 @@ export class RustDeskProCredentialStore {
                 accessToken = legacyToken;
               }
             } else if (storedLoginStatus !==
-              'requires_login') {
+              'requires_login' && !this.isCryptoLocked()) {
               accessToken = this.readToken(accountId);
             }
             nextAccounts.push(
@@ -366,13 +394,21 @@ export class RustDeskProCredentialStore {
 
   getAll(): RustDeskProAccountState[] {
     if (!this.ensureLoaded()) { return []; }
-    return this.accounts.map((account: RustDeskProAccountState): RustDeskProAccountState => this.clone(account));
+    const locked: boolean = this.isCryptoLocked();
+    return this.accounts.map((account: RustDeskProAccountState): RustDeskProAccountState => {
+      const copy: RustDeskProAccountState = this.clone(account);
+      if (locked) { copy.accessToken = ''; }
+      return copy;
+    });
   }
 
   get(id: string): RustDeskProAccountState | undefined {
     if (!this.ensureLoaded()) { return undefined; }
     const found = this.accounts.find((account: RustDeskProAccountState): boolean => account.id === id);
-    return found ? this.clone(found) : undefined;
+    if (!found) { return undefined; }
+    const copy: RustDeskProAccountState = this.clone(found);
+    if (this.isCryptoLocked()) { copy.accessToken = ''; }
+    return copy;
   }
 
   save(account: RustDeskProAccountState): boolean {

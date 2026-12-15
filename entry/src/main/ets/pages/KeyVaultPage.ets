@@ -4,9 +4,10 @@
  * 内嵌 HdsTabs: SSH 密钥 / 2FA 验证器
  * 非 @Entry, 作为 HostListPage 的第三个 Tab 内容。
  */
-import { promptAction, curves } from '@kit.ArkUI';
+import { ColorMetrics, LengthMetrics } from '@kit.ArkUI';
 import { SshKey, SshKeyType } from '../model/SshKey';
 import { ExtensionLoader } from '../services/ExtensionLoader';
+import { AccountSessionCoordinator } from '../services/AccountSessionCoordinator';
 import { GeneratedSshKeyPair, SshPrivateKeyInfo } from '../types/rdpnapi';
 import { TotpAlgorithm, TotpEntry } from '../model/TotpEntry';
 import { KeyVaultService } from '../services/KeyVaultService';
@@ -16,11 +17,26 @@ import { SshKeyCard } from '../components/SshKeyCard';
 import { SshKeyManagerSheet, SshKeyPassphraseSubSheet } from '../components/SshKeyManagerSheet';
 import { SshKeyInstallSheet } from '../components/SshKeyInstallSheet';
 import { HostSyncService } from '../services/HostSyncService';
+import {
+  rustDeskTunnelDeletableKeyIds,
+  rustDeskTunnelKeyInUseMessage,
+  rustDeskTunnelKeysInUseMessage,
+  rustDeskTunnelKeyStalePassphraseUsers,
+  rustDeskTunnelKeyUsers
+} from '../services/rustdesktunnel/RustDeskTunnelKeyUsage';
 import { RemoteHost } from '../model/RemoteHost';
 import { TotpCodeCard } from '../components/TotpCodeCard';
 import { QrCodeScanner } from '../components/QrCodeScanner';
 import { LockGateResult, showLockGate, lockGateErrorMessage } from '../components/LockGate';
-import { Palette, buildDark, buildLight, AppTheme } from '../common/Theme';
+import { Palette, AppTheme, AppMotion, themePalette } from '../common/Theme';
+import {
+  AppElevationLevel, AppRadius, AppSize, AppSpace, AppStroke, AppType, AppWeight, appElevation
+} from '../common/AppTokens';
+import { AppButton, AppButtonKind, AppButtonSize } from '../components/ui/AppButton';
+import { AppIconButton, AppIconTone } from '../components/ui/AppIconButton';
+import { AppToastKind, appConfirm, appToast } from '../components/ui/AppFeedback';
+import { SlidingSegment, SlidingSegmentTone } from '../components/SlidingSegment';
+import { AppSheetHeader } from '../components/AppSheetHeader';
 import { SshKeyDataSource, TotpEntryDataSource } from '../datasources/DataSources';
 import { resolveFabAddStyle } from '../services/FabAddStylePolicy';
 import { ResourceFabPicker } from '../components/resourceadd/ResourceFabPicker';
@@ -31,15 +47,25 @@ import {
   keyVaultPickerExplainsBackground,
   keyVaultPickerStaleOnReturn
 } from '../services/KeyVaultPickerGuard';
-import { appUiOnAccentText } from '../common/AppUiColorPolicy';
-import { TotpImportResult, TotpImportService } from '../services/TotpImportService';
+import { appUiAccentInk, appUiButtonFill, appUiOnAccentText } from '../common/AppUiColorPolicy';
+import { MAX_TOTP_IMPORT_ENTRIES, TotpImportResult, TotpImportService } from '../services/TotpImportService';
+import { KeyboardStableBox } from '../components/ui/KeyboardStableBox';
 import {
   keyVaultBatchDeleteMessage,
   normalizeTotpSecret,
   totpImportSummary,
   totpSecretProblem
 } from '../services/KeyVaultFormPolicy';
+import { I18N_STORAGE_REVISION_KEY } from '../services/i18n/I18nManifest.generated';
+import { t, tp } from '../services/i18n/I18nService';
 
+
+/** One object argument, so the empty state refreshes when the tab changes (plain values do not). */
+interface KvEmptyStateArgs {
+  symbol: Resource;
+  title: string;
+  hint: string;
+}
 
 interface KvFormFieldArgs {
   label: string;
@@ -49,6 +75,9 @@ interface KvFormFieldArgs {
 }
 @Component
 export struct KeyVaultPage {
+  @StorageProp(I18N_STORAGE_REVISION_KEY) i18nRevision: number = 0;
+  /** The AI entry, the same on every tab: shown while the account may use the assistant; a tap asks the host page
+   * (which owns the AI island) to open it. */
   @StorageLink('currentTheme') theme: string = 'light';
   @StorageLink('accentColor') accentColor: string = '#007DFF';
   @Link @Watch('onInnerTabChange') keyVaultInnerTab: number;
@@ -60,6 +89,8 @@ export struct KeyVaultPage {
   @StorageProp('topRectHeight') topRectHeight: number = 0;
   @StorageProp('hostAddMode') fabAddStyle: string = 'modern';
   @State showAddTab: number = 0;
+  /** Bumped when the 2FA tab is refused (verification failed): the tab pill slides back to SSH 密钥. */
+  @State innerTabRevision: number = 0;
   /** One unlock for this page, shared with 设置 (turning the protection on or off resets it). */
   @StorageLink('totpUnlocked') @Watch('onTotpLockChange') totpUnlocked: boolean = false;
   /** The 2FA page locks again as soon as the app goes to the background. */
@@ -116,7 +147,7 @@ export struct KeyVaultPage {
   private pageActive: boolean = false;
 
   private pal(): Palette {
-    return this.theme === 'light' ? buildLight(this.accentColor) : buildDark(this.accentColor);
+    return themePalette(this.theme, this.accentColor);
   }
 
   private font(): string { return AppTheme.fontFamily; }
@@ -177,13 +208,13 @@ export struct KeyVaultPage {
         this.formPasteKey.trim() !== '' || this.formFileName !== '';
       const totp: boolean = this.formIssuer.trim() !== '' || this.formAccount.trim() !== '' ||
         this.formSecret.trim() !== '' || this.formOtpAuthUri.trim() !== '';
-      if (ssh) { return '密钥'; }
-      if (totp) { return '2FA 账户'; }
+      if (ssh) { return t('keyvault_crypto.totpcodecard.0d1965', undefined, '密钥', this.i18nRevision); }
+      if (totp) { return t('keyvault_crypto.keyvaultpage.62cc88', undefined, '2FA 账户', this.i18nRevision); }
       return '';
     }
-    if (this.sheetMode === 6 && this.modernFlowDirty) { return '内容'; }
-    if (this.sheetMode === 4 && this.passphraseSheetDirty) { return '口令'; }
-    if (this.sheetMode === 7 && this.editingTotpName.trim() !== this.editingTotpEntry.displayName.trim()) { return '名称'; }
+    if (this.sheetMode === 6 && this.modernFlowDirty) { return t('keyvault_crypto.keyvaultpage.163aec', undefined, '内容', this.i18nRevision); }
+    if (this.sheetMode === 4 && this.passphraseSheetDirty) { return t('keyvault_crypto.keyvaultpage.3c219c', undefined, '密码', this.i18nRevision); }
+    if (this.sheetMode === 7 && this.editingTotpName.trim() !== this.editingTotpEntry.displayName.trim()) { return t('keyvault_crypto.keyvaultpage.1be7ae', undefined, '名称', this.i18nRevision); }
     return '';
   }
 
@@ -192,19 +223,18 @@ export struct KeyVaultPage {
     const label: string = this.keyVaultSheetUnsavedLabel();
     if (label === '') { proceed(); return; }
     const dismissCount: number = this.keyVaultSheetDismissCount;
-    promptAction.showDialog({
-      title: '放弃未保存的' + label + '？',
-      message: '填写的内容还没有保存，放弃后不会保留。',
-      buttons: [{ text: '继续编辑', color: this.pal().text2 }, { text: '放弃', color: this.pal().danger }]
-    }).then((result: Object): void => {
-      const value: Record<string, number> = result as Record<string, number>;
-      if (value['index'] !== 1) { return; }
+    appConfirm({
+      title: t('keyvault_crypto.keyvaultpage.0b9052', undefined, '放弃未保存的', this.i18nRevision) + label + t('common.punct.question', undefined, '？'),
+      message: t('keyvault_crypto.keyvaultpage.09f458', undefined, '填写的内容还没有保存，放弃后不会保留。', this.i18nRevision),
+      cancelLabel: t('keyvault_crypto.keyvaultpage.3a481b', undefined, '继续编辑', this.i18nRevision), confirmLabel: t('keyvault_crypto.keyvaultpage.b8a81b', undefined, '放弃', this.i18nRevision), destructive: true
+    }).then((discard: boolean): void => {
+      if (!discard) { return; }
       // The sheet closed some other way meanwhile: nothing left to close.
       if (this.keyVaultSheetDismissCount !== dismissCount || !this.showSheet) { return; }
       this.modernFlowDirty = false;
       this.passphraseSheetDirty = false;
       proceed();
-    }).catch((): void => {});
+    });
   }
 
   /** ✕ / 取消: the same question as a swipe-down. */
@@ -241,23 +271,26 @@ export struct KeyVaultPage {
   }
 
   onAddTrigger(): void {
-    if (this.addTrigger > 0) {
-      const modern: boolean = resolveFabAddStyle(this.fabAddStyle, this.isDesktopDevice) === 'modern';
-      if (this.keyVaultInnerTab === 1) {
-        this.resetTotpForm();
-        this.showAddTab = 1;
-        this.modernResourceKind = 'totp';
-        this.sheetMode = modern ? 6 : 0;
-        this.keyVaultSheetClosing = false;
-        this.showSheet = true;
-      } else {
-        this.resetSshForm();
-        this.showAddTab = 0;
-        this.modernResourceKind = 'ssh_key';
-        this.sheetMode = modern ? 6 : 0;
-        this.keyVaultSheetClosing = false;
-        this.showSheet = true;
-      }
+    if (this.addTrigger > 0) { this.openAddFlow(); }
+  }
+
+  /** The 「+」: the add flow for the tab on show (「+」 is the one way to add, the empty list has no button of its own). */
+  private openAddFlow(): void {
+    const modern: boolean = resolveFabAddStyle(this.fabAddStyle, this.isDesktopDevice) === 'modern';
+    if (this.keyVaultInnerTab === 1) {
+      this.resetTotpForm();
+      this.showAddTab = 1;
+      this.modernResourceKind = 'totp';
+      this.sheetMode = modern ? 6 : 0;
+      this.keyVaultSheetClosing = false;
+      this.showSheet = true;
+    } else {
+      this.resetSshForm();
+      this.showAddTab = 0;
+      this.modernResourceKind = 'ssh_key';
+      this.sheetMode = modern ? 6 : 0;
+      this.keyVaultSheetClosing = false;
+      this.showSheet = true;
     }
   }
 
@@ -268,7 +301,7 @@ export struct KeyVaultPage {
       const r: LockGateResult = await showLockGate(key.label, 'biometric');
       if (!r.ok) {
         const msg: string = lockGateErrorMessage(r);
-        if (msg !== '') { promptAction.showToast({ message: msg, duration: 2000 }); }
+        if (msg !== '') { appToast(msg, AppToastKind.ERROR); }
         return;
       }
     }
@@ -278,11 +311,11 @@ export struct KeyVaultPage {
       key.locked = !key.locked;
       key.lockType = key.locked ? 2 : 0;
       this.load();
-      promptAction.showToast({ message: '没有保存，请重试', duration: 2000 });
+      appToast(t('keyvault_crypto.keyvaultpage.86cbd0', undefined, '没有保存，请重试', this.i18nRevision), AppToastKind.ERROR);
       return;
     }
     this.load();
-    promptAction.showToast({ message: key.locked ? '已锁定' : '已解锁', duration: 1500 });
+    appToast(key.locked ? t('keyvault_crypto.totpcodecard.3cc7a5', undefined, '已锁定', this.i18nRevision) : t('keyvault_crypto.keyvaultpage.59c3ed', undefined, '已解锁', this.i18nRevision), AppToastKind.SUCCESS);
   }
 
   private async handleSshEdit(key: SshKey): Promise<void> {
@@ -290,7 +323,7 @@ export struct KeyVaultPage {
       const r = await showLockGate(key.label, 'biometric');
       if (!r.ok) {
         const msg: string = lockGateErrorMessage(r);
-        if (msg !== '') { promptAction.showToast({ message: msg, duration: 2000 }); }
+        if (msg !== '') { appToast(msg, AppToastKind.ERROR); }
         return;
       }
     }
@@ -303,7 +336,7 @@ export struct KeyVaultPage {
 
   private handleTotpEdit(entry: TotpEntry): void {
     if (this.totpPageLocked && !this.totpUnlocked) {
-      promptAction.showToast({ message: '请先验证身份', duration: 1500 });
+      appToast(t('keyvault_crypto.keyvaultpage.d52ee3', undefined, '请先验证身份', this.i18nRevision), AppToastKind.INFO);
       return;
     }
     // Edit a snapshot so a cancelled Sheet never mutates the live card.
@@ -318,14 +351,14 @@ export struct KeyVaultPage {
     const updated: TotpEntry = TotpEntry.fromJSON(this.editingTotpEntry.toJSON());
     updated.displayName = this.editingTotpName.trim();
     if (!this.kvs.updateTotpEntry(updated)) {
-      promptAction.showToast({ message: '2FA 名称保存失败', duration: 1800 });
+      appToast(t('keyvault_crypto.keyvaultpage.a12156', undefined, '2FA 名称保存失败', this.i18nRevision), AppToastKind.ERROR);
       return;
     }
     this.closeKeyVaultSheet();
     this.editingTotpEntry = new TotpEntry();
     this.editingTotpName = '';
     this.load();
-    promptAction.showToast({ message: '2FA 名称已保存', duration: 1500 });
+    appToast(t('keyvault_crypto.keyvaultpage.447d34', undefined, '2FA 名称已保存', this.i18nRevision), AppToastKind.SUCCESS);
   }
 
   // SshKeyManagerSheet 回调: 保存更新；false 时面板提示没有保存
@@ -339,13 +372,22 @@ export struct KeyVaultPage {
 
   // SshKeyManagerSheet 回调: 删除
   private onKeyManagerDelete(keyId: string): void {
+    if (this.keyInUseByRustDeskTunnel(keyId)) { return; }
     this.closeKeyVaultSheet();
-    this.reportDeleted(this.kvs.removeSshKey(keyId), '已删除密钥');
+    this.reportDeleted(this.kvs.removeSshKey(keyId), t('keyvault_crypto.keyvaultpage.d7879f', undefined, '已删除密钥', this.i18nRevision));
+  }
+
+  /** SSH-over-RustDesk hosts use stored keys too; say so instead of deleting a key one of them logs in with. */
+  private keyInUseByRustDeskTunnel(keyId: string): boolean {
+    const users: number = rustDeskTunnelKeyUsers(keyId);
+    if (users === 0) { return false; }
+    appToast(rustDeskTunnelKeyInUseMessage(users), AppToastKind.ERROR);
+    return true;
   }
 
   private reportDeleted(ok: boolean, message: string): void {
     if (ok) { this.load(); }
-    promptAction.showToast({ message: ok ? message : '没有删除，请重试', duration: ok ? 1500 : 2000 });
+    appToast(ok ? message : t('keyvault_crypto.keyvaultpage.8435ea', undefined, '没有删除，请重试', this.i18nRevision), ok ? AppToastKind.SUCCESS : AppToastKind.ERROR);
   }
 
   // SshKeyManagerSheet 回调: 安装到主机
@@ -365,149 +407,118 @@ export struct KeyVaultPage {
   }
 
   private async deleteSshKeyItem(key: SshKey): Promise<void> {
+    if (this.keyInUseByRustDeskTunnel(key.id)) { return; }
     if (key.locked) {
       const r = await showLockGate(key.label, 'biometric');
-      if (!r.ok) { const msg = lockGateErrorMessage(r); if (msg !== '') { promptAction.showToast({ message: msg, duration: 2000 }); } return; }
+      if (!r.ok) { const msg = lockGateErrorMessage(r); if (msg !== '') { appToast(msg, AppToastKind.ERROR); } return; }
     }
-    promptAction.showDialog({
-      title: '确认删除', message: '确定要删除密钥 "' + key.label + '" 吗？此操作不可恢复。',
-      buttons: [{ text: '取消', color: this.pal().text2 }, { text: '删除', color: this.pal().danger }]
-    }).then((result: Object): void => {
-      const r: Record<string, number> = result as Record<string, number>;
-      if (r['index'] === 1) { this.reportDeleted(this.kvs.removeSshKey(key.id), '已删除密钥'); }
-    }).catch((): void => {});
+    appConfirm({
+      title: t('keyvault_crypto.keyvaultpage.3c06ab', undefined, '确认删除', this.i18nRevision), message: t('keyvault_crypto.keyvaultpage.52ca41', undefined, '确定要删除密钥「', this.i18nRevision) + key.label + t('keyvault_crypto.keyvaultpage.e0ce49', undefined, '」吗？此操作不可恢复。', this.i18nRevision),
+      confirmLabel: t('keyvault_crypto.totpcodecard.3755f5', undefined, '删除', this.i18nRevision), destructive: true
+    }).then((confirmed: boolean): void => {
+      if (confirmed) { this.reportDeleted(this.kvs.removeSshKey(key.id), t('keyvault_crypto.keyvaultpage.d7879f', undefined, '已删除密钥', this.i18nRevision)); }
+    });
   }
 
   // ==================== 滑动操作 Builder ====================
 
-  // SSH 右滑: 编辑(黄) + 上锁(蓝/绿) 方形按钮
+  // SSH 右滑: 编辑 + 上锁 — 48vp rounded squares like the host cards, each with a screen-reader label
   @Builder editLockRow(key: SshKey) {
-    Row() {
+    Row({ space: AppSpace.xs }) {
       Button() {
         SymbolGlyph($r('sys.symbol.square_and_pencil'))
-          .fontSize(17)
-          .fontColor([Color.White])
+          .fontSize(AppSize.iconSm + 2)
+          .fontColor([appUiOnAccentText(this.pal().editColor)])
       }
-      .width(48).height(48).borderRadius(12)
+      .width(AppSize.controlLg).height(AppSize.controlLg).borderRadius(AppRadius.lg)
       .backgroundColor(this.pal().editColor)
+      .accessibilityText(t('keyvault_crypto.keyvaultpage.a7f814', undefined, '编辑', this.i18nRevision))
       .onClick(() => { this.handleSshEdit(key); })
 
       Button() {
-        SymbolGlyph($r('sys.symbol.ohos_lock'))
-          .fontSize(17)
-          .fontColor([Color.White])
+        SymbolGlyph(key.locked ? $r('sys.symbol.lock_open') : $r('sys.symbol.ohos_lock'))
+          .fontSize(AppSize.iconSm + 2)
+          .fontColor([key.locked ? appUiOnAccentText(this.pal().success) : appUiOnAccentText(this.accentColor)])
       }
-      .width(48).height(48).borderRadius(12)
-      .backgroundColor(key.locked ? this.pal().success : this.accentColor)
-      .margin({ left: 4 })
+      .width(AppSize.controlLg).height(AppSize.controlLg).borderRadius(AppRadius.lg)
+      .backgroundColor(key.locked ? this.pal().success : appUiButtonFill(this.accentColor))
+      .accessibilityText(key.locked ? t('keyvault_crypto.cryptolockedbanner.eb7cf7', undefined, '解锁', this.i18nRevision) : t('keyvault_crypto.keyvaultpage.c640b9', undefined, '上锁', this.i18nRevision))
       .onClick(() => { this.toggleSshLock(key); })
     }
     .height('100%').alignItems(VerticalAlign.Center)
-    .borderRadius(14)
   }
 
-  // TOTP 右滑: 仅编辑(黄) — 页面级锁, 无单对象锁
+  // TOTP 右滑: 仅编辑 — 页面级锁, 无单对象锁
   @Builder totpEditLockRow(entry: TotpEntry) {
     Row() {
       Button() {
         SymbolGlyph($r('sys.symbol.square_and_pencil'))
-          .fontSize(17)
-          .fontColor([Color.White])
+          .fontSize(AppSize.iconSm + 2)
+          .fontColor([appUiOnAccentText(this.pal().editColor)])
       }
-      .width(48).height(48).borderRadius(12)
+      .width(AppSize.controlLg).height(AppSize.controlLg).borderRadius(AppRadius.lg)
       .backgroundColor(this.pal().editColor)
+      .accessibilityText(t('keyvault_crypto.totpcodecard.1cd80f', undefined, '重命名', this.i18nRevision))
       .onClick(() => {
         this.handleTotpEdit(entry);
       })
     }
     .height('100%').alignItems(VerticalAlign.Center)
-    .borderRadius(14)
   }
 
-  // 左滑: 删除按钮 (红色垃圾桶 + Pulse 脉冲 + Bounce 弹跳)
-  @Builder deleteBtnSsh(key: SshKey) {
+  // 左滑: 删除按钮 — the host cards' 60×60 square; one symbol effect (bounce), none under reduce motion
+  @Builder swipeDeleteButton(onDelete: () => void) {
     Column() {
       SymbolGlyph($r('sys.symbol.ohos_trash'))
-        .fontSize(24)
-        .fontColor([Color.White])
-        .symbolEffect(new PulseSymbolEffect(), true)
-        .symbolEffect(new BounceSymbolEffect(EffectScope.WHOLE, EffectDirection.UP), true)
-      Text('删除')
-        .fontSize(9)
-        .fontColor(Color.White)
-        .margin({ top: 2 })
+        .fontSize(AppSize.iconLg)
+        .fontColor([appUiOnAccentText(this.pal().danger)])
+        .symbolEffect(new BounceSymbolEffect(EffectScope.WHOLE, EffectDirection.UP), AppMotion.loopAllowed())
+        .accessibilityLevel('no')
+      Text(t('keyvault_crypto.totpcodecard.3755f5', undefined, '删除', this.i18nRevision))
+        .fontSize(AppType.caption.size)
+        .fontColor(appUiOnAccentText(this.pal().danger))
+        .margin({ top: AppSpace.xxs })
+        .maxFontScale(AppType.denseMaxFontScale)
     }
     .width(60).height(60)
     .justifyContent(FlexAlign.Center)
-    .borderRadius(14)
+    .borderRadius(AppRadius.xl)
     .backgroundColor(this.pal().danger)
-    .onClick(async () => {
-      if (key.locked) {
-        const r = await showLockGate(key.label, 'biometric');
-        if (!r.ok) {
-          const msg: string = lockGateErrorMessage(r);
-          if (msg !== '') { promptAction.showToast({ message: msg, duration: 2000 }); }
-          return;
-        }
-      }
-      promptAction.showDialog({
-        title: '确认删除',
-        message: '确定要删除密钥 "' + key.label + '" 吗？此操作不可恢复。',
-        buttons: [
-          { text: '取消', color: this.pal().text2 },
-          { text: '删除', color: this.pal().danger }
-        ]
-      }).then((result: Object): void => {
-        const r: Record<string, number> = result as Record<string, number>;
-        if (r['index'] === 1) { this.reportDeleted(this.kvs.removeSshKey(key.id), '已删除密钥'); }
-      }).catch((): void => {});
-    })
+    .accessibilityGroup(true)
+    .accessibilityRole(AccessibilityRoleType.BUTTON)
+    .accessibilityText(t('keyvault_crypto.totpcodecard.3755f5', undefined, '删除', this.i18nRevision))
+    .onClick(() => { onDelete(); })
+  }
+
+  @Builder deleteBtnSsh(key: SshKey) {
+    this.swipeDeleteButton((): void => { void this.deleteSshKeyItem(key); })
   }
 
   @Builder deleteBtnTotp(entry: TotpEntry) {
-    Column() {
-      SymbolGlyph($r('sys.symbol.ohos_trash'))
-        .fontSize(24)
-        .fontColor([Color.White])
-        .symbolEffect(new PulseSymbolEffect(), true)
-        .symbolEffect(new BounceSymbolEffect(EffectScope.WHOLE, EffectDirection.UP), true)
-      Text('删除')
-        .fontSize(9)
-        .fontColor(Color.White)
-        .margin({ top: 2 })
-    }
-    .width(60).height(60)
-    .justifyContent(FlexAlign.Center)
-    .borderRadius(14)
-    .backgroundColor(this.pal().danger)
-    .onClick(() => { void this.deleteTotpItem(entry); })
+    this.swipeDeleteButton((): void => { void this.deleteTotpItem(entry); })
   }
 
   private async deleteTotpItem(entry: TotpEntry): Promise<void> {
       if (this.totpPageLocked && !this.totpUnlocked) {
-        promptAction.showToast({ message: '请先验证身份', duration: 1500 });
+        appToast(t('keyvault_crypto.keyvaultpage.d52ee3', undefined, '请先验证身份', this.i18nRevision), AppToastKind.INFO);
         return;
       }
       if (entry.locked) {
         const gate: LockGateResult = await showLockGate(entry.displayLabel() || '2FA', 'biometric');
         if (!gate.ok) {
           const msg: string = lockGateErrorMessage(gate);
-          if (msg !== '') { promptAction.showToast({ message: msg, duration: 2000 }); }
+          if (msg !== '') { appToast(msg, AppToastKind.ERROR); }
           return;
         }
       }
       const label: string = entry.displayLabel() || '2FA';
-      promptAction.showDialog({
-        title: '确认删除',
-        message: '确定要删除 "' + label + '" 吗？此操作不可恢复。',
-        buttons: [
-          { text: '取消', color: this.pal().text2 },
-          { text: '删除', color: this.pal().danger }
-        ]
-      }).then((result: Object): void => {
-        const r: Record<string, number> = result as Record<string, number>;
-        if (r['index'] === 1) { this.reportDeleted(this.kvs.removeTotpEntry(entry.id), '已删除 2FA 账户'); }
-      }).catch((): void => {});
+      appConfirm({
+        title: t('keyvault_crypto.keyvaultpage.3c06ab', undefined, '确认删除', this.i18nRevision),
+        message: t('keyvault_crypto.keyvaultpage.b5496b', undefined, '确定要删除「', this.i18nRevision) + label + t('keyvault_crypto.keyvaultpage.e0ce49', undefined, '」吗？此操作不可恢复。', this.i18nRevision),
+        confirmLabel: t('keyvault_crypto.totpcodecard.3755f5', undefined, '删除', this.i18nRevision), destructive: true
+      }).then((confirmed: boolean): void => {
+        if (confirmed) { this.reportDeleted(this.kvs.removeTotpEntry(entry.id), t('keyvault_crypto.keyvaultpage.24f89c', undefined, '已删除 2FA 账户', this.i18nRevision)); }
+      });
   }
 
   /** An entry locked on its own (it can arrive locked through sync): the card verified, this unlocks it. */
@@ -515,11 +526,11 @@ export struct KeyVaultPage {
     const updated: TotpEntry = TotpEntry.fromJSON(entry.toJSON());
     updated.locked = false;
     if (!this.kvs.updateTotpEntry(updated)) {
-      promptAction.showToast({ message: '没有解锁，请重试', duration: 2000 });
+      appToast(t('keyvault_crypto.keyvaultpage.f62153', undefined, '没有解锁，请重试', this.i18nRevision), AppToastKind.ERROR);
       return;
     }
     this.load();
-    promptAction.showToast({ message: '已解锁', duration: 1500 });
+    appToast(t('keyvault_crypto.keyvaultpage.59c3ed', undefined, '已解锁', this.i18nRevision), AppToastKind.SUCCESS);
   }
 
   private beginSelection(id: string): void {
@@ -543,42 +554,58 @@ export struct KeyVaultPage {
     this.selectedIds = next;
   }
 
-  @Builder selectionToolbar(allIds: string[]) {
-    Row() {
-      Button(this.selectedIds.size === allIds.length ? '取消全选' : '全选').fontSize(12)
-        .height(32).borderRadius(8)
-        .backgroundColor(this.pal().surface).fontColor(this.accentColor)
-        .onClick(() => {
-          if (this.selectedIds.size === allIds.length) { this.selectedIds = new Set(); }
-          else { this.selectedIds = new Set(allIds); }
-        })
-      Blank()
-      Text('已选 ' + this.selectedIds.size).fontSize(13).fontColor(this.pal().text2)
-      Blank()
+  /** The ids of the tab on show, read when needed: a sync can change the list while multi-select is open. */
+  private selectableIds(): string[] {
+    return this.keyVaultInnerTab === 0 ? this.sshKeys.map((k: SshKey) => k.id) :
+      this.totpEntries.map((e: TotpEntry) => e.id);
+  }
+
+  private allSelected(): boolean {
+    const ids: string[] = this.selectableIds();
+    return ids.length > 0 && ids.every((id: string) => this.selectedIds.has(id));
+  }
+
+  /** The multi-select bar: the host list's capsule bar, with 44vp touch areas. */
+  @Builder selectionToolbar() {
+    Row({ space: AppSpace.md }) {
+      AppButton({
+        label: this.allSelected() ? t('keyvault_crypto.keyvaultpage.78fe5b', undefined, '取消全选', this.i18nRevision) : t('keyvault_crypto.keyvaultpage.3e44b2', undefined, '全选', this.i18nRevision), kind: AppButtonKind.TONAL,
+        buttonSize: AppButtonSize.SM,
+        symbol: this.allSelected() ? $r('sys.symbol.checkmark_square_fill') :
+          $r('sys.symbol.checkmark_square'),
+        onTap: (): void => {
+          if (this.allSelected()) { this.selectedIds = new Set(); }
+          else { this.selectedIds = new Set(this.selectableIds()); }
+        }
+      })
+      Text(t('keyvault_crypto.keyvaultpage.17f328', undefined, '已选 ', this.i18nRevision) + this.selectedIds.size)
+        .fontSize(AppType.body.size).fontColor(this.pal().text2).fontFamily(this.font()).layoutWeight(1)
+        .textAlign(TextAlign.Center).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).maxFontScale(AppType.denseMaxFontScale)
       if (this.selectedIds.size > 0) {
-        Button('删除(' + this.selectedIds.size + ')').fontSize(12)
-          .height(32).borderRadius(8)
-          .backgroundColor(this.pal().danger).fontColor('#FFFFFF')
-          .margin({ right: 6 })
-          .onClick(() => { this.doBatchDelete(); })
+        AppButton({
+          label: t('keyvault_crypto.keyvaultpage.75ccbb', undefined, '删除(', this.i18nRevision) + this.selectedIds.size + ')', kind: AppButtonKind.DANGER, buttonSize: AppButtonSize.SM,
+          symbol: $r('sys.symbol.trash'),
+          onTap: (): void => { this.doBatchDelete(); }
+        })
+          .transition(AppMotion.fadeScaleTransition())
       }
-      Button('取消').fontSize(12)
-        .height(32).borderRadius(8)
-        .backgroundColor(this.pal().surface).fontColor(this.pal().text2)
-        .onClick(() => {
-          animateTo({ duration: 200, curve: Curve.FastOutSlowIn }, () => {
+      AppIconButton({
+        symbol: $r('sys.symbol.xmark'), label: t('keyvault_crypto.keyvaultpage.43a121', undefined, '取消多选', this.i18nRevision), tone: AppIconTone.SURFACE,
+        diameter: AppSize.controlSm, iconSize: AppSize.iconSm,
+        onTap: (): void => {
+          animateTo(AppMotion.ease(AppMotion.quick), () => {
             this.selectionMode = false; this.selectedIds = new Set();
           });
-        })
-    }.width('100%').padding({ left: 20, right: 20, top: 6, bottom: 6 })
-    .transition(
-      TransitionEffect.asymmetric(
-        TransitionEffect.translate({ y: -40 }).combine(TransitionEffect.OPACITY)
-          .animation({ duration: 250, curve: Curve.FastOutSlowIn }),
-        TransitionEffect.translate({ y: -40 }).combine(TransitionEffect.OPACITY)
-          .animation({ duration: 200, curve: Curve.FastOutSlowIn })
-      )
-    )
+        }
+      })
+    }
+    .width('100%').padding(AppSpace.sm)
+    .borderRadius(AppRadius.full).backgroundColor(this.pal().card).backgroundBlurStyle(BlurStyle.Regular)
+    .border({ width: AppStroke.hairline, color: this.pal().cardBorder, style: BorderStyle.Solid })
+    .shadow(appElevation(AppElevationLevel.LOW, this.theme !== 'light'))
+    .transition(AppMotion.reduced() ? TransitionEffect.OPACITY.animation({ duration: 0 }) :
+      TransitionEffect.translate({ y: -AppSpace.xl }).combine(TransitionEffect.OPACITY)
+        .animation(AppMotion.ease(AppMotion.quick)))
   }
 
   /** Selected entries that are locked on their own, read now (a sync can lock one while the dialog is open). */
@@ -592,33 +619,31 @@ export struct KeyVaultPage {
     if (ids.length === 0) { return; }
     const ssh: boolean = this.keyVaultInnerTab === 0;
     if (!ssh && this.totpListLocked()) {
-      promptAction.showToast({ message: '请先验证身份', duration: 1500 });
+      appToast(t('keyvault_crypto.keyvaultpage.d52ee3', undefined, '请先验证身份', this.i18nRevision), AppToastKind.INFO);
       return;
     }
-    promptAction.showDialog({
-      title: '批量删除',
+    appConfirm({
+      title: t('keyvault_crypto.keyvaultpage.362aed', undefined, '批量删除', this.i18nRevision),
       message: keyVaultBatchDeleteMessage(ids.length, this.lockedSelectionCount(ids, ssh), ssh),
-      buttons: [
-        { text: '取消', color: this.pal().text2 },
-        { text: '删除', color: this.pal().danger }
-      ]
-    }).then(async (result: Object): Promise<void> => {
-      const r: Record<string, number> = result as Record<string, number>;
-      if (r['index'] !== 1) { return; }
+      confirmLabel: t('keyvault_crypto.totpcodecard.3755f5', undefined, '删除', this.i18nRevision), destructive: true
+    }).then(async (confirmed: boolean): Promise<void> => {
+      if (!confirmed) { return; }
       // Locked keys and entries are protected as they are when deleted one by one: one verification covers them.
       const lockedNow: number = this.lockedSelectionCount(ids, ssh);
       if (!ssh && this.totpListLocked()) {
-        promptAction.showToast({ message: '请先验证身份', duration: 1500 });
+        appToast(t('keyvault_crypto.keyvaultpage.d52ee3', undefined, '请先验证身份', this.i18nRevision), AppToastKind.INFO);
         return;
       }
       if (lockedNow > 0) {
-        const gate: LockGateResult = await showLockGate('删除 ' + lockedNow.toString() + (ssh ? ' 把已锁定的密钥' : ' 个已锁定的 2FA 账户'), 'biometric');
+        const gate: LockGateResult = await showLockGate(t('keyvault_crypto.keyvaultpage.b0228f', undefined, '删除 ', this.i18nRevision) + lockedNow.toString() + (ssh ? t('keyvault_crypto.keyvaultpage.d3b4d3', undefined, ' 把已锁定的密钥', this.i18nRevision) : t('keyvault_crypto.keyvaultpage.917ffb', undefined, ' 个已锁定的 2FA 账户', this.i18nRevision)), 'biometric');
         if (!gate.ok) {
           const msg: string = lockGateErrorMessage(gate);
-          if (msg !== '') { promptAction.showToast({ message: msg, duration: 2000 }); }
+          if (msg !== '') { appToast(msg, AppToastKind.ERROR); }
           return;
         }
       }
+      // Keys an SSH-over-RustDesk host logs in with stay (the service refuses them too); say how many.
+      const keptByTunnel: number = ssh ? ids.length - rustDeskTunnelDeletableKeyIds(ids).length : 0;
       const before: number = ssh ? this.kvs.getAllSshKeys().length : this.kvs.getAllTotpEntries().length;
       if (ssh) { this.kvs.removeSshKeys(ids); } else { this.kvs.removeTotpEntries(ids); }
       const after: number = ssh ? this.kvs.getAllSshKeys().length : this.kvs.getAllTotpEntries().length;
@@ -626,12 +651,12 @@ export struct KeyVaultPage {
       this.selectionMode = false;
       this.selectedIds = new Set<string>();
       this.load();
-      promptAction.showToast({
-        message: removed === ids.length ? '已删除 ' + removed.toString() + ' 项' :
-          '已删除 ' + removed.toString() + ' 项，' + (ids.length - removed).toString() + ' 项没有删除',
-        duration: 1800
-      });
-    }).catch((): void => {});
+      appToast((removed === ids.length ? t('keyvault_crypto.keyvaultpage.782de2', undefined, '已删除 ', this.i18nRevision) + removed.toString() + t('keyvault_crypto.keyvaultpage.12de8e', undefined, ' 项', this.i18nRevision) :
+          t('keyvault_crypto.keyvaultpage.782de2', undefined, '已删除 ', this.i18nRevision) + removed.toString() + t('keyvault_crypto.keyvaultpage.33897e', undefined, ' 项，', this.i18nRevision) + (ids.length - removed).toString() + t('keyvault_crypto.keyvaultpage.9e0118', undefined, ' 项没有删除', this.i18nRevision)) +
+          (keptByTunnel > 0 ? t('common.punct.stop_sep', undefined, '。', this.i18nRevision) + rustDeskTunnelKeysInUseMessage(keptByTunnel) : ''),
+        removed === ids.length ? AppToastKind.SUCCESS : AppToastKind.ERROR,
+        keptByTunnel > 0 ? 3200 : 0);
+    });
   }
 
   // ==================== SSH 表单 ====================
@@ -646,7 +671,7 @@ export struct KeyVaultPage {
     const result: SshKeyImportResult | null = await this.sshKeyImporter.pickAndInspect();
     if (result === null) { return; }
     if (!result.ok || result.key === null) {
-      promptAction.showToast({ message: result.error || '私钥文件不可用', duration: 2500 });
+      appToast(result.error || t('keyvault_crypto.modernkeyvaultaddflow.b47b15', undefined, '私钥文件不可用', this.i18nRevision), AppToastKind.ERROR);
       return;
     }
     const imported: SshKey = result.key;
@@ -655,7 +680,7 @@ export struct KeyVaultPage {
     this.formKeyType = imported.keyType;
     if (this.formLabel.trim() === '') { this.formLabel = imported.label; }
     this.formMode = 0;
-    promptAction.showToast({ message: '私钥已读取，请保存到密钥保险库', duration: 1800 });
+    appToast(t('keyvault_crypto.keyvaultpage.3a0432', undefined, '私钥已读取，请保存到密钥保险库', this.i18nRevision), AppToastKind.SUCCESS);
   }
 
   private async doAddSshKey(): Promise<void> {
@@ -670,15 +695,33 @@ export struct KeyVaultPage {
 
   private async saveSshKeyForm(): Promise<void> {
     if (this.formLabel.trim() === '') {
-      promptAction.showToast({ message: '请输入密钥名称', duration: 1500 });
+      appToast(t('keyvault_crypto.modernkeyvaultaddflow.353441', undefined, '请输入密钥名称', this.i18nRevision), AppToastKind.ERROR);
       return;
     }
     const isEdit: boolean = this.editingSshKey.id !== '';
-    if (!isEdit && this.formMode === 0 && this.formPasteKey.trim() === '') {
-      promptAction.showToast({ message: '请粘贴私钥内容', duration: 1500 });
+    const pasteKey: string = this.formPasteKey.trim();
+    if (!isEdit && this.formMode === 0 && pasteKey === '') {
+      appToast(t('keyvault_crypto.keyvaultpage.70d90b', undefined, '请粘贴私钥内容', this.i18nRevision), AppToastKind.ERROR);
       return;
     }
 
+    const account: AccountSessionCoordinator = AccountSessionCoordinator.getInstance();
+    const originalScope = account.currentScope();
+    const mode: number = this.formMode;
+    const label: string = this.formLabel.trim();
+    const comment: string = this.formComment.trim();
+    const keyType: SshKeyType = this.formKeyType as SshKeyType;
+    const editedId: string = this.editingSshKey.id;
+    const dismissCount: number = this.keyVaultSheetDismissCount;
+    const sheetWasOpen: boolean = this.showSheet;
+    const isCurrent = (): boolean => {
+      const scope = account.currentScope();
+      return this.pageActive && dismissCount === this.keyVaultSheetDismissCount &&
+        (!sheetWasOpen || this.showSheet) && scope.ownerScopeId === originalScope.ownerScopeId &&
+        scope.generation === originalScope.generation && this.formMode === mode && this.formLabel.trim() === label &&
+        this.formComment.trim() === comment && this.formKeyType === keyType && this.editingSshKey.id === editedId &&
+        this.formPasteKey.trim() === pasteKey;
+    };
     const key: SshKey = new SshKey();
     if (isEdit) {
       // 编辑模式: 继承原有不可变字段
@@ -700,14 +743,14 @@ export struct KeyVaultPage {
     key.keyType = this.formKeyType as SshKeyType;
     key.comment = this.formComment.trim();
 
-    if (this.formMode === 0 && this.formPasteKey.trim() !== '' &&
-        this.formPasteKey !== '(HUKS encrypted)') {
+    if (this.formMode === 0 && pasteKey !== '' && pasteKey !== '(HUKS encrypted)') {
       // 粘贴模式 — 使用 native inspectSshPrivateKey 提取真实公钥/fingerprint
       const info: SshPrivateKeyInfo =
-        this.loader.inspectSshPrivateKey(this.formPasteKey.trim(), '');
+        await this.loader.inspectSshPrivateKeyAsync(pasteKey, '');
+      if (!isCurrent()) { return; }
       if (!info['ok']) {
         if (info['encrypted']) {
-          key.privateKey = this.formPasteKey.trim();
+          key.privateKey = pasteKey;
           key.publicKey = '';
           key.fingerprint = '';
           key.privateKeyEncrypted = true;
@@ -717,14 +760,11 @@ export struct KeyVaultPage {
           if (key.privateKey.indexOf('BEGIN RSA PRIVATE KEY') >= 0) { key.keyType = SshKeyType.RSA; }
           else if (key.privateKey.indexOf('BEGIN EC PRIVATE KEY') >= 0) { key.keyType = SshKeyType.ECDSA; }
         } else {
-          promptAction.showToast({
-            message: '私钥无法识别：' + (info['error'] || '请确认粘贴的是完整的 OpenSSH 私钥'),
-            duration: 2600
-          });
+          appToast(t('keyvault_crypto.keyvaultpage.4536a6', undefined, '私钥无法识别：', this.i18nRevision) + (info['error'] || t('keyvault_crypto.keyvaultpage.a0d8a0', undefined, '请确认粘贴的是完整的 OpenSSH 私钥', this.i18nRevision)), AppToastKind.ERROR);
           return;
         }
       } else {
-        key.privateKey = this.formPasteKey.trim();
+        key.privateKey = pasteKey;
         key.publicKey = info['publicKeyOpenSsh'];
         key.fingerprint = info['fingerprintSha256'];
         key.privateKeyEncrypted = info['encrypted'];
@@ -733,18 +773,13 @@ export struct KeyVaultPage {
         key.keyType = info['keyType'] !== '' ? sshKeyTypeFromNative(info['keyType']) : key.keyType;
       }
     } else if (!isEdit) {
-      // 生成模式 — 使用 native OpenSSL EVP_PKEY 生成标准 OpenSSH 密钥对；先让「生成中…」画出来
-      await new Promise<void>((resolve: () => void): void => { setTimeout(resolve, 32); });
-      const keyTypeStr: string =
-        this.formKeyType === SshKeyType.RSA ? 'rsa' : 'ed25519';
-      const bits: number = this.formKeyType === SshKeyType.RSA ? 4096 : 256;
+      const keyTypeStr: string = key.keyType === SshKeyType.RSA ? 'rsa' : 'ed25519';
+      const bits: number = key.keyType === SshKeyType.RSA ? 4096 : 256;
       const result: GeneratedSshKeyPair =
-        this.loader.generateSshKeyPair(keyTypeStr, bits, this.formComment.trim(), '');
+        await this.loader.generateSshKeyPairAsync(keyTypeStr, bits, key.comment, '');
+      if (!isCurrent()) { return; }
       if (!result['ok']) {
-        promptAction.showToast({
-          message: '密钥没有生成：' + (result['error'] || '请重试'),
-          duration: 2600
-        });
+        appToast(t('keyvault_crypto.keyvaultpage.0a4a5d', undefined, '密钥没有生成：', this.i18nRevision) + (result['error'] || t('keyvault_crypto.keyvaultpage.f74140', undefined, '请重试', this.i18nRevision)), AppToastKind.ERROR);
         return;
       }
       key.privateKey = result['privateKeyPem'];
@@ -756,14 +791,14 @@ export struct KeyVaultPage {
 
     const ok: boolean = isEdit ? this.kvs.updateSshKey(key) : this.kvs.addSshKey(key);
     if (!ok) {
-      promptAction.showToast({ message: '密钥没有保存，请重试', duration: 2000 });
+      appToast(t('keyvault_crypto.keyvaultpage.28d170', undefined, '密钥没有保存，请重试', this.i18nRevision), AppToastKind.ERROR);
       return;
     }
     this.closeKeyVaultSheet();
     this.editingSshKey = new SshKey();
     this.resetSshForm();
     this.load();
-    promptAction.showToast({ message: isEdit ? '密钥已更新' : '密钥已保存', duration: 1500 });
+    appToast(isEdit ? t('keyvault_crypto.keyvaultpage.d5680c', undefined, '密钥已更新', this.i18nRevision) : t('keyvault_crypto.keyvaultpage.8216e0', undefined, '密钥已保存', this.i18nRevision), AppToastKind.SUCCESS);
   }
 
   // ==================== TOTP 表单 ====================
@@ -778,7 +813,7 @@ export struct KeyVaultPage {
 
   private doAddTotp(): void {
     if (this.formIssuer.trim() === '') {
-      this.formError = '请填写发行方，例如 GitHub';
+      this.formError = t('keyvault_crypto.modernkeyvaultaddflow.327983', undefined, '请填写发行方，例如 GitHub', this.i18nRevision);
       return;
     }
     const secret: string = normalizeTotpSecret(this.formSecret);
@@ -798,13 +833,13 @@ export struct KeyVaultPage {
     entry.algorithm = this.formAlgorithm as TotpAlgorithm;
 
     if (!this.kvs.addTotpEntry(entry)) {
-      this.formError = '2FA 没有保存，请重试';
+      this.formError = t('keyvault_crypto.keyvaultpage.f50fc5', undefined, '2FA 没有保存，请重试', this.i18nRevision);
       return;
     }
     this.closeKeyVaultSheet();
     this.resetTotpForm();
     this.load();
-    promptAction.showToast({ message: '2FA 已添加', duration: 1500 });
+    appToast(t('keyvault_crypto.keyvaultpage.468873', undefined, '2FA 已添加', this.i18nRevision), AppToastKind.SUCCESS);
   }
 
   // TOTP 导入：与全新添加流程同一个解析器（ATSF、TXT、JSON、CSV，按 UTF-8 读取）
@@ -823,26 +858,32 @@ export struct KeyVaultPage {
   /** File imports and Google Authenticator migration codes add every new, valid account. */
   private importTotpResult(result: TotpImportResult): void {
     if (!result.ok) {
-      promptAction.showToast({ message: result.error || '文件无法导入', duration: 2400 });
+      appToast(result.error || t('keyvault_crypto.keyvaultpage.611e56', undefined, '文件无法导入', this.i18nRevision), AppToastKind.ERROR);
       return;
     }
-    const known: string[] = this.existingTotpSecrets();
-    let imported: number = 0;
-    for (let i = 0; i < result.entries.length; i++) {
+    // P2-16: O(N) Set deduplication + bounded batch + single-transaction RDB insert.
+    const knownSet: Set<string> = new Set<string>(this.existingTotpSecrets());
+    const batch: TotpEntry[] = [];
+    const totalCount: number = Math.min(result.entries.length, MAX_TOTP_IMPORT_ENTRIES);
+    for (let i = 0; i < totalCount; i++) {
       const entry: TotpEntry = result.entries[i];
       const secret: string = normalizeTotpSecret(entry.secret);
-      if (totpSecretProblem(secret, known) !== '') { continue; }
+      if (knownSet.has(secret) || totpSecretProblem(secret, []) !== '') { continue; }
       entry.secret = secret;
-      if (this.kvs.addTotpEntry(entry)) {
-        imported++;
-        known.push(secret);
-      }
+      knownSet.add(secret);
+      batch.push(entry);
+    }
+    let imported: number = 0;
+    if (batch.length > 0) {
+      imported = this.kvs.addTotpEntries(batch).savedIds.length;
     }
     this.load();
     // A Google Authenticator export names its batch (迁移码 1/3) and any skipped HOTP accounts.
-    const source: string = result.format === 'Google 验证器' ? result.fileName + '：' : '';
-    promptAction.showToast({ message: source + totpImportSummary(imported, result.entries.length - imported),
-      duration: 2600 });
+    const source: string = result.formatCode === 'google_authenticator'
+      ? result.fileName + t('keyvault_crypto.keyvaultpage.source_sep', undefined, '：', this.i18nRevision)
+      : '';
+    appToast(source + totpImportSummary(imported, result.entries.length - imported),
+      imported > 0 ? AppToastKind.SUCCESS : AppToastKind.ERROR);
     if (imported > 0) { this.closeKeyVaultSheet(); }
   }
 
@@ -851,36 +892,74 @@ export struct KeyVaultPage {
     const secret: string = normalizeTotpSecret(entry.secret);
     const problem: string = totpSecretProblem(secret, this.existingTotpSecrets());
     if (problem !== '') {
-      promptAction.showToast({ message: problem, duration: 2200 });
+      appToast(problem, AppToastKind.ERROR);
       return;
     }
     entry.secret = secret;
     if (!this.kvs.addTotpEntry(entry)) {
-      promptAction.showToast({ message: '2FA 没有保存，请重试', duration: 2000 });
+      appToast(t('keyvault_crypto.keyvaultpage.f50fc5', undefined, '2FA 没有保存，请重试', this.i18nRevision), AppToastKind.ERROR);
       return;
     }
     // The form the scan was started from is done too.
     this.closeKeyVaultSheet();
     this.resetTotpForm();
     this.load();
-    promptAction.showToast({ message: '2FA 已添加', duration: 1500 });
+    appToast(t('keyvault_crypto.keyvaultpage.468873', undefined, '2FA 已添加', this.i18nRevision), AppToastKind.SUCCESS);
+  }
+
+  /** The 2FA page's own verification (the locked page's button). */
+  private async verifyTotpPage(): Promise<void> {
+    const r = await showLockGate(t('keyvault_crypto.keyvaultpage.8c6421', undefined, 'TOTP 隐私保护已开启，请验证系统身份', this.i18nRevision), 'biometric');
+    if (r.ok) { this.totpUnlocked = true; }
+    else {
+      const msg: string = lockGateErrorMessage(r);
+      if (msg !== '') { appToast(msg, AppToastKind.ERROR); }
+    }
+  }
+
+  /** A card entering the list: a short fade and rise, as on the host list (none under reduce motion). */
+  private vaultListItemEnter(): TransitionEffect {
+    if (AppMotion.reduced()) { return TransitionEffect.OPACITY.animation({ duration: 0 }); }
+    return TransitionEffect.OPACITY.animation(AppMotion.ease(AppMotion.standard, AppMotion.easeEnter))
+      .combine(TransitionEffect.translate({ y: AppSpace.lg }).animation(AppMotion.spring()));
+  }
+
+  /** A card leaving the list: a fade with a short slide to the start, the way a swipe-delete goes. */
+  private vaultListItemExit(): TransitionEffect {
+    if (AppMotion.reduced()) { return TransitionEffect.OPACITY.animation({ duration: 0 }); }
+    return TransitionEffect.OPACITY.animation(AppMotion.ease(AppMotion.quick, AppMotion.easeExit))
+      .combine(TransitionEffect.translate({ x: -AppSpace.huge }).combine(TransitionEffect.scale({ x: 0.94, y: 0.94 }))
+        .animation(AppMotion.spring(AppMotion.springSnappy())));
+  }
+
+  /** An empty list: what is missing and a hint that 「+」 adds it. */
+  @Builder vaultEmptyState($$: KvEmptyStateArgs) {
+    Column() {
+      SymbolGlyph($$.symbol).fontSize(48).fontColor([this.pal().text3]).accessibilityLevel('no')
+      Text($$.title)
+        .fontSize(AppType.headline.size).lineHeight(AppType.headline.lineHeight).fontWeight(AppWeight.medium)
+        .fontColor(this.pal().text).fontFamily(this.font())
+        .margin({ top: AppSpace.xl })
+      Text($$.hint)
+        .fontSize(AppType.footnote.size).lineHeight(AppType.footnote.lineHeight + 2).fontColor(this.pal().text3)
+        .fontFamily(this.font()).textAlign(TextAlign.Center)
+        .margin({ top: AppSpace.sm })
+    }.width('100%').constraintSize({ minHeight: 400 }).justifyContent(FlexAlign.Center)
+      .alignItems(HorizontalAlign.Center)
+      .transition(AppMotion.fadeTransition())
   }
 
   build() {
     Stack() {
       // 内容列表 — bg直接附着在List上, 与主机页一致
-      List({ space: 8 }) {
+      List({ space: AppSpace.md }) {
         // 顶栏占位: 跟随真实系统避让区, 与渐变玻璃层高度一致
-        ListItem() { Column().height(this.titleBarHeight() + 8) }
+        ListItem() { Column().height(this.titleBarHeight() + AppSpace.md) }
 
         // 选择工具栏 (never over a locked 2FA page)
         if (this.selectionMode && !(this.keyVaultInnerTab === 1 && this.totpListLocked())) {
           ListItem() {
-            if (this.keyVaultInnerTab === 0) {
-              this.selectionToolbar(this.sshKeys.map((k: SshKey) => k.id))
-            } else {
-              this.selectionToolbar(this.totpEntries.map((e: TotpEntry) => e.id))
-            }
+            this.selectionToolbar()
           }
         }
 
@@ -888,17 +967,8 @@ export struct KeyVaultPage {
         if (this.keyVaultInnerTab === 0) {
           if (this.sshKeys.length === 0) {
             ListItem() {
-              Column() {
-                SymbolGlyph($r('sys.symbol.key_fill'))
-                  .fontSize(48).fontColor([this.pal().text3])
-                Text('还没有 SSH 密钥')
-                  .fontSize(17).fontWeight(FontWeight.Medium).fontColor(this.pal().text).fontFamily(this.font())
-                  .margin({ top: 16 })
-                Text('点击 + 添加 SSH 密钥')
-                  .fontSize(13).fontColor(this.pal().text3).fontFamily(this.font())
-                  .margin({ top: 6 }).lineHeight(20)
-              }.width('100%').constraintSize({ minHeight: 400 }).justifyContent(FlexAlign.Center)
-                .alignItems(HorizontalAlign.Center)
+              this.vaultEmptyState({ symbol: $r('sys.symbol.key_fill'), title: t('keyvault_crypto.keyvaultpage.7c3da5', undefined, '还没有 SSH 密钥', this.i18nRevision),
+                hint: t('keyvault_crypto.keyvaultpage.977b23', undefined, '添加 SSH 密钥后会显示在这里', this.i18nRevision) })
             }
           } else {
             LazyForEach(this.sshKeyDataSource, (key: SshKey) => {
@@ -917,7 +987,7 @@ export struct KeyVaultPage {
               .gesture(
                 LongPressGesture().onAction(() => {
                   if (!this.selectionMode) {
-                    animateTo({ duration: 250, curve: Curve.FastOutSlowIn }, () => {
+                    animateTo(AppMotion.ease(AppMotion.standard), () => {
                       this.selectionMode = true; this.selectedIds = new Set(); this.selectedIds.add(key.id);
                     });
                   }
@@ -933,16 +1003,7 @@ export struct KeyVaultPage {
                 end: { builder: () => { this.deleteBtnSsh(key); } },
                 edgeEffect: SwipeEdgeEffect.Spring
               })
-              .transition(
-                TransitionEffect.asymmetric(
-                  TransitionEffect.translate({ x: -200 })
-                    .animation({ duration: 250, curve: Curve.FastOutSlowIn }),
-                  TransitionEffect.translate({ x: -200, y: -10 })
-                    .combine(TransitionEffect.scale({ x: 0.7, y: 0.7 }))
-                    .combine(TransitionEffect.OPACITY)
-                    .animation({ duration: 350, curve: curves.interpolatingSpring(0, 0.8, 300, 20) })
-                )
-              )
+              .transition(TransitionEffect.asymmetric(this.vaultListItemEnter(), this.vaultListItemExit()))
             }, (key: SshKey) => key.id + ':' + this.keyViewRevision.toString())
           }
         }
@@ -952,36 +1013,27 @@ export struct KeyVaultPage {
           if (this.totpPageLocked && !this.totpUnlocked) {
             ListItem() {
               Column() {
-                Text('需要验证身份')
-                  .fontSize(18).fontWeight(FontWeight.Bold).fontColor(this.pal().text).margin({ bottom: 6 })
-                Text('此内容已通过 TOTP 隐私保护加密')
-                  .fontSize(13).fontColor(this.pal().text2).textAlign(TextAlign.Center)
-                  .padding({ left: 24, right: 24 }).margin({ bottom: 20 })
-                Button('验证身份').width('60%').height(40).fontSize(14).fontWeight(FontWeight.Medium)
-                  .backgroundColor(this.accentColor).fontColor(appUiOnAccentText(this.accentColor)).borderRadius(10)
-                  .onClick(async () => {
-                    const r = await showLockGate('TOTP 隐私保护已开启，请验证系统身份', 'biometric');
-                    if (r.ok) { this.totpUnlocked = true; }
-                    else {
-                      const msg: string = lockGateErrorMessage(r);
-                      if (msg !== '') { promptAction.showToast({ message: msg, duration: 2000 }); }
-                    }
-                  })
+                SymbolGlyph($r('sys.symbol.ohos_lock'))
+                  .fontSize(48).fontColor([this.pal().text3]).accessibilityLevel('no')
+                Text(t('keyvault_crypto.keyvaultpage.08885e', undefined, '2FA 已锁定', this.i18nRevision))
+                  .fontSize(AppType.headline.size).lineHeight(AppType.headline.lineHeight).fontWeight(AppWeight.bold)
+                  .fontColor(this.pal().text).fontFamily(this.font()).margin({ top: AppSpace.xl, bottom: AppSpace.sm })
+                Text(t('keyvault_crypto.keyvaultpage.117b17', undefined, '验证身份后查看', this.i18nRevision))
+                  .fontSize(AppType.footnote.size).lineHeight(AppType.footnote.lineHeight).fontColor(this.pal().text2)
+                  .fontFamily(this.font()).textAlign(TextAlign.Center)
+                  .padding({ left: AppSpace.xxxl, right: AppSpace.xxxl }).margin({ bottom: AppSpace.xxl })
+                AppButton({
+                  label: t('keyvault_crypto.keyvaultpage.2dde10', undefined, '验证身份', this.i18nRevision), kind: AppButtonKind.PRIMARY, symbol: $r('sys.symbol.ohos_lock'),
+                  onTap: (): void => { void this.verifyTotpPage(); }
+                })
               }.width('100%').constraintSize({ minHeight: 400 }).justifyContent(FlexAlign.Center)
+                .alignItems(HorizontalAlign.Center)
+                .transition(AppMotion.fadeTransition())
             }
           } else if (this.totpEntries.length === 0) {
             ListItem() {
-              Column() {
-                SymbolGlyph($r('sys.symbol.checkmark_shield'))
-                  .fontSize(48).fontColor([this.pal().text3])
-                Text('还没有 2FA 验证器')
-                  .fontSize(17).fontWeight(FontWeight.Medium).fontColor(this.pal().text).fontFamily(this.font())
-                  .margin({ top: 16 })
-                Text('点击 + 添加 2FA 验证器')
-                  .fontSize(13).fontColor(this.pal().text3).fontFamily(this.font())
-                  .margin({ top: 6 }).lineHeight(20)
-              }.width('100%').constraintSize({ minHeight: 400 }).justifyContent(FlexAlign.Center)
-                .alignItems(HorizontalAlign.Center)
+              this.vaultEmptyState({ symbol: $r('sys.symbol.checkmark_shield'), title: t('keyvault_crypto.keyvaultpage.f266ea', undefined, '还没有 2FA 验证器', this.i18nRevision),
+                hint: t('keyvault_crypto.keyvaultpage.3e75e5', undefined, '添加 2FA 验证器后会显示在这里', this.i18nRevision) })
             }
           } else {
             LazyForEach(this.totpEntryDataSource, (entry: TotpEntry) => {
@@ -1001,7 +1053,7 @@ export struct KeyVaultPage {
               .gesture(
                 LongPressGesture().onAction(() => {
                   if (!this.selectionMode) {
-                    animateTo({ duration: 250, curve: Curve.FastOutSlowIn }, () => {
+                    animateTo(AppMotion.ease(AppMotion.standard), () => {
                       this.selectionMode = true; this.selectedIds = new Set(); this.selectedIds.add(entry.id);
                     });
                   }
@@ -1017,16 +1069,7 @@ export struct KeyVaultPage {
                 end: { builder: () => { this.deleteBtnTotp(entry); } },
                 edgeEffect: SwipeEdgeEffect.Spring
               })
-              .transition(
-                TransitionEffect.asymmetric(
-                  TransitionEffect.translate({ x: -200 })
-                    .animation({ duration: 250, curve: Curve.FastOutSlowIn }),
-                  TransitionEffect.translate({ x: -200, y: -10 })
-                    .combine(TransitionEffect.scale({ x: 0.7, y: 0.7 }))
-                    .combine(TransitionEffect.OPACITY)
-                    .animation({ duration: 350, curve: curves.interpolatingSpring(0, 0.8, 300, 20) })
-                )
-              )
+              .transition(TransitionEffect.asymmetric(this.vaultListItemEnter(), this.vaultListItemExit()))
             }, (entry: TotpEntry) => entry.id + ':' + this.totpViewRevision.toString())
           }
         }
@@ -1035,7 +1078,7 @@ export struct KeyVaultPage {
         ListItem() { Column().height(140) }
       }
       .width('100%').height('100%')
-      .padding({ left: 16, right: 16, top: 0, bottom: 0 })
+      .padding({ left: AppSpace.xl, right: AppSpace.xl, top: 0, bottom: 0 })
       .scrollBar(BarState.Off).edgeEffect(EdgeEffect.Spring)
       .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])
       .overlay(this.TitleBarOverlay(), { align: Alignment.Top })
@@ -1048,7 +1091,7 @@ export struct KeyVaultPage {
       }
     })
     // KeyVaultPage 非 @Entry — 单 bindSheet + sheetMode 切换 (参考 HostListPage @Entry 的 settings Builder 内多子 Sheet 模式)
-    .bindSheet($$this.showSheet, this.unifiedSheet(), {
+    .bindSheet($$this.showSheet, this.unifiedSheetKeyboardStable(), {
       height: SheetSize.FIT_CONTENT,
       preferType: this.breakpoint === 'sm' ? SheetType.BOTTOM : SheetType.CENTER,
       dragBar: this.sheetMode !== 1 && this.sheetMode !== 5 && this.sheetMode !== 6,
@@ -1078,6 +1121,10 @@ export struct KeyVaultPage {
   }
 
   // ==================== 统一 Sheet Builder ====================
+  @Builder unifiedSheetKeyboardStable() {
+    KeyboardStableBox() { this.unifiedSheet() }
+  }
+
   @Builder unifiedSheet() {
     if (this.sheetMode === 0) {
       this.addFormWrapper()
@@ -1108,10 +1155,10 @@ export struct KeyVaultPage {
   @Builder addFormWrapper() {
     Column() {
       Text(this.showAddTab === 0
-        ? (this.editingSshKey.id !== '' ? '编辑 SSH 密钥' : '添加 SSH 密钥')
-        : '添加 2FA 验证器')
-        .fontSize(16).fontWeight(FontWeight.Bold).fontColor(this.pal().text)
-        .margin({ bottom: 10 }).width('100%').fontFamily(this.font())
+        ? (this.editingSshKey.id !== '' ? t('keyvault_crypto.keyvaultpage.90b27a', undefined, '编辑 SSH 密钥', this.i18nRevision) : t('keyvault_crypto.keyvaultpage.24712f', undefined, '添加 SSH 密钥', this.i18nRevision))
+        : t('keyvault_crypto.keyvaultpage.a61a72', undefined, '添加 2FA 验证器', this.i18nRevision))
+        .fontSize(AppType.callout.size).lineHeight(AppType.callout.lineHeight).fontWeight(AppWeight.bold)
+        .fontColor(this.pal().text).margin({ bottom: AppSpace.md + 2 }).width('100%').fontFamily(this.font())
       Scroll() {
         Column() {
           if (this.showAddTab === 0) { this.sshFormSheet() }
@@ -1120,9 +1167,11 @@ export struct KeyVaultPage {
       }
       .constraintSize({ maxHeight: 400 }).scrollBar(BarState.Auto).edgeEffect(EdgeEffect.Spring).width('100%')
     }
-    .padding({ left: 24, right: 24, top: 24, bottom: 40 }).width('100%')
+    .padding({ left: AppSpace.xxxl, right: AppSpace.xxxl, top: AppSpace.xxxl, bottom: AppSpace.huge + AppSpace.md })
+    .width('100%')
     .constraintSize({ maxWidth: 760 })
-    .borderRadius(this.breakpoint === 'sm' ? { topLeft: 20, topRight: 20, bottomLeft: 0, bottomRight: 0 } : 20)
+    .borderRadius(this.breakpoint === 'sm' ?
+      { topLeft: AppRadius.xxl, topRight: AppRadius.xxl, bottomLeft: 0, bottomRight: 0 } : AppRadius.xxl)
     .backgroundColor(this.pal().sheetBg).backgroundBlurStyle(BlurStyle.Regular)
   }
 
@@ -1144,7 +1193,7 @@ export struct KeyVaultPage {
   private parseOtpAuthInput(): void {
     const parsed: TotpEntry | null = TotpEngine.parseOtpAuthUri(this.formOtpAuthUri.trim());
     if (parsed === null) {
-      promptAction.showToast({ message: 'otpauth URI 无效，请检查格式', duration: 2200 });
+      appToast(t('keyvault_crypto.modernkeyvaultaddflow.7ce634', undefined, 'otpauth URI 无效，请检查格式', this.i18nRevision), AppToastKind.ERROR);
       return;
     }
     this.formIssuer = parsed.issuer;
@@ -1154,7 +1203,7 @@ export struct KeyVaultPage {
     this.formPeriod = parsed.period;
     this.formAlgorithm = parsed.algorithm;
     this.formError = '';
-    promptAction.showToast({ message: '配置已解析，请确认后保存', duration: 1500 });
+    appToast(t('keyvault_crypto.keyvaultpage.66380f', undefined, '配置已解析，请确认后保存', this.i18nRevision), AppToastKind.SUCCESS);
   }
 
   @Builder totpChoiceWrapper() {
@@ -1187,17 +1236,14 @@ export struct KeyVaultPage {
 
   @Builder passphraseWrapper() {
     Column() {
-      Row() {
-        Text(this.passphraseRemoveMode ? '移除密钥密码' : this.sheetKey.privateKeyEncrypted ? '修改密钥密码' : '设置密钥密码')
-          .fontSize(16).fontWeight(FontWeight.Bold)
-          .fontColor(this.pal().text).fontFamily(this.font())
-          .layoutWeight(1)
-        Text('返回').fontSize(13).fontColor(this.accentColor)
-          .fontFamily(this.font()).onClick(() => {
-            // Typed passphrases are dropped on the way back: the same question as closing.
-            this.confirmDiscardKeyVaultSheet((): void => { this.passphraseSheetDirty = false; this.sheetMode = 2; });
-          })
-      }.width('100%').margin({ bottom: 14 })
+      AppSheetHeader({
+        title: this.passphraseRemoveMode ? t('keyvault_crypto.keyvaultpage.4404f0', undefined, '移除密钥密码', this.i18nRevision) : this.sheetKey.privateKeyEncrypted ? t('keyvault_crypto.keyvaultpage.c005cc', undefined, '修改密钥密码', this.i18nRevision) : t('keyvault_crypto.keyvaultpage.b32975', undefined, '设置密钥密码', this.i18nRevision),
+        closeLabel: t('keyvault_crypto.keyvaultpage.11d024', undefined, '返回', this.i18nRevision), horizontalPadding: 0,
+        onClose: (): void => {
+          // Typed passphrases are dropped on the way back: the same question as closing.
+          this.confirmDiscardKeyVaultSheet((): void => { this.passphraseSheetDirty = false; this.sheetMode = 2; });
+        }
+      })
 
       SshKeyPassphraseSubSheet({
         sshKey: this.sheetKey,
@@ -1219,128 +1265,153 @@ export struct KeyVaultPage {
           updated.userId = this.sheetKey.userId;
           updated.formatVersion = this.sheetKey.formatVersion;
           updated.privateKeyEncrypted = newEncrypted;
+          // The result is OpenSSH format, whose header carries the public key: fill a record that had none
+          // (an encrypted PKCS#8 import shows 类型待识别 until then). Reading the header needs no passphrase.
+          if (updated.publicKey === '') {
+            const info: SshPrivateKeyInfo = this.loader.inspectSshPrivateKey(newPrivateKey, '');
+            if (info.ok && info.publicKeyOpenSsh !== '') {
+              updated.publicKey = info.publicKeyOpenSsh;
+              updated.fingerprint = info.fingerprintSha256;
+              updated.keyType = sshKeyTypeFromNative(info.keyType);
+            }
+          }
           if (!this.onKeyManagerChange(updated)) {
-            promptAction.showToast({ message: '密码没有保存，请重试', duration: 2000 });
+            appToast(t('keyvault_crypto.keyvaultpage.eade8c', undefined, '密码没有保存，请重试', this.i18nRevision), AppToastKind.ERROR);
             return;
           }
           // Saved: the typed passphrases are no longer at stake.
           this.passphraseSheetDirty = false;
           this.sheetKey = updated;
           this.sheetMode = 2;
-          promptAction.showToast({ message: this.passphraseChangedMessage(updated, newEncrypted), duration: 3200 });
+          appToast(this.passphraseChangedMessage(updated, newEncrypted), AppToastKind.SUCCESS, 3200);
         }
       })
     }
-    .padding({ left: 24, right: 24, top: 24, bottom: 40 }).width('100%')
+    .padding({ left: AppSpace.xxxl, right: AppSpace.xxxl, top: AppSpace.xxxl, bottom: AppSpace.huge + AppSpace.md })
+    .width('100%')
     .constraintSize({ maxWidth: 760 })
-    .borderRadius(this.breakpoint === 'sm' ? { topLeft: 20, topRight: 20, bottomLeft: 0, bottomRight: 0 } : 20)
+    .borderRadius(this.breakpoint === 'sm' ?
+      { topLeft: AppRadius.xxl, topRight: AppRadius.xxl, bottomLeft: 0, bottomRight: 0 } : AppRadius.xxl)
     .backgroundColor(this.pal().sheetBg).backgroundBlurStyle(BlurStyle.Regular)
     .border(this.breakpoint === 'sm'
       ? { width: 0, color: Color.Transparent, style: BorderStyle.Solid }
-      : { width: 0.5, color: this.pal().cardBorder, style: BorderStyle.Solid })
+      : { width: AppStroke.hairline, color: this.pal().cardBorder, style: BorderStyle.Solid })
   }
 
   @Builder totpNameEditWrapper() {
     Column() {
-      Row() {
-        Text('编辑 2FA 名称')
-          .fontSize(16).fontWeight(FontWeight.Bold)
-          .fontColor(this.pal().text).fontFamily(this.font())
-          .layoutWeight(1)
-        Text('取消').fontSize(13).fontColor(this.accentColor)
-          .fontFamily(this.font()).onClick(() => { this.closeKeyVaultSheetByUser(); })
-      }.width('100%').margin({ bottom: 14 })
+      AppSheetHeader({
+        title: t('keyvault_crypto.keyvaultpage.9ac73e', undefined, '编辑 2FA 名称', this.i18nRevision), closeLabel: t('keyvault_crypto.cryptounlockdialog.4d0b46', undefined, '取消', this.i18nRevision), horizontalPadding: 0,
+        onClose: (): void => { this.closeKeyVaultSheetByUser(); }
+      })
 
-      this._f({ label: '显示名称（可选）', hint: '例如：公司 GitHub', value: this.editingTotpName, onChange: (v: string) => { this.editingTotpName = v; } })
+      this._f({ label: t('keyvault_crypto.keyvaultpage.8e759b', undefined, '显示名称（可选）', this.i18nRevision), hint: t('keyvault_crypto.keyvaultpage.4d1d5b', undefined, '例如：公司 GitHub', this.i18nRevision), value: this.editingTotpName, onChange: (v: string) => { this.editingTotpName = v; } })
 
       Column() {
         if (this.editingTotpEntry.issuer !== '') {
-          Text('发行方：' + this.editingTotpEntry.issuer)
-            .fontSize(12).fontColor(this.pal().text2).fontFamily(this.font())
+          Text(t('keyvault_crypto.keyvaultpage.01cfe0', undefined, '发行方：', this.i18nRevision) + this.editingTotpEntry.issuer)
+            .fontSize(AppType.caption.size).fontColor(this.pal().text2).fontFamily(this.font())
             .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
         }
         if (this.editingTotpEntry.account !== '') {
-          Text('账户：' + this.editingTotpEntry.account)
-            .fontSize(12).fontColor(this.pal().text2).fontFamily(this.font())
-            .margin({ top: 4 }).maxLines(1)
+          Text(t('keyvault_crypto.keyvaultpage.c1bc41', undefined, '账户：', this.i18nRevision) + this.editingTotpEntry.account)
+            .fontSize(AppType.caption.size).fontColor(this.pal().text2).fontFamily(this.font())
+            .margin({ top: AppSpace.xs }).maxLines(1)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
         }
-      }.width('100%').padding({ left: 10, right: 10, top: 8, bottom: 8 })
-        .backgroundColor(this.pal().surface).borderRadius(8)
-        .margin({ bottom: 14 })
+      }.width('100%').padding({ left: AppSpace.md + 2, right: AppSpace.md + 2, top: AppSpace.md, bottom: AppSpace.md })
+        .backgroundColor(this.pal().surface).borderRadius(AppRadius.sm)
+        .margin({ bottom: AppSpace.lg + 2 })
 
-      Button('保存名称')
-        .width('100%').height(42).fontSize(14).fontWeight(FontWeight.Medium)
-        .backgroundColor(this.accentColor).fontColor(appUiOnAccentText(this.accentColor)).borderRadius(10)
-        .onClick(() => { this.saveTotpName(); })
+      AppButton({
+        label: t('keyvault_crypto.keyvaultpage.056421', undefined, '保存名称', this.i18nRevision), kind: AppButtonKind.PRIMARY, buttonSize: AppButtonSize.LG, stretch: true,
+        onTap: (): void => { this.saveTotpName(); }
+      }).width('100%')
     }
-    .padding({ left: 24, right: 24, top: 24, bottom: 40 }).width('100%')
+    .padding({ left: AppSpace.xxxl, right: AppSpace.xxxl, top: AppSpace.xxxl, bottom: AppSpace.huge + AppSpace.md })
+    .width('100%')
     .constraintSize({ maxWidth: 760 })
-    .borderRadius(this.breakpoint === 'sm' ? { topLeft: 20, topRight: 20, bottomLeft: 0, bottomRight: 0 } : 20)
+    .borderRadius(this.breakpoint === 'sm' ?
+      { topLeft: AppRadius.xxl, topRight: AppRadius.xxl, bottomLeft: 0, bottomRight: 0 } : AppRadius.xxl)
     .backgroundColor(this.pal().sheetBg).backgroundBlurStyle(BlurStyle.Regular)
   }
 
   /** After a passphrase change: hosts that saved the old passphrase for this key need the new one. */
   private passphraseChangedMessage(key: SshKey, encrypted: boolean): string {
-    const done: string = this.passphraseRemoveMode ? '已移除密码' : encrypted ? '密码已更新' : '密码已设置';
+    const done: string = this.passphraseRemoveMode ? t('keyvault_crypto.keyvaultpage.01cb82', undefined, '已移除密码', this.i18nRevision) : encrypted ? t('keyvault_crypto.keyvaultpage.eb5719', undefined, '密码已更新', this.i18nRevision) : t('keyvault_crypto.keyvaultpage.9b2d87', undefined, '密码已设置', this.i18nRevision);
     const stale: number = HostSyncService.getInstance().getAllHosts().filter((host: RemoteHost): boolean =>
-      host.sshKeyId === key.id && host.sshKeyPassphraseConfigured).length;
-    return stale > 0 ? done + '。有 ' + stale.toString() + ' 台主机保存了旧密码，请在主机编辑里更新' : done;
+      host.sshKeyId === key.id && host.sshKeyPassphraseConfigured).length +
+      rustDeskTunnelKeyStalePassphraseUsers(key.id);
+    return stale > 0 ? done + t('keyvault_crypto.keyvaultpage.19863c', undefined, '。有 ', this.i18nRevision) + tp('keyvault_crypto.stale_passphrase_hosts', stale, undefined, '{count} 台主机保存了旧密码，请在主机编辑里更新', this.i18nRevision) : done;
+  }
+
+  /** SSH 密钥 / 2FA 验证器: 2FA asks for verification first when its protection is on; a refusal slides back. */
+  private async selectInnerTab(index: number): Promise<void> {
+    if (index === 0) {
+      this.closeKeyVaultSheet(); this.keyVaultInnerTab = 0;
+      return;
+    }
+    if (this.totpPageLocked && !this.totpUnlocked) {
+      const r = await showLockGate(t('keyvault_crypto.keyvaultpage.8c6421', undefined, 'TOTP 隐私保护已开启，请验证系统身份', this.i18nRevision), 'biometric');
+      if (r.ok) { this.closeKeyVaultSheet(); this.totpUnlocked = true; this.keyVaultInnerTab = 1; }
+      else {
+        const msg: string = lockGateErrorMessage(r);
+        if (msg !== '') { appToast(msg, AppToastKind.ERROR); }
+        this.keyVaultInnerTab = 0;
+        this.innerTabRevision++;
+      }
+    } else {
+      this.closeKeyVaultSheet(); this.keyVaultInnerTab = 1;
+    }
+  }
+
+  /** The tab slider: two equal options, each wide enough for the longer label at the dense text scale. */
+  private innerTabBarWidth(): number {
+    let longestTextVp: number = 0;
+    const uiContext = this.getUIContext();
+    [t('keyvault_crypto.keyvaultpage.ed89a7', undefined, 'SSH 密钥', this.i18nRevision), t('keyvault_crypto.keyvaultpage.4d075d', undefined, '2FA 验证器', this.i18nRevision)].forEach((label: string): void => {
+      const measuredPx: number = uiContext.getMeasureUtils().measureText({
+        textContent: label,
+        fontSize: AppType.footnote.size,
+        fontWeight: AppWeight.semibold,
+        fontFamily: this.font()
+      });
+      longestTextVp = Math.max(longestTextVp, uiContext.px2vp(measuredPx));
+    });
+    // Each option: the label with a 16vp margin either side; the track adds its 3vp inset and 2vp gap.
+    return Math.max(168, Math.ceil(longestTextVp + AppSpace.xl * 2) * 2 + 8);
   }
 
   /** 沉浸顶栏 (参照设置页: 常驻透明overlay, 无模糊切换) */
   @Builder TitleBarOverlay() {
-    Stack() {
+    Stack({ alignContent: Alignment.Top }) {
       Column() {
         Row().width('100%').height(this.topSafeHeightVp() + this.titleOffsetY())
         Row() {
-          Text('密钥保险库').fontSize(27).fontWeight(FontWeight.Bold)
+          Text(t('keyvault_crypto.keyvaultpage.093486', undefined, '密钥保险库', this.i18nRevision)).fontSize(AppType.title1.size).fontWeight(AppWeight.bold)
             .fontColor(this.pal().text).fontFamily(this.font()).layoutWeight(1)
-        }.width('100%').padding({ left: 24, right: 24, bottom: 8 })
+            .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+        }.width('100%').constraintSize({ minHeight: AppSize.controlMd + AppSpace.md })
+          .padding({ left: AppSpace.md, right: AppSpace.md, bottom: AppSpace.md })
 
-        // 居中悬浮 Tab 栏 (xl 由侧边栏控制, 隐藏此栏)
+        // 居中悬浮 Tab 栏 (xl 由侧边栏控制, 隐藏此栏): the shared capsule slider, as wide as its labels need
         if (!this.hideTabBar) {
           Row() {
-            Stack({ alignContent: Alignment.Start }) {
-              Column()
-                .width(80).height(32).borderRadius(16)
-                .backgroundColor(this.accentColor)
-                .translate({ x: this.keyVaultInnerTab === 0 ? 0 : 82, y: 0 })
-                .animation({ duration: 300, curve: Curve.FastOutSlowIn })
-              Row() {
-                Column() {
-                  Text('SSH 密钥').fontSize(13)
-                    .fontColor(this.keyVaultInnerTab === 0 ? appUiOnAccentText(this.accentColor) : this.pal().text2)
-                    .fontWeight(this.keyVaultInnerTab === 0 ? FontWeight.Medium : FontWeight.Normal)
-                }.width(80).height(32).borderRadius(16).justifyContent(FlexAlign.Center)
-                .onClick(() => { this.closeKeyVaultSheet(); this.keyVaultInnerTab = 0; })
-                Blank().width(2)
-                Column() {
-                  Text('2FA 验证器').fontSize(13)
-                    .fontColor(this.keyVaultInnerTab === 1 ? appUiOnAccentText(this.accentColor) : this.pal().text2)
-                    .fontWeight(this.keyVaultInnerTab === 1 ? FontWeight.Medium : FontWeight.Normal)
-                }.width(80).height(32).borderRadius(16).justifyContent(FlexAlign.Center)
-                .onClick(async () => {
-                  if (this.totpPageLocked && !this.totpUnlocked) {
-                    const r = await showLockGate('TOTP 隐私保护已开启，请验证系统身份', 'biometric');
-                    if (r.ok) { this.closeKeyVaultSheet(); this.totpUnlocked = true; this.keyVaultInnerTab = 1; }
-                    else {
-                      const msg: string = lockGateErrorMessage(r);
-                      if (msg !== '') { promptAction.showToast({ message: msg, duration: 2000 }); }
-                      this.keyVaultInnerTab = 0;
-                    }
-                  } else {
-                    this.closeKeyVaultSheet(); this.keyVaultInnerTab = 1;
-                  }
-                })
-              }
+            Column() {
+              SlidingSegment({
+                labels: [t('keyvault_crypto.keyvaultpage.ed89a7', undefined, 'SSH 密钥', this.i18nRevision), t('keyvault_crypto.keyvaultpage.4d075d', undefined, '2FA 验证器', this.i18nRevision)],
+                selected: this.keyVaultInnerTab,
+                revision: this.innerTabRevision,
+                tone: SlidingSegmentTone.NEUTRAL,
+                itemHeight: AppSize.controlSm,
+                onSelect: (index: number): void => { void this.selectInnerTab(index); }
+              })
             }
-            .borderRadius(20).backgroundColor(this.pal().surface)
-            .backgroundBlurStyle(BlurStyle.Regular)
-            .padding({ left: 4, right: 4, top: 4, bottom: 4 })
+            .width(this.innerTabBarWidth())
+            .borderRadius(AppRadius.full).backgroundBlurStyle(BlurStyle.Regular).clip(true)
           }
           .width('100%').justifyContent(FlexAlign.Center)
-          .padding({ top: 8 })
+          .padding({ top: AppSpace.md })
         }
       }.width('100%')
       .backgroundColor(Color.Transparent)
@@ -1357,85 +1428,87 @@ export struct KeyVaultPage {
     Column() {
       // 模式切换 (仅添加时显示, 编辑时不显示)
       if (this.editingSshKey.id === '') {
-        Row() {
-          this._tabBtn('粘贴私钥', 0)
-          this._tabBtn('生成新密钥', 1)
-        }.margin({ bottom: 14 })
+        Column() {
+          SlidingSegment({
+            labels: [t('keyvault_crypto.modernkeyvaultaddflow.6cf50b', undefined, '粘贴私钥', this.i18nRevision), t('keyvault_crypto.modernkeyvaultaddflow.9f9beb', undefined, '生成新密钥', this.i18nRevision)], selected: this.formMode, tone: SlidingSegmentTone.NEUTRAL,
+            onSelect: (index: number): void => { this.formMode = index; }
+          })
+        }.width('100%').margin({ bottom: AppSpace.lg + 2 })
       }
 
-      this._f({ label: '名称', hint: '如 myserver-key', value: this.formLabel, onChange: (v: string) => { this.formLabel = v; } })
+      this._f({ label: t('keyvault_crypto.keyvaultpage.1be7ae', undefined, '名称', this.i18nRevision), hint: t('keyvault_crypto.keyvaultpage.d032a9', undefined, '如 myserver-key', this.i18nRevision), value: this.formLabel, onChange: (v: string) => { this.formLabel = v; } })
 
       // 密钥类型: chosen when generating; a pasted key's type is read from the key itself
       if (this.formMode === 1 && this.editingSshKey.id === '') {
-        Row() {
-          Text('密钥类型').fontSize(13).fontColor(this.pal().text).fontFamily(this.font())
-          Blank()
-          Text('ED25519').fontSize(12)
-            .fontColor(this.formKeyType === SshKeyType.ED25519 ? appUiOnAccentText(this.accentColor) : this.pal().text2)
-            .padding({ left: 12, right: 12, top: 6, bottom: 6 }).borderRadius(8)
-            .backgroundColor(this.formKeyType === SshKeyType.ED25519 ? this.accentColor : this.pal().surface)
-            .onClick(() => { this.formKeyType = SshKeyType.ED25519; })
-          Text('RSA').fontSize(12).margin({ left: 8 })
-            .fontColor(this.formKeyType === SshKeyType.RSA ? appUiOnAccentText(this.accentColor) : this.pal().text2)
-            .padding({ left: 12, right: 12, top: 6, bottom: 6 }).borderRadius(8)
-            .backgroundColor(this.formKeyType === SshKeyType.RSA ? this.accentColor : this.pal().surface)
-            .onClick(() => { this.formKeyType = SshKeyType.RSA; })
-        }.width('100%').height(44).margin({ bottom: 10 })
+        Row({ space: AppSpace.lg }) {
+          Text(t('keyvault_crypto.modernkeyvaultaddflow.2e0cec', undefined, '密钥类型', this.i18nRevision)).fontSize(AppType.footnote.size).fontColor(this.pal().text).fontFamily(this.font())
+          Column() {
+            SlidingSegment({
+              labels: ['ED25519', 'RSA'], selected: this.formKeyType === SshKeyType.RSA ? 1 : 0,
+              tone: SlidingSegmentTone.ACCENT, a11yPrefix: t('keyvault_crypto.modernkeyvaultaddflow.2e0cec', undefined, '密钥类型', this.i18nRevision),
+              onSelect: (index: number): void => { this.formKeyType = index === 1 ? SshKeyType.RSA : SshKeyType.ED25519; }
+            })
+          }.layoutWeight(1)
+        }.width('100%').constraintSize({ minHeight: AppSize.minTouchTarget }).margin({ bottom: AppSpace.md + 2 })
       }
 
       // 私钥内容 (仅粘贴模式 formMode=0 或编辑模式显示)
       if (this.formMode === 0 || this.editingSshKey.id !== '') {
         Column() {
           if (this.editingSshKey.id === '') {
-            Button(this.formFileName === '' ? '从文件导入私钥' : '重新选择私钥文件')
-              .width('100%').height(36).fontSize(12)
-              .backgroundColor(this.pal().surface).fontColor(this.accentColor).borderRadius(8)
-              .margin({ bottom: 8 }).onClick(() => { this.importSshKeyFile(); })
+            AppButton({
+              label: this.formFileName === '' ? t('keyvault_crypto.keyvaultpage.71ce3b', undefined, '从文件导入私钥', this.i18nRevision) : t('keyvault_crypto.keyvaultpage.e5e054', undefined, '重新选择私钥文件', this.i18nRevision), kind: AppButtonKind.TONAL,
+              buttonSize: AppButtonSize.SM, stretch: true,
+              onTap: (): void => { void this.importSshKeyFile(); }
+            }).width('100%').margin({ bottom: AppSpace.md })
             if (this.formFileName !== '') {
-              Text('已读取: ' + this.formFileName).fontSize(11).fontColor(this.pal().text3)
+              Text(t('keyvault_crypto.keyvaultpage.df2d1e', undefined, '已读取：', this.i18nRevision) + this.formFileName).fontSize(AppType.caption.size).fontColor(this.pal().text3)
                 .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
-                .width('100%').margin({ bottom: 6 })
+                .width('100%').margin({ bottom: AppSpace.sm })
             }
           }
-          Text('私钥内容').fontSize(11).fontColor(this.pal().text2).margin({ bottom: 4 })
+          Text(t('keyvault_crypto.keyvaultpage.2e4c3b', undefined, '私钥内容', this.i18nRevision)).fontSize(AppType.caption.size).fontColor(this.pal().text2).margin({ bottom: AppSpace.xs })
           // Several lines: a single-line field would drop the PEM line breaks.
-          TextArea({ placeholder: '粘贴 OpenSSH 格式私钥...', text: this.formPasteKey })
-            .height(100).backgroundColor(this.pal().surface).borderRadius(8)
+          TextArea({ placeholder: t('keyvault_crypto.keyvaultpage.c8d773', undefined, '粘贴 OpenSSH 格式私钥…', this.i18nRevision), text: this.formPasteKey })
+            .height(100).backgroundColor(this.pal().surface).borderRadius(AppRadius.md)
             .fontColor(this.pal().text).placeholderColor(this.pal().text3)
-            .fontFamily('monospace').fontSize(12)
-            .padding({ left: 12, right: 12, top: 10, bottom: 10 })
+            .fontFamily('monospace').fontSize(AppType.caption.size)
+            .padding({ left: AppSpace.lg, right: AppSpace.lg, top: AppSpace.md + 2, bottom: AppSpace.md + 2 })
+            .accessibilityDescription(t('keyvault_crypto.keyvaultpage.2e4c3b', undefined, '私钥内容', this.i18nRevision))
             .onChange((v: string) => { this.formPasteKey = v; this.formFileName = ''; })
-        }.width('100%').margin({ bottom: 10 })
+        }.width('100%').margin({ bottom: AppSpace.md + 2 })
       }
 
       // 编辑时显示公钥
       if (this.editingSshKey.id !== '') {
         Column() {
-          Text('公钥').fontSize(11).fontColor(this.pal().text2).margin({ bottom: 4 })
-          Text(this.editingSshKey.publicKey || '(无)')
-            .fontSize(11).fontColor(this.pal().text3)
+          Text(t('keyvault_crypto.keyvaultpage.b6965e', undefined, '公钥', this.i18nRevision)).fontSize(AppType.caption.size).fontColor(this.pal().text2).margin({ bottom: AppSpace.xs })
+          Text(this.editingSshKey.publicKey || t('keyvault_crypto.keyvaultpage.3f8325', undefined, '（无）', this.i18nRevision))
+            .fontSize(AppType.caption.size).fontColor(this.pal().text3)
             .fontFamily('monospace').maxLines(3)
-            .padding({ left: 10, right: 10, top: 8, bottom: 8 })
-            .backgroundColor(this.pal().surface).borderRadius(8).width('100%')
-        }.width('100%').margin({ bottom: 10 })
+            .padding({ left: AppSpace.md + 2, right: AppSpace.md + 2, top: AppSpace.md, bottom: AppSpace.md })
+            .backgroundColor(this.pal().surface).borderRadius(AppRadius.sm).width('100%')
+        }.width('100%').margin({ bottom: AppSpace.md + 2 })
       }
 
       if (this.editingSshKey.id !== '') {
         Column() {
-          Text('指纹').fontSize(11).fontColor(this.pal().text2).margin({ bottom: 4 })
-          Text(this.editingSshKey.fingerprint || '(无)')
-            .fontSize(11).fontColor(this.pal().text3)
-            .fontFamily('monospace').maxLines(1)
-        }.width('100%').margin({ bottom: 10 })
+          Text(t('keyvault_crypto.keyvaultpage.3852a0', undefined, '指纹', this.i18nRevision)).fontSize(AppType.caption.size).fontColor(this.pal().text2).margin({ bottom: AppSpace.xs })
+          Text(this.editingSshKey.fingerprint || t('keyvault_crypto.keyvaultpage.3f8325', undefined, '（无）', this.i18nRevision))
+            .fontSize(AppType.caption.size).fontColor(this.pal().text3)
+            .fontFamily('monospace').maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+        }.width('100%').margin({ bottom: AppSpace.md + 2 })
       }
 
-      this._f({ label: '备注', hint: '如 server@example.com', value: this.formComment, onChange: (v: string) => { this.formComment = v; } })
+      this._f({ label: t('keyvault_crypto.keyvaultpage.e03614', undefined, '备注', this.i18nRevision), hint: t('keyvault_crypto.keyvaultpage.2dfe06', undefined, '如 server@example.com', this.i18nRevision), value: this.formComment, onChange: (v: string) => { this.formComment = v; } })
 
-      Button(this.savingKey ? (this.formMode === 1 && this.editingSshKey.id === '' ? '生成中…' : '保存中…') :
-        (this.editingSshKey.id !== '' ? '保存修改' : '保存')).width('100%').height(40).fontSize(14).fontWeight(FontWeight.Medium)
-        .backgroundColor(this.accentColor).fontColor(appUiOnAccentText(this.accentColor)).borderRadius(10).margin({ top: 12 })
-        .enabled(!this.savingKey)
-        .onClick(() => { void this.doAddSshKey(); })
+      AppButton({
+        label: this.savingKey ? (this.formMode === 1 && this.editingSshKey.id === '' ? t('keyvault_crypto.modernkeyvaultaddflow.3a98de', undefined, '正在生成…', this.i18nRevision) : t('keyvault_crypto.keyvaultpage.6644f0', undefined, '正在保存…', this.i18nRevision)) :
+          (this.editingSshKey.id !== '' ? t('keyvault_crypto.keyvaultpage.60b4ae', undefined, '保存修改', this.i18nRevision) : t('keyvault_crypto.keyvaultpage.fadf24', undefined, '保存', this.i18nRevision)),
+        kind: AppButtonKind.PRIMARY, buttonSize: AppButtonSize.LG, stretch: true,
+        loading: this.savingKey, isEnabled: !this.savingKey,
+        onTap: (): void => { void this.doAddSshKey(); }
+      }).width('100%').margin({ top: AppSpace.lg })
     }
   }
 
@@ -1447,18 +1520,23 @@ export struct KeyVaultPage {
         Button() {
           Row() {
             SymbolGlyph($r('sys.symbol.camera_fill'))
-              .fontSize(16)
-              .fontColor([this.accentColor])
-            Text('扫描二维码').fontSize(13)
-              .fontColor(this.accentColor)
-              .margin({ left: 6 })
+              .fontSize(AppSize.iconSm)
+              .fontColor([appUiAccentInk(this.accentColor, this.pal().text)])
+            Text(t('keyvault_crypto.modernkeyvaultaddflow.58acc4', undefined, '扫描二维码', this.i18nRevision)).fontSize(AppType.footnote.size)
+              .fontColor(appUiAccentInk(this.accentColor, this.pal().text))
+              .margin({ left: AppSpace.sm })
           }
         }
-        .width('100%').height(40)
+        .width('100%').height(AppSize.minTouchTarget)
         .backgroundColor(this.pal().surface)
-        .borderRadius(10).margin({ bottom: 12 })
+        .borderRadius(AppRadius.md).margin({ bottom: AppSpace.lg })
+        .focusBox({
+          margin: LengthMetrics.vp(AppStroke.focus),
+          strokeColor: ColorMetrics.resourceColor(appUiButtonFill(this.accentColor)),
+          strokeWidth: LengthMetrics.vp(AppStroke.focus)
+        })
         .onClick(() => { this.showQrScan = true; })
-        .bindSheet($$this.showQrScan, this.qrScanSheet(), {
+        .bindSheet($$this.showQrScan, this.qrScanSheetKeyboardStable(), {
           height: SheetSize.FIT_CONTENT,
           preferType: this.breakpoint === 'sm' ? SheetType.BOTTOM : SheetType.CENTER,
           dragBar: false,
@@ -1467,75 +1545,68 @@ export struct KeyVaultPage {
       }
 
       // 导入文件
-      Button('导入文件（ATSF、TXT、JSON、CSV）').width('100%').height(40).fontSize(13)
-        .backgroundColor(this.pal().surface).fontColor(this.accentColor)
-        .borderRadius(10).margin({ bottom: 12 })
-        .onClick(() => { this.importTotpFile(); })
+      AppButton({
+        label: t('keyvault_crypto.keyvaultpage.b40751', undefined, '导入文件（ATSF、TXT、JSON、CSV）', this.i18nRevision), kind: AppButtonKind.SECONDARY, stretch: true,
+        onTap: (): void => { void this.importTotpFile(); }
+      }).width('100%').margin({ bottom: AppSpace.lg })
 
-      Text('— 或手动输入 —').fontSize(11).fontColor(this.pal().text3)
-        .width('100%').textAlign(TextAlign.Center).margin({ bottom: 12 })
+      Text(t('keyvault_crypto.keyvaultpage.37484d', undefined, '— 或手动输入 —', this.i18nRevision)).fontSize(AppType.caption.size).fontColor(this.pal().text3)
+        .width('100%').textAlign(TextAlign.Center).margin({ bottom: AppSpace.lg })
 
-      this._f({ label: 'otpauth URI（可选）', hint: 'otpauth://totp/…', value: this.formOtpAuthUri, onChange: (v: string) => { this.formOtpAuthUri = v; } })
-      Button('解析 otpauth URI').width('100%').height(36).fontSize(12)
-        .backgroundColor(this.pal().surface).fontColor(this.accentColor).borderRadius(8)
-        .margin({ bottom: 12 }).onClick(() => { this.parseOtpAuthInput(); })
+      this._f({ label: t('keyvault_crypto.keyvaultpage.cc75fe', undefined, 'otpauth URI（可选）', this.i18nRevision), hint: 'otpauth://totp/…', value: this.formOtpAuthUri, onChange: (v: string) => { this.formOtpAuthUri = v; } })
+      AppButton({
+        label: t('keyvault_crypto.keyvaultpage.5722b4', undefined, '解析 otpauth URI', this.i18nRevision), kind: AppButtonKind.SECONDARY, buttonSize: AppButtonSize.SM, stretch: true,
+        onTap: (): void => { this.parseOtpAuthInput(); }
+      }).width('100%').margin({ bottom: AppSpace.lg })
 
-      this._f({ label: '发行方 (Issuer)', hint: '如 GitHub', value: this.formIssuer, onChange: (v: string) => { this.formIssuer = v; this.formError = ''; } })
-      this._f({ label: '账户名 (可选)', hint: '如 user@example.com', value: this.formAccount, onChange: (v: string) => { this.formAccount = v; } })
-      this._f({ label: '密钥 (Secret)', hint: 'Base32 字符串', value: this.formSecret, onChange: (v: string) => { this.formSecret = v; this.formError = ''; } })
+      this._f({ label: t('keyvault_crypto.keyvaultpage.383003', undefined, '发行方（Issuer）', this.i18nRevision), hint: t('keyvault_crypto.keyvaultpage.711c8b', undefined, '如 GitHub', this.i18nRevision), value: this.formIssuer, onChange: (v: string) => { this.formIssuer = v; this.formError = ''; } })
+      this._f({ label: t('keyvault_crypto.keyvaultpage.8c1732', undefined, '账户名（可选）', this.i18nRevision), hint: t('keyvault_crypto.keyvaultpage.fbef15', undefined, '如 user@example.com', this.i18nRevision), value: this.formAccount, onChange: (v: string) => { this.formAccount = v; } })
+      this._f({ label: t('keyvault_crypto.keyvaultpage.8cadf1', undefined, '密钥（Secret）', this.i18nRevision), hint: t('keyvault_crypto.modernkeyvaultaddflow.01f384', undefined, 'Base32 字符串', this.i18nRevision), value: this.formSecret, onChange: (v: string) => { this.formSecret = v; this.formError = ''; } })
 
-      Row() {
+      Row({ space: AppSpace.lg }) {
         Column() {
-          Text('验证码位数').fontSize(11).fontColor(this.pal().text2).margin({ bottom: 4 })
-          Row() {
-            Text('6 位').fontSize(12)
-              .fontColor(this.formDigits === 6 ? appUiOnAccentText(this.accentColor) : this.pal().text2)
-              .padding({ left: 10, right: 10, top: 6, bottom: 6 }).borderRadius(8)
-              .backgroundColor(this.formDigits === 6 ? this.accentColor : this.pal().surface)
-              .onClick(() => { this.formDigits = 6; })
-            Text('8 位').fontSize(12).margin({ left: 8 })
-              .fontColor(this.formDigits === 8 ? appUiOnAccentText(this.accentColor) : this.pal().text2)
-              .padding({ left: 10, right: 10, top: 6, bottom: 6 }).borderRadius(8)
-              .backgroundColor(this.formDigits === 8 ? this.accentColor : this.pal().surface)
-              .onClick(() => { this.formDigits = 8; })
-          }
-        }.width('48%')
+          Text(t('keyvault_crypto.modernkeyvaultaddflow.ff25c5', undefined, '验证码位数', this.i18nRevision)).fontSize(AppType.caption.size).fontColor(this.pal().text2).margin({ bottom: AppSpace.xs })
+          SlidingSegment({
+            labels: [t('keyvault_crypto.modernkeyvaultaddflow.a62639', undefined, '6 位', this.i18nRevision), t('keyvault_crypto.modernkeyvaultaddflow.6ae512', undefined, '8 位', this.i18nRevision)], selected: this.formDigits === 8 ? 1 : 0,
+            tone: SlidingSegmentTone.ACCENT, a11yPrefix: t('keyvault_crypto.modernkeyvaultaddflow.ff25c5', undefined, '验证码位数', this.i18nRevision),
+            onSelect: (index: number): void => { this.formDigits = index === 1 ? 8 : 6; }
+          })
+        }.layoutWeight(1).alignItems(HorizontalAlign.Start)
         Column() {
-          Text('时间间隔').fontSize(11).fontColor(this.pal().text2).margin({ bottom: 4 })
-          Row() {
-            Text('30s').fontSize(12)
-              .fontColor(this.formPeriod === 30 ? appUiOnAccentText(this.accentColor) : this.pal().text2)
-              .padding({ left: 10, right: 10, top: 6, bottom: 6 }).borderRadius(8)
-              .backgroundColor(this.formPeriod === 30 ? this.accentColor : this.pal().surface)
-              .onClick(() => { this.formPeriod = 30; })
-            Text('60s').fontSize(12).margin({ left: 8 })
-              .fontColor(this.formPeriod === 60 ? appUiOnAccentText(this.accentColor) : this.pal().text2)
-              .padding({ left: 10, right: 10, top: 6, bottom: 6 }).borderRadius(8)
-              .backgroundColor(this.formPeriod === 60 ? this.accentColor : this.pal().surface)
-              .onClick(() => { this.formPeriod = 60; })
-          }
-        }.width('44%').margin({ left: 12 })
-      }.width('100%').margin({ bottom: 12 })
+          Text(t('keyvault_crypto.keyvaultpage.c31851', undefined, '时间间隔', this.i18nRevision)).fontSize(AppType.caption.size).fontColor(this.pal().text2).margin({ bottom: AppSpace.xs })
+          SlidingSegment({
+            labels: ['30s', '60s'], selected: this.formPeriod === 60 ? 1 : 0,
+            tone: SlidingSegmentTone.ACCENT, a11yPrefix: t('keyvault_crypto.keyvaultpage.c31851', undefined, '时间间隔', this.i18nRevision),
+            onSelect: (index: number): void => { this.formPeriod = index === 1 ? 60 : 30; }
+          })
+        }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+      }.width('100%').margin({ bottom: AppSpace.lg })
 
       if (this.formAlgorithm !== TotpAlgorithm.SHA1) {
-        Text('算法：' + TotpEntry.algoLabel(this.formAlgorithm as TotpAlgorithm) + '（来自 otpauth 配置）')
-          .fontSize(12).fontColor(this.pal().text2).width('100%')
+        Text(t('keyvault_crypto.keyvaultpage.08fc7a', undefined, '算法：', this.i18nRevision) + TotpEntry.algoLabel(this.formAlgorithm as TotpAlgorithm) + t('keyvault_crypto.keyvaultpage.430e47', undefined, '（来自 otpauth 配置）', this.i18nRevision))
+          .fontSize(AppType.caption.size).fontColor(this.pal().text2).width('100%')
       }
       if (this.formError !== '') {
-        Text(this.formError).fontSize(12).fontColor(this.pal().danger).width('100%').margin({ top: 6 })
+        Text(this.formError).fontSize(AppType.caption.size).fontColor(this.pal().danger).width('100%')
+          .margin({ top: AppSpace.sm })
       }
-      Button('添加').width('100%').height(40).fontSize(14).fontWeight(FontWeight.Medium)
-        .backgroundColor(this.accentColor).fontColor(appUiOnAccentText(this.accentColor)).borderRadius(10).margin({ top: 12 })
-        .onClick(() => { this.doAddTotp(); })
+      AppButton({
+        label: t('keyvault_crypto.keyvaultpage.94191c', undefined, '添加', this.i18nRevision), kind: AppButtonKind.PRIMARY, buttonSize: AppButtonSize.LG, stretch: true,
+        onTap: (): void => { this.doAddTotp(); }
+      }).width('100%').margin({ top: AppSpace.lg })
     }
   }
 
   // 扫码 Sheet — 1:1 复制 sheetBuilder 结构
+  @Builder qrScanSheetKeyboardStable() {
+    KeyboardStableBox() { this.qrScanSheet() }
+  }
+
   @Builder qrScanSheet() {
     Column() {
-      Text('扫码添加')
-        .fontSize(16).fontWeight(FontWeight.Bold).fontColor(this.pal().text)
-        .margin({ bottom: 10 }).width('100%').fontFamily(this.font())
+      Text(t('keyvault_crypto.keyvaultpage.a129d1', undefined, '扫码添加', this.i18nRevision))
+        .fontSize(AppType.callout.size).lineHeight(AppType.callout.lineHeight).fontWeight(AppWeight.bold)
+        .fontColor(this.pal().text).margin({ bottom: AppSpace.md + 2 }).width('100%').fontFamily(this.font())
       Scroll() {
         Column() {
           QrCodeScanner({ showTitle: false, onScanned: (entry: TotpEntry) => { this.onQrScanned(entry); },
@@ -1543,7 +1614,7 @@ export struct KeyVaultPage {
               this.showQrScan = false;
               this.importTotpResult(result);
             } })
-          Blank().height(16)
+          Blank().height(AppSpace.xl)
         }.width('100%')
       }
       .constraintSize({ maxHeight: 400 })
@@ -1551,46 +1622,46 @@ export struct KeyVaultPage {
       .edgeEffect(EdgeEffect.Spring)
       .width('100%')
     }
-    .padding({ left: 24, right: 24, top: 24, bottom: 40 })
+    .padding({ left: AppSpace.xxxl, right: AppSpace.xxxl, top: AppSpace.xxxl, bottom: AppSpace.huge + AppSpace.md })
     .width('100%')
-    .borderRadius(this.breakpoint === 'sm' ? 0 : 20)
+    .borderRadius(this.breakpoint === 'sm' ? 0 : AppRadius.xxl)
     .backgroundColor(this.pal().sheetBg)
     .backgroundBlurStyle(BlurStyle.Regular)
-    .shadow(this.breakpoint === 'sm'
-      ? { radius: 0, color: 'rgba(0,0,0,0)', offsetY: 0 } as ShadowOptions
-      : { radius: 24, color: 'rgba(0,0,0,0.12)', offsetY: 6 } as ShadowOptions)
+    .shadow(appElevation(this.breakpoint === 'sm' ? AppElevationLevel.NONE : AppElevationLevel.MID, this.theme !== 'light'))
     .border(this.breakpoint === 'sm'
       ? { width: 0, color: Color.Transparent, style: BorderStyle.Solid }
-      : { width: 0.5, color: this.pal().cardBorder, style: BorderStyle.Solid })
+      : { width: AppStroke.hairline, color: this.pal().cardBorder, style: BorderStyle.Solid })
   }
 
   // ==================== 安装到主机 Sheet ====================
   @Builder installSheetWrapper() {
     Column() {
-      Text(this.sheetKey.label !== '' ? '安装公钥到主机' : '生成并安装到主机')
-        .fontSize(16).fontWeight(FontWeight.Bold)
+      Text(this.sheetKey.label !== '' ? t('keyvault_crypto.keyvaultpage.a9bdaf', undefined, '安装公钥到主机', this.i18nRevision) : t('keyvault_crypto.keyvaultpage.1b41b8', undefined, '生成并安装到主机', this.i18nRevision))
+        .fontSize(AppType.callout.size).lineHeight(AppType.callout.lineHeight).fontWeight(AppWeight.bold)
         .fontColor(this.pal().text).fontFamily(this.font())
-        .margin({ bottom: 14 }).width('100%')
+        .margin({ bottom: AppSpace.lg + 2 }).width('100%')
       SshKeyInstallSheet({
         targetKeyId: this.sheetKey.id,
         onComplete: () => { this.closeKeyVaultSheet(); this.load(); }
       })
     }
-    .padding({ left: 24, right: 24, top: 24, bottom: 40 }).width('100%')
+    .padding({ left: AppSpace.xxxl, right: AppSpace.xxxl, top: AppSpace.xxxl, bottom: AppSpace.huge + AppSpace.md })
+    .width('100%')
     .constraintSize({ maxWidth: 760 })
-    .borderRadius(this.breakpoint === 'sm' ? { topLeft: 20, topRight: 20, bottomLeft: 0, bottomRight: 0 } : 20)
+    .borderRadius(this.breakpoint === 'sm' ?
+      { topLeft: AppRadius.xxl, topRight: AppRadius.xxl, bottomLeft: 0, bottomRight: 0 } : AppRadius.xxl)
     .backgroundColor(this.pal().sheetBg).backgroundBlurStyle(BlurStyle.Regular)
     .border(this.breakpoint === 'sm'
       ? { width: 0, color: Color.Transparent, style: BorderStyle.Solid }
-      : { width: 0.5, color: this.pal().cardBorder, style: BorderStyle.Solid })
+      : { width: AppStroke.hairline, color: this.pal().cardBorder, style: BorderStyle.Solid })
   }
 
   // ==================== SSH 密钥管理 Sheet ====================
   @Builder keyManagerSheet() {
     Column() {
-      Text('密钥管理').fontSize(16).fontWeight(FontWeight.Bold)
+      Text(t('keyvault_crypto.keyvaultpage.25c51c', undefined, '密钥管理', this.i18nRevision)).fontSize(AppType.callout.size).lineHeight(AppType.callout.lineHeight).fontWeight(AppWeight.bold)
         .fontColor(this.pal().text).fontFamily(this.font())
-        .margin({ bottom: 14 }).width('100%')
+        .margin({ bottom: AppSpace.lg + 2 }).width('100%')
       SshKeyManagerSheet({
         sshKey: this.sheetKey,
         viewportHeight: this.pageViewportHeight,
@@ -1604,32 +1675,27 @@ export struct KeyVaultPage {
         }
       })
     }
-    .padding({ left: 24, right: 24, top: 24, bottom: 40 }).width('100%')
-    .borderRadius(this.breakpoint === 'sm' ? { topLeft: 20, topRight: 20, bottomLeft: 0, bottomRight: 0 } : 20)
+    .padding({ left: AppSpace.xxxl, right: AppSpace.xxxl, top: AppSpace.xxxl, bottom: AppSpace.huge + AppSpace.md })
+    .width('100%')
+    .borderRadius(this.breakpoint === 'sm' ?
+      { topLeft: AppRadius.xxl, topRight: AppRadius.xxl, bottomLeft: 0, bottomRight: 0 } : AppRadius.xxl)
     .backgroundColor(this.pal().sheetBg).backgroundBlurStyle(BlurStyle.Regular)
     .border(this.breakpoint === 'sm'
       ? { width: 0, color: Color.Transparent, style: BorderStyle.Solid }
-      : { width: 0.5, color: this.pal().cardBorder, style: BorderStyle.Solid })
+      : { width: AppStroke.hairline, color: this.pal().cardBorder, style: BorderStyle.Solid })
   }
 
   // ==================== 表单辅助 ====================
-  @Builder _tabBtn(label: string, mode: number) {
-    Text(label).fontSize(13)
-      .fontColor(this.formMode === mode ? appUiOnAccentText(this.accentColor) : this.pal().text2)
-      .fontWeight(this.formMode === mode ? FontWeight.Medium : FontWeight.Normal)
-      .padding({ left: 16, right: 16, top: 8, bottom: 8 })
-      .borderRadius(8).backgroundColor(this.formMode === mode ? this.accentColor : this.pal().surface)
-      .margin({ right: mode === 0 ? 8 : 0 })
-      .onClick(() => { this.formMode = mode; })
-  }
-
   /** One object argument: a @Builder refreshes it when the value changes in code (plain values do not). */
   @Builder _f(args: KvFormFieldArgs) {
     Column() {
-      Text(args.label).fontSize(11).fontColor(this.pal().text2).margin({ bottom: 4 }).fontFamily(this.font())
-      TextInput({ placeholder: args.hint, text: args.value }).height(38).backgroundColor(this.pal().surface).borderRadius(8)
+      Text(args.label).fontSize(AppType.caption.size).fontColor(this.pal().text2).margin({ bottom: AppSpace.xs })
+        .fontFamily(this.font())
+      TextInput({ placeholder: args.hint, text: args.value }).height(AppSize.minTouchTarget)
+        .backgroundColor(this.pal().surface).borderRadius(AppRadius.md)
         .fontColor(this.pal().text).placeholderColor(this.pal().text3).fontFamily(this.font())
-        .fontSize(13).padding({ left: 10, right: 10 }).onChange(args.onChange)
-    }.width('100%').margin({ bottom: 10 })
+        .fontSize(AppType.body.size).padding({ left: AppSpace.lg, right: AppSpace.lg }).onChange(args.onChange)
+        .accessibilityDescription(args.label)
+    }.width('100%').margin({ bottom: AppSpace.md + 2 })
   }
 }

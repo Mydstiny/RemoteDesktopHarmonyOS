@@ -93,7 +93,8 @@ export default function rustDeskConnectionContextPolicyTest(): void {
         const value: RustDeskConnectionContextInput = input();
         value.capabilityProof = fabricatedProof();
         const result = resolveRustDeskConnectionContext(value);
-        expect(result.ready).assertFalse();
+        // The token is withheld; the connection itself goes ahead with the Key.
+        expect(result.ready).assertTrue();
         expect(result.code).assertEqual('capability_unverified');
         expect(result.accessToken).assertEqual('');
       });
@@ -115,9 +116,10 @@ export default function rustDeskConnectionContextPolicyTest(): void {
           input('third_party_control_plane');
         value.configuredApiServer = 'https://other.example.test:21114';
         const result = resolveRustDeskConnectionContext(value);
-        expect(result.ready).assertFalse();
+        expect(result.ready).assertTrue();
         expect(result.code).assertEqual('capability_unverified');
         expect(result.accessToken).assertEqual('');
+        expect(result.message).assertContain('地址簿');
       });
 
     it('projects_binding_verified_third_party_control_plane',
@@ -155,8 +157,34 @@ export default function rustDeskConnectionContextPolicyTest(): void {
         expect(diagnostic.indexOf('relay-1')).assertEqual(-1);
         expect(diagnostic.indexOf('account-1')).assertEqual(-1);
         expect(diagnostic.indexOf('secret-token')).assertEqual(-1);
-        expect(diagnostic.indexOf('token=withheld') >= 0)
+        expect(diagnostic.indexOf('token=projected') >= 0)
           .assertTrue();
       });
+
+    it('projects_the_token_when_hbbs_assigns_the_relay', 0, (): void => {
+      // Resold panels hand out only an ID server, an API address and a Key:
+      // a blank Relay must not fail the account binding.
+      const value: RustDeskConnectionContextInput = input('official_server_pro_token');
+      value.relayServer = '';
+      const result = resolveRustDeskConnectionContext(value);
+      expect(result.ready).assertTrue();
+      expect(result.code).assertEqual('ready');
+      expect(result.accessToken).assertEqual('secret-token');
+    });
+
+    it('connects_without_a_token_when_the_account_is_missing_or_expired', 0, (): void => {
+      const missing: RustDeskConnectionContextInput = input('official_server_pro_token');
+      missing.accountId = '';
+      const noAccount = resolveRustDeskConnectionContext(missing);
+      expect(noAccount.ready).assertTrue();
+      expect(noAccount.code).assertEqual('account_required');
+      expect(noAccount.accessToken).assertEqual('');
+      const expired: RustDeskConnectionContextInput = input('third_party_control_plane');
+      expired.accountLoginStatus = 'expired';
+      const stale = resolveRustDeskConnectionContext(expired);
+      expect(stale.ready).assertTrue();
+      expect(stale.code).assertEqual('reauthentication_required');
+      expect(stale.accessToken).assertEqual('');
+    });
   });
 }

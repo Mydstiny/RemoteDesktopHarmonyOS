@@ -16,3 +16,9 @@ pub mod rendezvous_proto {
 pub mod rendezvous;
 pub mod session;
 pub mod wire;
+
+/// Numeric prefix used by RustDesk version-gated feature negotiation.
+pub(crate) fn numeric_version_component(part: &str) -> Option<u32> {
+    let end = part.bytes().position(|ch| !ch.is_ascii_digit()).unwrap_or(part.len());
+    part[..end].parse().ok()
+}

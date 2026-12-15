@@ -1,12 +1,13 @@
 import { DiagnosticCaptureEvent, FrozenDiagnosticCapture } from './DiagnosticCaptureRuntime';
 import { DiagnosticModuleId } from './DiagnosticCapturePolicy';
 import { DiagnosticRdpGraphicsFacts } from './RdpGraphicsEvidencePolicy';
+import { t } from './i18n/I18nService';
 
 /**
  * Evidence coverage of one frozen capture. A capture is "complete" only when
  * every selected module produced events and every question the RDP/RustDesk
  * evidence is meant to answer has an observed answer. Anything else is listed
- * explicitly so a reader never mistakes silence for a
+ * explicitly so neither a reader nor the AI assistant mistakes silence for a
  * negative result. Computed purely from the exported events, so a JSONL
  * validator can recompute and compare it.
  */
@@ -38,17 +39,17 @@ const MISSING_EVIDENCE_ORDER: DiagnosticMissingEvidence[] = [
   'rustdesk_quality_unconfirmed', 'rustdesk_direct_stage_unresolved'
 ];
 
-/** Plain-language meaning of each gap, for readers. */
+/** Plain-language meaning of each gap, for readers and the AI assistant. */
 export function diagnosticMissingEvidenceDescription(code: DiagnosticMissingEvidence): string {
   switch (code) {
-    case 'capture_events_dropped': return '抓取期间有事件因容量上限被丢弃，时间线不完整';
-    case 'rdp_activity_unobserved': return '选择了 RDP 模块，但抓取期间没有任何 RDP 事件（可能没有连接）';
-    case 'rdp_graphics_native_missing': return 'RDP 有运行快照，但原生层没有上报图形协商证据';
-    case 'rdp_gfx_caps_unconfirmed': return '客户端请求了 GFX，但没有服务端能力确认，协商结果未确认';
-    case 'rdp_wire_codec_unobserved': return 'GFX 通道已连接，但没有观测到 GFX 帧，线上编码未确认';
-    case 'rustdesk_activity_unobserved': return '选择了 RustDesk 模块，但抓取期间没有任何 RustDesk 事件（可能没有发起连接）';
-    case 'rustdesk_quality_unconfirmed': return '画质切换已请求，但抓取结束前没有得到远端码率结论';
-    case 'rustdesk_direct_stage_unresolved': return 'RustDesk 连接已开始，但抓取结束前没有成功或失败阶段';
+    case 'capture_events_dropped': return t('diagnostic_errors.diagnosticevidencecoveragepo.efff86', undefined, '抓取期间有事件因容量上限被丢弃，时间线不完整');
+    case 'rdp_activity_unobserved': return t('diagnostic_errors.diagnosticevidencecoveragepo.4bcbd5', undefined, '选择了 RDP 模块，但抓取期间没有任何 RDP 事件（可能没有连接）');
+    case 'rdp_graphics_native_missing': return t('diagnostic_errors.diagnosticevidencecoveragepo.83ca93', undefined, 'RDP 有运行快照，但没有收到图形协商的信息');
+    case 'rdp_gfx_caps_unconfirmed': return t('diagnostic_errors.diagnosticevidencecoveragepo.89831d', undefined, '客户端请求了 GFX，但没有服务端能力确认，协商结果未确认');
+    case 'rdp_wire_codec_unobserved': return t('diagnostic_errors.diagnosticevidencecoveragepo.92c32b', undefined, 'GFX 通道已连接，但没有观测到 GFX 画面，实际使用的编码未确认');
+    case 'rustdesk_activity_unobserved': return t('diagnostic_errors.diagnosticevidencecoveragepo.e64cb3', undefined, '选择了 RustDesk 模块，但抓取期间没有任何 RustDesk 事件（可能没有发起连接）');
+    case 'rustdesk_quality_unconfirmed': return t('diagnostic_errors.diagnosticevidencecoveragepo.fa012c', undefined, '画质切换已请求，但抓取结束前没有得到远端码率结论');
+    case 'rustdesk_direct_stage_unresolved': return t('diagnostic_errors.diagnosticevidencecoveragepo.f49b41', undefined, 'RustDesk 连接已开始，但抓取结束前没有成功或失败阶段');
     default: return '';
   }
 }

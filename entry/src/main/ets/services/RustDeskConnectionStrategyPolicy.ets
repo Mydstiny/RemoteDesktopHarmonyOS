@@ -1,3 +1,4 @@
+import { t } from './i18n/I18nService';
 /**
  * RustDeskConnectionStrategyPolicy — connection path contract shared by
  * host-list preflight, RemoteDesktop and the native adapter.
@@ -45,7 +46,7 @@ export function resolveRustDeskConnectionStrategy(
       strategy: expected,
       supported: false,
       code: 'invalid_strategy',
-      message: 'RustDesk 连接策略无效，请重新选择连接方式。'
+      message: t('rustdesk.rustdeskconnectionstrategypo.0fff10', undefined, 'RustDesk 连接策略无效，请重新选择连接方式。')
     };
   }
   if (value === 'auto') {
@@ -53,7 +54,7 @@ export function resolveRustDeskConnectionStrategy(
       strategy: 'auto',
       supported: false,
       code: 'auto_unavailable',
-      message: '自动直连尚未完成真实 NAT 探测与中继回退验证，当前版本不会冒充可用。'
+      message: t('rustdesk.rustdeskconnectionstrategypo.e0afe6', undefined, '自动直连暂未开放：还没有完成 NAT 探测与中继回退验证。')
     };
   }
   if (value !== expected) {
@@ -61,7 +62,7 @@ export function resolveRustDeskConnectionStrategy(
       strategy: value,
       supported: false,
       code: 'invalid_strategy',
-      message: 'RustDesk 连接策略与当前主机模式不一致，请重新保存主机。'
+      message: t('rustdesk.rustdeskconnectionstrategypo.2d70bc', undefined, 'RustDesk 连接策略与当前主机模式不一致，请重新保存主机。')
     };
   }
   return { strategy: value, supported: true, code: 'ready', message: '' };

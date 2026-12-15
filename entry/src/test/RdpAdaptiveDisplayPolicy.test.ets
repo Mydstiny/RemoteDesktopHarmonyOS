@@ -1,6 +1,9 @@
 import { describe, it, expect } from '@ohos/hypium';
 import {
   normalizeRdpRemoteUiScalePreference,
+  rdpDeviceScaleForDesktop,
+  rdpRemoteUiAutoPercent,
+  rdpRemoteUiTierPercent,
   rdpSessionOrientationPolicy,
   RDP_DYNAMIC_LAYOUT_SETTLE_MS,
   rdpCursorPositionRevisionAfterGeometryChange,
@@ -8,6 +11,8 @@ import {
   releaseRdpInputForGeometryChange,
   resumeRdpGeometryAfterRendererAttach,
   resolveRdpAdaptiveDisplay,
+  resolveRdpScaleOnlyLayout,
+  shouldUseRdpWindowLayoutForScaleChange,
   resolveConfirmedRdpDesktopGeometry,
   resolveRdpDisplaySourceId,
   resolveRdpInputGeometryObservation,
@@ -24,6 +29,24 @@ import { RemoteModifierStateController } from '../main/ets/services/RemoteModifi
 
 export default function rdpAdaptiveDisplayPolicyTest(): void {
   describe('RdpAdaptiveDisplayPolicy', (): void => {
+    it('counts_the_free_steps_up_from_auto', 0, (): void => {
+      // A Pad with 自适应 size: 自动 is 180%, so 大 and 特大 must be larger, not 140 / 180.
+      const padAuto: number = rdpRemoteUiAutoPercent('auto', 2);
+      expect(padAuto).assertEqual(180);
+      expect(rdpRemoteUiTierPercent(100, padAuto)).assertEqual(180);
+      expect(rdpRemoteUiTierPercent(140, padAuto)).assertEqual(225);
+      expect(rdpRemoteUiTierPercent(180, padAuto)).assertEqual(270);
+      // A fixed size keeps the old 100 / 140 / 180.
+      const fixedAuto: number = rdpRemoteUiAutoPercent('1920x1200', 2);
+      expect(fixedAuto).assertEqual(100);
+      expect(rdpRemoteUiTierPercent(140, fixedAuto)).assertEqual(140);
+      expect(rdpRemoteUiTierPercent(180, fixedAuto)).assertEqual(180);
+      expect(rdpRemoteUiTierPercent(140, 140)).assertEqual(175);
+      expect(rdpDeviceScaleForDesktop(270)).assertEqual(180);
+      expect(rdpDeviceScaleForDesktop(175)).assertEqual(140);
+      expect(rdpDeviceScaleForDesktop(125)).assertEqual(100);
+    });
+
     it('maps_density_to_windows_compatible_scale_factors', 0, (): void => {
       expect(resolveRdpRemoteUiScale('auto', 1)).assertEqual(100);
       expect(resolveRdpRemoteUiScale('auto', 1.25)).assertEqual(140);
@@ -333,6 +356,18 @@ export default function rdpAdaptiveDisplayPolicyTest(): void {
       expect(result.width).assertEqual(1920);
       expect(result.height).assertEqual(1080);
       expect(result.fallbackReason).assertEqual('invalid_surface');
+    });
+
+    it('applies a Windows scale live on a phone or tablet without changing the desktop', 0, (): void => {
+      expect(shouldUseRdpWindowLayoutForScaleChange(true)).assertTrue();
+      expect(shouldUseRdpWindowLayoutForScaleChange(false)).assertFalse();
+      const layout = resolveRdpScaleOnlyLayout(2560, 1600, 150, 140);
+      expect(layout.width).assertEqual(2560);
+      expect(layout.height).assertEqual(1600);
+      expect(layout.physicalWidthMm).assertEqual(0);
+      expect(layout.orientation).assertEqual(0);
+      expect(layout.desktopScaleFactor).assertEqual(150);
+      expect(layout.deviceScaleFactor).assertEqual(140);
     });
   });
 }

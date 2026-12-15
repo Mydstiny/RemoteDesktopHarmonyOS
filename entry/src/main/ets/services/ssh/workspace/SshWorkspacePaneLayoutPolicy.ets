@@ -1,4 +1,4 @@
-import { SshPaneNodeV1, SshWorkspaceSnapshotV1 } from './SshWorkspacePolicy';
+import { SshPaneDirection, SshPaneNodeV1, SshWorkspaceSnapshotV1 } from './SshWorkspacePolicy';
 
 export interface SshWorkspacePaneFrame {
   paneId: string;
@@ -14,6 +14,44 @@ export interface SshWorkspacePaneLayoutResult {
   frames: Array<SshWorkspacePaneFrame>;
   hiddenPaneCount: number;
   focused: boolean;
+  /** The frames follow the saved split tree, so its splits can be dragged. */
+  tree: boolean;
+}
+
+/** A split's ratio while its divider is being dragged; saved once the drag ends. */
+export interface SshPaneRatioOverride {
+  splitNodeId: string;
+  ratio: number;
+}
+
+/**
+ * The line between the two sides of one split. A horizontal split puts its sides next to each other, so its line
+ * stands upright and moves along x.
+ */
+export interface SshWorkspacePaneDivider {
+  splitNodeId: string;
+  direction: SshPaneDirection;
+  /** Where the line runs: its start and length across the split. */
+  xVp: number;
+  yVp: number;
+  lengthVp: number;
+  /** The split's own start and size along the drag axis, to turn a pointer position into a ratio. */
+  originVp: number;
+  spanVp: number;
+}
+
+export const SSH_PANE_RATIO_MIN: number = 0.2;
+export const SSH_PANE_RATIO_MAX: number = 0.8;
+
+/** The ratio that puts the line at `boundaryVp`, kept inside the range a split may take. */
+export function sshPaneRatioAt(divider: SshWorkspacePaneDivider, boundaryVp: number): number {
+  if (!(divider.spanVp > 0) || !Number.isFinite(boundaryVp)) { return 0.5; }
+  const ratio: number = (boundaryVp - divider.originVp) / divider.spanVp;
+  return Math.max(SSH_PANE_RATIO_MIN, Math.min(SSH_PANE_RATIO_MAX, ratio));
+}
+
+function splitRatio(node: SshPaneNodeV1, override: SshPaneRatioOverride | null): number {
+  return override !== null && override.splitNodeId === node.nodeId ? override.ratio : node.ratio;
 }
 
 export interface SshWorkspaceParentSplit {
@@ -45,7 +83,8 @@ function leafById(node: SshPaneNodeV1 | null, paneId: string): SshPaneNodeV1 | n
 
 function layoutTree(node: SshPaneNodeV1 | null, activePaneId: string,
   x: number, y: number, width: number, height: number,
-  result: Array<SshWorkspacePaneFrame>): void {
+  result: Array<SshWorkspacePaneFrame>, override: SshPaneRatioOverride | null,
+  dividers: Array<SshWorkspacePaneDivider> | null): void {
   if (node === null) { return; }
   if (node.kind === 'leaf') {
     result.push({
@@ -59,17 +98,26 @@ function layoutTree(node: SshPaneNodeV1 | null, activePaneId: string,
     });
     return;
   }
+  const ratio: number = splitRatio(node, override);
   if (node.direction === 'horizontal') {
-    const firstWidth: number = Math.floor(width * node.ratio);
-    layoutTree(node.first, activePaneId, x, y, firstWidth, height, result);
+    const firstWidth: number = Math.floor(width * ratio);
+    if (dividers !== null) {
+      dividers.push({ splitNodeId: node.nodeId, direction: 'horizontal', xVp: x + firstWidth, yVp: y,
+        lengthVp: height, originVp: x, spanVp: width });
+    }
+    layoutTree(node.first, activePaneId, x, y, firstWidth, height, result, override, dividers);
     layoutTree(node.second, activePaneId, x + firstWidth, y,
-      Math.max(0, width - firstWidth), height, result);
+      Math.max(0, width - firstWidth), height, result, override, dividers);
     return;
   }
-  const firstHeight: number = Math.floor(height * node.ratio);
-  layoutTree(node.first, activePaneId, x, y, width, firstHeight, result);
+  const firstHeight: number = Math.floor(height * ratio);
+  if (dividers !== null) {
+    dividers.push({ splitNodeId: node.nodeId, direction: 'vertical', xVp: x, yVp: y + firstHeight,
+      lengthVp: width, originVp: y, spanVp: height });
+  }
+  layoutTree(node.first, activePaneId, x, y, width, firstHeight, result, override, dividers);
   layoutTree(node.second, activePaneId, x, y + firstHeight, width,
-    Math.max(0, height - firstHeight), result);
+    Math.max(0, height - firstHeight), result, override, dividers);
 }
 
 function selectedLeaves(leaves: Array<SshPaneNodeV1>, activePaneId: string,
@@ -123,7 +171,8 @@ function paneFramesRespectMinimumWidth(frames: Array<SshWorkspacePaneFrame>,
 /** Keeps the pane tree stable while projecting only the capacity of the current container. */
 export function resolveSshWorkspacePaneLayout(snapshot: SshWorkspaceSnapshotV1,
   focusedPaneId: string, maxPaneCount: number, widthVp: number,
-  heightVp: number, minimumPaneWidthVp: number = 0): SshWorkspacePaneLayoutResult {
+  heightVp: number, minimumPaneWidthVp: number = 0,
+  override: SshPaneRatioOverride | null = null): SshWorkspacePaneLayoutResult {
   const width: number = finiteSize(widthVp, 360);
   const height: number = finiteSize(heightVp, 480);
   const leaves: Array<SshPaneNodeV1> = [];
@@ -136,14 +185,15 @@ export function resolveSshWorkspacePaneLayout(snapshot: SshWorkspaceSnapshotV1,
         widthVp: width, heightVp: height, active: focus.nodeId === snapshot.activePaneId
       }],
       hiddenPaneCount: Math.max(0, leaves.length - 1),
-      focused: true
+      focused: true,
+      tree: false
     };
   }
   const capacity: number = Math.max(1, Math.min(4,
     Number.isFinite(maxPaneCount) ? Math.floor(maxPaneCount) : 1));
   if (leaves.length <= capacity) {
     const frames: Array<SshWorkspacePaneFrame> = [];
-    layoutTree(snapshot.paneRoot, snapshot.activePaneId, 0, 0, width, height, frames);
+    layoutTree(snapshot.paneRoot, snapshot.activePaneId, 0, 0, width, height, frames, override, null);
     // Preserve the user's tree whenever it fits. At a constrained wide
     // breakpoint, temporarily balance only the projection instead of
     // squeezing a nested leaf below the readable terminal width. Persisted
@@ -153,17 +203,30 @@ export function resolveSshWorkspacePaneLayout(snapshot: SshWorkspaceSnapshotV1,
       return {
         frames: layoutSelected(leaves, snapshot.activePaneId, width, height),
         hiddenPaneCount: 0,
-        focused: false
+        focused: false,
+        tree: false
       };
     }
-    return { frames, hiddenPaneCount: 0, focused: false };
+    return { frames, hiddenPaneCount: 0, focused: false, tree: true };
   }
   const selected: Array<SshPaneNodeV1> = selectedLeaves(leaves, snapshot.activePaneId, capacity);
   return {
     frames: layoutSelected(selected, snapshot.activePaneId, width, height),
     hiddenPaneCount: leaves.length - selected.length,
-    focused: false
+    focused: false,
+    tree: false
   };
+}
+
+/** The draggable lines of a layout that follows the split tree; none for a zoomed pane or a balanced grid. */
+export function resolveSshWorkspacePaneDividers(snapshot: SshWorkspaceSnapshotV1,
+  layout: SshWorkspacePaneLayoutResult, widthVp: number, heightVp: number,
+  override: SshPaneRatioOverride | null = null): Array<SshWorkspacePaneDivider> {
+  const dividers: Array<SshWorkspacePaneDivider> = [];
+  if (!layout.tree || layout.frames.length < 2) { return dividers; }
+  layoutTree(snapshot.paneRoot, snapshot.activePaneId, 0, 0, finiteSize(widthVp, 360),
+    finiteSize(heightVp, 480), [], override, dividers);
+  return dividers;
 }
 
 export function sshWorkspaceParentSplit(node: SshPaneNodeV1 | null,

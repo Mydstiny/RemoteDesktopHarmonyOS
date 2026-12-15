@@ -7,18 +7,14 @@
 
 #include "rdp_presentation_metrics.h"
 #include "rdp_damage_accumulator.h"
-#include "rdp_frame_scheduler.h"
 #include "rdp_gl_upload_gate.h"
+#include "rdp_graphics_lifecycle.h"
 #include "render/video_perf_counters.h"
 
-#include <atomic>
-#include <array>
-#include <condition_variable>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
-#include <mutex>
 #include <memory>
-#include <thread>
 
 struct RdpFrameSubmission {
     std::shared_ptr<RdpDamageAccumulator> damageSource;
@@ -28,25 +24,25 @@ struct RdpFrameSubmission {
     int64_t callbackUs = 0;
 };
 
-class RdpFramePump : public std::enable_shared_from_this<RdpFramePump> {
+class RdpFramePump {
 public:
     RdpFramePump();
     ~RdpFramePump();
 
-    bool start();
+    RdpFramePump(const RdpFramePump&) = delete;
+    RdpFramePump& operator=(const RdpFramePump&) = delete;
+
+    bool start(Render::DecoderSessionIdentity owner = {});
+    // Cancel queued work without waiting. The worker holds its state until joined.
+    void requestStop();
     void stop();
     bool stopWithin(std::chrono::milliseconds timeout);
-    // Deferred owners request cancellation on the caller's budget, then wait
-    // on this fence outside the caller.  Joining is valid only after the
-    // fence is true.
-    void waitForWorkerDone();
-    void joinAfterWorkerDone();
-    bool workerDoneForDeferredJoin() const;
-    static void deferStopAndJoin(std::shared_ptr<RdpFramePump> pump);
     static bool drainDeferredJoinsWithin(std::chrono::milliseconds timeout);
     static bool shutdownDeferredJoinsWithin(std::chrono::milliseconds timeout);
     static std::size_t deferredJoinRemaining();
     bool submitLatest(RdpFrameSubmission&& submission);
+    /** Queue the latest logical desktop size before the worker presents its next frame. */
+    bool requestSourceSize(const RdpRendererGeometryRequest& size);
     /** Request a transform-only redraw; caller only wakes this worker. */
     void requestTransformRefresh();
     void invalidatePending();
@@ -68,41 +64,11 @@ public:
     uint64_t rejected() const;
 
 private:
-    void loop();
-    /** Emits a completed one-second window from either source or retained redraws. */
-    void emitPresentationMetricsWindow();
-    void maybeBeginPboExperiment(const RdpFrameSubmission& frame,
-                                 const RdpGlUploadGateSnapshot& uploadGate);
-    void recordPboExperiment(const RdpPresentMetrics& present,
-                             const RdpFrameSubmission& frame);
-    void abortPboExperiment(const RdpFrameSubmission& frame, const char* reason,
-                            int64_t experimentP95Us = 0);
+    struct PumpState;
+    class Reaper;
+    static Reaper& reaper();
 
-    mutable std::mutex mutex_;
-    std::condition_variable cv_;
-    std::thread worker_;
-    bool running_ = false;
-    bool workerDone_ = true;
-    bool hasFrame_ = false;
-    bool transformRefreshRequested_ = false;
-    uint64_t transformRefreshSequence_ = 0;
-    uint64_t pumpGeneration_ = 0;
-    Render::DecoderSessionIdentity owner_;
-    RdpFrameSubmission frame_;
-    RdpPresentationMetrics metrics_;
-    RdpFrameScheduler scheduler_;
-    RdpGlUploadGate glUploadGate_;
-    std::atomic<uint64_t> submitted_ {0};
-    std::atomic<uint64_t> rendered_ {0};
-    std::atomic<uint64_t> replaced_ {0};
-    std::atomic<uint64_t> rejected_ {0};
-    std::atomic<int64_t> lastWorkerCostUs_ {0};
-    std::atomic<bool> fullResyncRequired_ {true};
-    bool pboExperimentEnabled_ = false;
-    bool pboExperimentComplete_ = false;
-    int64_t pboBaselineWorkerP95Us_ = 0;
-    size_t pboTrialSampleCount_ = 0;
-    std::array<int64_t, RdpGlUploadGate::kDecisionSamples> pboTrialWorkerSamples_ {};
+    const std::shared_ptr<PumpState> state_;
 };
 
 #endif // RDP_FRAME_PUMP_H

@@ -17,6 +17,7 @@ import {
   SshSftpTreeItem
 } from './SshSftpBatchPolicy';
 import { sshDiagnosticErrorCode } from './ssh/observability/SshDiagnosticPolicy';
+import { t } from './i18n/I18nService';
 
 const PROVIDER_PREFS: string = 'RemoteDesktopSshLocalProviderPrefs';
 const AUTHORIZED_ROOT_URI_KEY: string = 'authorized_root_uri';
@@ -607,7 +608,7 @@ export class SshLocalFileProvider {
   private displayName(uri: string): string {
     const normalized: string = uri.replace(/\\/g, '/').replace(/\/$/, '');
     const slash: number = normalized.lastIndexOf('/');
-    return slash >= 0 && slash < normalized.length - 1 ? normalized.substring(slash + 1) : '已授权目录';
+    return slash >= 0 && slash < normalized.length - 1 ? normalized.substring(slash + 1) : t('ssh.sshterminal.5fb672', undefined, '已授权目录');
   }
 
   private safeFileName(fileName: string): string {

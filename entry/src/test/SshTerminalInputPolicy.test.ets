@@ -7,6 +7,7 @@ import { KeyCode } from '@kit.InputKit';
 import {
   TerminalModifierState,
   encodePhysicalKey,
+  sshNextTerminalInputLane,
   normalizeSshKeyCode,
   encodeSoftDelete,
   encodeSpecialKey,
@@ -15,6 +16,8 @@ import {
   recordSshImeWillInsert,
   consumeSshImeDidInsert,
   sshImeShouldCommitDirectAscii,
+  sshImeInsertIsLineBreak,
+  sshTerminalEnterIsDuplicate,
   sshImeShouldResetEditorAfterDelete,
   recordSshImeWillDelete,
   consumeSshImeDidDelete,
@@ -292,6 +295,68 @@ export default function sshTerminalInputPolicyTest(): void {
       }).sequence).assertEqual('\r');
     });
 
+    it('should_map_every_control_symbol_like_xterm', 0, (): void => {
+      const pairs: Array<string> = [' \u0000', '@\u0000', '2\u0000', '`\u0000', '[\u001b', '{\u001b', '3\u001b',
+        '\\\u001c', '|\u001c', '4\u001c', ']\u001d', '}\u001d', '5\u001d', '^\u001e', '~\u001e', '6\u001e',
+        '_\u001f', '-\u001f', '/\u001f', '7\u001f', '?\u007f', '8\u007f'];
+      pairs.forEach((pair: string): void => {
+        expect(encodeTextInput(pair.charAt(0), CTRL)).assertEqual(pair.charAt(1));
+      });
+    });
+
+    it('should_not_type_the_character_of_a_dead_control_chord', 0, (): void => {
+      const dead = encodePhysicalKey({ keyCode: KeyCode.KEYCODE_1, unicode: 49, ctrl: true, alt: false, shift: false });
+      expect(dead.consume).assertTrue();
+      expect(dead.sequence).assertEqual('');
+      const slash = encodePhysicalKey({ keyCode: KeyCode.KEYCODE_SLASH, unicode: 47, ctrl: true, alt: false, shift: false });
+      expect(slash.sequence).assertEqual('\u001f');
+      const shiftedUnicode = encodePhysicalKey({ keyCode: KeyCode.KEYCODE_SLASH, unicode: 63, ctrl: true, alt: false, shift: false });
+      expect(shiftedUnicode.sequence).assertEqual('\u001f');
+      const altDigit = encodePhysicalKey({ keyCode: KeyCode.KEYCODE_3, unicode: 35, ctrl: false, alt: true, shift: false });
+      expect(altDigit.sequence).assertEqual('\u001b3');
+    });
+
+    it('should_combine_caps_lock_and_shift', 0, (): void => {
+      const key = (shift: boolean, capsLock: boolean, unicode: number): string => encodePhysicalKey({
+        keyCode: KeyCode.KEYCODE_A, unicode, ctrl: false, alt: false, shift, capsLock }).sequence;
+      expect(key(false, false, 97)).assertEqual('a');
+      expect(key(true, false, 65)).assertEqual('A');
+      expect(key(false, true, 65)).assertEqual('A');
+      // Some systems report the unshifted or the already-combined character here; the result is the same.
+      expect(key(true, true, 97)).assertEqual('a');
+      expect(key(true, true, 65)).assertEqual('a');
+      expect(encodePhysicalKey({ keyCode: KeyCode.KEYCODE_A, unicode: 97, ctrl: false, alt: true, shift: true,
+        capsLock: false }).sequence).assertEqual('\u001bA');
+    });
+
+    it('should_use_the_keypad_for_navigation_without_num_lock', 0, (): void => {
+      const pad = (keyCode: number, numLock: boolean | undefined, unicode: number | undefined): string =>
+        encodePhysicalKey({ keyCode, unicode, ctrl: false, alt: false, shift: false, numLock }).sequence;
+      expect(pad(KeyCode.KEYCODE_NUMPAD_7, false, undefined)).assertEqual('\u001b[H');
+      expect(pad(KeyCode.KEYCODE_NUMPAD_8, false, undefined)).assertEqual('\u001b[A');
+      expect(pad(KeyCode.KEYCODE_NUMPAD_DOT, false, undefined)).assertEqual('\u001b[3~');
+      expect(pad(KeyCode.KEYCODE_NUMPAD_7, true, undefined)).assertEqual('7');
+      expect(pad(KeyCode.KEYCODE_NUMPAD_7, undefined, undefined)).assertEqual('7');
+      expect(pad(KeyCode.KEYCODE_NUMPAD_7, false, 55)).assertEqual('7');
+    });
+
+    it('should_take_a_composed_ctrl_alt_character_for_altgr', 0, (): void => {
+      expect(encodePhysicalKey({ keyCode: KeyCode.KEYCODE_Q, unicode: 0x40, ctrl: true, alt: true, shift: false }).sequence)
+        .assertEqual('@');
+      expect(encodePhysicalKey({ keyCode: KeyCode.KEYCODE_Q, unicode: 113, ctrl: true, alt: true, shift: false }).sequence)
+        .assertEqual('\u001b\u0011');
+      expect(encodePhysicalKey({ keyCode: KeyCode.KEYCODE_ESCAPE, unicode: undefined, ctrl: false, alt: true,
+        shift: false }).sequence).assertEqual('\u001b\u001b');
+    });
+
+    it('should_send_queued_input_in_the_order_it_was_typed', 0, (): void => {
+      expect(sshNextTerminalInputLane(-1, -1, -1)).assertEqual(-1);
+      expect(sshNextTerminalInputLane(5, 3, -1)).assertEqual(1);
+      expect(sshNextTerminalInputLane(2, 3, -1)).assertEqual(0);
+      expect(sshNextTerminalInputLane(9, 8, 7)).assertEqual(2);
+      expect(sshNextTerminalInputLane(6, -1, 7)).assertEqual(0);
+    });
+
     it('should_keep_altgr_composed_unicode_as_text', 0, (): void => {
       expect(encodePhysicalKey({
         keyCode: KeyCode.KEYCODE_2, unicode: 0x40, ctrl: true, alt: true, shift: false,
@@ -332,6 +397,26 @@ export default function sshTerminalInputPolicyTest(): void {
       expect(sshImeShouldCommitDirectAscii('ab')).assertFalse();
       expect(sshImeShouldCommitDirectAscii('你')).assertFalse();
       expect(sshImeShouldCommitDirectAscii('🙂')).assertFalse();
+    });
+
+    it('should_send_an_ime_line_break_insert_as_enter', 0, (): void => {
+      expect(sshImeInsertIsLineBreak('\n')).assertTrue();
+      expect(sshImeInsertIsLineBreak('\r')).assertTrue();
+      expect(sshImeInsertIsLineBreak('\r\n')).assertTrue();
+      expect(sshImeInsertIsLineBreak('')).assertFalse();
+      expect(sshImeInsertIsLineBreak('ls\n')).assertFalse();
+      expect(sshImeInsertIsLineBreak(' ')).assertFalse();
+    });
+
+    it('should_drop_only_the_other_path_report_of_one_enter', 0, (): void => {
+      expect(sshTerminalEnterIsDuplicate('', 0, 'submit', 1000)).assertFalse();
+      expect(sshTerminalEnterIsDuplicate('insert', 1000, 'submit', 1050)).assertTrue();
+      expect(sshTerminalEnterIsDuplicate('submit', 1000, 'insert', 1119)).assertTrue();
+      expect(sshTerminalEnterIsDuplicate('submit', 1000, 'insert', 1120)).assertFalse();
+      // Auto-repeat on one path keeps every Enter.
+      expect(sshTerminalEnterIsDuplicate('submit', 1000, 'submit', 1030)).assertFalse();
+      // A clock step backwards is never a duplicate.
+      expect(sshTerminalEnterIsDuplicate('insert', 1000, 'submit', 900)).assertFalse();
     });
 
     it('should_not_reset_an_already_empty_editor_after_backspace', 0, (): void => {

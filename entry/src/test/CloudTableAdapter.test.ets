@@ -119,6 +119,22 @@ export default function cloudTableAdapterTest(): void {
       expect(decoded.displayConfigJson.indexOf('"width":1920') >= 0).assertTrue();
     });
 
+    it('round_trips_the_mesh_link_through_displayconfig_and_keeps_the_profile_hint_local', 0, (): void => {
+      const extension = projectRemoteHostCloudExtension({
+        'meshlinkkind': 'easytier', 'meshpeerid': 'peer-1', 'meshaddress': '10.144.0.5',
+        'meshpeername': 'nas', 'meshroutepreference': 'direct_only', 'meshprofilehint': 'local-profile',
+        'proxyprofileid': 'proxy-1'
+      });
+      const decoded = decodeRemoteHostDisplayPayload(encodeRemoteHostDisplayPayload('{"width":1280}', extension));
+      expect(decoded.extension['meshlinkkind']).assertEqual('easytier');
+      expect(decoded.extension['meshpeerid']).assertEqual('peer-1');
+      expect(decoded.extension['meshaddress']).assertEqual('10.144.0.5');
+      expect(decoded.extension['meshpeername']).assertEqual('nas');
+      expect(decoded.extension['meshroutepreference']).assertEqual('direct_only');
+      expect(decoded.extension['proxyprofileid']).assertEqual('proxy-1');
+      expect(decoded.extension['meshprofilehint']).assertUndefined();
+    });
+
     it('keeps RDP Gateway route fields out of the fixed cloud table schema', 0, (): void => {
       const columns: string[] = cloudTableColumns('remotehosts');
       expect(columns.indexOf('rdpendpointmode')).assertEqual(-1);

@@ -47,6 +47,8 @@ struct RemoteCursorSnapshot {
     /** Visibility is independent from coordinates so hide/show cannot look
      * like a position event to the ArkTS ownership policy. */
     uint64_t visibilityRevision = 0;
+    /** System pointer style enum for protocols that transmit OS cursor styles (hmlink). -1 = none/bitmap. */
+    int systemStyle = -1;
     std::vector<uint8_t> rgba;
 };
 

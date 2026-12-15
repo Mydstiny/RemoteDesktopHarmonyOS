@@ -8,7 +8,9 @@
 
 #include "crypto_utils.h"
 #include <hilog/log.h>
-#include <cstring>
+#include <limits>
+#include <memory>
+#include <openssl/crypto.h>
 #include <sstream>
 #include <iomanip>
 
@@ -23,130 +25,111 @@
 #define LOG_DOMAIN 0x0020
 #define LOG_TAG "CRYPTO"
 
-std::vector<uint8_t> CryptoUtils::generateRandom(size_t size) {
-    std::vector<uint8_t> result(size);
+namespace {
+class CryptoOutputBlob {
+public:
+    CryptoOutputBlob() = default;
+    CryptoOutputBlob(const CryptoOutputBlob&) = delete;
+    CryptoOutputBlob& operator=(const CryptoOutputBlob&) = delete;
 
-    OH_CryptoRand* ctx = nullptr;
-    OH_Crypto_ErrCode rc = OH_CryptoRand_Create(&ctx);
-    if (rc != CRYPTO_SUCCESS || !ctx) {
-        OH_LOG_ERROR(LOG_APP, "[%{public}s] OH_CryptoRand_Create failed: %{public}d — retrying once",
-                     LOG_TAG, rc);
-        // 重试一次
-        rc = OH_CryptoRand_Create(&ctx);
-        if (rc != CRYPTO_SUCCESS || !ctx) {
-            OH_LOG_ERROR(LOG_APP, "[%{public}s] OH_CryptoRand_Create retry also failed: %{public}d — returning empty",
-                         LOG_TAG, rc);
-            return {}; // 返回空 vector 表示失败, 调用者必须检查
+    ~CryptoOutputBlob() {
+        if (value.data != nullptr) {
+            OPENSSL_cleanse(value.data, value.len);
+            OH_Crypto_FreeDataBlob(&value);
         }
     }
 
-    Crypto_DataBlob outBlob;
-    outBlob.data = nullptr;
-    outBlob.len = 0;
-    rc = OH_CryptoRand_GenerateRandom(ctx, static_cast<int>(size), &outBlob);
-    if (rc == CRYPTO_SUCCESS && outBlob.data && outBlob.len >= size) {
-        std::memcpy(result.data(), outBlob.data, size);
-    } else {
-        OH_LOG_ERROR(LOG_APP, "[%{public}s] OH_CryptoRand_GenerateRandom failed: %{public}d — returning empty",
-                     LOG_TAG, rc);
-        // 返回空 vector 表示失败, 调用者必须检查
-        if (outBlob.data) {
-            OH_Crypto_FreeDataBlob(&outBlob);
-        }
-        OH_CryptoRand_Destroy(ctx);
+    Crypto_DataBlob value{};
+};
+}
+
+std::vector<uint8_t> CryptoUtils::generateRandom(size_t size) {
+    if (size == 0 || size > static_cast<size_t>(std::numeric_limits<int>::max())) {
         return {};
     }
 
-    if (outBlob.data) {
-        OH_Crypto_FreeDataBlob(&outBlob);
+    using Rand = std::unique_ptr<OH_CryptoRand, decltype(&OH_CryptoRand_Destroy)>;
+    OH_CryptoRand* raw = nullptr;
+    auto rc = OH_CryptoRand_Create(&raw);
+    Rand ctx(raw, OH_CryptoRand_Destroy);
+    if (rc != CRYPTO_SUCCESS || !ctx) {
+        OH_LOG_ERROR(LOG_APP, "[%{public}s] OH_CryptoRand_Create failed: %{public}d — retrying once",
+                     LOG_TAG, rc);
+        raw = nullptr;
+        rc = OH_CryptoRand_Create(&raw);
+        ctx.reset(raw);
+        if (rc != CRYPTO_SUCCESS || !ctx) {
+            OH_LOG_ERROR(LOG_APP, "[%{public}s] OH_CryptoRand_Create retry failed: %{public}d", LOG_TAG, rc);
+            return {};
+        }
     }
-    OH_CryptoRand_Destroy(ctx);
-    return result;
+
+    CryptoOutputBlob output;
+    rc = OH_CryptoRand_GenerateRandom(ctx.get(), static_cast<int>(size), &output.value);
+    if (rc != CRYPTO_SUCCESS || output.value.data == nullptr || output.value.len != size) {
+        OH_LOG_ERROR(LOG_APP, "[%{public}s] OH_CryptoRand_GenerateRandom failed: %{public}d", LOG_TAG, rc);
+        return {};
+    }
+    return {output.value.data, output.value.data + output.value.len};
 }
 
 std::vector<uint8_t> CryptoUtils::deriveKey(const std::string& password,
-                                             const std::vector<uint8_t>& salt,
-                                             size_t keyLength, uint32_t iterations) {
-    std::vector<uint8_t> key(keyLength);
-
-    // 1. 创建 KDF 参数
-    OH_CryptoKdfParams* params = nullptr;
-    OH_Crypto_ErrCode rc = OH_CryptoKdfParams_Create("PBKDF2", &params);
-    if (rc != CRYPTO_SUCCESS) {
-        OH_LOG_ERROR(LOG_APP, "[%{public}s] OH_CryptoKdfParams_Create failed: %{public}d",
-                     LOG_TAG, rc);
-        return key; // 返回零填充 key
+                                           const std::vector<uint8_t>& salt,
+                                           size_t keyLength, uint32_t iterations) {
+    constexpr int maxProviderInt = std::numeric_limits<int>::max();
+    if (password.empty() || salt.empty() || keyLength == 0 ||
+        keyLength > static_cast<size_t>(maxProviderInt) || iterations == 0 ||
+        iterations > static_cast<uint32_t>(maxProviderInt)) {
+        return {};
     }
 
-    // 2. 设置密码 (key data)
-    Crypto_DataBlob keyBlob;
-    keyBlob.data = const_cast<uint8_t*>(reinterpret_cast<const uint8_t*>(password.data()));
-    keyBlob.len = password.size();
-    rc = OH_CryptoKdfParams_SetParam(params, CRYPTO_KDF_KEY_DATABLOB, &keyBlob);
+    OH_CryptoKdfParams* rawParams = nullptr;
+    auto rc = OH_CryptoKdfParams_Create("PBKDF2", &rawParams);
+    const std::unique_ptr<OH_CryptoKdfParams, decltype(&OH_CryptoKdfParams_Destroy)>
+        params(rawParams, OH_CryptoKdfParams_Destroy);
+    if (rc != CRYPTO_SUCCESS || !params) {
+        OH_LOG_ERROR(LOG_APP, "[%{public}s] OH_CryptoKdfParams_Create failed: %{public}d", LOG_TAG, rc);
+        return {};
+    }
+
+    Crypto_DataBlob keyBlob{
+        const_cast<uint8_t*>(reinterpret_cast<const uint8_t*>(password.data())), password.size()
+    };
+    rc = OH_CryptoKdfParams_SetParam(params.get(), CRYPTO_KDF_KEY_DATABLOB, &keyBlob);
     if (rc != CRYPTO_SUCCESS) {
         OH_LOG_ERROR(LOG_APP, "[%{public}s] SetParam KEY failed: %{public}d", LOG_TAG, rc);
-        OH_CryptoKdfParams_Destroy(params);
-        return key;
+        return {};
     }
 
-    // 3. 设置盐值
-    Crypto_DataBlob saltBlob;
-    saltBlob.data = const_cast<uint8_t*>(salt.data());
-    saltBlob.len = salt.size();
-    rc = OH_CryptoKdfParams_SetParam(params, CRYPTO_KDF_SALT_DATABLOB, &saltBlob);
+    Crypto_DataBlob saltBlob{const_cast<uint8_t*>(salt.data()), salt.size()};
+    rc = OH_CryptoKdfParams_SetParam(params.get(), CRYPTO_KDF_SALT_DATABLOB, &saltBlob);
     if (rc != CRYPTO_SUCCESS) {
         OH_LOG_ERROR(LOG_APP, "[%{public}s] SetParam SALT failed: %{public}d", LOG_TAG, rc);
-        OH_CryptoKdfParams_Destroy(params);
-        return key;
+        return {};
     }
 
-    // 4. 设置迭代次数
-    Crypto_DataBlob iterBlob;
-    iterBlob.data = reinterpret_cast<uint8_t*>(&iterations);
-    iterBlob.len = sizeof(iterations);
-    rc = OH_CryptoKdfParams_SetParam(params, CRYPTO_KDF_ITER_COUNT_INT, &iterBlob);
+    Crypto_DataBlob iterationBlob{reinterpret_cast<uint8_t*>(&iterations), sizeof(iterations)};
+    rc = OH_CryptoKdfParams_SetParam(params.get(), CRYPTO_KDF_ITER_COUNT_INT, &iterationBlob);
     if (rc != CRYPTO_SUCCESS) {
         OH_LOG_ERROR(LOG_APP, "[%{public}s] SetParam ITER failed: %{public}d", LOG_TAG, rc);
-        OH_CryptoKdfParams_Destroy(params);
-        return key;
+        return {};
     }
 
-    // 5. 创建 KDF 实例 (PBKDF2|SHA256)
-    OH_CryptoKdf* kdf = nullptr;
-    rc = OH_CryptoKdf_Create("PBKDF2|SHA256", &kdf);
-    if (rc != CRYPTO_SUCCESS) {
-        OH_LOG_ERROR(LOG_APP, "[%{public}s] OH_CryptoKdf_Create failed: %{public}d",
-                     LOG_TAG, rc);
-        OH_CryptoKdfParams_Destroy(params);
-        return key;
+    OH_CryptoKdf* rawKdf = nullptr;
+    rc = OH_CryptoKdf_Create("PBKDF2|SHA256", &rawKdf);
+    const std::unique_ptr<OH_CryptoKdf, decltype(&OH_CryptoKdf_Destroy)> kdf(rawKdf, OH_CryptoKdf_Destroy);
+    if (rc != CRYPTO_SUCCESS || !kdf) {
+        OH_LOG_ERROR(LOG_APP, "[%{public}s] OH_CryptoKdf_Create failed: %{public}d", LOG_TAG, rc);
+        return {};
     }
 
-    // 6. 派生密钥
-    Crypto_DataBlob derivedKeyBlob;
-    derivedKeyBlob.data = nullptr;
-    derivedKeyBlob.len = 0;
-    rc = OH_CryptoKdf_Derive(kdf, params, static_cast<int>(keyLength), &derivedKeyBlob);
-    if (rc != CRYPTO_SUCCESS) {
-        OH_LOG_ERROR(LOG_APP, "[%{public}s] OH_CryptoKdf_Derive failed: %{public}d",
-                     LOG_TAG, rc);
-        OH_CryptoKdf_Destroy(kdf);
-        OH_CryptoKdfParams_Destroy(params);
-        return key;
+    CryptoOutputBlob output;
+    rc = OH_CryptoKdf_Derive(kdf.get(), params.get(), static_cast<int>(keyLength), &output.value);
+    if (rc != CRYPTO_SUCCESS || output.value.data == nullptr || output.value.len != keyLength) {
+        OH_LOG_ERROR(LOG_APP, "[%{public}s] OH_CryptoKdf_Derive failed: %{public}d", LOG_TAG, rc);
+        return {};
     }
-
-    // 7. 复制结果
-    if (derivedKeyBlob.data && derivedKeyBlob.len >= keyLength) {
-        std::memcpy(key.data(), derivedKeyBlob.data, keyLength);
-    }
-
-    // 8. 清理
-    OH_Crypto_FreeDataBlob(&derivedKeyBlob);
-    OH_CryptoKdf_Destroy(kdf);
-    OH_CryptoKdfParams_Destroy(params);
-
-    OH_LOG_INFO(LOG_APP, "[%{public}s] PBKDF2|SHA256 派生完成: keyLen=%{public}zu iter=%{public}u",
-                LOG_TAG, keyLength, iterations);
-    return key;
+    return {output.value.data, output.value.data + output.value.len};
 }
 
 bool CryptoUtils::secureCompare(const std::string& a, const std::string& b) {
@@ -217,49 +200,33 @@ std::vector<uint8_t> CryptoUtils::base64Decode(const std::string& encoded) {
 }
 
 std::string CryptoUtils::sha256(const std::string& input) {
-    std::string hash(32, '\0');
-
-    // 1. 创建 SHA256 摘要实例
-    OH_CryptoDigest* ctx = nullptr;
-    OH_Crypto_ErrCode rc = OH_CryptoDigest_Create("SHA256", &ctx);
+    constexpr size_t digestSize = 32;
+    OH_CryptoDigest* raw = nullptr;
+    auto rc = OH_CryptoDigest_Create("SHA256", &raw);
+    const std::unique_ptr<OH_CryptoDigest, decltype(&OH_DigestCrypto_Destroy)> ctx(raw, OH_DigestCrypto_Destroy);
     if (rc != CRYPTO_SUCCESS || !ctx) {
-        OH_LOG_ERROR(LOG_APP, "[%{public}s] OH_CryptoDigest_Create(SHA256) failed: %{public}d",
-                     LOG_TAG, rc);
-        return hash;
+        OH_LOG_ERROR(LOG_APP, "[%{public}s] OH_CryptoDigest_Create failed: %{public}d", LOG_TAG, rc);
+        return {};
     }
 
-    // 2. 更新数据
-    Crypto_DataBlob inBlob;
-    inBlob.data = const_cast<uint8_t*>(reinterpret_cast<const uint8_t*>(input.data()));
-    inBlob.len = input.size();
-    rc = OH_CryptoDigest_Update(ctx, &inBlob);
-    if (rc != CRYPTO_SUCCESS) {
-        OH_LOG_ERROR(LOG_APP, "[%{public}s] OH_CryptoDigest_Update failed: %{public}d",
-                     LOG_TAG, rc);
-        OH_DigestCrypto_Destroy(ctx);
-        return hash;
+    if (!input.empty()) {
+        Crypto_DataBlob inBlob{
+            const_cast<uint8_t*>(reinterpret_cast<const uint8_t*>(input.data())), input.size()
+        };
+        rc = OH_CryptoDigest_Update(ctx.get(), &inBlob);
+        if (rc != CRYPTO_SUCCESS) {
+            OH_LOG_ERROR(LOG_APP, "[%{public}s] OH_CryptoDigest_Update failed: %{public}d", LOG_TAG, rc);
+            return {};
+        }
     }
 
-    // 3. 完成摘要
-    Crypto_DataBlob outBlob;
-    outBlob.data = nullptr;
-    outBlob.len = 0;
-    rc = OH_CryptoDigest_Final(ctx, &outBlob);
-    if (rc != CRYPTO_SUCCESS) {
-        OH_LOG_ERROR(LOG_APP, "[%{public}s] OH_CryptoDigest_Final failed: %{public}d",
-                     LOG_TAG, rc);
-        OH_DigestCrypto_Destroy(ctx);
-        return hash;
+    CryptoOutputBlob output;
+    rc = OH_CryptoDigest_Final(ctx.get(), &output.value);
+    if (rc != CRYPTO_SUCCESS || output.value.data == nullptr || output.value.len != digestSize) {
+        OH_LOG_ERROR(LOG_APP, "[%{public}s] OH_CryptoDigest_Final failed: %{public}d", LOG_TAG, rc);
+        return {};
     }
-
-    // 4. 复制结果
-    if (outBlob.data && outBlob.len > 0) {
-        hash.assign(reinterpret_cast<char*>(outBlob.data), outBlob.len);
-        OH_Crypto_FreeDataBlob(&outBlob);
-    }
-
-    OH_DigestCrypto_Destroy(ctx);
-    return hash;
+    return {reinterpret_cast<const char*>(output.value.data), output.value.len};
 }
 
 std::string CryptoUtils::toHex(const std::vector<uint8_t>& data) {

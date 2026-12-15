@@ -8,6 +8,7 @@ import {
   hostGroupDetailInsertionRow,
   hostGroupColumnsForBreakpoint,
   hostGroupRowForType,
+  hostPresenceProbeSupported,
   hostIdentifier,
   hostPresenceState,
   HostGroupCardModel,
@@ -39,6 +40,18 @@ export default function hostGroupCardPolicyTest(): void {
       expect(cards[0].hosts.length).assertEqual(1);
       expect(cards[1].hosts.length).assertEqual(0);
       expect(cards[3].summary.unknown).assertEqual(0);
+    });
+
+    it('should_list_legacy_apple_mode_vnc_records_with_vnc', 0, (): void => {
+      const standard: RemoteHost = makeHost('vnc-a', 'vnc');
+      const apple: RemoteHost = makeHost('vnc-b', 'vnc');
+      apple.vncConnectionMode = 'apple_hp';
+      const cards = buildHostGroupCards([standard, apple], 100000, '');
+      expect(cards.length).assertEqual(4);
+      expect(cards[3].type).assertEqual('vnc');
+      expect(cards[3].hosts.length).assertEqual(2);
+      // The stored record itself is untouched.
+      expect(apple.vncConnectionMode).assertEqual('apple_hp');
     });
 
     it('should_prefer_pro_peer_id_and_format_numeric_rustdesk_id', 0, (): void => {
@@ -97,6 +110,14 @@ export default function hostGroupCardPolicyTest(): void {
       expect(hostGroupRowForType('ssh', 2)).assertEqual(1);
       expect(hostGroupRowForType('vnc', 2)).assertEqual(1);
       expect(hostGroupDetailInsertionRow('vnc', 1)).assertEqual(3);
+    });
+
+    it('should_leave_direct_hosts_out_of_group_probes', 0, (): void => {
+      const direct: RemoteHost = makeHost('direct', 'rustdesk');
+      direct.rustdeskDirectEnabled = true;
+      expect(hostPresenceProbeSupported(direct)).assertFalse();
+      expect(hostPresenceProbeSupported(makeHost('relay', 'rustdesk'))).assertTrue();
+      expect(hostPresenceProbeSupported(makeHost('r', 'rdp'))).assertTrue();
     });
 
     it('should_keep_large_desktop_in_the_original_categorized_mode', 0, (): void => {

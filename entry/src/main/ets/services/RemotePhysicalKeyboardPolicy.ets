@@ -1,3 +1,4 @@
+import { t } from './i18n/I18nService';
 /**
  * Physical-keyboard policy for RDP and RustDesk remote sessions.
  *
@@ -19,6 +20,22 @@ export const HARMONY_KEYCODE_CTRL_LEFT: number = 2072;
 export const HARMONY_KEYCODE_CTRL_RIGHT: number = 2073;
 export const HARMONY_KEYCODE_META_LEFT: number = 2076;
 export const HARMONY_KEYCODE_META_RIGHT: number = 2077;
+export const HARMONY_KEYCODE_ALT_LEFT: number = 2045;
+export const HARMONY_KEYCODE_ALT_RIGHT: number = 2046;
+
+/**
+ * A PC keyboard laid out as a Mac one (macOS 修饰键 for a PC keyboard): Alt, beside the space bar, is Command
+ * and Win is Option. Ctrl stays Control, so Ctrl+arrows switch spaces and Ctrl+Space the input source.
+ */
+export function mapPhysicalKeyAltAsCommand(keyCode: number): number {
+  switch (keyCode) {
+    case HARMONY_KEYCODE_ALT_LEFT: return HARMONY_KEYCODE_META_LEFT;
+    case HARMONY_KEYCODE_ALT_RIGHT: return HARMONY_KEYCODE_META_RIGHT;
+    case HARMONY_KEYCODE_META_LEFT: return HARMONY_KEYCODE_ALT_LEFT;
+    case HARMONY_KEYCODE_META_RIGHT: return HARMONY_KEYCODE_ALT_RIGHT;
+    default: return keyCode;
+  }
+}
 export const MACOS_CAPS_LOCK_LONG_PRESS_MS: number = 350;
 
 export function isMacCapsLockLongPress(durationMs: number): boolean {
@@ -135,23 +152,9 @@ export function shouldConsumeRemoteBack(connected: boolean, isDesktopDevice: boo
     physicalKeyboardConnected && hardwareKeyboardProxyActive;
 }
 
-export function shouldAutoSwitchVncKeyboardMouseMode(
-  protocol: string,
-  connected: boolean,
-  viewOnly: boolean,
-  externalKeyboardMouseConnected: boolean,
-  currentMode: number,
-  sessionId: number,
-  alreadyAppliedSessionId: number
-): boolean {
-  return protocol === 'vnc' && connected && !viewOnly &&
-    externalKeyboardMouseConnected && currentMode !== 2 && sessionId > 0 &&
-    alreadyAppliedSessionId !== sessionId;
-}
-
 export function remoteKeyboardLayoutDescription(layout: RemoteKeyboardLayout): string {
   if (layout === RemoteKeyboardLayout.MACOS) {
-    return 'PC 键盘：Ctrl 作 Command、Win 作 Control；Mac 键盘按原键位。两种键盘的 Caps Lock 短按都切换输入法。';
+    return t('rdp.remotephysicalkeyboardpolicy.426f7c', undefined, 'PC 键盘：Ctrl 作 Command、Win 作 Control；Mac 键盘按原键位。两种键盘的 Caps Lock 短按都切换输入法。');
   }
-  return 'PC 键盘按原键位；Mac 键盘的 Command 作 Ctrl、Control 作 Win，复制粘贴习惯不变。';
+  return t('rdp.remotephysicalkeyboardpolicy.47ac71', undefined, 'PC 键盘按原键位；Mac 键盘的 Command 作 Ctrl、Control 作 Win，复制粘贴习惯不变。');
 }

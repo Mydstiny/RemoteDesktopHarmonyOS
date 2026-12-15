@@ -8,6 +8,9 @@ import {
   SshProxyRuntimePlan,
   sshProxyRuntimeHasStrictJumpBindings
 } from './SshProxyRuntimePolicy';
+import { isRustDeskTunnelRouteType } from './rustdesktunnel/RustDeskTunnelRoutePolicy';
+import { rustDeskTunnelSecretSource } from './rustdesktunnel/RustDeskTunnelSecretSource';
+import { t } from './i18n/I18nService';
 
 export const SSH_OPERATION_ROUTE_SECRET_TTL_MS: number = 60 * 1000;
 
@@ -84,7 +87,9 @@ function cloneSecretsForBroker(value: SshOperationRouteSecrets): SshOperationRou
   return {
     proxyPassword: value.proxyPassword || '',
     jumpHandoffs: value.jumpHandoffs.map(
-      (handoff: SshJumpHopHandoff): SshJumpHopHandoff => cloneHandoffForBroker(handoff))
+      (handoff: SshJumpHopHandoff): SshJumpHopHandoff => cloneHandoffForBroker(handoff)),
+    rustdeskServerKey: value.rustdeskServerKey || '',
+    rustdeskToken: value.rustdeskToken || ''
   };
 }
 
@@ -102,6 +107,8 @@ function scrubHandoff(value: SshJumpHopHandoff): void {
 
 function scrubSecrets(value: SshOperationRouteSecrets): void {
   value.proxyPassword = '';
+  value.rustdeskServerKey = '';
+  value.rustdeskToken = '';
   for (let index: number = 0; index < value.jumpHandoffs.length; index++) {
     scrubHandoff(value.jumpHandoffs[index]);
   }
@@ -136,6 +143,11 @@ function bindingEquals(left: SshOperationRouteSecretBinding,
 export function sshOperationRouteHasNonReplayableAuthentication(
   plan: SshProxyRuntimePlan
 ): boolean {
+  // A tunnel that logs in by asking the device's user to accept cannot be repeated by a helper operation: the
+  // approval was for the first connection and a second login would pop the dialog again.
+  if (plan.valid && isRustDeskTunnelRouteType(plan.route.type)) {
+    return plan.route.rustdesk === undefined || plan.route.rustdesk.requestApproval;
+  }
   if (!plan.valid || plan.route.type !== 'ssh_jump') { return false; }
   for (let index: number = 0; index < plan.route.hops.length; index++) {
     if (plan.route.hops[index].authMethod === 'kbd-interactive') { return true; }
@@ -307,6 +319,7 @@ function failure(code: string, message: string): SshOperationRouteSecretResult {
 
 function routeNeedsTransientSecrets(plan: SshProxyRuntimePlan): boolean {
   if (!plan.valid || plan.source !== 'profile') { return false; }
+  if (isRustDeskTunnelRouteType(plan.route.type)) { return true; }
   if ((plan.route.type === 'http_connect' || plan.route.type === 'socks5') &&
     plan.proxyAuthRequired) { return true; }
   return plan.route.type === 'ssh_jump' && plan.route.hops.length > 0;
@@ -315,6 +328,9 @@ function routeNeedsTransientSecrets(plan: SshProxyRuntimePlan): boolean {
 export function sshOperationRouteSecretsMatchPlan(plan: SshProxyRuntimePlan,
   secrets: SshOperationRouteSecrets): boolean {
   if (sshOperationRouteHasNonReplayableAuthentication(plan)) { return false; }
+  if (isRustDeskTunnelRouteType(plan.route.type)) {
+    return secrets.proxyPassword.length > 0 && secrets.jumpHandoffs.length === 0;
+  }
   if ((plan.route.type === 'http_connect' || plan.route.type === 'socks5') &&
     plan.proxyAuthRequired) {
     return secrets.proxyPassword.length > 0;
@@ -370,11 +386,14 @@ export class SshOperationRouteSecretService {
     scope?: SshOperationRouteSecretScope): SshOperationRouteSecretResult {
     if (!plan.valid) {
       return failure(plan.code || 'E-SSH-OPERATION-ROUTE',
-        plan.message || 'SSH 连接路径无效');
+        plan.message || t('ssh.sshoperationconfigpolicy.a78905', undefined, 'SSH 连接路径无效'));
     }
     if (sshOperationRouteHasNonReplayableAuthentication(plan)) {
       return failure('E-SSH-OPERATION-HOP-INTERACTIVE-NONREPLAYABLE',
-        '键盘交互或 OTP 必须在每个辅助 SSH 会话中重新认证，当前操作已安全拒绝');
+        t('ssh.sshoperationroutesecretservi.ca5c9c', undefined, '键盘交互或 OTP 必须在每个辅助 SSH 会话中重新认证，这个操作没有执行'));
+    }
+    if (isRustDeskTunnelRouteType(plan.route.type)) {
+      return this.resolveRustDeskTunnel(host, plan, scope);
     }
     let staged: SshOperationRouteSecrets | null = null;
     if (routeNeedsTransientSecrets(plan) && scope !== undefined) {
@@ -390,7 +409,7 @@ export class SshOperationRouteSecretService {
       if (proxyPassword.length === 0) {
         if (staged !== null) { scrubSecrets(staged); }
         return failure('E-SSH-OPERATION-PROXY-PASSWORD',
-          '该连接路径需要一次性代理密码');
+          t('ssh.sshoperationroutesecretservi.3f31ac', undefined, '该连接路径需要一次性代理密码'));
       }
     }
     if (plan.route.type !== 'ssh_jump') {
@@ -400,18 +419,18 @@ export class SshOperationRouteSecretService {
     if (!sshProxyRuntimeHasStrictJumpBindings(plan)) {
       if (staged !== null) { scrubSecrets(staged); }
       return failure('E-SSH-OPERATION-JUMP-HOSTKEY',
-        'ProxyJump 每一跳都必须先绑定主机指纹');
+        t('ssh.sshoperationconfigpolicy.afbbaa', undefined, 'ProxyJump 每一跳都必须先确认主机指纹'));
     }
     if (plan.source === 'profile' && (staged === null ||
       staged.jumpHandoffs.length !== plan.route.hops.length)) {
       if (staged !== null) { scrubSecrets(staged); }
       return failure('E-SSH-OPERATION-HOP-SECRETS',
-        'ProxyJump 一次性逐跳凭据不可用');
+        t('ssh.sshoperationroutesecretservi.12fb09', undefined, 'ProxyJump 各跳的一次性凭据不可用'));
     }
     const handoffs: SshJumpHopHandoff[] = [];
     for (let index: number = 0; index < plan.route.hops.length; index++) {
       const hop: SshJumpHop = plan.route.hops[index];
-      const prefix: string = '第 ' + (index + 1).toString() + ' 跳';
+      const prefix: string = t('ssh.sshterminal.f49534', undefined, '第 ') + (index + 1).toString() + t('ssh.sshconnectionpreflightsheet.d21981', undefined, ' 跳');
       const stagedHandoff: SshJumpHopHandoff | null = staged === null ? null :
         staged.jumpHandoffs[index];
       if (hop.authMethod === 'password') {
@@ -419,7 +438,7 @@ export class SshOperationRouteSecretService {
           host.sshProxyPassword : (stagedHandoff === null ? '' : (stagedHandoff.password || ''));
         if (password.length === 0) {
           if (staged !== null) { scrubSecrets(staged); }
-          return failure('E-SSH-OPERATION-HOP-PASSWORD', prefix + '需要一次性 SSH 密码');
+          return failure('E-SSH-OPERATION-HOP-PASSWORD', prefix + t('ssh.sshoperationroutesecretservi.49bdbb', undefined, '需要一次性 SSH 密码'));
         }
         handoffs.push({ password, privateKeyPem: '', privateKeyPassphrase: '',
           keyboardInteractiveResponses: [] });
@@ -428,13 +447,13 @@ export class SshOperationRouteSecretService {
       if (hop.authMethod === 'kbd-interactive') {
         if (staged !== null) { scrubSecrets(staged); }
         return failure('E-SSH-OPERATION-HOP-INTERACTIVE-NONREPLAYABLE',
-          prefix + '键盘交互或 OTP 不可重放');
+          prefix + t('ssh.sshoperationroutesecretservi.bb87c7', undefined, '键盘交互或 OTP 不能重复使用'));
       }
       const keyId: string = index < plan.hopKeyIds.length ? plan.hopKeyIds[index] : '';
       const key = this.keys.getSshKey(keyId);
       if (key === undefined || key.privateKey.length === 0) {
         if (staged !== null) { scrubSecrets(staged); }
-        return failure('E-SSH-OPERATION-HOP-KEY', prefix + '私钥不可用');
+        return failure('E-SSH-OPERATION-HOP-KEY', prefix + t('ssh.sshkeycard.543c44', undefined, '私钥不可用'));
       }
       let passphrase: string = plan.source === 'legacy' && index === 0 ?
         (legacyProxyPassphrase || host.sshProxyKeyPassphrase) :
@@ -444,7 +463,7 @@ export class SshOperationRouteSecretService {
       if (!info.ok) {
         if (staged !== null) { scrubSecrets(staged); }
         return failure('E-SSH-OPERATION-HOP-PASSPHRASE',
-          prefix + '私钥密码不可用');
+          prefix + t('ssh.sshoperationroutesecretservi.09df92', undefined, '私钥密码不可用'));
       }
       if (!info.encrypted) { passphrase = ''; }
       handoffs.push({ password: '', privateKeyPem: key.privateKey,
@@ -452,6 +471,49 @@ export class SshOperationRouteSecretService {
     }
     if (staged !== null) { scrubSecrets(staged); }
     return this.success(proxyPassword, handoffs);
+  }
+
+  /**
+   * A tunnel's secrets are the RustDesk device password (and server key / token) of the linked RustDesk host. A
+   * password staged by the connect that just happened wins (a one-time password the person typed is only
+   * available that way); otherwise the stored one is read. Either way, missing means refused: the policy never
+   * reads "no password needed" out of an empty value.
+   */
+  private resolveRustDeskTunnel(host: RemoteHost, plan: SshProxyRuntimePlan,
+    scope?: SshOperationRouteSecretScope): SshOperationRouteSecretResult {
+    const part = plan.route.rustdesk;
+    if (part === undefined) {
+      return failure('E-SSH-OPERATION-RUSTDESK-ROUTE', t('ssh.sshoperationconfigpolicy.c6be4d', undefined, 'RustDesk 设备信息缺失'));
+    }
+    let staged: SshOperationRouteSecrets | null = null;
+    if (scope !== undefined) {
+      const binding: SshOperationRouteSecretBinding | null = this.binding(host, plan, scope);
+      if (binding !== null) { staged = this.broker.take(binding); }
+    }
+    let proxyPassword: string = staged === null ? '' : staged.proxyPassword;
+    let serverKey: string = staged === null ? '' : (staged.rustdeskServerKey || '');
+    let token: string = staged === null ? '' : (staged.rustdeskToken || '');
+    if (staged !== null) { scrubSecrets(staged); }
+    if (proxyPassword.length === 0 || (serverKey.length === 0 && token.length === 0)) {
+      const source = rustDeskTunnelSecretSource();
+      if (source !== null) {
+        const stored = source.secretsFor(host.id);
+        if (stored !== null) {
+          if (proxyPassword.length === 0) { proxyPassword = stored.password; }
+          if (serverKey.length === 0) { serverKey = stored.serverKey; }
+          if (token.length === 0) { token = stored.token; }
+        }
+      }
+    }
+    if (proxyPassword.length === 0) {
+      return failure('E-SSH-OPERATION-RUSTDESK-PASSWORD', t('ssh.sshoperationroutesecretservi.eef7cc', undefined, 'RustDesk 访问密码不可用，请先用「SSH 连接」连接一次'));
+    }
+    const result: SshOperationRouteSecretResult = new SshOperationRouteSecretResult();
+    result.ok = true;
+    result.code = '';
+    result.message = '';
+    result.secrets = { proxyPassword, jumpHandoffs: [], rustdeskServerKey: serverKey, rustdeskToken: token };
+    return result;
   }
 
   private binding(host: RemoteHost, plan: SshProxyRuntimePlan,

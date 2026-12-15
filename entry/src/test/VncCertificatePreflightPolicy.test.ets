@@ -9,7 +9,8 @@ import {
   shouldPersistVncCertificateTrust,
   shouldRequireVncCertificateConfirmation,
   shouldUseVncCertificateOnce,
-  vncCertificateDecisionAllowed
+  vncCertificateDecisionAllowed,
+  vncCertificatePinConfirmed
 } from '../main/ets/services/VncCertificatePreflightPolicy';
 
 const FINGERPRINT_A: string = 'a'.repeat(64);

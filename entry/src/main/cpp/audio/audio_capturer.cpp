@@ -4,7 +4,6 @@
 
 #include "audio_capturer.h"
 #include "render/opaque_handle_registry.h"
-#include <napi/native_api.h>
 #include <hilog/log.h>
 #include <ohaudio/native_audiocapturer.h>
 #include <ohaudio/native_audiostreambuilder.h>
@@ -351,17 +350,10 @@ void AudioCapturer::OnReadData(OH_AudioCapturer* /*capturer*/, void* userData,
 }
 
 // ============================================================
-// NAPI 包装
+// Callback-entry integration support
 // ============================================================
 
 namespace {
-using AudioCapturerLease = OpaqueHandleRegistry<AudioCapturer>::Lease;
-
-struct AudioCapturerAccess {
-    Render::SessionSinkOwnerLease::Lease ownerLease;
-    AudioCapturerLease capturer;
-};
-
 static void QuiesceAudioCapturer(
     int64_t handle, const Render::DecoderSessionIdentity& owner) {
     if (handle <= 0) {
@@ -373,131 +365,7 @@ static void QuiesceAudioCapturer(
     }
 }
 
-// The session a capturer handle is bound to (several picture sessions may be live); an unknown handle falls back
-// to the only live session, as before.
-static Render::DecoderSessionIdentity OwnerForCapturerHandle(int64_t handle) {
-    if (handle > 0) {
-        const auto metadata = g_audioCapturerRegistry.snapshot(handle);
-        if (metadata.found && metadata.boundOwner.valid()) {
-            return metadata.boundOwner;
-        }
-    }
-    return Render::SharedSessionSinkOwnerLease().snapshot();
-}
-
-static AudioCapturerAccess AcquireAudioCapturer(int64_t handle) {
-    AudioCapturerAccess access;
-    const Render::DecoderSessionIdentity owner = OwnerForCapturerHandle(handle);
-    if (!owner.valid()) {
-        return access;
-    }
-    access.ownerLease = Render::SharedSessionSinkOwnerLease().acquire(owner);
-    if (access.ownerLease) {
-        access.capturer = g_audioCapturerRegistry.acquire(handle, owner);
-    }
-    return access;
-}
-
-static bool ReadAudioCapturerHandle(napi_env env, napi_callback_info info,
-                                    int64_t& handle) {
-    size_t argc = 1;
-    napi_value args[1] = {nullptr};
-    if (napi_get_cb_info(env, info, &argc, args, nullptr, nullptr) != napi_ok ||
-        argc != 1 || args[0] == nullptr ||
-        napi_get_value_int64(env, args[0], &handle) != napi_ok || handle <= 0) {
-        handle = 0;
-        return false;
-    }
-    return true;
-}
-
-napi_value NapiInitAudioCapturer(napi_env env, napi_callback_info info) {
-    // initAudioCapturer(sampleRate, channels, sessionId?): the session the microphone is redirected to.
-    size_t argc = 3; napi_value args[3] = {nullptr, nullptr, nullptr};
-    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
-    int32_t sr = 16000, ch = 1;
-    if (argc >= 1) napi_get_value_int32(env, args[0], &sr);
-    if (argc >= 2) napi_get_value_int32(env, args[1], &ch);
-    int64_t sessionId = 0;
-    if (argc >= 3 && args[2] != nullptr) {
-        napi_valuetype type = napi_undefined;
-        if (napi_typeof(env, args[2], &type) == napi_ok && type == napi_number) {
-            napi_get_value_int64(env, args[2], &sessionId);
-        }
-    }
-    const Render::DecoderSessionIdentity owner = sessionId > 0 ?
-        Render::SharedSessionSinkOwnerLease().ownerForSession(static_cast<uint64_t>(sessionId)) :
-        (sessionId < 0 ? Render::DecoderSessionIdentity {} : Render::SharedSessionSinkOwnerLease().snapshot());
-    const auto ownerLease = Render::SharedSessionSinkOwnerLease().acquire(owner);
-    if (!ownerLease) {
-        napi_value error;
-        napi_create_int32(env, -1, &error);
-        return error;
-    }
-    auto cap = std::shared_ptr<AudioCapturer>(new AudioCapturer(owner));
-    const int64_t handle = g_audioCapturerRegistry.registerObject(cap, owner);
-    if (handle <= 0 || !cap->BindCallbackHandle(handle) || cap->Init(sr, ch) != 0) {
-        if (handle > 0) {
-            cap->BeginCallbackTeardown();
-            g_audioCapturerRegistry.destroy(handle, owner);
-        }
-        cap->Destroy();
-        napi_value error;
-        napi_create_int32(env, -1, &error);
-        return error;
-    }
-    napi_value h; napi_create_int64(env, handle, &h);
-    return h;
-}
-
-napi_value NapiStartCapture(napi_env env, napi_callback_info info) {
-    int64_t handle = 0;
-    const bool validArg = ReadAudioCapturerHandle(env, info, handle);
-    auto access = validArg ? AcquireAudioCapturer(handle) : AudioCapturerAccess {};
-    const int r = validArg && access.capturer ? access.capturer->Start() : -1;
-    napi_value ret; napi_create_int32(env, r, &ret); return ret;
-}
-
-napi_value NapiStopCapture(napi_env env, napi_callback_info info) {
-    int64_t handle = 0;
-    const bool validArg = ReadAudioCapturerHandle(env, info, handle);
-    auto access = validArg ? AcquireAudioCapturer(handle) : AudioCapturerAccess {};
-    const int r = validArg && access.capturer ? access.capturer->Stop() : -1;
-    napi_value ret; napi_create_int32(env, r, &ret); return ret;
-}
-
-napi_value NapiDestroyAudioCapturer(napi_env env, napi_callback_info info) {
-    int64_t handle = 0;
-    if (!ReadAudioCapturerHandle(env, info, handle)) {
-        napi_value u; napi_get_undefined(env, &u); return u;
-    }
-    const Render::DecoderSessionIdentity owner = OwnerForCapturerHandle(handle);
-    if (owner.valid()) {
-        const auto ownerLease = Render::SharedSessionSinkOwnerLease().acquire(owner);
-        if (ownerLease) {
-            QuiesceAudioCapturer(handle, owner);
-            const auto capturer = g_audioCapturerRegistry.destroy(handle, owner);
-            if (capturer) {
-                capturer->Destroy();
-            }
-        }
-    }
-    napi_value u; napi_get_undefined(env, &u); return u;
-}
-}
-
-napi_value AudioCapturerNapi::Init(napi_env env, napi_value exports) {
-    napi_value fn;
-    napi_create_function(env, "initAudioCapturer", NAPI_AUTO_LENGTH, NapiInitAudioCapturer, nullptr, &fn);
-    napi_set_named_property(env, exports, "initAudioCapturer", fn);
-    napi_create_function(env, "startCapture", NAPI_AUTO_LENGTH, NapiStartCapture, nullptr, &fn);
-    napi_set_named_property(env, exports, "startCapture", fn);
-    napi_create_function(env, "stopCapture", NAPI_AUTO_LENGTH, NapiStopCapture, nullptr, &fn);
-    napi_set_named_property(env, exports, "stopCapture", fn);
-    napi_create_function(env, "destroyAudioCapturer", NAPI_AUTO_LENGTH, NapiDestroyAudioCapturer, nullptr, &fn);
-    napi_set_named_property(env, exports, "destroyAudioCapturer", fn);
-    return exports;
-}
+} // namespace
 
 #if defined(RDP_NATIVE_CALLBACK_TESTING)
 std::shared_ptr<AudioCapturer> AudioCapturerNapi::RegisterCallbackTestCapturer(

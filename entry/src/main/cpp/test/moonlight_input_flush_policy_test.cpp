@@ -32,7 +32,7 @@ MoonlightTouchSample flushTouchSample() {
 
 MoonlightControllerProfile flushControllerProfile() {
     return {MoonlightControllerType::Xbox,
-            kMoonlightControllerApi23ButtonMask, true};
+            kMoonlightControllerStandardButtonMask, true};
 }
 
 class FlushOwnerGate final : public MoonlightInputOwnerGate {

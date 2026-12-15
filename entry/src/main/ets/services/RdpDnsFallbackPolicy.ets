@@ -149,3 +149,130 @@ export function rdpSearchDomainNames(host: string, domains: string): string[] {
 export function rdpDnsFallbackNeedsResolution(errorCode: number): boolean {
   return errorCode === -11 || errorCode === -12 || errorCode === -10;
 }
+
+export type RdpReconnectTransportHostAction = 'retain_same_network' | 're_resolve';
+
+/**
+ * Recognise FreeRDP native DNS failures (0x20004 ERRCONNECT_DNS_ERROR,
+ * 0x20005 ERRCONNECT_DNS_NAME_NOT_FOUND) from either raw native messages
+ * or normalised error codes.
+ */
+export function rdpErrorIsDnsFailure(messageOrCode: string): boolean {
+  const upper: string = messageOrCode.trim().toUpperCase();
+  if (upper.length === 0) {
+    return false;
+  }
+  return upper.indexOf('ERRCONNECT_DNS_NAME_NOT_FOUND') >= 0 ||
+    upper.indexOf('ERRCONNECT_DNS_ERROR') >= 0 ||
+    upper.indexOf('[E-CONN-0X00020005]') >= 0 ||
+    upper.indexOf('[E-CONN-0X00020004]') >= 0 ||
+    upper === '0X20005' ||
+    upper === '0X00020005' ||
+    upper === '0X20004' ||
+    upper === '0X00020004';
+}
+
+/**
+ * Whether RemoteDesktop itself should run the HarmonyOS NetworkKit DNS fallback
+ * after FreeRDP failed with a native resolver error (e.g., when preflight was
+ * skipped, bypassed once, or an in-page reconnect dropped the previous candidate).
+ */
+export function rdpLiveDnsFallbackEligible(
+  host: string,
+  endpointMode: string,
+  alreadyTriedFallback: boolean,
+  errorMessage: string
+): boolean {
+  if (alreadyTriedFallback || !rdpErrorIsDnsFailure(errorMessage)) {
+    return false;
+  }
+  return rdpDnsFallbackShouldEnumerate(host, endpointMode);
+}
+
+/**
+ * Same-network in-page retries (UDP->TCP or graphics mode switch) may reuse the
+ * route-bound numeric candidate already proven for this session, whereas a
+ * network-change auto-reconnect must drop stale IPs and resolve afresh.
+ */
+export function rdpReconnectTransportHostPolicy(reason: string): RdpReconnectTransportHostAction {
+  const normalized: string = reason.trim();
+  if (normalized === 'rdp-udp-tcp-retry' || normalized === 'rdp-graphics-mode-reconnect') {
+    return 'retain_same_network';
+  }
+  return 're_resolve';
+}
+
+/**
+ * Whether reconnectRdpWithLease should wipe live DNS fallback progress.
+ * A live DNS fallback step itself (`rdp-live-dns-fallback-retry`) must keep
+ * its remaining candidate list and gateway-fallback state intact; same-network
+ * retries also retain their resolved transport host.
+ */
+export function shouldResetRdpLiveDnsFallbackOnReconnect(reason: string): boolean {
+  const normalized: string = reason.trim();
+  if (normalized === 'rdp-live-dns-fallback-retry') {
+    return false;
+  }
+  return rdpReconnectTransportHostPolicy(normalized) === 're_resolve';
+}
+
+/**
+ * When live DNS fallback is stepping through already-resolved numeric IP
+ * candidates (for example, an unreachable IPv6 AAAA record before a reachable
+ * IPv4 A record), advance to the next candidate only for transport/DNS/timeout/
+ * connection-lost failures (closed categories 1, 2, 9, 15 — plus gateway DNS/TCP
+ * errors when stepping gateway candidates). Certificate, auth, TLS, and server
+ * ErrorInfo responses proved the peer was reached and stop fallback immediately.
+ */
+export function rdpLiveDnsFallbackShouldAdvanceCandidate(
+  errorMessage: string,
+  failureCategory: number,
+  isGatewayFallback: boolean = false
+): boolean {
+  if (rdpErrorIsDnsFailure(errorMessage)) {
+    return true;
+  }
+  const upper: string = errorMessage.trim().toUpperCase();
+  if (upper.indexOf('E-RDP-TARGET-CERT') >= 0 ||
+    upper.indexOf('E-RDP-GATEWAY-CERT') >= 0 ||
+    upper.indexOf('E-RDP-CERT-') >= 0 ||
+    upper.indexOf('E-RDP-ERRINFO-') >= 0) {
+    return false;
+  }
+  if (isGatewayFallback &&
+    (upper.indexOf('E-RDP-GATEWAY-DNS') >= 0 || upper.indexOf('E-RDP-GATEWAY-TCP') >= 0)) {
+    return true;
+  }
+  return failureCategory === 1 || failureCategory === 2 ||
+    failureCategory === 9 || failureCategory === 15;
+}
+
+/**
+ * Whether an RD Gateway route probe failure should keep stepping through
+ * remaining NetworkKit-resolved numeric gateway candidates.
+ */
+export function rdpGatewayDnsFallbackRetryableProbeError(errorCode: string): boolean {
+  const normalized: string = errorCode.trim().toUpperCase();
+  return normalized === 'E-RDP-GATEWAY-DNS' || normalized === 'E-RDP-GATEWAY-TCP';
+}
+
+/**
+ * Whether a Microsoft RD Gateway route may resolve its gateway transport peer
+ * through HarmonyOS NetworkKit after native gateway DNS failed (keeping the
+ * original hostname for Gateway TLS SNI and certificate verification).
+ */
+export function rdpGatewayDnsFallbackEligible(
+  gatewayHost: string,
+  endpointMode: string,
+  errorCode: string
+): boolean {
+  if (endpointMode !== 'microsoft_rd_gateway') {
+    return false;
+  }
+  const normalizedCode: string = errorCode.trim().toUpperCase();
+  if (normalizedCode !== 'E-RDP-GATEWAY-DNS' && !rdpErrorIsDnsFailure(normalizedCode)) {
+    return false;
+  }
+  const parsed = parseEndpointHost(gatewayHost.trim(), 'runtime');
+  return parsed.ok && parsed.endpoint.family === 'hostname';
+}

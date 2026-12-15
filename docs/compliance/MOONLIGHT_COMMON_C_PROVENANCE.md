@@ -47,6 +47,21 @@ is a project-owned, standalone CMake wrapper that:
 Any future source patch requires a separate reviewable patch and full lock,
 notice, SBOM, hash, build, and source-offer refresh.
 
+### ARM64 application packaging
+
+The application builds the pinned source into the primary `librdpnapi.so`
+engine and the private `libremotedesk_moonlight_secondary.so` engine. The
+secondary target uses the same static common-c, ENet and nanors build inputs.
+It has a distinct SONAME and exports one versioned function table. The linker
+keeps the pinned C symbols and each engine's mutable state private. The common-c
+and ENet receipt hashes below still describe the original archives.
+
+The secondary native library is produced from the application checkout. Its
+complete source is the pinned tree, `moonlight/media/MoonlightCommonCoreApi.*`,
+`moonlight/media/moonlight_secondary.exports` and the application CMake
+targets. HAP build verification checks the generated ARM64 library under
+`libs/arm64-v8a/`. The source offer covers the same checkout for both engines.
+
 ## Reproducible verification
 
 Run:

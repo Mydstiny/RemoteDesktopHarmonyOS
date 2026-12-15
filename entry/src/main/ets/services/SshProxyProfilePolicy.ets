@@ -1,9 +1,17 @@
-import { SshJumpHop, SshRoute, SshRouteType } from '../types/rdpnapi';
+import { SshJumpHop, SshRoute, SshRouteType, SshRustDeskRoute } from '../types/rdpnapi';
+import {
+  RustDeskTunnelRouteCheck,
+  cloneRustDeskRoutePart,
+  isRustDeskTunnelHostId,
+  isRustDeskTunnelRouteType,
+  validateRustDeskTunnelRoute
+} from './rustdesktunnel/RustDeskTunnelRoutePolicy';
 import {
   EndpointAddressResult,
   endpointTransportHost,
   parseEndpointFields
 } from './EndpointAddressPolicy';
+import { t } from './i18n/I18nService';
 
 export const SSH_PROXY_PROFILE_SCHEMA_VERSION: number = 1;
 export const SSH_PROXY_ROUTE_SCHEMA_VERSION: number = 1;
@@ -84,14 +92,18 @@ export interface SshLegacyRemoteHostInput {
 
 const ROUTE_TYPES: SshRouteType[] = [
   'direct', 'http_connect', 'socks5', 'frp_tcp', 'ssh_jump',
-  'frp_visitor', 'frp_stcp', 'frp_sudp', 'frp_xtcp'
+  'frp_visitor', 'frp_stcp', 'frp_sudp', 'frp_xtcp', 'rustdesk_port_forward'
 ];
 const PROFILE_KEYS: string[] = [
   'schemaVersion', 'hostId', 'route', 'proxyHost', 'proxyPort', 'proxyUsername',
   'proxyAuthRequired', 'hopMetadata', 'updatedAtMs'
 ];
 const ROUTE_KEYS: string[] = [
-  'schemaVersion', 'type', 'endpointHost', 'endpointPort', 'hops', 'controlId', 'connectTimeoutMs'
+  'schemaVersion', 'type', 'endpointHost', 'endpointPort', 'hops', 'controlId', 'connectTimeoutMs', 'rustdesk'
+];
+const RUSTDESK_PART_KEYS: string[] = [
+  'peerId', 'direct', 'serverHost', 'serverPort', 'relayHost', 'relayPort', 'serverKeyMode',
+  'targetHost', 'targetPort', 'allowInteractive', 'allowUnverifiedLogin', 'requestApproval'
 ];
 const HOP_KEYS: string[] = [
   'host', 'port', 'username', 'authMethod',
@@ -171,27 +183,58 @@ function cloneRoute(route: SshRoute): SshRoute {
     connectTimeoutMs: route.connectTimeoutMs
   };
   if (route.controlId !== undefined) { result.controlId = route.controlId; }
+  if (route.rustdesk !== undefined) { result.rustdesk = cloneRustDeskRoutePart(route.rustdesk); }
   return result;
+}
+
+/** Read the tunnel part field by field; any other key, or a wrong type, makes the whole route invalid. */
+function readRustDeskPart(value: Object): SshRustDeskRoute | null {
+  if (!isObject(value) || !hasOnlyKeys(value, RUSTDESK_PART_KEYS)) { return null; }
+  const record: Record<string, Object> = value as Record<string, Object>;
+  const peerId: string | null = text(record, 'peerId');
+  const serverHost: string | null = text(record, 'serverHost', true);
+  const targetHost: string | null = text(record, 'targetHost', true);
+  const relayHost: string | null = text(record, 'relayHost');
+  if (peerId === null || serverHost === null || targetHost === null || relayHost === null) { return null; }
+  if (typeof record['direct'] !== 'boolean' || typeof record['allowInteractive'] !== 'boolean' ||
+    typeof record['allowUnverifiedLogin'] !== 'boolean' || typeof record['requestApproval'] !== 'boolean') {
+    return null;
+  }
+  if (typeof record['serverPort'] !== 'number' || typeof record['targetPort'] !== 'number' ||
+    typeof record['serverKeyMode'] !== 'number') { return null; }
+  const part: SshRustDeskRoute = {
+    peerId, direct: record['direct'] as boolean, serverHost, serverPort: record['serverPort'] as number,
+    serverKeyMode: record['serverKeyMode'] as number, targetHost, targetPort: record['targetPort'] as number,
+    allowInteractive: record['allowInteractive'] as boolean,
+    allowUnverifiedLogin: record['allowUnverifiedLogin'] as boolean,
+    requestApproval: record['requestApproval'] as boolean
+  };
+  if (hasOwn(record, 'relayHost')) { part.relayHost = relayHost; }
+  if (hasOwn(record, 'relayPort')) {
+    if (typeof record['relayPort'] !== 'number') { return null; }
+    part.relayPort = record['relayPort'] as number;
+  }
+  return part;
 }
 
 export function validateSshRoute(route: SshRoute): SshRouteValidationResult {
   const raw: Object = route as Object;
   if (!isObject(raw) || !hasOnlyKeys(raw, ROUTE_KEYS)) {
-    return invalidRoute('E-SSH-PROXY-ROUTE-FIELDS', 'SSH route 字段不在 canonical allowlist', route);
+    return invalidRoute('E-SSH-PROXY-ROUTE-FIELDS', t('ssh.sshproxyprofilepolicy.de0c8a', undefined, 'SSH 连接方式含有无法识别的内容'), route);
   }
   const record: Record<string, Object> = raw as Record<string, Object>;
   if (record['schemaVersion'] !== SSH_PROXY_ROUTE_SCHEMA_VERSION) {
-    return invalidRoute('E-SSH-PROXY-ROUTE-SCHEMA', 'SSH route schema 不是 v1', route);
+    return invalidRoute('E-SSH-PROXY-ROUTE-SCHEMA', t('ssh.sshproxyprofilepolicy.ae2344', undefined, 'SSH 连接方式的版本不受支持，请重新保存主机'), route);
   }
   const typeValue: string | null = text(record, 'type', true);
   if (typeValue === 'legacy_gateway') {
-    return invalidRoute('E-SSH-PROXY-LEGACY-GATEWAY', 'legacy_gateway 已明确拒绝', route);
+    return invalidRoute('E-SSH-PROXY-LEGACY-GATEWAY', t('ssh.sshproxyprofilepolicy.aef822', undefined, '旧版网关连接方式不受支持'), route);
   }
   if (typeValue === null || !knownRouteType(typeValue)) {
-    return invalidRoute('E-SSH-PROXY-ROUTE-TYPE', 'SSH route type 无效', route);
+    return invalidRoute('E-SSH-PROXY-ROUTE-TYPE', t('ssh.sshproxyprofilepolicy.d50fa1', undefined, 'SSH 连接方式的类型无效'), route);
   }
   if (!validPort(record['endpointPort'])) {
-    return invalidRoute('E-SSH-PROXY-ENDPOINT-PORT', 'SSH endpoint port 无效', route);
+    return invalidRoute('E-SSH-PROXY-ENDPOINT-PORT', t('ssh.sshproxyprofilepolicy.3c160c', undefined, 'SSH 端口无效'), route);
   }
   const endpointHostInput: string | null = typeof record['endpointHost'] === 'string' ?
     record['endpointHost'] as string : null;
@@ -203,30 +246,30 @@ export function validateSshRoute(route: SshRoute): SshRouteValidationResult {
   const endpointScopeAllowed: boolean = typeValue === 'direct';
   if (!endpoint.ok || (!endpointScopeAllowed && endpoint.endpoint.scope !== '')) {
     return invalidRoute('E-SSH-PROXY-ENDPOINT-HOST',
-      'SSH endpoint host 无效，或该远端解析路由不能携带本机网卡作用域', route);
+      t('ssh.sshproxyprofilepolicy.902b81', undefined, 'SSH 主机地址无效；地址由远端解析时，不能带本机网卡标识'), route);
   }
   const endpointHost: string = endpointTransportHost(endpoint.endpoint);
   if (!validTimeout(record['connectTimeoutMs'])) {
-    return invalidRoute('E-SSH-PROXY-TIMEOUT', 'SSH connect timeout 无效', route);
+    return invalidRoute('E-SSH-PROXY-TIMEOUT', t('ssh.sshproxyprofilepolicy.ed050d', undefined, 'SSH 连接超时时间无效'), route);
   }
   if (!Array.isArray(record['hops'])) {
-    return invalidRoute('E-SSH-PROXY-HOPS', 'SSH route hops 必须是数组', route);
+    return invalidRoute('E-SSH-PROXY-HOPS', t('ssh.sshproxyprofilepolicy.e48f81', undefined, '跳板机列表格式无效'), route);
   }
   const rawHops: Object[] = record['hops'] as Object[];
   if (rawHops.length > SSH_PROXY_MAX_JUMP_HOPS) {
-    return invalidRoute('E-SSH-PROXY-HOP-LIMIT', 'SSH ProxyJump 最多三跳，不能截断第四跳', route);
+    return invalidRoute('E-SSH-PROXY-HOP-LIMIT', t('ssh.sshproxyprofilepolicy.c65c16', undefined, '最多支持三台跳板机'), route);
   }
   if (typeValue !== 'ssh_jump' && rawHops.length > 0) {
-    return invalidRoute('E-SSH-PROXY-HOPS-NOT-ALLOWED', '非 ssh_jump route 不允许 hops', route);
+    return invalidRoute('E-SSH-PROXY-HOPS-NOT-ALLOWED', t('ssh.sshproxyprofilepolicy.8af7b4', undefined, '当前连接方式不能设置跳板机'), route);
   }
   if (typeValue === 'ssh_jump' && rawHops.length === 0) {
-    return invalidRoute('E-SSH-PROXY-HOPS-REQUIRED', 'ssh_jump route 至少需要一跳', route);
+    return invalidRoute('E-SSH-PROXY-HOPS-REQUIRED', t('ssh.sshproxyprofilepolicy.bba0dc', undefined, '至少需要一台跳板机'), route);
   }
   const hops: SshJumpHop[] = [];
   for (let index: number = 0; index < rawHops.length; index++) {
     const rawHop: Object = rawHops[index];
     if (!isObject(rawHop) || !hasOnlyKeys(rawHop, HOP_KEYS)) {
-      return invalidRoute('E-SSH-PROXY-HOP-FIELDS', 'SSH hop 字段不在 canonical allowlist', route);
+      return invalidRoute('E-SSH-PROXY-HOP-FIELDS', t('ssh.sshproxyprofilepolicy.b6b72d', undefined, '跳板机设置含有无法识别的内容'), route);
     }
     const hopRecord: Record<string, Object> = rawHop as Record<string, Object>;
     const hostInput: string | null = typeof hopRecord['host'] === 'string' ?
@@ -236,20 +279,20 @@ export function validateSshRoute(route: SshRoute): SshRouteValidationResult {
     if (hostInput === null || username === null || username.length === 0 || username.length > SSH_PROXY_MAX_TEXT ||
       method === null || !authMethod(method) || !validPort(hopRecord['port']) ||
       !validTimeout(hopRecord['connectTimeoutMs'])) {
-      return invalidRoute('E-SSH-PROXY-HOP', 'SSH jump hop 字段无效', route);
+      return invalidRoute('E-SSH-PROXY-HOP', t('ssh.sshproxyprofilepolicy.353d5b', undefined, '跳板机设置无效'), route);
     }
     const parsedHop: EndpointAddressResult =
       parseEndpointFields(hostInput, hopRecord['port'] as number);
     if (!parsedHop.ok || (index > 0 && parsedHop.endpoint.scope !== '')) {
       return invalidRoute('E-SSH-PROXY-HOP',
-        'SSH jump hop 地址无效，或后续 hop 携带了仅首跳可用的本机网卡作用域', route);
+        t('ssh.sshproxyprofilepolicy.bb8ee1', undefined, '跳板机地址无效；只有第一台跳板机的地址可以带本机网卡标识'), route);
     }
     const host: string = endpointTransportHost(parsedHop.endpoint);
     const rawKey: string | null = text(hopRecord, 'expectedHostKeyRawBase64');
     const fingerprint: string | null = text(hopRecord, 'expectedHostKeyFingerprintSha256');
     if (rawKey === null || fingerprint === null ||
       rawKey.length > SSH_PROXY_MAX_TEXT || fingerprint.length > SSH_PROXY_MAX_TEXT) {
-      return invalidRoute('E-SSH-PROXY-HOST-KEY', 'SSH hop host-key metadata 无效', route);
+      return invalidRoute('E-SSH-PROXY-HOST-KEY', t('ssh.sshproxyprofilepolicy.bd8820', undefined, '跳板机的主机密钥信息无效'), route);
     }
     const hop: SshJumpHop = {
       host, port: hopRecord['port'] as number, username,
@@ -262,7 +305,7 @@ export function validateSshRoute(route: SshRoute): SshRouteValidationResult {
   }
   const controlId: string | null = text(record, 'controlId');
   if (controlId === null || controlId.length > SSH_PROXY_MAX_TEXT) {
-    return invalidRoute('E-SSH-PROXY-CONTROL-ID', 'SSH route controlId 无效', route);
+    return invalidRoute('E-SSH-PROXY-CONTROL-ID', t('ssh.sshproxyprofilepolicy.d54601', undefined, 'SSH 连接方式的控制编号无效'), route);
   }
   const normalized: SshRoute = {
     schemaVersion: SSH_PROXY_ROUTE_SCHEMA_VERSION, type: typeValue as SshRouteType,
@@ -270,82 +313,102 @@ export function validateSshRoute(route: SshRoute): SshRouteValidationResult {
     hops, connectTimeoutMs: record['connectTimeoutMs'] as number
   };
   if (controlId.length > 0) { normalized.controlId = controlId; }
+  // The tunnel part belongs to the tunnel route and to nothing else.
+  const tunnel: boolean = isRustDeskTunnelRouteType(typeValue);
+  if (hasOwn(record, 'rustdesk') !== tunnel) {
+    return invalidRoute('E-SSH-PROXY-RUSTDESK-PART', t('ssh.sshproxyprofilepolicy.246cff', undefined, 'RustDesk 设备信息只能用于经 RustDesk 的连接方式'), route);
+  }
+  if (tunnel) {
+    const part: SshRustDeskRoute | null = readRustDeskPart(record['rustdesk']);
+    if (part === null) {
+      return invalidRoute('E-SSH-PROXY-RUSTDESK-PART', t('ssh.sshproxyprofilepolicy.d30a48', undefined, 'RustDesk 设备信息无效'), route);
+    }
+    normalized.rustdesk = part;
+    const check: RustDeskTunnelRouteCheck = validateRustDeskTunnelRoute(normalized);
+    if (!check.valid) { return invalidRoute(check.code, check.message, route); }
+  }
   return { valid: true, code: '', message: '', route: normalized };
 }
 
 export function validateSshProxyProfile(profile: SshProxyProfileV1): SshProxyProfileValidationResult {
   const raw: Object = profile as Object;
   if (!isObject(raw) || !hasOnlyKeys(raw, PROFILE_KEYS)) {
-    return { valid: false, code: 'E-SSH-PROXY-PROFILE-FIELDS', message: 'SSH proxy profile 字段不在 allowlist', profile: null };
+    return { valid: false, code: 'E-SSH-PROXY-PROFILE-FIELDS', message: t('ssh.sshproxyprofilepolicy.edb822', undefined, 'SSH 代理设置含有无法识别的内容'), profile: null };
   }
   const record: Record<string, Object> = raw as Record<string, Object>;
   if (record['schemaVersion'] !== SSH_PROXY_PROFILE_SCHEMA_VERSION) {
-    return { valid: false, code: 'E-SSH-PROXY-PROFILE-SCHEMA', message: 'SSH proxy profile schema 不是 v1', profile: null };
+    return { valid: false, code: 'E-SSH-PROXY-PROFILE-SCHEMA', message: t('ssh.sshproxyprofilepolicy.7f94a5', undefined, 'SSH 代理设置的版本不受支持，请重新保存主机'), profile: null };
   }
   const hostId: string | null = text(record, 'hostId', true);
   if (hostId === null || hostId.length === 0 || hostId.length > SSH_PROXY_MAX_ID) {
-    return { valid: false, code: 'E-SSH-PROXY-HOST-ID', message: 'SSH proxy profile 缺少 hostId', profile: null };
+    return { valid: false, code: 'E-SSH-PROXY-HOST-ID', message: t('ssh.sshproxyprofilepolicy.16620f', undefined, 'SSH 连接方式没有关联到主机，请重新保存主机'), profile: null };
   }
   const route: SshRouteValidationResult = validateSshRoute(record['route'] as SshRoute);
   if (!route.valid) {
     return { valid: false, code: route.code, message: route.message, profile: null };
+  }
+  // A tunnel profile belongs to a tunnel host id and an ordinary profile never does: the id namespace is what
+  // keeps the projection out of the ordinary stores.
+  if (isRustDeskTunnelRouteType(route.route.type) !== isRustDeskTunnelHostId(hostId)) {
+    return { valid: false, code: 'E-SSH-PROXY-RUSTDESK-HOST-ID',
+      message: t('ssh.sshproxyprofilepolicy.9d2e55', undefined, 'RustDesk 连接方式与这台主机不匹配'), profile: null };
   }
   if (route.route.type === 'frp_visitor' || route.route.type === 'frp_stcp' ||
     route.route.type === 'frp_sudp' || route.route.type === 'frp_xtcp') {
     return {
       valid: false,
       code: 'E-SSH-PROXY-FRP-CONTROL-PLANE',
-      message: '应用只接收外部 FRP 已暴露的 TCP 入口',
+      message: t('ssh.sshproxyprofilepolicy.9b7472', undefined, '只支持外部 FRP 已开放的 TCP 入口'),
       profile: null
     };
   }
   const proxyHostInput: string | null = !hasOwn(record, 'proxyHost') ? '' :
     (typeof record['proxyHost'] === 'string' ? record['proxyHost'] as string : null);
   if (proxyHostInput === null) {
-    return { valid: false, code: 'E-SSH-PROXY-HOST', message: 'proxyHost 无效', profile: null };
+    return { valid: false, code: 'E-SSH-PROXY-HOST', message: t('ssh.sshproxyprofilepolicy.1e81f8', undefined, '代理地址无效'), profile: null };
   }
   const needsProxyEndpoint: boolean = route.route.type === 'http_connect' ||
     route.route.type === 'socks5' || route.route.type === 'frp_tcp';
   if (needsProxyEndpoint && !validPort(record['proxyPort'])) {
-    return { valid: false, code: 'E-SSH-PROXY-ENDPOINT', message: '代理或 FRP TCP 入口无效', profile: null };
+    return { valid: false, code: 'E-SSH-PROXY-ENDPOINT', message: t('ssh.sshproxyprofilepolicy.599d57', undefined, '代理或 FRP TCP 入口无效'), profile: null };
   }
   const parsedProxy: EndpointAddressResult = needsProxyEndpoint ?
     parseEndpointFields(proxyHostInput, record['proxyPort'] as number) : new EndpointAddressResult();
   if (needsProxyEndpoint && !parsedProxy.ok) {
-    return { valid: false, code: 'E-SSH-PROXY-ENDPOINT', message: '代理或 FRP TCP 地址无效', profile: null };
+    return { valid: false, code: 'E-SSH-PROXY-ENDPOINT', message: t('ssh.sshproxyprofilepolicy.fda4e7', undefined, '代理或 FRP TCP 地址无效'), profile: null };
   }
   const proxyHost: string = parsedProxy.ok ? endpointTransportHost(parsedProxy.endpoint) : proxyHostInput;
   if (!needsProxyEndpoint && (proxyHost.length > 0 || hasOwn(record, 'proxyPort'))) {
-    return { valid: false, code: 'E-SSH-PROXY-ENDPOINT-NOT-ALLOWED', message: '当前路由不允许 proxy endpoint', profile: null };
+    return { valid: false, code: 'E-SSH-PROXY-ENDPOINT-NOT-ALLOWED', message: t('ssh.sshproxyprofilepolicy.917485', undefined, '当前连接方式不能设置代理地址'), profile: null };
   }
   if (hasOwn(record, 'proxyAuthRequired') && typeof record['proxyAuthRequired'] !== 'boolean') {
-    return { valid: false, code: 'E-SSH-PROXY-AUTH-FLAG', message: '代理认证标记无效', profile: null };
+    return { valid: false, code: 'E-SSH-PROXY-AUTH-FLAG', message: t('ssh.sshproxyprofilepolicy.dfa01b', undefined, '代理认证设置无效'), profile: null };
   }
   const proxyAuthRequired: boolean = record['proxyAuthRequired'] === true;
   if (proxyAuthRequired && route.route.type !== 'http_connect' && route.route.type !== 'socks5') {
-    return { valid: false, code: 'E-SSH-PROXY-AUTH-NOT-ALLOWED', message: '当前路由不允许代理认证', profile: null };
+    return { valid: false, code: 'E-SSH-PROXY-AUTH-NOT-ALLOWED', message: t('ssh.sshproxyprofilepolicy.1c4db4', undefined, '当前连接方式不支持代理认证'), profile: null };
   }
   const username: string | null = text(record, 'proxyUsername');
   if (username === null || username.length > SSH_PROXY_MAX_TEXT) {
-    return { valid: false, code: 'E-SSH-PROXY-USERNAME', message: 'proxyUsername 无效', profile: null };
+    return { valid: false, code: 'E-SSH-PROXY-USERNAME', message: t('ssh.sshproxyprofilepolicy.33f1d1', undefined, '代理用户名无效'), profile: null };
   }
   if (hasOwn(record, 'updatedAtMs') && !validTimestamp(record['updatedAtMs'])) {
-    return { valid: false, code: 'E-SSH-PROXY-UPDATED-AT', message: 'updatedAtMs 无效', profile: null };
+    return { valid: false, code: 'E-SSH-PROXY-UPDATED-AT', message: t('ssh.sshproxyprofilepolicy.9357d8', undefined, 'SSH 代理设置的更新时间无效，请重新保存主机'), profile: null };
   }
   const metadata: SshProxyHopMetadataV1[] = [];
   if (hasOwn(record, 'hopMetadata')) {
     if (!Array.isArray(record['hopMetadata'])) {
-      return { valid: false, code: 'E-SSH-PROXY-HOP-METADATA', message: 'hopMetadata 必须是数组', profile: null };
+      return { valid: false, code: 'E-SSH-PROXY-HOP-METADATA', message: t('ssh.sshproxyprofilepolicy.1a2e2b', undefined, '跳板机信息格式无效，请重新添加跳板机'), profile: null };
     }
     const rawMetadata: Object[] = record['hopMetadata'] as Object[];
     if (rawMetadata.length !== route.route.hops.length || route.route.type !== 'ssh_jump') {
-      return { valid: false, code: 'E-SSH-PROXY-HOP-METADATA-COUNT', message: '跳板元数据必须与 hops 一一对应', profile: null };
+      return { valid: false, code: 'E-SSH-PROXY-HOP-METADATA-COUNT', message: t('ssh.sshproxyprofilepolicy.c86a28', undefined, '跳板机信息与跳板机数量不一致'), profile: null };
     }
     const hopIds: Set<string> = new Set<string>();
     for (let index: number = 0; index < rawMetadata.length; index++) {
       const rawItem: Object = rawMetadata[index];
       if (!isObject(rawItem) || !hasOnlyKeys(rawItem, HOP_METADATA_KEYS)) {
-        return { valid: false, code: 'E-SSH-PROXY-HOP-METADATA-FIELDS', message: '跳板元数据字段无效', profile: null };
+        return { valid: false, code: 'E-SSH-PROXY-HOP-METADATA-FIELDS', message: t('ssh.sshproxyprofilepolicy.dfab4a', undefined, '跳板机信息含有无法识别的内容'), profile: null };
       }
       const item: Record<string, Object> = rawItem as Record<string, Object>;
       const hopId: string | null = text(item, 'hopId', true);
@@ -355,19 +418,19 @@ export function validateSshProxyProfile(profile: SshProxyProfileV1): SshProxyPro
         label === null || label.length === 0 || label.length > SSH_PROXY_MAX_TEXT ||
         keyId === null || keyId.length > SSH_PROXY_MAX_ID || item['hostKeyPolicy'] !== 'strict' ||
         item['position'] !== index) {
-        return { valid: false, code: 'E-SSH-PROXY-HOP-METADATA', message: '跳板元数据无效', profile: null };
+        return { valid: false, code: 'E-SSH-PROXY-HOP-METADATA', message: t('ssh.sshproxyprofilepolicy.c6d027', undefined, '跳板机信息无效'), profile: null };
       }
       if (route.route.hops[index].authMethod === 'publickey' && keyId.length === 0) {
-        return { valid: false, code: 'E-SSH-PROXY-HOP-KEY', message: '公钥认证的跳板缺少密钥引用', profile: null };
+        return { valid: false, code: 'E-SSH-PROXY-HOP-KEY', message: t('ssh.sshproxyprofilepolicy.6dcfdf', undefined, '使用公钥认证的跳板机没有选择私钥'), profile: null };
       }
       if (route.route.hops[index].authMethod !== 'publickey' && keyId.length > 0) {
-        return { valid: false, code: 'E-SSH-PROXY-HOP-KEY-NOT-ALLOWED', message: '非公钥认证不允许密钥引用', profile: null };
+        return { valid: false, code: 'E-SSH-PROXY-HOP-KEY-NOT-ALLOWED', message: t('ssh.sshproxyprofilepolicy.d9aad5', undefined, '不使用公钥认证的跳板机不能选择私钥'), profile: null };
       }
       hopIds.add(hopId);
       metadata.push({ hopId, label, keyId, hostKeyPolicy: 'strict', position: index });
     }
   } else if (route.route.type === 'ssh_jump') {
-    return { valid: false, code: 'E-SSH-PROXY-HOP-METADATA-REQUIRED', message: '跳板路由缺少元数据', profile: null };
+    return { valid: false, code: 'E-SSH-PROXY-HOP-METADATA-REQUIRED', message: t('ssh.sshproxyprofilepolicy.9b14ed', undefined, '缺少跳板机信息，请重新添加跳板机'), profile: null };
   }
   const normalized: SshProxyProfileV1 = {
     schemaVersion: 1, hostId, route: route.route
@@ -383,7 +446,16 @@ export function validateSshProxyProfile(profile: SshProxyProfileV1): SshProxyPro
   return { valid: true, code: '', message: '', profile: normalized };
 }
 
+/**
+ * A tunnel profile is device-local memory-only state. Every serializer of the shared route store refuses it, so a
+ * route that an older version would read as "direct" can never reach ssh.proxy.profiles.v1 (plan 4.5, P08).
+ */
+export function sshProxyProfileIsPersistable(profile: SshProxyProfileV1): boolean {
+  return !isRustDeskTunnelRouteType(profile.route.type) && !isRustDeskTunnelHostId(profile.hostId);
+}
+
 export function serializeSshProxyProfile(profile: SshProxyProfileV1): string | null {
+  if (!sshProxyProfileIsPersistable(profile)) { return null; }
   const result: SshProxyProfileValidationResult = validateSshProxyProfile(profile);
   if (!result.valid || result.profile === null) { return null; }
   try { return JSON.stringify(result.profile); } catch (_err) { return null; }
@@ -394,7 +466,8 @@ export function deserializeSshProxyProfile(raw: string): SshProxyProfileV1 | nul
     if (raw.trim().length === 0) { return null; }
     const parsed: Object = JSON.parse(raw) as Object;
     const result: SshProxyProfileValidationResult = validateSshProxyProfile(parsed as SshProxyProfileV1);
-    return result.valid ? result.profile : null;
+    return result.valid && result.profile !== null && sshProxyProfileIsPersistable(result.profile) ?
+      result.profile : null;
   } catch (_err) { return null; }
 }
 
@@ -404,7 +477,8 @@ export function serializeSshProxyProfiles(profiles: SshProxyProfileV1[]): string
   const ids: Set<string> = new Set<string>();
   for (let index: number = 0; index < profiles.length; index++) {
     const result: SshProxyProfileValidationResult = validateSshProxyProfile(profiles[index]);
-    if (!result.valid || result.profile === null || ids.has(result.profile.hostId)) { return null; }
+    if (!result.valid || result.profile === null || ids.has(result.profile.hostId) ||
+      !sshProxyProfileIsPersistable(result.profile)) { return null; }
     ids.add(result.profile.hostId);
     normalized.push(result.profile);
   }
@@ -421,7 +495,8 @@ export function deserializeSshProxyProfiles(raw: string): SshProxyProfileV1[] | 
     for (let index: number = 0; index < parsed.length; index++) {
       const result: SshProxyProfileValidationResult =
         validateSshProxyProfile(parsed[index] as SshProxyProfileV1);
-      if (!result.valid || result.profile === null || ids.has(result.profile.hostId)) { return null; }
+      if (!result.valid || result.profile === null || ids.has(result.profile.hostId) ||
+        !sshProxyProfileIsPersistable(result.profile)) { return null; }
       ids.add(result.profile.hostId);
       values.push(result.profile);
     }
@@ -436,6 +511,8 @@ export function mapLegacyRemoteHostToSshProxyProfile(
   const endpointHost: string = (source.host || '').trim();
   const endpointPort: number = source.port === undefined ? 22 : source.port;
   const type: string = (source.sshProxyType || source.type || 'direct').trim() || 'direct';
+  // A tunnel is never derived from flat host fields: it has no endpoint there to be guessed from.
+  if (isRustDeskTunnelRouteType(type) || isRustDeskTunnelHostId(hostId)) { return null; }
   const route: SshRoute = {
     schemaVersion: 1, type: type as SshRouteType, endpointHost, endpointPort,
     hops: [], connectTimeoutMs: 10000
@@ -468,7 +545,7 @@ export function mapLegacyRemoteHostToSshProxyProfile(
   if (username.length > 0) { result.proxyUsername = username; }
   if (type === 'ssh_jump') {
     result.hopMetadata = [{
-      hopId: 'legacy-hop-1', label: '跳板机 1',
+      hopId: 'legacy-hop-1', label: t('ssh.sshproxyprofilepolicy.a22157', undefined, '跳板机 1'),
       keyId: (source.sshProxyKeyId || '').trim(),
       hostKeyPolicy: 'strict', position: 0
     }];

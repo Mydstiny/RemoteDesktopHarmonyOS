@@ -13,18 +13,23 @@
  */
 
 #include "rustdesk_bridge.h"
+#include "rustdesk_image_quality_policy.h"
 #include "rustdesk_phone_geometry_gate.h"
 #include "rustdesk_phone_scope.h"
 #include "rustdesk_display_control_plane.h"
 #include "rustdesk_ffi_lifetime_policy.h"
 #include "rustdesk_ipc.h"
+#include "rustdesk_ipc_connection.h"
 #include "rustdesk_multi_canvas_policy.h"
+#include "rustdesk_transport_rollout_policy.h"
 #include "common/happy_eyeballs_connector.h"
 #include "common/safe_log.h"
 #include "extensions/extension_registry.h"
 #include "render/hw_decoder.h"
 #include "render/video_perf_counters.h"
 #include "rustdesk_peer_presentation_policy.h"
+#include "audio/mic_capture_stream.h"
+#include "audio/mic_uplink_registry.h"
 #include <hilog/log.h>
 #include <algorithm>
 #include <condition_variable>
@@ -107,8 +112,21 @@ extern "C" {
         void (*on_progress)(int, const char*, void*),
         bool (*on_peer_platform)(const char*, void*),
         void* user_data);
+    void* rustdesk_connect_v7_with_decoder_mask(
+        const void* cfg,
+        uint32_t decoder_mask,
+        void (*on_frame)(const void*, void*),
+        void (*on_audio)(const void*, void*),
+        void (*on_cursor)(const void*, void*),
+        void (*on_disconnect)(int, const char*, void*),
+        void (*on_display)(const void*, void*),
+        void (*on_auth)(int, const char*, void*),
+        void (*on_progress)(int, const char*, void*),
+        bool (*on_peer_platform)(const char*, void*),
+        void* user_data);
     bool  rustdesk_get_transport_capabilities_v1(
         RustDeskFfiTransportCapabilitiesV1* out_capabilities);
+    bool  rustdesk_set_transport_rollout_v1(uint32_t rollout);
     void  rustdesk_disconnect(void* handle);
     void  rustdesk_cancel_pending_connect();
     void  rustdesk_cancel_pending_connect_for_session(uint64_t session_id);
@@ -226,6 +244,7 @@ extern "C" {
     bool  rustdesk_set_image_quality(void* handle, int quality);
     bool  rustdesk_set_custom_fps(void* handle, int fps);
     bool  rustdesk_send_ctrl_alt_del(void* handle);
+    bool  rustdesk_set_lock_state(void* handle, uint32_t flags);
     struct RustDeskFfiPeerFeatures {
         uint32_t structSize;
         int32_t installed;
@@ -239,8 +258,24 @@ extern "C" {
     };
     bool  rustdesk_get_peer_features(void* handle, RustDeskFfiPeerFeatures* out_features);
     bool  rustdesk_toggle_privacy_mode(void* handle, bool on);
+    int   rustdesk_get_windows_sessions(void* handle, char* out_text, size_t capacity);
+    bool  rustdesk_select_windows_session(void* handle, uint32_t sid);
+    bool  rustdesk_confirm_current_windows_session(void* handle);
+    bool  rustdesk_toggle_privacy_mode_impl(void* handle, int impl_code, bool on);
     bool  rustdesk_toggle_virtual_display(void* handle, int display, bool on);
     bool  rustdesk_set_stream_options(void* handle, int codec, bool audio_enabled);
+    bool  rustdesk_report_av1_unavailable(void* handle);
+    bool  rustdesk_voice_call(void* handle, bool connect);
+    int   rustdesk_get_voice_call_state(void* handle);
+    int64_t rustdesk_get_incoming_voice_call(void* handle);
+    bool  rustdesk_answer_voice_call(void* handle, bool accept, int64_t req_timestamp);
+    bool  rustdesk_send_chat_message(void* handle, const uint8_t* text, size_t len);
+    int   rustdesk_take_chat_message(void* handle, uint8_t* buffer, size_t capacity, size_t* out_len);
+    bool  rustdesk_send_restart_remote(void* handle);
+    bool  rustdesk_send_toggle_block_input(void* handle, bool on);
+    bool  rustdesk_send_touch_pan_for_display(void* handle, int phase, int x, int y, int display);
+    bool  rustdesk_push_voice_pcm(void* handle, const int16_t* samples, size_t sample_count,
+                                  uint32_t sample_rate, uint16_t channels);
     bool  rustdesk_get_quality_state(void* handle, RustDeskFfiQualityState* out_state);
     struct RustDeskFfiPermissionState {
         uint32_t version;
@@ -292,6 +327,7 @@ extern "C" {
     bool  rustdesk_capture_displays(void* handle, const int* displays, size_t count);
     bool  rustdesk_refresh_video_display(void* handle, int display);
     size_t rustdesk_last_error(char* buffer, size_t buffer_len);
+    size_t rustdesk_last_error_for_thread(char* buffer, size_t buffer_len);
     const char* rustdesk_version();
 }
 
@@ -307,6 +343,18 @@ static constexpr uint32_t kRustDeskTransportCapabilitiesVersion = 1;
 static constexpr uint32_t kRustDeskStrategyForceRelay = 1U << 0;
 static constexpr uint32_t kRustDeskStrategyDirectIp = 1U << 1;
 static constexpr uint32_t kRustDeskStrategyAuto = 1U << 2;
+static void wipeSecretBytes(void* bytes, size_t size) {
+    volatile unsigned char* data = static_cast<volatile unsigned char*>(bytes);
+    for (size_t index = 0; index < size; ++index) {
+        data[index] = 0;
+    }
+}
+
+static void wipeSecretString(std::string& value) {
+    wipeSecretBytes(value.data(), value.size());
+    value.clear();
+}
+
 static constexpr uint32_t kRustDeskPeerTransportTcp = 1U << 0;
 static constexpr uint32_t kRustDeskPeerTransportUdpKcp = 1U << 1;
 static constexpr uint32_t kRustDeskReleaseStrategyMask =
@@ -441,6 +489,14 @@ struct RustDeskFfiCallbackContext {
     uint64_t ownerToken = 0;
     uint64_t admissionEpoch = 0;
     uint64_t actionEpoch = 0;
+    // A callback context belongs to one native connection attempt, including its frame timing.
+    std::mutex cadenceMutex;
+    bool cadenceInitialized = false;
+    std::chrono::steady_clock::time_point lastFrameAt;
+    std::chrono::steady_clock::time_point windowStartedAt;
+    uint64_t windowFrames = 0;
+    uint64_t windowMaxGapMs = 0;
+    uint64_t cadenceGapCount = 0;
 };
 
 namespace {
@@ -531,7 +587,15 @@ static RustDeskTransportErrorClass rdClassifyTransportMessage(
     if (state == 0) {
         return RustDeskTransportErrorClass::None;
     }
+    const auto streamFailure = RustDeskStructuredStreamFailure(message ? message : "");
+    if (streamFailure != RustDeskTransportErrorClass::Unknown) {
+        return streamFailure;
+    }
     const std::string text = rdLowercase(message ? message : "");
+    // A stream that ended on a strict-channel violation is never retried automatically.
+    if (text.find("strict channel") != std::string::npos) {
+        return RustDeskTransportErrorClass::Crypto;
+    }
     const auto contains = [&text](const char* needle) {
         return text.find(needle) != std::string::npos;
     };
@@ -615,7 +679,9 @@ static int rdConnectTcpEndpoint(const std::string& host, uint32_t port, int time
     return connection.descriptor;
 }
 
-static void rdRealConnectThread(RdIpcConnectReq req, int ipcClientFd) {
+static void rdRealConnectThread(RdIpcConnectReq req,
+                                std::shared_ptr<RustDeskIpcConnection> connection,
+                                uint64_t generation) {
     req.host[sizeof(req.host) - 1] = '\0';
     req.peerId[sizeof(req.peerId) - 1] = '\0';
     const std::string endpointId = SafeLog::HashForLog(req.host);
@@ -628,7 +694,7 @@ static void rdRealConnectThread(RdIpcConnectReq req, int ipcClientFd) {
     if (tcpFd < 0) {
         OH_LOG_ERROR(LOG_APP, "[RustDesk-REAL] TCP 连接失败: %{public}s", strerror(errno));
         uint8_t errAck[6] = {1, 0, 0, 0, RD_IPC_CONNECT_ACK, 0x03};
-        send(ipcClientFd, errAck, 6, 0);
+        (void)connection->completeAttempt(generation, -1, errAck, sizeof(errAck));
         return;
     }
     struct timeval tv;
@@ -670,7 +736,7 @@ static void rdRealConnectThread(RdIpcConnectReq req, int ipcClientFd) {
     // TODO: 完整 RustDesk 协议实现
     // 成功连接 (暂时返回 ACK 表示 TCP 层面连接成功)
     uint8_t okAck[6] = {1, 0, 0, 0, RD_IPC_CONNECT_ACK, 0x00};
-    send(ipcClientFd, okAck, 6, 0);
+    if (!connection->completeAttempt(generation, tcpFd, okAck, sizeof(okAck))) return;
     OH_LOG_INFO(LOG_APP, "[RustDesk-REAL] ACK 已发送");
 }
 
@@ -704,7 +770,8 @@ static pthread_t g_helperThread = 0;
 static volatile bool g_helperRunning = false;
 
 static void* rdHelperThreadFn(void* arg) {
-    const char* socketPath = (const char*)arg;
+    std::unique_ptr<char, decltype(&std::free)> pathOwner(static_cast<char*>(arg), &std::free);
+    const char* socketPath = pathOwner.get();
     OH_LOG_INFO(LOG_APP,
                 "[RustDesk-IPC] helper 线程启动 socketPathId=%{public}s",
                 SafeLog::HashForLog(socketPath).c_str());
@@ -746,6 +813,13 @@ static void* rdHelperThreadFn(void* arg) {
         }
         OH_LOG_INFO(LOG_APP, "[RustDesk-IPC] helper 客户端已连接 fd=%{public}d", clientFd);
 
+        std::shared_ptr<RustDeskIpcConnection> connection;
+        try {
+            connection = std::make_shared<RustDeskIpcConnection>(clientFd);
+        } catch (const std::bad_alloc&) {
+            close(clientFd);
+            continue;
+        }
         // 简单帧循环: 读 5 字节头 → 读 payload → 处理
         uint8_t header[5];
         std::vector<uint8_t> payload;
@@ -774,16 +848,17 @@ static void* rdHelperThreadFn(void* arg) {
                         RdIpcConnectReq req;
                         memcpy(&req, payload.data(), sizeof(RdIpcConnectReq));
                         // 在独立线程中发起真实 RustDesk TCP 连接
-                        std::thread realConn(rdRealConnectThread, req, clientFd);
+                        std::thread realConn(rdRealConnectThread, req, connection, connection->beginAttempt());
                         realConn.detach();
                         // ACK 由 realConn 线程发送 (连接结果)
                     } else {
                         uint8_t errAck[6] = {1, 0, 0, 0, RD_IPC_CONNECT_ACK, 0xFF};
-                        send(clientFd, errAck, 6, 0);
+                        (void)connection->completeAttempt(connection->beginAttempt(), -1, errAck, sizeof(errAck));
                     }
                     break;
                 }
                 case RD_IPC_DISCONNECT:  // 0x03
+                    connection->disconnectPeer();
                     OH_LOG_INFO(LOG_APP, "[RustDesk-IPC] helper DISCONNECT");
                     break;
                 case RD_IPC_INPUT_KEY:    // 0x10
@@ -801,7 +876,7 @@ static void* rdHelperThreadFn(void* arg) {
                     break;
             }
         }
-        close(clientFd);
+        connection->retire();
         OH_LOG_INFO(LOG_APP, "[RustDesk-IPC] helper 客户端断开");
     }
 
@@ -817,6 +892,7 @@ static bool rdTryStartHelper() {
     }
     std::string sockPath = g_socketPath;
     char* pathCopy = strdup(sockPath.c_str());
+    if (!pathCopy) return false;
     int rc = pthread_create(&g_helperThread, nullptr, rdHelperThreadFn, pathCopy);
     if (rc != 0) {
         OH_LOG_ERROR(LOG_APP, "[RustDesk-IPC] pthread_create 失败: %{public}d", rc);
@@ -860,6 +936,10 @@ struct RustDeskBridge::Impl {
     std::atomic<bool>       disconnectRequested {false};
     std::atomic<bool>       ffiStreamEnded {false};
     std::atomic<uint64_t>   sessionId {0};
+    // 语音对讲 capture. voiceMutex guards these two only and is never held across a stream or FFI call.
+    std::mutex              voiceMutex;
+    std::shared_ptr<MicCaptureStream> voiceStream;
+    bool                    voiceAllowed = false;  // set by voiceCall(true), cleared by hang-up and teardown
     std::atomic<uint64_t>   cursorGeneration {0};
     std::atomic<uint64_t>   ownerToken {0};
     RustDeskBridge::ContinuityGenerationCallback continuityGenerationCallback;
@@ -1027,11 +1107,7 @@ static uint64_t rdSteadyNowMs() {
 }
 
 static int rdRustDeskProfileForQuality(int quality) {
-    switch (quality) {
-        case 0: return 0; // Stable: speed first
-        case 2: return 2; // Performance: quality first
-        default: return 1; // Balanced
-    }
+    return RustDeskImageQualityPolicy::Profile(quality);
 }
 
 enum class RustDeskFfiOutboundLane {
@@ -1165,6 +1241,30 @@ rdMakeFfiCallbackActionAdmission(
             (!requireStreamActive ||
              !impl->ffiStreamEnded.load(std::memory_order_acquire));
     };
+}
+
+struct RustDeskTransportAdmission {
+    RustDeskConnectionContinuityExecutor::ActionAdmission commit;
+    RustDeskConnectionContinuityExecutor::ActionAdmission terminalEffect;
+};
+
+static RustDeskTransportAdmission rdMakeTransportAdmission(
+    const RustDeskBridge::Impl* impl, std::shared_ptr<void> keepAlive,
+    uint64_t sessionId, uint64_t generation, uint64_t ownerToken,
+    uint64_t ffiEpoch, uint64_t actionEpoch) {
+    auto carrier = [impl, keepAlive = std::move(keepAlive), sessionId, generation, ownerToken, ffiEpoch]() {
+        (void)keepAlive;
+        return impl->sessionId.load(std::memory_order_acquire) == sessionId &&
+            impl->cursorGeneration.load(std::memory_order_acquire) == generation &&
+            impl->ownerToken.load(std::memory_order_acquire) == ownerToken &&
+            impl->ffiAdmissionEpoch.load(std::memory_order_acquire) == ffiEpoch &&
+            !impl->disconnectRequested.load(std::memory_order_acquire);
+    };
+    auto commit = [impl, carrier, actionEpoch]() {
+        return carrier() &&
+            impl->continuityActionEpoch.load(std::memory_order_acquire) == actionEpoch;
+    };
+    return {std::move(commit), std::move(carrier)};
 }
 
 #if defined(RDP_NATIVE_CALLBACK_TESTING)
@@ -1430,16 +1530,10 @@ struct RustDeskFfiCursorUpdate {
     bool           visible;
 };
 
-static std::atomic<uint64_t> g_ffiVideoFrameCount {0};
 static std::atomic<uint64_t> g_ffiAudioFrameCount {0};
-static std::atomic<uint64_t> g_ffiMouseSendCount {0};
-static std::atomic<uint64_t> g_ffiKeySendCount {0};
-static std::atomic<uint64_t> g_ffiWheelSendCount {0};
 static std::atomic<uint64_t> g_ffiCursorCacheMissCount {0};
-static std::atomic<uint64_t> g_ffiTextSendCount {0};
 static std::atomic<uint64_t> g_ffiFileSendCount {0};
 static std::atomic<uint64_t> g_ffiCursorShapeCount {0};
-static std::atomic<uint64_t> g_ffiCursorPositionCount {0};
 static std::atomic<uint64_t> g_ffiCursorVisibilityCount {0};
 
 static const char* rdCodecName(int codec) {
@@ -1627,8 +1721,7 @@ void RustDeskBridge::onFfiFrame(const void* framePtr, void* userData) {
         impl->phoneGeometry.observeFrame(ffiFrame->display, ffiFrame->width, ffiFrame->height)) {
         rdClosePhoneGeometryInput(impl);
     }
-    uint64_t index = ++g_ffiVideoFrameCount;
-    impl->callbackVideoFrames.fetch_add(1, std::memory_order_relaxed);
+    const uint64_t index = impl->callbackVideoFrames.fetch_add(1, std::memory_order_relaxed) + 1;
     impl->callbackVideoBytes.fetch_add(static_cast<uint64_t>(ffiFrame->size), std::memory_order_relaxed);
     if (ffiFrame->isKeyFrame) {
         impl->callbackKeyframes.fetch_add(1, std::memory_order_relaxed);
@@ -1644,55 +1737,47 @@ void RustDeskBridge::onFfiFrame(const void* framePtr, void* userData) {
     }
     {
         using Clock = std::chrono::steady_clock;
-        static std::mutex cadenceMutex;
-        static bool cadenceInitialized = false;
-        static Clock::time_point lastFrameAt;
-        static Clock::time_point windowStartedAt;
-        static uint64_t windowFrames = 0;
-        static uint64_t windowMaxGapMs = 0;
-        static uint64_t cadenceGapCount = 0;
-
         const auto now = Clock::now();
-        std::lock_guard<std::mutex> cadenceLock(cadenceMutex);
-        if (!cadenceInitialized) {
-            cadenceInitialized = true;
-            lastFrameAt = now;
-            windowStartedAt = now;
+        std::lock_guard<std::mutex> cadenceLock(context->cadenceMutex);
+        if (!context->cadenceInitialized) {
+            context->cadenceInitialized = true;
+            context->lastFrameAt = now;
+            context->windowStartedAt = now;
         } else {
             const auto gapMs = static_cast<uint64_t>(
-                std::chrono::duration_cast<std::chrono::milliseconds>(now - lastFrameAt).count());
-            if (gapMs > windowMaxGapMs) {
-                windowMaxGapMs = gapMs;
+                std::chrono::duration_cast<std::chrono::milliseconds>(now - context->lastFrameAt).count());
+            if (gapMs > context->windowMaxGapMs) {
+                context->windowMaxGapMs = gapMs;
             }
             if (gapMs > 200) {
-                cadenceGapCount++;
-                if (cadenceGapCount <= 8 || cadenceGapCount % 30 == 0) {
+                context->cadenceGapCount++;
+                if (context->cadenceGapCount <= 8 || context->cadenceGapCount % 30 == 0) {
                     OH_LOG_WARN(LOG_APP,
                         "[RustDesk-FFI] ffi video cadence gap=%{public}llu total=%{public}llu window=%{public}llu codec=%{public}s pts=%{public}llu",
                         static_cast<unsigned long long>(gapMs),
                         static_cast<unsigned long long>(index),
-                        static_cast<unsigned long long>(windowFrames),
+                        static_cast<unsigned long long>(context->windowFrames),
                         rdCodecName(ffiFrame->codec),
                         static_cast<unsigned long long>(ffiFrame->timestamp));
                 }
             }
-            lastFrameAt = now;
+            context->lastFrameAt = now;
         }
-        windowFrames++;
+        context->windowFrames++;
         const auto windowMs = static_cast<uint64_t>(
-            std::chrono::duration_cast<std::chrono::milliseconds>(now - windowStartedAt).count());
+            std::chrono::duration_cast<std::chrono::milliseconds>(now - context->windowStartedAt).count());
         if (windowMs >= 1000) {
-            OH_LOG_INFO(LOG_APP,
+            OH_LOG_DEBUG(LOG_APP,
                 "[RustDesk-FFI] ffi video window frames=%{public}llu total=%{public}llu max_gap=%{public}llu codec=%{public}s size=%{public}dx%{public}d",
-                static_cast<unsigned long long>(windowFrames),
+                static_cast<unsigned long long>(context->windowFrames),
                 static_cast<unsigned long long>(index),
-                static_cast<unsigned long long>(windowMaxGapMs),
+                static_cast<unsigned long long>(context->windowMaxGapMs),
                 rdCodecName(ffiFrame->codec),
                 ffiFrame->width,
                 ffiFrame->height);
-            windowStartedAt = now;
-            windowFrames = 0;
-            windowMaxGapMs = 0;
+            context->windowStartedAt = now;
+            context->windowFrames = 0;
+            context->windowMaxGapMs = 0;
         }
     }
     if (index <= 3 || index % 300 == 0) {
@@ -1883,12 +1968,6 @@ void RustDeskBridge::onFfiCursor(const void* cursorPtr, void* userData) {
         }
         case 1: {
             impl->cursorStore.setPositionIfGeneration(context->generation, cursor->x, cursor->y);
-            const uint64_t index = ++g_ffiCursorPositionCount;
-            if (index <= 10 || index % 300 == 0) {
-                OH_LOG_INFO(LOG_APP,
-                    "[RustDesk-FFI] cursor position #%{public}llu x=%{public}d y=%{public}d",
-                    static_cast<unsigned long long>(index), cursor->x, cursor->y);
-            }
             break;
         }
         case 2: {
@@ -2088,6 +2167,7 @@ void RustDeskBridge::onFfiDisconnect(int state, const char* message, void* userD
     bool requested = false;
     bool stale = false;
     uint64_t currentGeneration = 0;
+    uint64_t eventSessionId = 0;
     uint64_t eventActionEpoch = 0;
     void* endedHandle = nullptr;
     std::shared_ptr<std::promise<void>> cleanupGate;
@@ -2110,6 +2190,7 @@ void RustDeskBridge::onFfiDisconnect(int state, const char* message, void* userD
                 std::memory_order_acquire)) {
             stale = true;
         } else {
+            eventSessionId = impl->sessionId.load(std::memory_order_acquire);
             eventActionEpoch = impl->continuityActionEpoch.load(
                 std::memory_order_acquire);
             const uint64_t observedNetworkGeneration =
@@ -2232,38 +2313,19 @@ void RustDeskBridge::onFfiDisconnect(int state, const char* message, void* userD
             OH_LOG_WARN(LOG_APP,
                 "[RustDesk-FFI] stream stopped state=%{public}d msg=%{public}s connected=%{public}s requested=%{public}s",
                 state, stopMessage, wasConnected ? "yes" : "no", "no");
-            const RustDeskTransportErrorClass errorClass =
-                rdClassifyTransportMessage(state, stopMessage);
-            const uint64_t eventGeneration = context->generation;
-            const uint64_t eventOwnerToken = context->ownerToken;
-            const uint64_t eventAdmissionEpoch = context->admissionEpoch;
-            const uint64_t eventSessionId =
-                impl->sessionId.load(std::memory_order_acquire);
-            RustDeskTransportEvent event {
+            const RustDeskTransportEvent event {
                 true,
-                errorClass,
+                rdClassifyTransportMessage(state, stopMessage),
                 impl->networkGeneration.load(std::memory_order_acquire),
                 false,
                 impl->networkAvailable.load(std::memory_order_acquire),
                 rdSteadyNowMs(),
             };
-            RustDeskConnectionContinuityExecutor::ActionAdmission admission =
-                [impl, eventSessionId, eventGeneration, eventOwnerToken,
-                 eventAdmissionEpoch, eventActionEpoch]() {
-                    return impl->sessionId.load(std::memory_order_acquire) ==
-                            eventSessionId &&
-                        impl->cursorGeneration.load(std::memory_order_acquire) ==
-                            eventGeneration &&
-                        impl->ownerToken.load(std::memory_order_acquire) ==
-                            eventOwnerToken &&
-                        impl->ffiAdmissionEpoch.load(std::memory_order_acquire) ==
-                            eventAdmissionEpoch &&
-                        impl->continuityActionEpoch.load(std::memory_order_acquire) ==
-                            eventActionEpoch &&
-                        !impl->disconnectRequested.load(std::memory_order_acquire);
-                };
+            auto admission = rdMakeTransportAdmission(
+                impl, context->implKeepAlive, eventSessionId, context->generation,
+                context->ownerToken, context->admissionEpoch, eventActionEpoch);
             (void)impl->continuityExecutor->onTransportEvent(
-                event, std::move(admission));
+                event, std::move(admission.commit), std::move(admission.terminalEffect));
         }
     }
 } catch (const std::exception& ex) {
@@ -2288,13 +2350,14 @@ RustDeskBridge::RustDeskBridge(RustDeskMode mode)
         const RustDeskConnectionContinuityExecutor::ActionAdmission& admission) {
         ConnectionState state = ConnectionState::RECONNECTING;
         std::string message;
+        const bool failureWithCause = event.rfind("FAILED|stage=", 0) == 0;
         if (event == "REAUTH") {
             state = ConnectionState::AUTHENTICATING;
             message = "Continuity|event=REAUTH";
-        } else if (event == "FAILED" ||
-                   event == "FAILED_RETRY_BUDGET_EXHAUSTED") {
+        } else if (event == "FAILED" || event == "FAILED_RETRY_BUDGET_EXHAUSTED" ||
+                   failureWithCause) {
             state = ConnectionState::ERROR;
-            message = "Continuity|event=FAILED";
+            message = failureWithCause ? "Continuity|event=" + event : "Continuity|event=FAILED";
         } else if (event == "WAITING_NETWORK") {
             state = ConnectionState::DISCONNECTED;
             message = "Continuity|event=WAITING_NETWORK";
@@ -2750,6 +2813,10 @@ bool RustDeskBridge::startContinuityAttempt(
 #endif
 
     ConnectionConfig reconnectConfig;
+    struct ReconnectPasswordGuard {
+        std::string& password;
+        ~ReconnectPasswordGuard() { wipeSecretString(password); }
+    } reconnectPasswordGuard{reconnectConfig.password};
     {
         std::lock_guard<std::mutex> lock(impl_->mutex);
         reconnectConfig = impl_->config;
@@ -2893,15 +2960,41 @@ bool RustDeskBridge::reportVideoPressureForSession(uint64_t sessionId,
     return true;
 }
 
-bool RustDeskBridge::togglePrivacyMode(bool on) {
+std::string RustDeskBridge::windowsSessionsText() {
+#ifdef RUSTDESK_USE_REAL_CORE
+    auto handleLease = impl_->displayControl.acquireHandle();
+    if (mode_ != RustDeskMode::FFI || !handleLease) {
+        return std::string();
+    }
+    char text[8192] = {};
+    const int length = rustdesk_get_windows_sessions(handleLease.get(), text, sizeof(text));
+    return length > 0 ? std::string(text, static_cast<size_t>(length)) : std::string();
+#else
+    return std::string();
+#endif
+}
+
+bool RustDeskBridge::selectWindowsSession(uint32_t sid) {
+#ifdef RUSTDESK_USE_REAL_CORE
+    return rdDispatchFfiOutbound(impl_.get(), mode_, RustDeskFfiOutboundLane::Control,
+        [sid](void* handle) { return rustdesk_select_windows_session(handle, sid); });
+#else
+    (void)sid;
+    return false;
+#endif
+}
+
+bool RustDeskBridge::togglePrivacyMode(bool on, int implCode) {
 #ifdef RUSTDESK_USE_REAL_CORE
     return rdDispatchFfiOutbound(
         impl_.get(), mode_, RustDeskFfiOutboundLane::Control,
-        [on](void* handle) {
-            return rustdesk_toggle_privacy_mode(handle, on);
+        [on, implCode](void* handle) {
+            return implCode == 0 ? rustdesk_toggle_privacy_mode(handle, on) :
+                rustdesk_toggle_privacy_mode_impl(handle, implCode, on);
         });
 #else
     (void)on;
+    (void)implCode;
     return false;
 #endif
 }
@@ -2940,6 +3033,256 @@ bool RustDeskBridge::setStreamOptions(int codec, bool audioEnabled) {
 #endif
 }
 
+bool RustDeskBridge::reportAv1Unavailable(uint64_t sessionId, uint64_t generation, uint64_t ownerToken) {
+#ifdef RUSTDESK_USE_REAL_CORE
+    return rdDispatchFfiOutbound(impl_.get(), mode_, RustDeskFfiOutboundLane::Control,
+        [this, sessionId, generation, ownerToken](void* handle) {
+            return sessionId == impl_->sessionId.load(std::memory_order_acquire) &&
+                generation == impl_->cursorGeneration.load(std::memory_order_acquire) &&
+                ownerToken == impl_->ownerToken.load(std::memory_order_acquire) &&
+                rustdesk_report_av1_unavailable(handle);
+        });
+#else
+    (void)sessionId;
+    (void)generation;
+    (void)ownerToken;
+    return false;
+#endif
+}
+
+#ifdef RUSTDESK_USE_REAL_CORE
+// 语音对讲 uplink: the local microphone at 48 kHz mono; Rust encodes it to Opus for the peer.
+constexpr uint32_t RD_VOICE_SAMPLE_RATE = 48000;
+constexpr uint16_t RD_VOICE_CHANNELS = 1;
+constexpr int RD_VOICE_STATE_ACTIVE = 2;
+
+static void rdPushVoicePcm(RustDeskBridge::Impl* impl, const uint8_t* data, size_t size) {
+    // Runs on the capturer thread. No admission mutex: the handle lease alone keeps the handle alive, and the
+    // Rust side only enqueues into a bounded voice queue.
+    if (size < sizeof(int16_t) || !rdIsFfiOutboundAllowed(impl, RustDeskFfiOutboundLane::Control)) {
+        return;
+    }
+    auto handleLease = impl->displayControl.acquireHandle();
+    if (!handleLease) {
+        return;
+    }
+    (void)rustdesk_push_voice_pcm(handleLease.get(), reinterpret_cast<const int16_t*>(data),
+                                  size / sizeof(int16_t), RD_VOICE_SAMPLE_RATE, RD_VOICE_CHANNELS);
+}
+
+/** Stops and closes the voice capture; `disallow` also refuses a capture until the next voiceCall(true). */
+static void rdCloseVoiceCapture(RustDeskBridge::Impl* impl, bool disallow) {
+    std::shared_ptr<MicCaptureStream> stream;
+    {
+        std::lock_guard<std::mutex> lock(impl->voiceMutex);
+        stream = std::move(impl->voiceStream);
+        impl->voiceStream.reset();
+        if (disallow) {
+            impl->voiceAllowed = false;
+        }
+    }
+    if (stream) {
+        MicUplink::Detach(impl->sessionId.load(std::memory_order_acquire), stream.get());
+        stream->Close();  // waits for a running sink call and admits no further one
+        OH_LOG_INFO(LOG_APP, "[RustDesk-FFI] voice capture closed");
+    }
+}
+
+static void rdEnsureVoiceCapture(RustDeskBridge::Impl* impl) {
+    bool retry = false;
+    {
+        std::lock_guard<std::mutex> lock(impl->voiceMutex);
+        if (!impl->voiceAllowed) {
+            return;
+        }
+        if (impl->voiceStream) {
+            // Running, or paused by an audio interrupt (it resumes itself): keep it. A start the platform refused
+            // (microphone busy) is retried with a fresh capturer on the next poll.
+            const MicCaptureStream::State state = impl->voiceStream->state();
+            if (state == MicCaptureStream::State::Running || state == MicCaptureStream::State::Interrupted) {
+                return;
+            }
+            retry = true;
+        }
+    }
+    if (retry) {
+        rdCloseVoiceCapture(impl, false);
+    }
+    const uint64_t sessionId = impl->sessionId.load(std::memory_order_acquire);
+    auto stream = MicCaptureStream::Create(RD_VOICE_SAMPLE_RATE, RD_VOICE_CHANNELS,
+        [impl](const uint8_t* data, size_t size) { rdPushVoicePcm(impl, data, size); });
+    if (!stream) {
+        MicUplink::NoteOpenFailed(sessionId);
+        OH_LOG_ERROR(LOG_APP, "[RustDesk-FFI] voice capture unavailable");
+        return;
+    }
+    bool keep = false;
+    {
+        std::lock_guard<std::mutex> lock(impl->voiceMutex);
+        if (!impl->voiceStream && impl->voiceAllowed) {
+            impl->voiceStream = stream;
+            keep = true;
+        }
+    }
+    if (!keep) {
+        stream->Close();  // a hang-up, a teardown or another reconcile won the race
+        return;
+    }
+    const bool started = MicUplink::AttachAndStart(sessionId, stream);
+    OH_LOG_INFO(LOG_APP, "[RustDesk-FFI] voice capture open session=%{public}llu started=%{public}d",
+                static_cast<unsigned long long>(sessionId), started ? 1 : 0);
+}
+#endif
+
+bool RustDeskBridge::voiceCall(bool connect) {
+#ifdef RUSTDESK_USE_REAL_CORE
+    if (connect) {
+        std::lock_guard<std::mutex> lock(impl_->voiceMutex);
+        impl_->voiceAllowed = true;
+    } else {
+        rdCloseVoiceCapture(impl_.get(), true);
+    }
+    const bool sent = rdDispatchFfiOutbound(
+        impl_.get(), mode_, RustDeskFfiOutboundLane::Control,
+        [connect](void* handle) { return rustdesk_voice_call(handle, connect); });
+    if (connect && !sent) {
+        std::lock_guard<std::mutex> lock(impl_->voiceMutex);
+        impl_->voiceAllowed = false;
+    }
+    return sent;
+#else
+    (void)connect;
+    return false;
+#endif
+}
+
+int RustDeskBridge::voiceCallState() {
+#ifdef RUSTDESK_USE_REAL_CORE
+    int state = 0;
+    if (mode_ == RustDeskMode::FFI) {
+        auto handleLease = impl_->displayControl.acquireHandle();
+        if (handleLease) {
+            state = rustdesk_get_voice_call_state(handleLease.get());
+        }
+    }
+    if (state == RD_VOICE_STATE_ACTIVE && rdIsFfiOutboundAllowed(impl_.get(), RustDeskFfiOutboundLane::Control)) {
+        rdEnsureVoiceCapture(impl_.get());
+    } else {
+        // Rejected, ended by the peer and failed end this call; idle and requesting keep it armed.
+        rdCloseVoiceCapture(impl_.get(), state >= 3);
+    }
+    return state;
+#else
+    return 0;
+#endif
+}
+
+int64_t RustDeskBridge::incomingVoiceCall() {
+#ifdef RUSTDESK_USE_REAL_CORE
+    if (mode_ != RustDeskMode::FFI) {
+        return 0;
+    }
+    auto handleLease = impl_->displayControl.acquireHandle();
+    if (!handleLease) {
+        return 0;
+    }
+    const int64_t requested = rustdesk_get_incoming_voice_call(handleLease.get());
+    return requested > 0 ? requested : 0;
+#else
+    return 0;
+#endif
+}
+
+bool RustDeskBridge::answerVoiceCall(bool accept, int64_t reqTimestamp) {
+#ifdef RUSTDESK_USE_REAL_CORE
+    if (reqTimestamp < 0) {
+        return false;
+    }
+    if (accept) {
+        std::lock_guard<std::mutex> lock(impl_->voiceMutex);
+        impl_->voiceAllowed = true;
+    }
+    const bool sent = rdDispatchFfiOutbound(
+        impl_.get(), mode_, RustDeskFfiOutboundLane::Control,
+        [accept, reqTimestamp](void* handle) {
+            return rustdesk_answer_voice_call(handle, accept, reqTimestamp);
+        });
+    if (accept && !sent) {
+        std::lock_guard<std::mutex> lock(impl_->voiceMutex);
+        impl_->voiceAllowed = false;
+    }
+    return sent;
+#else
+    (void)accept;
+    (void)reqTimestamp;
+    return false;
+#endif
+}
+
+bool RustDeskBridge::sendChatMessage(const std::string& text) {
+#ifdef RUSTDESK_USE_REAL_CORE
+    if (text.empty() || text.size() > 4096) {
+        return false;
+    }
+    return rdDispatchFfiOutbound(
+        impl_.get(), mode_, RustDeskFfiOutboundLane::Control,
+        [&text](void* handle) {
+            return rustdesk_send_chat_message(
+                handle, reinterpret_cast<const uint8_t*>(text.data()), text.size());
+        });
+#else
+    (void)text;
+    return false;
+#endif
+}
+
+int RustDeskBridge::takeChatMessage(std::string& text) {
+    text.clear();
+#ifdef RUSTDESK_USE_REAL_CORE
+    if (mode_ != RustDeskMode::FFI) {
+        return 0;
+    }
+    auto handleLease = impl_->displayControl.acquireHandle();
+    if (!handleLease) {
+        return 0;
+    }
+    // Chat text is at most 4096 bytes on the Rust side, so one buffer always fits.
+    std::string buffer(4096, '\0');
+    size_t length = 0;
+    const int result = rustdesk_take_chat_message(handleLease.get(),
+        reinterpret_cast<uint8_t*>(buffer.data()), buffer.size(), &length);
+    if (result == 1 && length <= buffer.size()) {
+        buffer.resize(length);
+        text = std::move(buffer);
+        return 1;
+    }
+    return result;
+#else
+    return 0;
+#endif
+}
+
+bool RustDeskBridge::restartRemote() {
+#ifdef RUSTDESK_USE_REAL_CORE
+    return rdDispatchFfiOutbound(
+        impl_.get(), mode_, RustDeskFfiOutboundLane::Control,
+        [](void* handle) { return rustdesk_send_restart_remote(handle); });
+#else
+    return false;
+#endif
+}
+
+bool RustDeskBridge::toggleBlockInput(bool on) {
+#ifdef RUSTDESK_USE_REAL_CORE
+    return rdDispatchFfiOutbound(
+        impl_.get(), mode_, RustDeskFfiOutboundLane::Control,
+        [on](void* handle) { return rustdesk_send_toggle_block_input(handle, on); });
+#else
+    (void)on;
+    return false;
+#endif
+}
+
 bool RustDeskBridge::sendCtrlAltDel() {
 #ifdef RUSTDESK_USE_REAL_CORE
     return rdDispatchFfiOutbound(
@@ -2970,7 +3313,7 @@ bool RustDeskBridge::setCustomFps(int fps) {
 
 bool RustDeskBridge::setImageQuality(int quality) {
 #ifdef RUSTDESK_USE_REAL_CORE
-    if (quality < 0 || quality > 2) {
+    if (!RustDeskImageQualityPolicy::IsValid(quality)) {
         return false;
     }
     return rdDispatchFfiOutbound(
@@ -3024,9 +3367,10 @@ SessionTrafficSnapshot RustDeskBridge::getTrafficStats() {
     auto lease = impl_->displayControl.acquireHandle();
     RustDeskFfiTrafficStats stats {};
     if (mode_ == RustDeskMode::FFI && lease && rustdesk_get_traffic_stats(lease.get(), &stats, sizeof(stats)) &&
-        stats.version == 1 && stats.structSize == sizeof(stats) && (stats.scope == 1 || stats.scope == 2)) {
+        stats.version == 1 && stats.structSize == sizeof(stats) && (stats.scope == 1 || stats.scope == 2 || stats.scope == 3)) {
         return {true, stats.generation, stats.received, stats.sent,
-            stats.scope == 1 ? "rustdesk-peer-tcp-payload" : "rustdesk-peer-udp-payload"};
+            stats.scope == 1 ? "rustdesk-peer-tcp-payload" :
+                (stats.scope == 2 ? "rustdesk-peer-udp-payload" : "rustdesk-peer-websocket-payload")};
     }
 #endif
     return {};
@@ -3088,7 +3432,9 @@ RustDeskDiagnosticsStats RustDeskBridge::getDiagnostics() const {
         RustDeskFfiPeerFeatures peerFeatures {};
         if (rustdesk_get_peer_features(handleLease.get(), &peerFeatures) &&
             peerFeatures.structSize == sizeof(RustDeskFfiPeerFeatures)) {
-            result.peerInstalled = peerFeatures.installed != 0;
+            result.peerInstalledState = (peerFeatures.installed >= 0 && peerFeatures.installed <= 2) ?
+                static_cast<int>(peerFeatures.installed) : 0;
+            result.peerInstalled = result.peerInstalledState == 1;
             result.peerSasState = static_cast<int>(peerFeatures.reserved[0] <= 2 ? peerFeatures.reserved[0] : 0);
             result.peerScrollWire = static_cast<int>(peerFeatures.reserved[1] <= 2 ? peerFeatures.reserved[1] : 0);
             result.virtualDisplayImpl = peerFeatures.iddImpl;
@@ -3097,6 +3443,10 @@ RustDeskDiagnosticsStats RustDeskBridge::getDiagnostics() const {
             result.privacySupported = peerFeatures.privacySupported != 0;
             result.privacyState = peerFeatures.privacyState;
             result.privacyGeneration = peerFeatures.privacyGeneration;
+            // reserved[2]: listed implementations (bit n-1 for code n); reserved[3]: answer impl | reason << 8.
+            result.privacyImplMask = peerFeatures.reserved[2] & 0xFFu;
+            result.privacyAnswerImpl = static_cast<int>(peerFeatures.reserved[3] & 0xFFu);
+            result.privacyDetailsCode = static_cast<int>((peerFeatures.reserved[3] >> 8) & 0xFFu);
         }
         RustDeskFfiPermissionState permissionState {};
         if (rustdesk_get_permission_state(handleLease.get(), &permissionState) &&
@@ -3168,17 +3518,25 @@ RustDeskDisplayCapabilities RustDeskBridge::getDisplayCapabilities() const {
             candidate.peerPlatform.assign(
                 reinterpret_cast<const char*>(snapshot.peerPlatform), peerPlatformLength);
             candidate.hasDisplayIndex = snapshot.currentDisplay >= 0;
-            // Display geometry is capability evidence only.  The current
-            // RustDesk PermissionInfo protocol has no display-settings bit,
-            // so never infer permission from a non-empty monitor catalog.
-            // Keep custom requests fail-closed until an explicit peer-side
-            // permission signal is added to the FFI snapshot.
-            candidate.hasPermission = false;
-            std::string platformLower = candidate.peerPlatform;
-            std::transform(platformLower.begin(), platformLower.end(), platformLower.begin(),
-                [](unsigned char character) { return static_cast<char>(std::tolower(character)); });
-            candidate.hasVirtualDisplay = platformLower.find("x11") != std::string::npos ||
-                platformLower.find("virtual") != std::string::npos;
+            // The peer only acts on a resolution change from a connection
+            // with keyboard (control) permission, as the official client
+            // gates its resolution menu on `ffiModel.keyboard`.  The
+            // permission is allowed until the peer says otherwise.
+            RustDeskFfiPermissionState permissionState {};
+            if (rustdesk_get_permission_state(handle, &permissionState) &&
+                permissionState.version == kRustDeskPermissionStateVersion) {
+                candidate.hasPermission =
+                    (permissionState.knownMask & kRustDeskPermissionKeyboard) == 0 ||
+                    (permissionState.enabledMask & kRustDeskPermissionKeyboard) != 0;
+            } else {
+                candidate.hasPermission = false;
+            }
+            // A RustDesk virtual display reports its original resolution as
+            // 0x0 (display_service.rs get_original_resolution).  Only that
+            // display takes an arbitrary size; a physical one only switches to
+            // a mode its driver lists.
+            candidate.hasVirtualDisplay = snapshot.width > 0 && snapshot.height > 0 &&
+                snapshot.originalWidth == 0 && snapshot.originalHeight == 0;
             const size_t count = std::min<size_t>(snapshot.resolutionCount, 32);
             candidate.resolutions.reserve(count);
             for (size_t index = 0; index < count; ++index) {
@@ -3376,8 +3734,11 @@ bool RustDeskBridge::sendTouchPan(int phase, int x, int y) {
 #ifdef RUSTDESK_USE_REAL_CORE
     return rdDispatchFfiOutbound(
         impl_.get(), mode_, RustDeskFfiOutboundLane::Input,
-        [phase, x, y](void* handle) {
-            return rustdesk_send_touch_pan(handle, phase, x, y);
+        [impl = impl_.get(), phase, x, y](void* handle) {
+            // Like mouse events: positions go to the display the native frame
+            // gate confirmed, with that display's desktop origin added in Rust.
+            const int confirmedDisplay = impl->displayControl.snapshot().confirmedDisplay;
+            return rustdesk_send_touch_pan_for_display(handle, phase, x, y, confirmedDisplay);
         });
 #endif
     return false;
@@ -3443,6 +3804,9 @@ RemoteCursorSnapshot RustDeskBridge::getRemoteCursorSnapshot(bool includePixels)
 }
 
 RustDeskBridge::~RustDeskBridge() {
+#ifdef RUSTDESK_USE_REAL_CORE
+    rdCloseVoiceCapture(impl_.get(), true);  // its sink points at impl_
+#endif
     bool hasFfiHandle = false;
     bool hasFfiConnectThread = false;
     bool hasFfiCleanupThreads = false;
@@ -3458,6 +3822,8 @@ RustDeskBridge::~RustDeskBridge() {
         hasFfiConnectThread || hasFfiCleanupThreads) {
         disconnect();
     }
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    wipeSecretString(impl_->config.password);
 }
 
 std::string RustDeskBridge::protocolName() { return "RustDesk"; }
@@ -3547,6 +3913,7 @@ static int rdIpcSendConnectReq(int fd, const ConnectionConfig& cfg) {
     }
 
     ssize_t sent = send(fd, buf.get(), frameSize, 0);
+    wipeSecretBytes(buf.get(), frameSize);
     if (sent < static_cast<ssize_t>(frameSize)) {
         OH_LOG_ERROR(LOG_APP, "[RustDesk-IPC] connect req send failed: %{public}zd/%{public}zu", sent, frameSize);
         return -1;
@@ -3652,6 +4019,7 @@ int RustDeskBridge::connectInternal(
     }
     {
         std::lock_guard<std::mutex> lock(impl_->mutex);
+        wipeSecretString(impl_->config.password);
         impl_->config = cfg;
         impl_->explicitPhone.store(cfg.rdExplicitPhone, std::memory_order_release);
         impl_->phoneGeometry.reset(cfg.rdExplicitPhone);
@@ -3662,7 +4030,14 @@ int RustDeskBridge::connectInternal(
         ? (cfg.rdDirectIp ? "direct_ip" : "force_relay")
         : cfg.rdConnectionStrategy;
 
-    if (connectionStrategy == "auto") {
+    bool ffiCoreAvailable = false;
+#ifdef RUSTDESK_USE_REAL_CORE
+    ffiCoreAvailable = mode_ == RustDeskMode::FFI;
+#endif
+    // AUTO exists only in the Rust core, and there only when this build's
+    // transport rollout publishes it (checked against the capability record
+    // below). The IPC helper and experimental mode refuse it here.
+    if (connectionStrategy == "auto" && !ffiCoreAvailable) {
         const std::string message =
             "RDERR|stage=strategy|code=auto_unavailable|attempt=" +
             std::to_string(sessionId) +
@@ -3673,7 +4048,7 @@ int RustDeskBridge::connectInternal(
         return -42;
     }
     if (connectionStrategy != "force_relay" &&
-        connectionStrategy != "direct_ip") {
+        connectionStrategy != "direct_ip" && connectionStrategy != "auto") {
         const std::string message =
             "RDERR|stage=strategy|code=invalid_strategy|attempt=" +
             std::to_string(sessionId) + "|detail=invalid connection strategy";
@@ -3704,21 +4079,32 @@ int RustDeskBridge::connectInternal(
     if (mode_ == RustDeskMode::FFI) {
         // ---- FFI 模式: 直接调用 librustdesk_ffi.a ----
         OH_LOG_INFO(LOG_APP, "[RustDesk-FFI] Using real core (protobuf protocol)");
+        // Publish this build's rollout (0 by default: AUTO, UDP/KCP and IPv6
+        // stay gated), then require the record to be exactly what it produces.
+        const bool rolloutApplied =
+            rustdesk_set_transport_rollout_v1(RustDeskTransportRollout::kBuildRollout);
         RustDeskFfiTransportCapabilitiesV1 transportCapabilities {};
-        const bool capabilityRead =
+        const bool capabilityRead = rolloutApplied &&
             rustdesk_get_transport_capabilities_v1(&transportCapabilities);
+        RustDeskTransportRollout::Published published;
+        published.abiVersion = transportCapabilities.abiVersion;
+        published.structSize = transportCapabilities.structSize;
+        published.connectionStrategyMask = transportCapabilities.connectionStrategyMask;
+        published.peerCandidateTransportMask = transportCapabilities.peerCandidateTransportMask;
+        published.natTraversalFlags = transportCapabilities.natTraversalFlags;
+        published.rolloutSupportedMask = transportCapabilities.rolloutSupportedMask;
+        published.rolloutEnabledMask = transportCapabilities.rolloutEnabledMask;
+        published.reserved = transportCapabilities.reserved;
+        static_assert(kRustDeskTransportCapabilitiesVersion == RustDeskTransportRollout::kAbiVersion);
+        static_assert((kRustDeskReleaseStrategyMask ==
+            RustDeskTransportRollout::kBaseStrategyMask));
+        static_assert(kRustDeskPeerTransportTcp == RustDeskTransportRollout::kPeerTransportTcp &&
+            kRustDeskPeerTransportUdpKcp == RustDeskTransportRollout::kPeerTransportUdpKcp &&
+            kRustDeskStrategyAuto == RustDeskTransportRollout::kStrategyAuto);
         const bool capabilityContractMatches = capabilityRead &&
-            transportCapabilities.abiVersion == kRustDeskTransportCapabilitiesVersion &&
-            transportCapabilities.structSize ==
-                sizeof(RustDeskFfiTransportCapabilitiesV1) &&
-            transportCapabilities.connectionStrategyMask ==
-                kRustDeskReleaseStrategyMask &&
-            transportCapabilities.peerCandidateTransportMask ==
-                kRustDeskPeerTransportTcp &&
-            transportCapabilities.natTraversalFlags == 0 &&
-            transportCapabilities.reserved[0] == 0 &&
-            transportCapabilities.reserved[1] == 0 &&
-            transportCapabilities.reserved[2] == 0;
+            RustDeskTransportRollout::Consistent(published,
+                sizeof(RustDeskFfiTransportCapabilitiesV1),
+                RustDeskTransportRollout::kBuildRollout);
         if (!capabilityContractMatches) {
             const std::string message =
                 "RDERR|stage=strategy|code=transport_capability_contract|attempt=" +
@@ -3737,18 +4123,23 @@ int RustDeskBridge::connectInternal(
                 transportCapabilities.peerCandidateTransportMask & kRustDeskPeerTransportUdpKcp);
             return -45;
         }
-        const uint32_t requestedStrategy = connectionStrategy == "direct_ip"
-            ? kRustDeskStrategyDirectIp : kRustDeskStrategyForceRelay;
-        if ((transportCapabilities.connectionStrategyMask & requestedStrategy) == 0) {
+        const RustDeskTransportRollout::Admission routeAdmission =
+            RustDeskTransportRollout::Admit(connectionStrategy, published);
+        if (!routeAdmission.allowed) {
             const std::string message =
-                "RDERR|stage=strategy|code=strategy_unavailable|attempt=" +
+                std::string("RDERR|stage=strategy|code=") + routeAdmission.code + "|attempt=" +
                 std::to_string(sessionId) +
-                "|detail=requested strategy is not enabled by the Rust core";
+                (routeAdmission.strategyBit == kRustDeskStrategyAuto
+                    ? "|detail=automatic path is unavailable until NAT and relay fallback validation completes"
+                    : "|detail=requested strategy is not enabled by the Rust core");
             impl_->setState(ConnectionState::ERROR, message, connectAdmission);
-            OH_LOG_ERROR(LOG_APP,
-                "[RustDesk-FFI] requested strategy rejected by capability mask");
-            return -42;
+            OH_LOG_WARN(LOG_APP,
+                "[RustDesk-FFI] requested strategy rejected by capability mask code=%{public}s rollout=%{public}u",
+                routeAdmission.code, published.rolloutEnabledMask);
+            return routeAdmission.errorCode;
         }
+        const int ffiConnectionStrategy = routeAdmission.ffiStrategy;
+        const uint32_t ffiNatFlags = routeAdmission.natFlags;
         const std::string logHost = SafeLog::HashForLog(cfg.host);
         const int effectivePort = cfg.port > 0 ? cfg.port :
             (cfg.rdDirectIp ? 21118 : RD_DEFAULT_TCP_PORT);
@@ -3799,9 +4190,19 @@ int RustDeskBridge::connectInternal(
         const uint64_t callbackGeneration =
             impl_->cursorGeneration.load(std::memory_order_acquire);
         const auto connectDone = std::make_shared<std::atomic<bool>>(false);
-        std::thread connectThread([impl, keepAlive, cfg, ffiPeerId, logHost, serial,
+        // The worker's only copy of the password goes when the last owner lets go,
+        // including when the thread could not be started.
+        std::shared_ptr<const ConnectionConfig> workerConfig(
+            new ConnectionConfig(cfg), [](const ConnectionConfig* config) {
+                ConnectionConfig* owned = const_cast<ConnectionConfig*>(config);
+                wipeSecretString(owned->password);
+                delete owned;
+            });
+        std::thread connectThread([impl, keepAlive, workerConfig, ffiPeerId, logHost, serial,
                                    callbackGeneration, sessionId, connectActionEpoch,
-                                   continuityAttempt, attemptTicket, connectDone]() {
+                                   continuityAttempt, attemptTicket, connectDone,
+                                   ffiConnectionStrategy, ffiNatFlags]() {
+            const ConnectionConfig& cfg = *workerConfig;
             struct CompletionGuard {
                 std::shared_ptr<std::atomic<bool>> done;
                 ~CompletionGuard() {
@@ -3869,11 +4270,12 @@ int RustDeskBridge::connectInternal(
                 OH_LOG_INFO(LOG_APP, "[RustDesk-FFI] direct_connection=true peerId=%{public}s port=%{public}d",
                     logHost.c_str(), ffiCfg.port);
             }
-            ffiCfgV6.connection_strategy = cfg.rdDirectIp ? 1 :
-                (cfg.rdConnectionStrategy == "auto" ? 2 : 0);
-            // UDP/KCP advertisement and AUTO remain product-gated until the
-            // fixed hbbs/hbbr + controlled-peer device matrix is accepted.
-            ffiCfgV6.nat_traversal_flags = 0;
+            // The strategy the capability gate admitted (an AUTO request through
+            // a virtual network was already routed to the relay above).
+            ffiCfgV6.connection_strategy = ffiConnectionStrategy;
+            // UDP/KCP and IPv6 advertisement: only under AUTO and only the bits
+            // this build's rollout publishes (none by default).
+            ffiCfgV6.nat_traversal_flags = ffiNatFlags;
             ffiCfgV6.nat_probe_serial = 0;
             OH_LOG_INFO(LOG_APP,
                 "[RustDesk-FFI] ffiCfg codec=%{public}d(%{public}s) quality=%{public}d privacy=%{public}s audio=%{public}s authMode=%{public}d size=%{public}dx%{public}d profile=%{public}d fps=%{public}d relayFallbackPort=%{public}d relayOverride=%{public}s",
@@ -3894,9 +4296,10 @@ int RustDeskBridge::connectInternal(
             // connect call (the display snapshot is one such path). Reserve
             // the callback context before crossing the FFI boundary and keep
             // the reservation until the returned handle is disconnected.
+            const uint32_t decoderMask = HardwareDecoder::RustDeskDecoderMask(true);
             RustDeskFfiConnectReservation handleReservation(impl);
-            void* ffiHandle = rustdesk_connect_v7(
-                &ffiCfgV7, onFfiFrame, onFfiAudio, onFfiCursor, onFfiDisconnect,
+            void* ffiHandle = rustdesk_connect_v7_with_decoder_mask(
+                &ffiCfgV7, decoderMask, onFfiFrame, onFfiAudio, onFfiCursor, onFfiDisconnect,
                 onFfiDisplay, onFfiAuth, onFfiProgress, onFfiPeerPlatform,
                 callbackUserData);
             if (ffiHandle != nullptr) {
@@ -3929,8 +4332,9 @@ int RustDeskBridge::connectInternal(
             }
 
             if (ffiHandle == nullptr) {
-                char errBuf[512] = {0};
-                rustdesk_last_error(errBuf, sizeof(errBuf));
+                char errBuf[1024] = {0};
+                // The synchronous FFI handshake returned on this connect worker.
+                rustdesk_last_error_for_thread(errBuf, sizeof(errBuf));
                 OH_LOG_ERROR(LOG_APP, "[RustDesk-FFI] connection failed: %{public}s", errBuf);
                 std::string errMsg = errBuf[0] != '\0'
                     ? std::string("FFI connection failed: ") + errBuf
@@ -3991,6 +4395,15 @@ int RustDeskBridge::connectInternal(
                     rdDisconnectFfiHandle(impl, orphanHandle);
                 }
                 return;
+            }
+            if (continuityAttempt) {
+                // A peer that shares RDP sessions holds the picture back on every new connection until it is
+                // answered, and no page waits on a transport recovery: stay in the session the service runs in
+                // (the official client also answers on each PeerInfo). The handle exists only from here on.
+                auto handleLease = impl->displayControl.acquireHandle();
+                if (handleLease) {
+                    (void)rustdesk_confirm_current_windows_session(handleLease.get());
+                }
             }
             if (shouldDispatchConnected) {
                 impl->dispatchStateNotifications();
@@ -4085,6 +4498,10 @@ void RustDeskBridge::disconnectImpl(bool cancelContinuity) {
         impl_->pendingCancelledSessionsForget.erase(disconnectSessionId);
         impl_->awaitingFirstGenerationFrame.store(false, std::memory_order_release);
     }
+#ifdef RUSTDESK_USE_REAL_CORE
+    // After the flags above, so a concurrent reconcile sees the teardown; before the handle is detached.
+    rdCloseVoiceCapture(impl_.get(), true);
+#endif
     if (cancelContinuity) {
         impl_->continuityExecutor->cancel();
 #ifdef RUSTDESK_USE_REAL_CORE
@@ -4119,6 +4536,10 @@ void RustDeskBridge::disconnectImpl(bool cancelContinuity) {
     {
         auto displayLease = impl_->displayControl.acquireDisplayLease();
         std::lock_guard<std::mutex> lock(impl_->mutex);
+        // Continuity reconnects from this copy, so only a final disconnect drops it.
+        if (cancelContinuity) {
+            wipeSecretString(impl_->config.password);
+        }
         impl_->cursorStore.setVisibleIfGeneration(disconnectGeneration, false);
         displayLease.reset();
 #ifdef RUSTDESK_USE_REAL_CORE
@@ -4294,22 +4715,7 @@ void RustDeskBridge::sendKey(uint32_t scancode, bool pressed) {
         (void)rdDispatchFfiOutbound(
             impl_.get(), mode_, RustDeskFfiOutboundLane::Input,
             [scancode, pressed](void* handle) {
-                uint64_t index = ++g_ffiKeySendCount;
-                if (index <= 20 || index % 100 == 0) {
-                    // No key code: the first keys of a session are often a lock-screen password.
-                    OH_LOG_INFO(LOG_APP,
-                        "[RustDesk-FFI] sendKey #%{public}llu pressed=%{public}s",
-                        static_cast<unsigned long long>(index),
-                        pressed ? "yes" : "no");
-                }
                 rustdesk_send_key(handle, scancode, pressed);
-                if (index <= 20 || index % 100 == 0) {
-                    char errBuf[512] = {0};
-                    rustdesk_last_error(errBuf, sizeof(errBuf));
-                    OH_LOG_INFO(LOG_APP,
-                        "[RustDesk-FFI] rust status after sendKey: %{public}s",
-                        errBuf);
-                }
                 return true;
             });
         return;
@@ -4322,7 +4728,6 @@ void RustDeskBridge::sendKey(uint32_t scancode, bool pressed) {
         memcpy(buf + 5, &ev, sizeof(ev));
         send(impl_->ipcFd, buf, sizeof(buf), 0);
     }
-    OH_LOG_DEBUG(LOG_APP, "[RustDesk] key p=%{public}s", pressed ? "down" : "up");
 }
 
 bool RustDeskBridge::sendKeyEvents(const std::vector<RemoteKeyEvent>& events) {
@@ -4368,6 +4773,20 @@ bool RustDeskBridge::sendKeyEvents(const std::vector<RemoteKeyEvent>& events) {
     return false;
 }
 
+bool RustDeskBridge::sendLockState(uint32_t lockFlags) {
+#ifdef RUSTDESK_USE_REAL_CORE
+    if (mode_ == RustDeskMode::FFI) {
+        return rdDispatchFfiOutbound(
+            impl_.get(), mode_, RustDeskFfiOutboundLane::Input,
+            [lockFlags](void* handle) {
+                return rustdesk_set_lock_state(handle, lockFlags);
+            });
+    }
+#endif
+    (void)lockFlags;
+    return false;
+}
+
 void RustDeskBridge::sendMouse(int x, int y, MouseButton button, bool pressed) {
 #ifdef RUSTDESK_USE_REAL_CORE
     if (mode_ == RustDeskMode::FFI) {
@@ -4382,18 +4801,6 @@ void RustDeskBridge::sendMouse(int x, int y, MouseButton button, bool pressed) {
                 // current_display later, so route this event by the confirmed
                 // frame instead of a stale Rust snapshot.
                 const int confirmedDisplay = impl->displayControl.snapshot().confirmedDisplay;
-                uint64_t index = ++g_ffiMouseSendCount;
-                if (index <= 10 || index % 300 == 0) {
-                    OH_LOG_INFO(LOG_APP,
-                        "[RustDesk-FFI] sendMouse #%{public}llu x=%{public}d y=%{public}d button=%{public}d ffiButton=%{public}u display=%{public}d pressed=%{public}s",
-                        static_cast<unsigned long long>(index),
-                        x,
-                        y,
-                        buttonValue,
-                        ffiButton,
-                        confirmedDisplay,
-                        pressed ? "yes" : "no");
-                }
                 rustdesk_send_mouse_for_display(
                     handle, x, y, ffiButton, pressed, confirmedDisplay);
                 return true;
@@ -4418,16 +4825,6 @@ void RustDeskBridge::sendMouseWheel(int x, int y, int delta) {
             impl_.get(), mode_, RustDeskFfiOutboundLane::Input,
             [impl = impl_.get(), x, y, delta](void* handle) {
                 const int confirmedDisplay = impl->displayControl.snapshot().confirmedDisplay;
-                uint64_t index = ++g_ffiWheelSendCount;
-                if (index <= 20 || index % 100 == 0) {
-                    OH_LOG_INFO(LOG_APP,
-                        "[RustDesk-FFI] sendWheel #%{public}llu x=%{public}d y=%{public}d delta=%{public}d display=%{public}d",
-                        static_cast<unsigned long long>(index),
-                        x,
-                        y,
-                        delta,
-                        confirmedDisplay);
-                }
                 rustdesk_send_mouse_wheel_for_display(
                     handle, x, y, delta, confirmedDisplay);
                 return true;
@@ -4472,11 +4869,6 @@ void RustDeskBridge::sendText(const std::string& text) {
         (void)rdDispatchFfiOutbound(
             impl_.get(), mode_, RustDeskFfiOutboundLane::Input,
             [&text](void* handle) {
-                uint64_t index = ++g_ffiTextSendCount;
-                OH_LOG_INFO(LOG_APP,
-                    "[RustDesk-FFI] sendText #%{public}llu len=%{public}zu",
-                    static_cast<unsigned long long>(index),
-                    text.size());
                 rustdesk_send_text(handle, text.c_str());
                 return true;
             });
@@ -4983,12 +5375,18 @@ void RustDeskBridge::reportVideoPressure(int level) {
 
 // ---- 编码能力 ----
 bool RustDeskBridge::supportsCodec(CodecType codec) {
-    return codec == CodecType::VP8 || codec == CodecType::VP9 ||
-           codec == CodecType::AV1 || codec == CodecType::H264 ||
-           codec == CodecType::H265;
+    return codec >= CodecType::H264 && codec <= CodecType::AV1 &&
+        (HardwareDecoder::RustDeskDecoderMask() & (1u << static_cast<unsigned>(codec))) != 0;
 }
 std::vector<CodecType> RustDeskBridge::supportedCodecs() {
-    return {CodecType::VP8, CodecType::VP9, CodecType::AV1, CodecType::H264, CodecType::H265};
+    const uint32_t mask = HardwareDecoder::RustDeskDecoderMask();
+    std::vector<CodecType> codecs;
+    for (const auto codec : {CodecType::VP8, CodecType::VP9, CodecType::AV1, CodecType::H264, CodecType::H265}) {
+        if (mask & (1u << static_cast<unsigned>(codec))) {
+            codecs.push_back(codec);
+        }
+    }
+    return codecs;
 }
 
 // ---- 回调 ----
@@ -5064,7 +5462,7 @@ bool RustDeskBridge::InvokeTransportCallbackForTesting(
     }
 
     const uint64_t before = impl_->continuityQuiesce.snapshot().quiesceCount;
-    const uint64_t eventSessionId = impl_->sessionId.load(std::memory_order_acquire);
+    uint64_t eventSessionId = 0;
     const uint64_t eventAdmissionEpoch =
         impl_->ffiAdmissionEpoch.load(std::memory_order_acquire);
     uint64_t eventActionEpoch = 0;
@@ -5080,6 +5478,7 @@ bool RustDeskBridge::InvokeTransportCallbackForTesting(
         // A production disconnect callback arrives after the stream has
         // stopped. Keep this synthetic entry equivalent without requiring a
         // live Rust handle.
+        eventSessionId = impl_->sessionId.load(std::memory_order_acquire);
         eventActionEpoch = impl_->continuityActionEpoch.load(
             std::memory_order_acquire);
         if (networkGeneration != 0 &&
@@ -5100,7 +5499,7 @@ bool RustDeskBridge::InvokeTransportCallbackForTesting(
     if (state == 0) {
         classified = RustDeskTransportErrorClass::None;
     }
-    RustDeskTransportEvent event {
+    const RustDeskTransportEvent event {
         state != 0,
         classified,
         networkGeneration,
@@ -5108,18 +5507,11 @@ bool RustDeskBridge::InvokeTransportCallbackForTesting(
         impl_->networkAvailable.load(std::memory_order_acquire),
         rdSteadyNowMs(),
     };
-    RustDeskConnectionContinuityExecutor::ActionAdmission admission =
-        [impl = impl_, eventSessionId, generation, ownerToken,
-         eventAdmissionEpoch, eventActionEpoch]() {
-            return impl->sessionId.load(std::memory_order_acquire) == eventSessionId &&
-                impl->cursorGeneration.load(std::memory_order_acquire) == generation &&
-                impl->ownerToken.load(std::memory_order_acquire) == ownerToken &&
-                impl->ffiAdmissionEpoch.load(std::memory_order_acquire) == eventAdmissionEpoch &&
-                impl->continuityActionEpoch.load(std::memory_order_acquire) ==
-                    eventActionEpoch &&
-                !impl->disconnectRequested.load(std::memory_order_acquire);
-        };
-    (void)impl_->continuityExecutor->onTransportEvent(event, std::move(admission));
+    auto admission = rdMakeTransportAdmission(
+        impl_.get(), impl_, eventSessionId, generation, ownerToken,
+        eventAdmissionEpoch, eventActionEpoch);
+    (void)impl_->continuityExecutor->onTransportEvent(
+        event, std::move(admission.commit), std::move(admission.terminalEffect));
     return impl_->continuityQuiesce.snapshot().quiesceCount > before;
 #else
     (void)state;
@@ -5425,6 +5817,7 @@ int RustDeskBridge::connectExperimental(const ConnectionConfig& cfg) {
         auth[1] = static_cast<uint8_t>(pwLen);
         memcpy(auth + 2, cfg.password.c_str(), pwLen);
         send(impl_->sockFd, auth, pwLen + 2, 0);
+        wipeSecretBytes(auth, sizeof(auth));
         unsigned char result[1];
         if (recv(impl_->sockFd, result, 1, 0) <= 0 || result[0] != 0x00) {
             impl_->setState(ConnectionState::ERROR, "Auth failed");

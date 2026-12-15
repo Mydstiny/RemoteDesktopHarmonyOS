@@ -175,34 +175,67 @@ export default function accountScopePolicyTest(): void {
         .assertEqual('remotedesktop.db');
     });
 
-    it('unverified_account_keeps_local_only_hashed_store', 0, (): void => {
-      const account = accountScopeToken(
-        'union-a', 6, 'bound', 'validating',
-        unavailablePlatformCloudIdentityProof());
-      expect(account === null).assertFalse();
-      if (account === null) { return; }
-      const hashed: string =
-        accountStoreIdentity(account.ownerScopeId);
-      expect(account.storeIdentity).assertEqual(hashed);
-      expect(account.storeIdentity === 'remotedesktop.db').assertFalse();
-      const local = verifyAccountScopeCloudBinding(
-        account, 'union-a',
-        unavailablePlatformCloudIdentityProof());
-      expect(local.cloudBindingState).assertEqual('validating');
-      expect(cloudTransferAllowed(
-        cloudAccountBindingForScope(local))).assertFalse();
-    });
+    it('account_kit_login_binds_the_canonical_cloud_store_without_permission', 0,
+      (): void => {
+        const account = accountScopeToken(
+          'union-a', 6, 'bound', 'validating',
+          unavailablePlatformCloudIdentityProof());
+        expect(account === null).assertFalse();
+        if (account === null) { return; }
+        // The AGC cloud schema binds only to `remotedesktop`, so a verified
+        // Account Kit owner opens the canonical store even when the optional
+        // distributed-account permission was never requested.
+        expect(account.storeIdentity).assertEqual('remotedesktop.db');
+        expect(account.identityVerification).assertEqual('account_kit');
+        expect(account.platformIdentityFingerprint).assertEqual('');
+        const bound = verifyAccountScopeCloudBinding(
+          account, 'union-a',
+          unavailablePlatformCloudIdentityProof());
+        expect(bound.cloudBindingState).assertEqual('bound');
+        expect(bound.identityVerification).assertEqual('account_kit');
+        expect(cloudTransferAllowed(
+          cloudAccountBindingForScope(bound))).assertTrue();
+        // A different Account Kit owner can never inherit this binding.
+        expect(verifyAccountScopeCloudBinding(
+          account, 'union-b',
+          unavailablePlatformCloudIdentityProof())
+          .cloudBindingState).assertEqual('blocked');
+      });
 
-    it('hashed_local_only_scope_can_never_promote_to_cloud', 0, (): void => {
-      const account = accountScopeToken(
+    it('offline_restore_opens_local_store_without_cloud_registration', 0,
+      (): void => {
+        // A cached UnionID keeps the canonical local data visible, but the
+        // token records no verified cloud identity, so registration waits for
+        // the next online Account Kit check.
+        const offline = accountScopeToken(
+          'union-a', 10, 'ready', 'validating',
+          platformProof(), false);
+        expect(offline === null).assertFalse();
+        if (offline === null) { return; }
+        expect(offline.storeIdentity).assertEqual('remotedesktop.db');
+        expect(offline.identityVerification).assertEqual('none');
+        const local = verifyAccountScopeCloudBinding(
+          offline, 'union-a', platformProof());
+        expect(local.cloudBindingState).assertEqual('validating');
+        expect(cloudTransferAllowed(
+          cloudAccountBindingForScope(local))).assertFalse();
+      });
+
+    it('compatibility_hashed_store_never_promotes_to_cloud', 0, (): void => {
+      const requested = accountScopeToken(
         'union-a', 8, 'bound', 'validating',
         unavailablePlatformCloudIdentityProof());
-      expect(account === null).assertFalse();
-      if (account === null) { return; }
-      // Even a later valid proof cannot turn a hashed local-only store into a
-      // cloud-bound store; the physical store id must equal the AGC schema.
+      expect(requested === null).assertFalse();
+      if (requested === null) { return; }
+      const fallback =
+        accountLocalCompatibilityScopeToken(requested);
+      expect(fallback === null).assertFalse();
+      if (fallback === null) { return; }
+      expect(fallback.storeIdentity === 'remotedesktop.db').assertFalse();
+      // The compatibility store is local recovery state. Even a later valid
+      // platform proof cannot make the hashed physical store cloud-capable.
       const bound = verifyAccountScopeCloudBinding(
-        account, 'union-a', platformProof());
+        fallback, 'union-a', platformProof());
       expect(bound.cloudBindingState).assertEqual('validating');
       expect(cloudTransferAllowed(
         cloudAccountBindingForScope(bound))).assertFalse();

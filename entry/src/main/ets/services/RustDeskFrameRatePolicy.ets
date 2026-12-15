@@ -1,3 +1,4 @@
+import { t } from './i18n/I18nService';
 /**
  * RustDesk frame-rate preference.
  *
@@ -23,17 +24,17 @@ export function rustDeskFpsLockedByQuality(quality: number): boolean {
 
 export function rustDeskFpsChoiceLabel(fps: number): string {
   const normalized: number = normalizeRustDeskFps(fps);
-  return normalized === RUSTDESK_FPS_AUTO ? '自动' : normalized.toString() + ' 帧';
+  return normalized === RUSTDESK_FPS_AUTO ? t('rustdesk.rustdeskdiagnosticshud.4afad8', undefined, '自动') : normalized.toString() + t('rustdesk.rustdeskframeratepolicy.a282c2', undefined, ' 帧');
 }
 
 /** Short summary of the frame rate the next request will ask the peer for. */
 export function rustDeskFpsSummary(quality: number, fps: number): string {
   if (rustDeskFpsLockedByQuality(quality)) {
-    return '画质优先固定 ' + RUSTDESK_BEST_QUALITY_FPS.toString() + ' 帧';
+    return t('rustdesk.rustdeskframeratepolicy.790897', undefined, '画质优先 · 固定 ') + RUSTDESK_BEST_QUALITY_FPS.toString() + t('rustdesk.rustdeskframeratepolicy.a282c2', undefined, ' 帧');
   }
   const normalized: number = normalizeRustDeskFps(fps);
   if (normalized === RUSTDESK_FPS_AUTO) {
-    return quality === 0 ? '自动 · 30 帧' : '自动 · 随画质档';
+    return quality === 0 ? t('rustdesk.rustdeskframeratepolicy.fcdf0b', undefined, '自动 · 30 帧') : t('rustdesk.rustdeskframeratepolicy.5c690d', undefined, '自动 · 随画质档');
   }
-  return normalized.toString() + ' 帧';
+  return normalized.toString() + t('rustdesk.rustdeskframeratepolicy.a282c2', undefined, ' 帧');
 }

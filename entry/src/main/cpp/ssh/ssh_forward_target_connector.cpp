@@ -35,7 +35,8 @@ public:
 };
 
 SshForwardTargetConnectResult connectTarget(
-    std::string host, int port, std::chrono::steady_clock::time_point deadline,
+    std::string host, int port,
+    std::chrono::steady_clock::time_point deadline,
     const std::shared_ptr<std::atomic<bool>>& cancellation,
     remotedesk::net::NetworkGenerationSnapshot networkSnapshot) noexcept {
     SshForwardTargetConnectResult result;
@@ -48,9 +49,9 @@ SshForwardTargetConnectResult connectTarget(
         remotedesk::net::NetworkGenerationFence& networkFence =
             remotedesk::net::ProcessNetworkGenerationFence();
         options.cancelled = [cancellation, &networkFence, networkSnapshot]() {
+            const bool callerCancelled = cancellation->load(std::memory_order_acquire);
             return SshNetworkGenerationPolicy::shouldCancel(
-                cancellation->load(std::memory_order_acquire),
-                networkFence, networkSnapshot);
+                callerCancelled, networkFence, networkSnapshot);
         };
         options.restoreBlocking = false;
 
@@ -113,7 +114,8 @@ SshForwardTargetConnectTask& SshForwardTargetConnectTask::operator=(
 }
 
 bool SshForwardTargetConnectTask::start(
-    const std::string& host, int port, std::chrono::milliseconds timeout) noexcept {
+    const std::string& host, int port,
+    std::chrono::milliseconds timeout) noexcept {
     cancelAndClose();
     if (host.empty() || port <= 0 || port > 65535 || timeout.count() <= 0) {
         return false;

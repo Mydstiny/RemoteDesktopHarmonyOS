@@ -47,19 +47,6 @@ constexpr std::uint32_t kMoonlightControllerStandardButtonMask =
     kMoonlightControllerButtonB | kMoonlightControllerButtonX |
     kMoonlightControllerButtonY;
 
-// API 23 exposes Menu and Home but no separately named Select/Back capability.
-// Home is forwarded as the standard Guide/Special button; HarmonyOS system
-// navigation remains available independently of the game-controller stream.
-constexpr std::uint32_t kMoonlightControllerApi23ButtonMask =
-    kMoonlightControllerDpadMask | kMoonlightControllerButtonPlay |
-    kMoonlightControllerButtonSpecial |
-    kMoonlightControllerButtonLeftStick |
-    kMoonlightControllerButtonRightStick |
-    kMoonlightControllerButtonLeftShoulder |
-    kMoonlightControllerButtonRightShoulder | kMoonlightControllerButtonA |
-    kMoonlightControllerButtonB | kMoonlightControllerButtonX |
-    kMoonlightControllerButtonY;
-
 constexpr std::size_t kMoonlightControllerCommandBytes = 28U;
 constexpr std::size_t kMoonlightMaximumPhysicalControllerSlots = 1U;
 constexpr std::uint32_t kMoonlightProductControllerBitmap = 0x00000001U;

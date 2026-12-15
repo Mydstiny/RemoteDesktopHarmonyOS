@@ -675,9 +675,13 @@ RDP_TEST_CASE(moonlight_product_streaming_policy_rejects_unproven_modes) {
     RDP_ASSERT(moonlightProductStreamingPolicyAllows(
         MoonlightStreamLatencyMode::LowLatency,
         MoonlightStreamEncryptionPolicy::Compatible));
-    RDP_ASSERT(!moonlightProductStreamingPolicyAllows(
+    // Required is admitted; the adapter proves it after the RTSP handshake.
+    RDP_ASSERT(moonlightProductStreamingPolicyAllows(
         MoonlightStreamLatencyMode::LowLatency,
         MoonlightStreamEncryptionPolicy::Required));
+    RDP_ASSERT(!moonlightProductStreamingPolicyAllows(
+        MoonlightStreamLatencyMode::LowLatency,
+        static_cast<MoonlightStreamEncryptionPolicy>(0x7FU)));
     RDP_ASSERT(!moonlightProductStreamingPolicyAllows(
         MoonlightStreamLatencyMode::Balanced,
         MoonlightStreamEncryptionPolicy::Auto));
@@ -694,6 +698,45 @@ RDP_TEST_CASE(moonlight_product_streaming_policy_rejects_unproven_modes) {
     RDP_ASSERT(!moonlightProductAudioContractAllows(
         true, MoonlightStreamAudioLayout::Stereo, 393279U));
 }
+
+RDP_TEST_CASE(moonlight_product_encryption_offer_requires_media_only_for_required) {
+    const auto media = static_cast<std::uint32_t>(MoonlightStreamEncryptAudio) |
+        static_cast<std::uint32_t>(MoonlightStreamEncryptVideo);
+    const auto required = moonlightProductEncryptionOffer(
+        MoonlightStreamEncryptionPolicy::Required, true);
+    RDP_ASSERT_EQ(required.required, media);
+    RDP_ASSERT_EQ(required.candidate, media);
+    const auto requiredSilent = moonlightProductEncryptionOffer(
+        MoonlightStreamEncryptionPolicy::Required, false);
+    RDP_ASSERT_EQ(requiredSilent.required,
+                  static_cast<std::uint32_t>(MoonlightStreamEncryptVideo));
+    RDP_ASSERT_EQ(requiredSilent.candidate, media);
+    const auto automatic = moonlightProductEncryptionOffer(
+        MoonlightStreamEncryptionPolicy::Auto, true);
+    RDP_ASSERT_EQ(automatic.required, 0U);
+    RDP_ASSERT_EQ(automatic.candidate, media);
+    const auto compatible = moonlightProductEncryptionOffer(
+        MoonlightStreamEncryptionPolicy::Compatible, true);
+    RDP_ASSERT_EQ(compatible.required, 0U);
+    RDP_ASSERT_EQ(compatible.candidate, 0U);
+}
+
+RDP_TEST_CASE(moonlight_product_rtsp_port_follows_the_launch_session_url_like_common_c) {
+    RDP_ASSERT_EQ(moonlightRtspPortFromSessionUrl("rtsp://192.0.2.5:48010"), 48010U);
+    RDP_ASSERT_EQ(moonlightRtspPortFromSessionUrl("rtsp://192.0.2.5:50021"), 50021U);
+    RDP_ASSERT_EQ(moonlightRtspPortFromSessionUrl("rtsp://[2001:db8::5]:41021"), 41021U);
+    RDP_ASSERT_EQ(moonlightRtspPortFromSessionUrl("rtspru://host.example:52021/session"), 52021U);
+    // No port, a bad port or no URL: common-c's own default.
+    RDP_ASSERT_EQ(moonlightRtspPortFromSessionUrl(""), 48010U);
+    RDP_ASSERT_EQ(moonlightRtspPortFromSessionUrl("rtsp://host.example"), 48010U);
+    RDP_ASSERT_EQ(moonlightRtspPortFromSessionUrl("rtsp://host.example:0"), 48010U);
+    RDP_ASSERT_EQ(moonlightRtspPortFromSessionUrl("rtsp://host.example:70000"), 48010U);
+    RDP_ASSERT_EQ(moonlightRtspPortFromSessionUrl("rtsp://host.example:-5"), 48010U);
+    // strrchr + strtol, exactly: the last colon wins, trailing text after the digits is ignored.
+    RDP_ASSERT_EQ(moonlightRtspPortFromSessionUrl("rtsp://[2001:db8::5]"), 5U);
+    RDP_ASSERT_EQ(moonlightRtspPortFromSessionUrl("rtsp://h:47999x"), 47999U);
+}
+
 
 RDP_TEST_CASE(moonlight_product_streaming_maps_dual_stack_winner_to_common_c) {
     MoonlightProductLaunchStage stage;

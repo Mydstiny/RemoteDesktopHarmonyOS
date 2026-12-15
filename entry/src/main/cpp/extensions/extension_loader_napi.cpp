@@ -9,6 +9,7 @@
 
 #include "extension_registry.h"
 #include "protocol_adapter.h"
+#include "session_id_counter.h"
 #include "connection_port_policy.h"
 #include "session_teardown_executor.h"
 #include "session_registry.h"
@@ -19,35 +20,53 @@
 #include "disconnect_request_registry.h"
 #include "rdp/freerdp_adapter.h"
 #include "rdp/rdp_auth_mode_policy.h"
+#include "rdp/rdp_auth_identity_policy.h"
 #include "rdp/rdp_display_layout_policy.h"
+#include "rdp/rdp_drive_async_napi.h"
 #include "rdp/rdp_connection_identity_policy.h"
 #include "rdp/rdp_network_retry_policy.h"
+#include "rdp/rdp_performance_policy.h"
 #include "rdp/rdp_preflight_operation_fence.h"
+#include "rdp/rdp_udp_policy.h"
 #include "ssh/ssh_adapter.h"
+#include "ssh/sftp_directory_scan_budget.h"
 #include "ssh/ssh_auth_replay_policy.h"
 #include "ssh/ssh_terminal_resume_policy.h"
 #include "ssh/ssh_key_tool.h"
+#include "ssh/ssh_key_tool_napi.h"
 #include "ssh/ssh_operation_client.h"
 #include "ssh/ssh_operation_control.h"
 #include "ssh/ssh_operation_executor.h"
 #include "ssh/ssh_session_manager.h"
+#include "ssh/ssh_lifecycle_napi.h"
 #include "ssh/ssh_pending_connect_registry.h"
 #include "ssh/ssh_sensitive_buffer.h"
-#include "audio/input_handler.h"
+#include "ssh/ssh_rustdesk_tunnel_policy.h"
+#include "rustdesk/rustdesk_terminal_session.h"
+#include "input/remote_touch_batch.h"
 #include "audio/audio_player.h"
 #include "common/safe_log.h"
 #include "common/endpoint_address_policy.h"
+#include "common/deferred_task_queue.h"
 #include "common/network_generation_fence.h"
+#include "common/tcp_liveness_probe.h"
 #include "render/hw_decoder.h"
+#include "render/decoder_reference_recovery_policy.h"
 #include "render/gl_renderer.h"
 #include "render/video_perf_counters.h"
 #include "render/shared_session_context.h"
 #include "video/video_activity_state.h"
 #include "rustdesk/rustdesk_bridge.h"
+#include "rustdesk/rustdesk_image_quality_policy.h"
+#include "rustdesk/rustdesk_probe_request_sequence.h"
+#include "rustdesk/rustdesk_transport_endpoint.h"
 #include "rustdesk/rustdesk_multi_canvas_policy.h"
+#include "rustdesk/rustdesk_channel_ffi.h"
 #include "vnc/vnc_adapter.h"
+#include "vnc/vnc_redraw_pump.h"
 #include "vnc/vnc_certificate_probe.h"
-#include "vnc/vnc_rfb_engine.h"
+#include "vnc/vnc_engine_lifecycle.h"
+#include "vnc/vnc_rfb_phase.h"
 #include "vnc/vnc_rfb_protocol.h"
 #include "vnc/vnc_transport.h"
 #include "vnc/vnc_transport_policy.h"
@@ -67,6 +86,7 @@
 #include <cmath>
 #include <deque>
 #include <exception>
+#include <functional>
 #include <fstream>
 #include <new>
 #include <limits>
@@ -90,6 +110,7 @@ extern "C" {
                                               uint64_t requestId,
                                               uint32_t timeoutMs,
                                               RustDeskPresenceResult* result);
+    bool rustdesk_configure_file_resume(const char* root, const char* scope);
 }
 #endif
 
@@ -146,6 +167,8 @@ struct SshSecretGuard {
         secureClearString(config.privateKeyPem);
         secureClearString(config.privateKeyPassphrase);
         secureClearString(config.sshProxyPassword);
+        secureClearString(config.sshRustDeskServerKey);
+        secureClearString(config.sshRustDeskToken);
         secureClearString(config.sshProxyPrivateKeyPem);
         secureClearString(config.sshProxyPrivateKeyPassphrase);
         for (std::string& response : config.sshKeyboardInteractiveResponses) {
@@ -194,16 +217,19 @@ static void EraseLiveConnectionLocked(uint64_t sessionId) {
 
 static void PublishLatestLiveConnectionLocked() {
     g_activeConnection = g_liveConnections.empty() ? nullptr : g_liveConnections.back().adapter;
-    InputHandler::instance().setActiveAdapter(g_activeConnection);
 }
 
 static bool ActivateSessionContext(
     const std::shared_ptr<ProtocolAdapter>& adapter,
-    const DecoderSessionIdentity& owner) {
+    const DecoderSessionIdentity& owner, bool publishForeground = true) {
     // A foreground SSH page keeps the old single-owner rule; picture sessions share the sinks with each other.
     const bool exclusive = dynamic_cast<SshAdapter*>(adapter.get()) != nullptr;
-    if (!Render::ActivateSharedSessionSinks(owner, exclusive)) {
+    if (!Render::ActivateSharedSessionSinks(owner, exclusive, publishForeground)) {
         return false;
+    }
+    // Detached transports must never become the implicit input destination.
+    if (!publishForeground) {
+        return true;
     }
     std::lock_guard<std::mutex> lock(g_activeConnectionMutex);
     EraseLiveConnectionLocked(owner.sessionId);
@@ -234,7 +260,6 @@ static void DeactivateAllSessionContexts() {
         std::lock_guard<std::mutex> lock(g_activeConnectionMutex);
         g_liveConnections.clear();
         g_activeConnection = nullptr;
-        InputHandler::instance().setActiveAdapter(nullptr);
     }
 }
 
@@ -273,6 +298,7 @@ struct SessionDiagnosticsCounters {
     std::atomic<int> lastDirtyHeight {0};
     std::atomic<int> effectiveColorDepth {0};
     std::atomic<int> sourceEncoding {-1};
+    std::atomic<bool> sourceHasJpeg {false};
     std::atomic<uint64_t> inputEventsSent {0};
     std::atomic<uint64_t> inputEventsDropped {0};
     mutable std::mutex timingMutex;
@@ -317,6 +343,7 @@ struct SessionDiagnosticsCounters {
         lastDirtyHeight.store(0, std::memory_order_release);
         effectiveColorDepth.store(0, std::memory_order_release);
         sourceEncoding.store(-1, std::memory_order_release);
+        sourceHasJpeg.store(false, std::memory_order_release);
         inputEventsSent.store(0, std::memory_order_release);
         inputEventsDropped.store(0, std::memory_order_release);
         std::lock_guard<std::mutex> lock(timingMutex);
@@ -443,6 +470,7 @@ struct SessionContext {
     std::shared_ptr<ProtocolAdapter> adapter;
     std::string protocolName;
     bool explicitPhone = false; // immutable connection choice
+    std::atomic<bool> rustDeskNativeSoftwareOutput {false};
     mutable std::mutex adapterMutex;
     // One logical key transaction owns this lane from its first down through
     // its final up. Teardown claims the same lane before changing lifecycle,
@@ -471,6 +499,7 @@ struct SessionContext {
     std::condition_variable teardownPublicationCv;
     bool teardownRequestPublished = false;
     SessionDiagnosticsCounters diagnostics;
+    VideoActivityState videoActivity;
     Render::VideoPerfCounters videoPerf;
     Render::VideoPressureController videoPressure;
     mutable std::mutex pressureSnapshotMutex;
@@ -479,6 +508,9 @@ struct SessionContext {
     uint64_t lastDecoderGeneration = 0;
     uint64_t lastDisplayGeneration = 0;
     uint64_t lastDropCounterGeneration = 0;
+    // Guarded by pressureSnapshotMutex.
+    Render::DecoderOutputStallWatch outputStallWatch;
+    Render::ReferenceRecoveryThrottle referenceRecoveryThrottle;
     mutable std::mutex pendingRustDeskFrameMutex;
     std::unique_ptr<PendingRustDeskFrame> pendingRustDeskFrame;
     mutable std::mutex rustDeskMultiCanvasMutex;
@@ -486,7 +518,9 @@ struct SessionContext {
         rustDeskMultiCanvasPipelines;
     std::string vncConnectionPath = "unknown";
     std::string vncRequestedColorDepth = "auto";
-
+    // Present only for standard RFB. A live workspace adoption changes this
+    // exact session's presentation policy without touching its socket.
+    std::optional<std::atomic<bool>> vncWorkspaceFrameDemand;
     DecoderSessionIdentity identity() const {
         return DecoderSessionIdentity {
             sessionId, generation.load(std::memory_order_acquire), ownerToken};
@@ -656,6 +690,29 @@ static bool IsSessionCallbackActive(const std::shared_ptr<SessionContext>& sessi
         DecoderNapi::IsActiveSessionOwner(session->identity());
 }
 
+// Updated by the same Ability observer that gates workspace presentation and PiP.
+// Standard RFB sessions created through the workspace entry are the only readers.
+// The low bit records availability. Advancing the full value also retires
+// frames read across a lock/unlock that reused the same renderer generation.
+static std::atomic<uint64_t> g_workspaceVncScreenGeneration {0};
+
+static napi_value NapiSetWorkspaceVncScreenActive(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value arg = nullptr;
+    bool active = false;
+    if (napi_get_cb_info(env, info, &argc, &arg, nullptr, nullptr) != napi_ok || argc != 1 ||
+        napi_get_value_bool(env, arg, &active) != napi_ok) {
+        napi_throw_type_error(env, nullptr, "workspace screen activity must be a boolean");
+        return nullptr;
+    }
+    auto generation = g_workspaceVncScreenGeneration.load(std::memory_order_acquire);
+    while ((generation % 2 != 0) != active && !g_workspaceVncScreenGeneration.compare_exchange_weak(
+        generation, generation + 1, std::memory_order_acq_rel)) {}
+    napi_value result;
+    napi_get_undefined(env, &result);
+    return result;
+}
+
 static void RememberPendingRustDeskKeyFrame(
     const std::shared_ptr<SessionContext>& session, const VideoFrame& frame) {
     if (!session || session->protocolName != "rustdesk" || !frame.isKeyFrame ||
@@ -694,6 +751,16 @@ static void RequeuePendingRustDeskFrame(
     }
 }
 
+static void ReportRustDeskAv1Unavailable(const std::shared_ptr<SessionContext>& session,
+                                          const DecoderSessionIdentity& owner) {
+    if (!IsSessionCallbackActive(session)) {
+        return;
+    }
+    if (const auto bridge = GetRustDeskAdapter(session)) {
+        bridge->reportAv1Unavailable(owner.sessionId, owner.generation, owner.ownerToken);
+    }
+}
+
 static bool ReplayPendingRustDeskFrame(const std::shared_ptr<SessionContext>& session) {
     if (!session || session->protocolName != "rustdesk") {
         return false;
@@ -711,7 +778,13 @@ static bool ReplayPendingRustDeskFrame(const std::shared_ptr<SessionContext>& se
         return false;
     }
     pending->frame.data = pending->bytes.data();
-    const int ret = DecoderNapi::DecodeActiveNative(session->identity(), pending->frame);
+    const auto owner = session->identity();
+    const int ret = DecoderNapi::DecodeActiveNative(owner, pending->frame,
+        session->rustDeskNativeSoftwareOutput.load(std::memory_order_relaxed), true);
+    if (ret == DecoderNapi::kDecodeAv1Unavailable) {
+        ReportRustDeskAv1Unavailable(session, owner);
+        return false;
+    }
     if (ret == 0) {
         session->diagnostics.decodeOk.fetch_add(1, std::memory_order_relaxed);
         OH_LOG_INFO(LOG_APP,
@@ -787,7 +860,6 @@ static SessionClipboardAuthority g_sessionClipboardAuthority;
 static DisconnectRequestRegistry g_disconnectRequests;
 static SessionTeardown::Executor g_teardownExecutor;
 static uint64_t g_disconnectAllRequestId = 0;
-static std::atomic<int> g_nextSessionId {1};
 static std::atomic<uint64_t> g_nextSessionGeneration {1};
 static std::atomic<uint64_t> g_nextSessionOwnerToken {1};
 // SSH connects are independently owned async sessions.  Keep the registry
@@ -910,6 +982,13 @@ static NativeNetworkObserverState g_nativeNetworkObserverState {1};
 // degrades the shared network fence that the live observer just published.
 static std::mutex g_nativeNetworkObserverRegistrationMutex;
 
+// Network-change grace periods wait on one worker (NET-09) instead of a sleeping detached thread per session and per
+// change. Leaked on purpose: process-wide, never torn down during static destruction.
+static remotedesk::DeferredTaskQueue& NetworkGraceQueue() {
+    static auto* queue = new remotedesk::DeferredTaskQueue(256);
+    return *queue;
+}
+
 static bool DispatchNativeNetworkSession(
     const std::shared_ptr<SessionContext>& session, int32_t sessionId,
     uint64_t sessionGeneration, bool available, uint64_t networkGeneration) {
@@ -944,15 +1023,66 @@ static bool DispatchNativeNetworkSession(
     return true;
 }
 
+static void PublishNativeNetworkFence(bool routeAttemptAllowed, uint64_t generation) {
+    (void)remotedesk::net::ProcessNetworkGenerationFence().update(
+        routeAttemptAllowed, generation);
+}
+
+static void DispatchNativeNetworkSnapshot(
+    const NativeNetworkObserverState::DispatchSnapshot& dispatch);
+
+/**
+ * A loss of the live default network is held for this long before the live
+ * transports are retired. Wi-Fi power save while the app is in the background
+ * and a handover back to the same network usually report lost/available within
+ * a few seconds; TCP carries the connections across that, so tearing down and
+ * reconnecting (new SSH shell, new RDP logon) would only lose state. A network
+ * that does not come back, or comes back as a different netId, still retires
+ * them as before.
+ */
+constexpr auto kNativeNetworkLossGrace = std::chrono::seconds(10);
+
+static void DeferNativeNetworkLoss(uint64_t token) {
+    // deferLoss() hands out the same token while a loss is pending: the first grace for it stands (KeepFirst).
+    bool scheduled = false;
+    try {
+        scheduled = NetworkGraceQueue().Schedule("network-loss:" + std::to_string(token), kNativeNetworkLossGrace,
+            [token]() {
+                try {
+                    DispatchNativeNetworkSnapshot(g_nativeNetworkObserverState.commitLoss(
+                        token, PublishNativeNetworkFence));
+                } catch (...) {
+                    OH_LOG_ERROR(LOG_APP, "[ExtLoader] deferred network loss dispatch failed");
+                }
+            }, remotedesk::DeferredTaskQueue::Merge::KeepFirst);
+    } catch (...) {
+        scheduled = false;
+    }
+    if (!scheduled) {
+        // No worker or a full queue: apply the loss now rather than never.
+        DispatchNativeNetworkSnapshot(g_nativeNetworkObserverState.commitLoss(
+            token, PublishNativeNetworkFence));
+    }
+}
+
 static void DispatchNativeNetworkAvailability(
     bool available, int32_t networkId, bool networkIdKnown) {
-    const NativeNetworkObserverState::DispatchSnapshot dispatch =
-        g_nativeNetworkObserverState.observeAvailability(
-            available, networkId, networkIdKnown,
-            [](bool routeAttemptAllowed, uint64_t generation) {
-                (void)remotedesk::net::ProcessNetworkGenerationFence().update(
-                    routeAttemptAllowed, generation);
-            });
+    if (!available) {
+        const uint64_t token = g_nativeNetworkObserverState.deferLoss(networkId, networkIdKnown);
+        if (token != 0) {
+            OH_LOG_INFO(LOG_APP,
+                "[ExtLoader] default network loss held for grace netId=%{public}d",
+                networkIdKnown ? networkId : -1);
+            DeferNativeNetworkLoss(token);
+            return;
+        }
+    }
+    DispatchNativeNetworkSnapshot(g_nativeNetworkObserverState.observeAvailability(
+        available, networkId, networkIdKnown, PublishNativeNetworkFence));
+}
+
+static void DispatchNativeNetworkSnapshot(
+    const NativeNetworkObserverState::DispatchSnapshot& dispatch) {
     if (!dispatch.generationAdvanced) {
         return;
     }
@@ -1112,20 +1242,33 @@ static bool UpdateNativeNetworkObserver(
         sessionId, sessionGeneration, session);
 }
 
-static void ClearNativeNetworkObserver(
+static uint32_t TakeNativeNetworkObserverForUnregister(
     int32_t sessionId, uint64_t sessionGeneration) {
-    const uint32_t callbackId =
-        g_nativeNetworkObserverState.eraseExactAndTakeObserverIfIdle(
-            sessionId, sessionGeneration);
+    return g_nativeNetworkObserverState.eraseExactAndTakeObserverIfIdle(
+        sessionId, sessionGeneration);
+}
+
+static void UnregisterNativeNetworkObserverCallback(uint32_t callbackId) {
     if (callbackId != 0) {
         OH_NetConn_UnregisterNetConnCallback(callbackId);
     }
+}
+
+static void ClearNativeNetworkObserver(
+    int32_t sessionId, uint64_t sessionGeneration) {
+    UnregisterNativeNetworkObserverCallback(
+        TakeNativeNetworkObserverForUnregister(sessionId, sessionGeneration));
 }
 #else
 static bool AcquireNativeNetworkObserverLease() { return false; }
 static void ReleaseNativeNetworkObserverLease() {}
 static bool UpdateNativeNetworkObserver(
     const std::shared_ptr<SessionContext>& /*session*/) { return true; }
+static uint32_t TakeNativeNetworkObserverForUnregister(
+    int32_t /*sessionId*/, uint64_t /*sessionGeneration*/) {
+    return 0;
+}
+static void UnregisterNativeNetworkObserverCallback(uint32_t /*callbackId*/) {}
 static void ClearNativeNetworkObserver(
     int32_t /*sessionId*/, uint64_t /*sessionGeneration*/) {}
 #endif
@@ -1186,6 +1329,10 @@ struct SshDataTsfnRegistration {
     std::condition_variable pendingCondition;
     std::deque<std::vector<uint8_t>*> pending;
     size_t pendingBytes = 0;
+    // Bytes accepted from the reader that the ArkTS callback has not returned from yet. The adapter stops reading the
+    // shell while this is long, so a fast command fills the SSH window instead of overflowing a queue.
+    std::shared_ptr<std::atomic<int64_t>> outstandingBytes = std::make_shared<std::atomic<int64_t>>(0);
+    static constexpr size_t kMergeBytes = 64 * 1024;
     std::thread pumpThread;
     // Keep the adapter alive until the callback is explicitly detached. This
     // makes orphan-registration cleanup reliable even after the session map
@@ -1457,6 +1604,19 @@ static bool ReadOptionalNapiInt(napi_env env, napi_value object, const char* key
     return true;
 }
 
+static bool ReadOptionalNapiBool(napi_env env, napi_value object, const char* key, bool& output) {
+    bool propertyPresent = false;
+    if (napi_has_named_property(env, object, key, &propertyPresent) != napi_ok) { return false; }
+    if (!propertyPresent) { return true; }
+    napi_value value;
+    if (napi_get_named_property(env, object, key, &value) != napi_ok) { return false; }
+    napi_valuetype type = napi_undefined;
+    if (napi_typeof(env, value, &type) != napi_ok) { return false; }
+    if (type == napi_undefined || type == napi_null) { return true; }
+    if (type != napi_boolean) { return false; }
+    return napi_get_value_bool(env, value, &output) == napi_ok;
+}
+
 static bool NormalizePersistedEndpoint(
     std::string& host, int port, std::string* canonicalHost = nullptr,
     bool* hasInterfaceScope = nullptr) {
@@ -1518,6 +1678,49 @@ static bool ParseSshJumpHopHandoffs(napi_env env, napi_value object,
                                      handoff.keyboardInteractiveResponses);
         config.sshJumpHopHandoffs.push_back(std::move(handoff));
     }
+    return true;
+}
+
+// The non-secret part of a rustdesk_port_forward route. Everything is bounded and normalised here; the
+// cross-field rules (placeholder host, ports, target) are remotedesk::ssh::rustdesk_tunnel::CheckRoute(),
+// applied by FinalizeSshRoute() once the whole handoff is known.
+static bool ParseSshRustDeskRoute(napi_env env, napi_value routeValue, SshRoute& route) {
+    napi_value value;
+    if (napi_get_named_property(env, routeValue, "rustdesk", &value) != napi_ok) { return false; }
+    napi_valuetype type = napi_undefined;
+    if (napi_typeof(env, value, &type) != napi_ok || type != napi_object) { return false; }
+    SshRustDeskRoute rd;
+    int serverPort = 0;
+    int relayPort = 0;
+    int keyMode = 0;
+    int targetPort = 0;
+    if (!ReadOptionalNapiString(env, value, "peerId", rd.peerId, 64) ||
+        !ReadOptionalNapiString(env, value, "serverHost", rd.serverHost, 255) ||
+        !ReadOptionalNapiInt(env, value, "serverPort", serverPort) ||
+        !ReadOptionalNapiString(env, value, "relayHost", rd.relayHost, 255) ||
+        !ReadOptionalNapiInt(env, value, "relayPort", relayPort) ||
+        !ReadOptionalNapiInt(env, value, "serverKeyMode", keyMode) ||
+        !ReadOptionalNapiString(env, value, "targetHost", rd.targetHost, 253) ||
+        !ReadOptionalNapiInt(env, value, "targetPort", targetPort) ||
+        !ReadOptionalNapiBool(env, value, "direct", rd.direct) ||
+        !ReadOptionalNapiBool(env, value, "allowInteractive", rd.allowInteractive) ||
+        !ReadOptionalNapiBool(env, value, "allowUnverifiedLogin", rd.allowUnverifiedLogin) ||
+        !ReadOptionalNapiBool(env, value, "requestApproval", rd.requestApproval)) {
+        return false;
+    }
+    rd.serverPort = serverPort;
+    rd.relayPort = relayPort;
+    rd.serverKeyMode = keyMode;
+    rd.targetPort = targetPort;
+    // Same endpoint rules as the RustDesk desktop path (WebSocket URLs, default ports, relay override).
+    if (!remotedesk::rustdesk_transport::NormalizeEndpoint(rd.serverHost, rd.serverPort, rd.direct)) {
+        return false;
+    }
+    if (!rd.direct &&
+        !remotedesk::rustdesk_transport::NormalizeRelayOverride(rd.relayHost, rd.relayPort)) {
+        return false;
+    }
+    route.rustdesk = std::move(rd);
     return true;
 }
 
@@ -1593,6 +1796,12 @@ static bool ParseSshRoute(napi_env env, napi_value object, ConnectionConfig& con
             route.hops.push_back(std::move(hop));
         }
     }
+    // The rustdesk part belongs to the tunnel route and to nothing else: a tunnel without it, or any other route
+    // carrying it, is a malformed handoff, never something to guess a direct connection from.
+    bool hasRustDeskPart = false;
+    if (napi_has_named_property(env, routeValue, "rustdesk", &hasRustDeskPart) != napi_ok) { return false; }
+    if (hasRustDeskPart != (route.kind == SshRouteKind::RustDeskPortForward)) { return false; }
+    if (hasRustDeskPart && !ParseSshRustDeskRoute(env, routeValue, route)) { return false; }
     if (!sshRouteHopsValid(route)) { return false; }
     config.sshRoute = std::move(route);
     config.sshRouteExplicit = true;
@@ -1609,6 +1818,7 @@ static const char* SshRouteTypeName(SshRouteKind kind) {
         case SshRouteKind::FrpStcp: return "frp_stcp";
         case SshRouteKind::FrpSudp: return "frp_sudp";
         case SshRouteKind::FrpXtcp: return "frp_xtcp";
+        case SshRouteKind::RustDeskPortForward: return "rustdesk_port_forward";
         case SshRouteKind::Direct: return "direct";
     }
     return "direct";
@@ -1624,6 +1834,9 @@ static bool FinalizeSshRoute(ConnectionConfig& config) {
     const std::string configuredType = config.sshProxyType.empty()
         ? "direct" : config.sshProxyType;
     if (!sshRouteTypeIsKnown(configuredType)) { return false; }
+    // A tunnel is only ever described by an explicit route object. Falling back to the legacy fields would mean
+    // guessing an endpoint for it.
+    if (sshRouteTypeIsRustDeskTunnel(configuredType) && !config.sshRouteExplicit) { return false; }
 
     if (!config.sshRouteExplicit) {
         config.sshRoute.schemaVersion = 1;
@@ -1699,6 +1912,16 @@ static bool FinalizeSshRoute(ConnectionConfig& config) {
     }
     if (config.sshRoute.kind != SshRouteKind::SshJump &&
         !config.sshJumpHopHandoffs.empty()) {
+        return false;
+    }
+    if (config.sshRoute.kind == SshRouteKind::RustDeskPortForward) {
+        if (remotedesk::ssh::rustdesk_tunnel::CheckRoute(
+                config.sshRoute, config.host, config.port) !=
+            remotedesk::ssh::rustdesk_tunnel::RouteCheck::Ok) {
+            return false;
+        }
+    } else if (config.sshRustDeskServerKey.size() + config.sshRustDeskToken.size() != 0) {
+        // Tunnel secrets on any other route are a handoff mistake; refuse rather than carry them around.
         return false;
     }
     return true;
@@ -1989,6 +2212,44 @@ static bool ReadNapiNamedInt32(
     return true;
 }
 
+// RDP-20: [name, path, name, path, ...] with at most 3 pairs; names <= 64 and paths <= 4096 bytes.
+static bool ReadRdpDriveExtraPairArray(napi_env env, napi_value value, std::vector<std::string>& out) {
+    out.clear();
+    bool array = false;
+    uint32_t count = 0;
+    if (napi_is_array(env, value, &array) != napi_ok || !array ||
+        napi_get_array_length(env, value, &count) != napi_ok || count % 2 != 0 || count > 6) {
+        return false;
+    }
+    for (uint32_t index = 0; index < count; ++index) {
+        napi_value entry;
+        std::string text;
+        if (napi_get_element(env, value, index, &entry) != napi_ok ||
+            !ReadBoundedNapiStringValue(env, entry, index % 2 == 0 ? 64 : 4096, text) ||
+            text.empty() || text.find('\0') != std::string::npos) {
+            out.clear();
+            return false;
+        }
+        out.push_back(std::move(text));
+    }
+    return true;
+}
+
+static bool ReadRdpDriveExtraPairs(napi_env env, napi_value object, const char* key, std::vector<std::string>& out) {
+    out.clear();
+    bool present = false;
+    if (napi_has_named_property(env, object, key, &present) != napi_ok) { return false; }
+    if (!present) { return true; }
+    napi_value value;
+    napi_valuetype type = napi_undefined;
+    if (napi_get_named_property(env, object, key, &value) != napi_ok ||
+        napi_typeof(env, value, &type) != napi_ok) {
+        return false;
+    }
+    if (type == napi_undefined || type == napi_null) { return true; }
+    return ReadRdpDriveExtraPairArray(env, value, out);
+}
+
 static bool ReadNapiNamedBool(
     napi_env env, napi_value object, const char* name,
     bool& out, bool required) {
@@ -2259,6 +2520,7 @@ static napi_value CreateSshAuthPromptValue(
     SetObjectString(env, result, "expectedHostKeyFingerprintSha256",
                     request.expectedHostKeyFingerprintSha256);
     SetObjectBool(env, result, "hostKeyChanged", request.hostKeyChanged);
+    SetObjectInt32(env, result, "attemptsRemaining", static_cast<int32_t>(request.attemptsRemaining));
     napi_value prompts;
     napi_create_array_with_length(env, request.prompts.size(), &prompts);
     for (size_t index = 0; index < request.prompts.size(); ++index) {
@@ -2288,6 +2550,7 @@ static napi_value CreateSshSessionSnapshotValue(
     SetObjectInt32(env, result, "port", snapshot.port);
     SetObjectBool(env, result, "backgroundLimited", snapshot.backgroundLimited);
     SetObjectString(env, result, "lastEventType", snapshot.lastEventType);
+    SetObjectInt32(env, result, "rustdeskChannelSecurity", snapshot.rustdeskChannelSecurity);
     return result;
 }
 
@@ -2353,6 +2616,12 @@ static napi_value CreateRdpCertificateInfoValue(napi_env env, const RdpCertifica
     SetObjectString(env, result, "errorMessage", cert.errorMessage);
     SetObjectString(env, result, "tlsProtocol", cert.tlsProtocol);
     SetObjectString(env, result, "connectedAddress", cert.connectedAddress);
+    SetObjectInt32(env, result, "tlsFailureReason", cert.tlsFailureReason);
+    SetObjectInt32(env, result, "tlsFailureAlert", cert.tlsFailureAlert);
+    SetObjectInt32(env, result, "tlsFailureSslError", cert.tlsFailureSslError);
+    SetObjectInt32(env, result, "tlsEvidenceFlags", cert.tlsEvidenceFlags);
+    SetObjectInt32(env, result, "tlsLegacyFailureReason", cert.tlsLegacyFailureReason);
+    SetObjectInt32(env, result, "tlsLegacyFailureAlert", cert.tlsLegacyFailureAlert);
     napi_value riskFlags;
     napi_create_array_with_length(env, cert.riskFlags.size(), &riskFlags);
     for (size_t index = 0; index < cert.riskFlags.size(); ++index) {
@@ -2550,8 +2819,14 @@ static bool ReadRdpPreflightRequest(
     if (!ReadNapiNamedString(env, value, "username", request.username, false) ||
         !ReadNapiNamedString(env, value, "password", request.password, false) ||
         !ReadNapiNamedString(env, value, "domain", request.domain, false) ||
+        !ReadNapiNamedBool(env, value, "gatewaySeparateCredentials",
+                           request.gatewaySeparateCredentials, false) ||
+        !ReadNapiNamedString(env, value, "gatewayUsername", request.gatewayUsername, false) ||
+        !ReadNapiNamedString(env, value, "gatewayPassword", request.gatewayPassword, false) ||
+        !ReadNapiNamedString(env, value, "gatewayDomain", request.gatewayDomain, false) ||
         !ReadNapiNamedBool(env, value, "targetRestrictedAdmin",
                            request.targetRestrictedAdmin, false) ||
+        !ReadNapiNamedBool(env, value, "allowLegacyTls", request.allowLegacyTls, false) ||
         !ReadNapiNamedString(env, value, "expectedTargetFingerprintSha256",
                              request.expectedTargetFingerprintSha256, false) ||
         !ReadNapiNamedString(env, value, "expectedGatewayFingerprintSha256",
@@ -2827,9 +3102,140 @@ static RdpCertificateInfo MakeRdpNetworkChangedCertificateInfo(
     return result;
 }
 
+/**
+ * Optional 4th probe argument { username, domain, identityMode }: the identity
+ * the real connection will use. The probe sends the same mstshash cookie the
+ * connection sends (the normalized user name, never a password).
+ */
+static bool ReadRdpProbeRoutingCookie(napi_env env, napi_value value, bool& present, std::string& cookie) {
+    present = false;
+    napi_valuetype type = napi_undefined;
+    if (napi_typeof(env, value, &type) != napi_ok) { return false; }
+    if (type == napi_undefined || type == napi_null) { return true; }
+    if (type != napi_object) { return false; }
+    std::string username;
+    std::string domain;
+    int32_t identityMode = 1;
+    if (!ReadNapiNamedString(env, value, "username", username, false, 256) ||
+        !ReadNapiNamedString(env, value, "domain", domain, false, 256) ||
+        !ReadNapiNamedInt32(env, value, "identityMode", identityMode, false)) {
+        // The cookie is a best effort: an unusable identity (e.g. an over-long
+        // name) probes without one instead of failing the probe.
+        return true;
+    }
+    cookie = NormalizeRdpAuthIdentity(username, domain, identityMode).username;
+    present = true;
+    return true;
+}
+
+// Discovery scopes are independent of the user's interactive RDP security preflight.
+using RdpCertificateCancelFlag = std::shared_ptr<std::atomic_bool>;
+static std::mutex g_rdpCertificateGroupsMutex;
+static std::map<napi_env, std::map<int32_t, RdpCertificateCancelFlag>> g_rdpCertificateGroups;
+static int32_t g_nextRdpCertificateGroup = 0;
+static constexpr size_t kMaxRdpCertificateGroups = 32;
+static constexpr int kRdpLanCertificateCancelled = -40;
+
+static void CancelRdpCertificateGroupsForEnvironment(void* opaque) {
+    std::lock_guard<std::mutex> lock(g_rdpCertificateGroupsMutex);
+    const auto environment = g_rdpCertificateGroups.find(static_cast<napi_env>(opaque));
+    if (environment == g_rdpCertificateGroups.end()) {
+        return;
+    }
+    for (const auto& entry : environment->second) {
+        entry.second->store(true);
+    }
+    g_rdpCertificateGroups.erase(environment);
+}
+
+static int32_t BeginRdpCertificateGroup(napi_env env) {
+    std::lock_guard<std::mutex> lock(g_rdpCertificateGroupsMutex);
+    auto environment = g_rdpCertificateGroups.find(env);
+    if (environment == g_rdpCertificateGroups.end()) {
+        environment = g_rdpCertificateGroups.try_emplace(env).first;
+        if (napi_add_env_cleanup_hook(env, CancelRdpCertificateGroupsForEnvironment, env) != napi_ok) {
+            g_rdpCertificateGroups.erase(environment);
+            return 0;
+        }
+    }
+    auto& groups = environment->second;
+    if (groups.size() >= kMaxRdpCertificateGroups) {
+        return 0;
+    }
+    do {
+        g_nextRdpCertificateGroup = g_nextRdpCertificateGroup == std::numeric_limits<int32_t>::max()
+            ? 1 : g_nextRdpCertificateGroup + 1;
+    } while (groups.find(g_nextRdpCertificateGroup) != groups.end());
+    groups.emplace(g_nextRdpCertificateGroup, std::make_shared<std::atomic_bool>(false));
+    return g_nextRdpCertificateGroup;
+}
+
+static RdpCertificateCancelFlag GetRdpCertificateCancelFlag(napi_env env, int32_t groupId) {
+    std::lock_guard<std::mutex> lock(g_rdpCertificateGroupsMutex);
+    const auto environment = g_rdpCertificateGroups.find(env);
+    if (environment == g_rdpCertificateGroups.end()) {
+        return nullptr;
+    }
+    const auto entry = environment->second.find(groupId);
+    return entry == environment->second.end() ? nullptr : entry->second;
+}
+
+static napi_value NapiBeginRdpCertificateProbeGroup(napi_env env, napi_callback_info /*info*/) {
+    int32_t id = 0;
+    try {
+        id = BeginRdpCertificateGroup(env);
+    } catch (...) {
+        // Discovery must never proceed as uncancellable if scope creation fails.
+    }
+    napi_value result;
+    napi_create_int32(env, id, &result);
+    return result;
+}
+
+static napi_value NapiCancelRdpCertificateProbeGroup(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value args[1];
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    int32_t id = 0;
+    bool found = false;
+    if (argc == 1 && ReadStrictNapiInt32Value(env, args[0], id) && id > 0) {
+        std::lock_guard<std::mutex> lock(g_rdpCertificateGroupsMutex);
+        const auto environment = g_rdpCertificateGroups.find(env);
+        if (environment != g_rdpCertificateGroups.end()) {
+            const auto entry = environment->second.find(id);
+            if (entry != environment->second.end()) {
+                entry->second->store(true);
+                environment->second.erase(entry);
+                found = true;
+            }
+        }
+    }
+    napi_value result;
+    napi_get_boolean(env, found, &result);
+    return result;
+}
+
+static RdpCertificateInfo MakeRdpLanCertificateCancelled(
+    const std::string& host, int port, const std::string& serverName) {
+    RdpCertificateInfo result;
+    result.host = host;
+    result.port = port;
+    result.serverName = serverName.empty() ? host : serverName;
+    result.errorCode = kRdpLanCertificateCancelled;
+    result.errorMessage = "RDP LAN discovery cancelled";
+    result.preflightStatus = RdpPreflightPolicy::kUnavailable;
+    return result;
+}
+
 static RdpCertificateInfo ProbeRdpCertificateOnCurrentNetwork(
     const std::shared_ptr<ProtocolAdapter>& adapter,
-    const std::string& host, int port, const std::string& serverName) {
+    const std::string& host, int port, const std::string& serverName,
+    const std::string* routingCookie = nullptr,
+    const RdpCertificateCancelFlag& group = nullptr) {
+    const auto groupCancelled = [&group]() { return group && group->load(); };
+    if (groupCancelled()) {
+        return MakeRdpLanCertificateCancelled(host, port, serverName);
+    }
     if (!adapter) {
         RdpCertificateInfo result;
         result.host = host;
@@ -2838,19 +3244,21 @@ static RdpCertificateInfo ProbeRdpCertificateOnCurrentNetwork(
         result.errorMessage = "RDP adapter is not available";
         return result;
     }
-    return RdpNetworkRetryPolicy::runOnCurrentNetwork<RdpCertificateInfo>(
+    RdpCertificateInfo result = RdpNetworkRetryPolicy::runOnCurrentNetwork<RdpCertificateInfo>(
         []() {
             return remotedesk::net::ProcessNetworkGenerationFence().snapshot();
         },
         [&](const remotedesk::net::NetworkGenerationSnapshot& captured) {
-            const auto cancelled = [captured]() {
-                return remotedesk::net::ProcessNetworkGenerationFence().shouldCancel(
-                    captured);
+            const auto cancelled = [group, captured]() {
+                return (group && group->load()) ||
+                    remotedesk::net::ProcessNetworkGenerationFence().shouldCancel(captured);
             };
             return adapter->probeRdpCertificate(
-                host, port, serverName, cancelled);
+                host, port, serverName, cancelled, routingCookie);
         },
-        [](const RdpCertificateInfo& result) { return result.errorCode == -39; },
+        [&](const RdpCertificateInfo& attempt) {
+            return attempt.errorCode == -39 && !groupCancelled();
+        },
         [&]() {
             return MakeRdpNetworkChangedCertificateInfo(
                 host, port, serverName);
@@ -2860,14 +3268,15 @@ static RdpCertificateInfo ProbeRdpCertificateOnCurrentNetwork(
                 "[RDP-CERT] retrying on current network generation=%{public}llu",
                 static_cast<unsigned long long>(current.generation));
         });
+    return groupCancelled() ? MakeRdpLanCertificateCancelled(host, port, serverName) : result;
 }
 
 /**
  * NAPI: probeRdpCertificate(host: string, port: number, serverName: string): RdpCertificateInfo
  */
 napi_value NapiProbeRdpCertificate(napi_env env, napi_callback_info info) {
-    size_t argc = 3;
-    napi_value args[3];
+    size_t argc = 4;
+    napi_value args[4];
     napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
 
     std::string host;
@@ -2878,7 +3287,10 @@ napi_value NapiProbeRdpCertificate(napi_env env, napi_callback_info info) {
     const bool validPort = argc <= 1 || ReadStrictNapiInt32Value(env, args[1], port);
     const bool validServerName = argc <= 2 || ReadBoundedNapiStringValue(
         env, args[2], remotedesk::endpoint::kMaxInputLength, serverName);
-    if (!validHost || !validPort || !validServerName ||
+    bool hasCookie = false;
+    std::string cookie;
+    const bool validCookie = argc <= 3 || ReadRdpProbeRoutingCookie(env, args[3], hasCookie, cookie);
+    if (!validHost || !validPort || !validServerName || !validCookie ||
         !NormalizePersistedEndpoint(host, port) ||
         (!serverName.empty() && !NormalizeServerIdentity(serverName))) {
         napi_throw_type_error(env, nullptr, "RDP certificate endpoint is invalid or unsupported");
@@ -2894,7 +3306,7 @@ napi_value NapiProbeRdpCertificate(napi_env env, napi_callback_info info) {
     }
     if (adapter) {
         cert = ProbeRdpCertificateOnCurrentNetwork(
-            adapter, host, port, serverName);
+            adapter, host, port, serverName, hasCookie ? &cookie : nullptr);
     } else {
         cert.host = host;
         cert.port = port;
@@ -2909,13 +3321,15 @@ struct RdpCertificateProbeAsyncData {
     std::string host;
     int32_t port = 3389;
     std::string serverName;
+    bool hasCookie = false;
+    std::string cookie;
+    RdpCertificateCancelFlag group;
     std::shared_ptr<ProtocolAdapter> adapter;
     RdpCertificateInfo result;
     std::string errorMessage;
     napi_deferred deferred = nullptr;
     napi_async_work work = nullptr;
     bool workerFailed = false;
-    std::unique_ptr<NativeNetworkObserverLease> observerLease;
 };
 
 static void ExecuteRdpCertificateProbeAsync(napi_env /*env*/, void* rawData) {
@@ -2931,9 +3345,21 @@ static void ExecuteRdpCertificateProbeAsync(napi_env /*env*/, void* rawData) {
     }
 
     try {
+        // Acquire and release the NetConn observer lease on the async worker
+        // thread so HarmonyOS Binder IPC never stalls the ArkTS UI main thread.
+        if (data->group && data->group->load()) {
+            data->result = MakeRdpLanCertificateCancelled(data->host, data->port, data->serverName);
+            return;
+        }
+        NativeNetworkObserverLease workerObserverLease;
+        if (!workerObserverLease.active()) {
+            OH_LOG_WARN(LOG_APP,
+                "[RDP-CERT-ASYNC] network observer unavailable; continuing without network-change callbacks");
+        }
         // execute 回调只访问 C++ 数据；禁止在此线程调用任何 NAPI API。
         data->result = ProbeRdpCertificateOnCurrentNetwork(
-            data->adapter, data->host, data->port, data->serverName);
+            data->adapter, data->host, data->port, data->serverName,
+            data->hasCookie ? &data->cookie : nullptr, data->group);
     } catch (const std::exception& ex) {
         data->workerFailed = true;
         data->errorMessage = std::string("RDP certificate probe failed: ") + ex.what();
@@ -2949,7 +3375,10 @@ static void CompleteRdpCertificateProbeAsync(napi_env env, napi_status status, v
         return;
     }
 
-    if (status != napi_ok || data->workerFailed) {
+    if (status == napi_ok && data->group && data->group->load()) {
+        napi_resolve_deferred(env, data->deferred, CreateRdpCertificateInfoValue(env,
+            MakeRdpLanCertificateCancelled(data->host, data->port, data->serverName)));
+    } else if (status != napi_ok || data->workerFailed) {
         napi_value error;
         const std::string message = data->errorMessage.empty()
             ? "RDP certificate probe async work failed"
@@ -2969,13 +3398,13 @@ static void CompleteRdpCertificateProbeAsync(napi_env env, napi_status status, v
 }
 
 /**
- * NAPI: probeRdpCertificateAsync(host: string, port: number, serverName: string): Promise<RdpCertificateInfo>
+ * NAPI: probeRdpCertificateAsync(host, port, serverName, identity?, groupId?): Promise<RdpCertificateInfo>
  *
  * DNS/TCP/TLS 探测在 N-API worker 线程执行，避免阻塞 ArkTS/UI 线程。
  */
 napi_value NapiProbeRdpCertificateAsync(napi_env env, napi_callback_info info) {
-    size_t argc = 3;
-    napi_value args[3];
+    size_t argc = 5;
+    napi_value args[5];
     napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
 
     auto* data = new (std::nothrow) RdpCertificateProbeAsyncData();
@@ -2990,17 +3419,25 @@ napi_value NapiProbeRdpCertificateAsync(napi_env env, napi_callback_info info) {
         ReadStrictNapiInt32Value(env, args[1], data->port);
     const bool validServerName = argc <= 2 || ReadBoundedNapiStringValue(
         env, args[2], remotedesk::endpoint::kMaxInputLength, data->serverName);
-    if (!validHost || !validPort || !validServerName ||
+    const bool validCookie = argc <= 3 ||
+        ReadRdpProbeRoutingCookie(env, args[3], data->hasCookie, data->cookie);
+    if (!validHost || !validPort || !validServerName || !validCookie ||
         !NormalizePersistedEndpoint(data->host, data->port) ||
         (!data->serverName.empty() && !NormalizeServerIdentity(data->serverName))) {
         delete data;
         napi_throw_error(env, nullptr, "RDP certificate endpoint is invalid or unsupported");
         return nullptr;
     }
-    data->observerLease.reset(new (std::nothrow) NativeNetworkObserverLease());
-    if (!data->observerLease || !data->observerLease->active()) {
-        OH_LOG_WARN(LOG_APP,
-            "[RDP-CERT-ASYNC] network observer unavailable; continuing without network-change callbacks");
+    if (argc > 4) {
+        int32_t id = 0;
+        napi_valuetype type = napi_undefined;
+        const bool valid = napi_typeof(env, args[4], &type) == napi_ok &&
+            (type == napi_undefined || ReadStrictNapiInt32Value(env, args[4], id));
+        if (!valid || id < 0 || (id > 0 && !(data->group = GetRdpCertificateCancelFlag(env, id)))) {
+            delete data;
+            napi_throw_error(env, nullptr, "RDP certificate probe group is inactive");
+            return nullptr;
+        }
     }
     data->adapter = FindAdapter("rdp");
 
@@ -3345,7 +3782,7 @@ static void CompleteRustDeskPresenceProbeAsync(
     delete data;
 }
 
-static std::atomic<uint64_t> g_nextRustDeskPresenceRequestId{1};
+static remotedesk::rustdesk_transport::ProbeRequestSequence g_rustDeskProbeRequestIds;
 
 /** NAPI: probeRustDeskPresenceAsync(host, port, key, peerId, token, direct, keyMode, timeoutMs) */
 napi_value NapiProbeRustDeskPresenceAsync(napi_env env, napi_callback_info info) {
@@ -3358,7 +3795,7 @@ napi_value NapiProbeRustDeskPresenceAsync(napi_env env, napi_callback_info info)
         return nullptr;
     }
     const bool validHost = argc > 0 && ReadBoundedNapiStringValue(
-        env, args[0], remotedesk::endpoint::kMaxInputLength, data->host);
+        env, args[0], remotedesk::rustdesk_transport::kMaxInputLength, data->host);
     const bool validPort = argc <= 1 ||
         ReadStrictNapiInt32Value(env, args[1], data->port);
     const bool validKey = argc <= 2 ||
@@ -3376,7 +3813,7 @@ napi_value NapiProbeRustDeskPresenceAsync(napi_env env, napi_callback_info info)
     if (!validHost || !validPort || !validKey || !validPeerId || !validToken ||
         !validDirect || !validKeyMode || !validTimeout ||
         data->timeoutMs < 100 || data->timeoutMs > 5000 ||
-        !NormalizePersistedEndpoint(data->host, data->port)) {
+        !remotedesk::rustdesk_transport::NormalizeEndpoint(data->host, data->port, data->direct)) {
         delete data;
         napi_throw_error(env, nullptr,
                          "RustDesk presence endpoint is invalid or unsupported");
@@ -3405,9 +3842,12 @@ napi_value NapiProbeRustDeskPresenceAsync(napi_env env, napi_callback_info info)
         napi_throw_error(env, nullptr, "RustDesk presence probe async work creation failed");
         return nullptr;
     }
-    data->requestId = g_nextRustDeskPresenceRequestId.fetch_add(1, std::memory_order_relaxed);
+    data->requestId = g_rustDeskProbeRequestIds.next();
     if (data->requestId == 0) {
-        data->requestId = g_nextRustDeskPresenceRequestId.fetch_add(1, std::memory_order_relaxed);
+        napi_delete_async_work(env, data->work);
+        delete data;
+        napi_throw_error(env, nullptr, "RustDesk probe request identifiers exhausted");
+        return nullptr;
     }
 #ifdef RUSTDESK_USE_REAL_CORE
     if (!rustdesk_register_presence_probe(data->requestId)) {
@@ -3433,13 +3873,37 @@ napi_value NapiProbeRustDeskPresenceAsync(napi_env env, napi_callback_info info)
     return promise;
 }
 
+// ---------------------------------------------------------------------------
+// RustDesk shared connection layer: capabilities
+// ---------------------------------------------------------------------------
+
+/**
+ * NAPI: getRustDeskChannelCapabilities(): RustDeskChannelCapabilities
+ *
+ * Hands this build's decision to the library and reports what the app may use. A release build offers no
+ * purpose (offeredMask and effectiveMask are 0) unless it was built with the channel layer's release option;
+ * until the tunnel and terminal consumers exist in the library implementedMask (and so effectiveMask) is 0 in
+ * every build. No connection is opened and no network work happens here.
+ */
+napi_value NapiGetRustDeskChannelCapabilities(napi_env env, napi_callback_info /*info*/) {
+    const RustDeskChannel::Capabilities caps = RustDeskChannel::QueryCapabilities();
+    napi_value result;
+    napi_create_object(env, &result);
+    SetObjectInt32(env, result, "abiVersion", static_cast<int32_t>(caps.abiVersion));
+    SetObjectInt32(env, result, "offeredMask", static_cast<int32_t>(caps.offeredMask));
+    SetObjectInt32(env, result, "implementedMask", static_cast<int32_t>(caps.implementedMask));
+    SetObjectInt32(env, result, "effectiveMask", static_cast<int32_t>(caps.effectiveMask));
+    SetObjectInt32(env, result, "maxPerDevice", static_cast<int32_t>(caps.maxPerPeer));
+    SetObjectInt32(env, result, "maxTotal", static_cast<int32_t>(caps.maxTotal));
+    return result;
+}
+
 napi_value NapiCancelRustDeskPresenceProbe(napi_env env, napi_callback_info info) {
     size_t argc = 1;
     napi_value args[1] = {nullptr};
     napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
     int64_t requestId = 0;
-    const bool parsed = argc == 1 &&
-        napi_get_value_int64(env, args[0], &requestId) == napi_ok && requestId > 0;
+    const bool parsed = argc == 1 && ReadStrictNapiInt64Value(env, args[0], requestId) && requestId > 0;
     bool cancelled = false;
 #ifdef RUSTDESK_USE_REAL_CORE
     if (parsed) {
@@ -3831,7 +4295,7 @@ napi_value NapiProbeVncGatewayDeepAsync(napi_env env, napi_callback_info info) {
 }
 
 /**
- * NAPI: probeVncCertificateAsync(host, port, serverName, timeoutMs): Promise<VncCertificateInfo>
+ * NAPI: probeVncCertificateAsync(host, port, serverName, timeoutMs?): Promise<VncCertificateInfo>
  *
  * The returned Promise carries a numeric requestId property so callers can
  * cancel the worker through cancelVncCertificateProbe without exposing a
@@ -3977,6 +4441,30 @@ napi_value NapiCancelVncCertificateProbe(napi_env env, napi_callback_info info) 
 }
 
 /**
+ * NAPI: rdpUdpBuildAllowed(): boolean
+ *
+ * Whether this build lets the user turn reliable RDP-UDP on (Debug, or a release configured with
+ * REMOTEDESK_RDP_UDP_RELEASE). Synchronous and session-free: the host editor reads it before any connection.
+ */
+napi_value NapiRdpUdpBuildAllowed(napi_env env, napi_callback_info) {
+    napi_value result;
+    napi_get_boolean(env, Rdp::ExperimentalUdpAllowed(), &result);
+    return result;
+}
+
+/**
+ * NAPI: rdpGraphicsModeBuildAllowed(): boolean
+ *
+ * Whether this build honours the per-host RDP graphics mode (Debug, or a release configured with
+ * REMOTEDESK_RDP_GRAPHICS_MODE_RELEASE). Synchronous and session-free: the host editor reads it before any connection.
+ */
+napi_value NapiRdpGraphicsModeBuildAllowed(napi_env env, napi_callback_info) {
+    napi_value result;
+    napi_get_boolean(env, RdpPerformancePolicy::ExperimentalGraphicsModeAllowed(), &result);
+    return result;
+}
+
+/**
  * NAPI: getRdpRenderStats(sessionId: number): RdpRenderStats
  */
 napi_value NapiGetSessionTrafficStats(napi_env env, napi_callback_info info) {
@@ -4012,6 +4500,44 @@ napi_value NapiGetSessionTrafficStats(napi_env env, napi_callback_info info) {
     SetObjectDouble(env, result, "txHigh", static_cast<uint32_t>(snapshot.sent >> 32));
     SetObjectDouble(env, result, "txLow", static_cast<uint32_t>(snapshot.sent));
     return result;
+}
+
+napi_value NapiGetRdpLastRejectedCertificate(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value args[1];
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+
+    int32_t sessionId = 0;
+    if (argc > 0) {
+        napi_get_value_int32(env, args[0], &sessionId);
+    }
+
+    RdpCertificateInfo cert;
+    bool found = false;
+    const auto lookup = g_sessionRegistry.find(sessionId);
+    const std::shared_ptr<SessionContext> session =
+        lookup == g_sessionRegistry.end() ? nullptr : lookup->second;
+    if (session && session->protocolName == "rdp" &&
+        session->lifecycle.load(std::memory_order_acquire) ==
+            SessionContext::Lifecycle::Active) {
+        std::shared_ptr<ProtocolAdapter> protocolAdapter;
+        {
+            std::lock_guard<std::mutex> adapterLock(session->adapterMutex);
+            protocolAdapter = session->adapter;
+        }
+        auto adapter = std::dynamic_pointer_cast<FreeRdpAdapter>(protocolAdapter);
+        if (adapter && session->lifecycle.load(std::memory_order_acquire) ==
+                SessionContext::Lifecycle::Active) {
+            found = adapter->getLastRejectedCertificate(cert);
+        }
+    }
+
+    if (!found) {
+        napi_value nullResult;
+        napi_get_null(env, &nullResult);
+        return nullResult;
+    }
+    return CreateRdpCertificateInfoValue(env, cert);
 }
 
 napi_value NapiGetRdpRenderStats(napi_env env, napi_callback_info info) {
@@ -4118,6 +4644,7 @@ napi_value NapiGetRdpRenderStats(napi_env env, napi_callback_info info) {
     SetObjectBool(env, result, "desktopResizeInProgress", stats.desktopResizeInProgress);
     SetObjectBool(env, result, "gfxChannelConnected", stats.gfxChannelConnected);
     SetObjectBool(env, result, "displayControlReady", stats.displayControlReady);
+    SetObjectBool(env, result, "touchInputReady", stats.touchInputReady);
     SetObjectBool(env, result, "displayControlDisabled", stats.displayControlDisabled);
     SetObjectInt32(env, result, "displayRequestedWidth", stats.displayRequestedWidth);
     SetObjectInt32(env, result, "displayRequestedHeight", stats.displayRequestedHeight);
@@ -4144,10 +4671,41 @@ napi_value NapiGetRdpRenderStats(napi_env env, napi_callback_info info) {
     SetObjectInt64(env, result, "inputDroppedMouseMoves", stats.inputDroppedMouseMoves);
     SetObjectInt64(env, result, "inputNonDisposableOverflow", stats.inputNonDisposableOverflow);
     SetObjectString(env, result, "graphicsMode", stats.graphicsMode);
+    const RdpH264CapabilitySnapshot& h264 = stats.h264Capabilities;
+    SetObjectBool(env, result, "h264Avc420Enabled", h264.avc420Enabled);
+    SetObjectBool(env, result, "h264Avc444Enabled", h264.avc444Enabled);
+    SetObjectBool(env, result, "h264DirectTextureEnabled", h264.directTextureEnabled);
+    SetObjectBool(env, result, "h264PerformanceEvidenceAvailable", h264.performanceEvidenceAvailable);
+    SetObjectInt32(env, result, "h264PerformanceGainPermille", h264.performanceGainPermille);
+    SetObjectInt32(env, result, "h264RequiredPerformanceGainPermille", kRdpH264RequiredPerformanceGainPermille);
+    SetObjectString(env, result, "h264Avc420Reason", RdpH264GateReasonName(h264.avc420Reason));
+    SetObjectString(env, result, "h264Avc444Reason", RdpH264GateReasonName(h264.avc444Reason));
+    SetObjectString(env, result, "h264DirectTextureReason", RdpH264GateReasonName(h264.directTextureReason));
+    napi_value udp = nullptr;
+    if (napi_create_object(env, &udp) == napi_ok && udp != nullptr) {
+        SetObjectBool(env, udp, "buildSupported", stats.udp.buildSupported);
+        SetObjectBool(env, udp, "experimentalAllowed", stats.udp.experimentalAllowed);
+        SetObjectBool(env, udp, "policyRequested", stats.udp.policyRequested);
+        SetObjectBool(env, udp, "routeEligible", stats.udp.routeEligible);
+        SetObjectBool(env, udp, "serverOffered", stats.udp.serverOffered);
+        SetObjectBool(env, udp, "failedAfterReady", stats.udp.failedAfterReady);
+        SetObjectInt64(env, udp, "tunnelState", static_cast<int64_t>(stats.udp.tunnelState));
+        SetObjectInt64(env, udp, "fallbackReason", static_cast<int64_t>(stats.udp.fallbackReason));
+        SetObjectInt64(env, udp, "udpVersion", static_cast<int64_t>(stats.udp.udpVersion));
+        SetObjectInt64(env, udp, "channelMigrations", static_cast<int64_t>(stats.udp.channelMigrations));
+        SetObjectInt64(env, udp, "wireBytesSent", static_cast<int64_t>(stats.udp.wireBytesSent));
+        SetObjectInt64(env, udp, "wireBytesReceived", static_cast<int64_t>(stats.udp.wireBytesReceived));
+        SetObjectInt64(env, udp, "channelBytesSent", static_cast<int64_t>(stats.udp.channelBytesSent));
+        SetObjectInt64(env, udp, "channelBytesReceived", static_cast<int64_t>(stats.udp.channelBytesReceived));
+        SetObjectInt64(env, udp, "channelMask", static_cast<int64_t>(stats.udp.channelMask));
+        SetObjectInt64(env, udp, "silenceMs", static_cast<int64_t>(stats.udp.silenceMs));
+        napi_set_named_property(env, result, "udp", udp);
+    }
     napi_value gfxEvidence = nullptr;
     if (napi_create_object(env, &gfxEvidence) == napi_ok && gfxEvidence != nullptr) {
         const RdpGfxEvidenceStats& gfx = stats.gfxEvidence;
         SetObjectBool(env, gfxEvidence, "requestedApplied", gfx.requestedApplied);
+        SetObjectString(env, gfxEvidence, "userGraphicsMode", gfx.userGraphicsMode);
         SetObjectBool(env, gfxEvidence, "compiledGfx", gfx.compiledGfx);
         SetObjectBool(env, gfxEvidence, "compiledH264", gfx.compiledH264);
         SetObjectBool(env, gfxEvidence, "h264PathSafe", gfx.h264PathSafe);
@@ -4175,6 +4733,26 @@ napi_value NapiGetRdpRenderStats(napi_env env, napi_callback_info info) {
                        static_cast<int64_t>(gfx.unknownCodecCommands));
         SetObjectInt64(env, gfxEvidence, "wireCodecMask", static_cast<int64_t>(gfx.wireCodecMask));
         SetObjectString(env, gfxEvidence, "wireCodec", gfx.wireCodec);
+        SetObjectInt64(env, gfxEvidence, "surfaceBitsOtherCommands",
+                       static_cast<int64_t>(gfx.surfaceBitsOtherCommands));
+        napi_value codecs = nullptr;
+        if (napi_create_array_with_length(env, gfx.codecs.size(), &codecs) == napi_ok && codecs != nullptr) {
+            for (size_t index = 0; index < gfx.codecs.size(); ++index) {
+                const RdpWireCodecStats& codec = gfx.codecs[index];
+                napi_value item = nullptr;
+                if (napi_create_object(env, &item) != napi_ok || item == nullptr) {
+                    continue;
+                }
+                SetObjectString(env, item, "codec", codec.codec);
+                SetObjectInt64(env, item, "commands", static_cast<int64_t>(codec.commands));
+                SetObjectInt64(env, item, "bytes", static_cast<int64_t>(codec.bytes));
+                SetObjectInt64(env, item, "decodeUs", static_cast<int64_t>(codec.decodeUs));
+                SetObjectInt64(env, item, "decodeMaxUs", static_cast<int64_t>(codec.decodeMaxUs));
+                SetObjectInt64(env, item, "failures", static_cast<int64_t>(codec.failures));
+                napi_set_element(env, codecs, static_cast<uint32_t>(index), item);
+            }
+            napi_set_named_property(env, gfxEvidence, "codecs", codecs);
+        }
         napi_set_named_property(env, result, "gfxEvidence", gfxEvidence);
     }
     return result;
@@ -4247,6 +4825,54 @@ napi_value NapiSynchronizeRdpRendererGeometry(napi_env env, napi_callback_info i
     }
     napi_value result;
     napi_get_boolean(env, synchronized, &result);
+    return result;
+}
+
+/** NAPI: getRdpRemoteMonitorRects(sessionId): RdpRemoteMonitorRect[] */
+napi_value NapiGetRdpRemoteMonitorRects(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value args[1] = {};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    RdpRemoteMonitorLayout layout;
+    int32_t sessionId = 0;
+    double rawId = 0;
+    if (argc == 1 && napi_get_value_double(env, args[0], &rawId) == napi_ok &&
+        napi_get_value_int32(env, args[0], &sessionId) == napi_ok && sessionId > 0 && rawId == sessionId) {
+        const auto it = g_sessionRegistry.find(sessionId);
+        const auto session = it == g_sessionRegistry.end() ? nullptr : it->second;
+        if (session && session->protocolName == "rdp" &&
+            session->lifecycle.load(std::memory_order_acquire) == SessionContext::Lifecycle::Active) {
+            std::shared_ptr<ProtocolAdapter> protocolAdapter;
+            {
+                std::lock_guard<std::mutex> lock(session->adapterMutex);
+                protocolAdapter = session->adapter;
+            }
+            const auto adapter = std::dynamic_pointer_cast<FreeRdpAdapter>(protocolAdapter);
+            if (adapter && session->lifecycle.load(std::memory_order_acquire) == SessionContext::Lifecycle::Active) {
+                layout = adapter->getRemoteMonitorLayout();
+            }
+        }
+    }
+    napi_value result = nullptr;
+    if (napi_create_array_with_length(env, layout.count, &result) != napi_ok) { return nullptr; }
+    for (uint32_t i = 0; i < layout.count; ++i) {
+        const auto& rect = layout.rects[i];
+        napi_value entry = nullptr;
+        if (napi_create_object(env, &entry) != napi_ok) { return nullptr; }
+        const auto setInt = [&](const char* name, int32_t number) {
+            napi_value value = nullptr;
+            napi_create_int32(env, number, &value);
+            napi_set_named_property(env, entry, name, value);
+        };
+        setInt("left", rect.left);
+        setInt("top", rect.top);
+        setInt("right", rect.right);
+        setInt("bottom", rect.bottom);
+        napi_value primary = nullptr;
+        napi_get_boolean(env, rect.primary, &primary);
+        napi_set_named_property(env, entry, "primary", primary);
+        napi_set_element(env, result, i, entry);
+    }
     return result;
 }
 
@@ -4331,6 +4957,43 @@ napi_value NapiCancelRdpDisplayLayout(napi_env env, napi_callback_info info) {
     return result;
 }
 
+/** NAPI: requestVncViewSize(sessionId, widthPx, heightPx, retina): {accepted, code} — Mac 高性能 follows the view. */
+napi_value NapiRequestVncViewSize(napi_env env, napi_callback_info info) {
+    size_t argc = 4;
+    napi_value args[4];
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    int32_t sessionId = 0;
+    int32_t width = 0;
+    int32_t height = 0;
+    bool retina = false;
+    if (argc > 3) {
+        napi_get_value_int32(env, args[0], &sessionId);
+        napi_get_value_int32(env, args[1], &width);
+        napi_get_value_int32(env, args[2], &height);
+        napi_get_value_bool(env, args[3], &retina);
+    }
+    VncOperationResult outcome{VncOperationStatus::NotReady, "E-VNC-SESSION-NOT-ACTIVE"};
+    const auto lookup = g_sessionRegistry.find(sessionId);
+    const std::shared_ptr<SessionContext> session =
+        lookup == g_sessionRegistry.end() ? nullptr : lookup->second;
+    if (session && session->protocolName == "vnc" &&
+        session->lifecycle.load(std::memory_order_acquire) == SessionContext::Lifecycle::Active) {
+        std::shared_ptr<ProtocolAdapter> protocolAdapter;
+        {
+            std::lock_guard<std::mutex> adapterLock(session->adapterMutex);
+            protocolAdapter = session->adapter;
+        }
+        if (auto vnc = std::dynamic_pointer_cast<VncAdapter>(protocolAdapter)) {
+            outcome = vnc->requestViewSize(width, height, retina);
+        }
+    }
+    napi_value result;
+    napi_create_object(env, &result);
+    SetObjectBool(env, result, "accepted", outcome.accepted());
+    SetObjectString(env, result, "code", outcome.code);
+    return result;
+}
+
 /** NAPI: generic desktop-session diagnostics; the RustDesk name remains an alias. */
 napi_value NapiGetSessionDiagnostics(napi_env env, napi_callback_info info) {
     size_t argc = 1;
@@ -4347,6 +5010,7 @@ napi_value NapiGetSessionDiagnostics(napi_env env, napi_callback_info info) {
     SessionDiagnosticsCounters* counters = nullptr;
     bool sessionActive = false;
     bool vncSession = false;
+    VncEngineRuntimeDiagnostics vncRuntime;
     bool rdpSession = false;
     auto it = g_sessionRegistry.find(sessionId);
     if (it != g_sessionRegistry.end() && it->second) {
@@ -4376,6 +5040,16 @@ napi_value NapiGetSessionDiagnostics(napi_env env, napi_callback_info info) {
             nativeStats.lastFrameAtMs = counters->lastFrameAtMs.load(std::memory_order_acquire);
             nativeStats.width = counters->lastWidth.load(std::memory_order_acquire);
             nativeStats.height = counters->lastHeight.load(std::memory_order_acquire);
+            // Engine wire counters are live from TCP connect onward, so a
+            // session stuck before its first frame still reports progress.
+            std::shared_ptr<ProtocolAdapter> vncProtocolAdapter;
+            {
+                std::lock_guard<std::mutex> adapterLock(session->adapterMutex);
+                vncProtocolAdapter = session->adapter;
+            }
+            if (auto vnc = std::dynamic_pointer_cast<VncAdapter>(vncProtocolAdapter)) {
+                vncRuntime = vnc->runtimeDiagnostics();
+            }
         }
         if (it->second->protocolName == "rdp" && it->second->adapter) {
             sessionActive = session->lifecycle.load(std::memory_order_acquire) ==
@@ -4484,6 +5158,7 @@ napi_value NapiGetSessionDiagnostics(napi_env env, napi_callback_info info) {
                    static_cast<int64_t>(nativeStats.qualityAppliedGeneration));
     SetObjectInt32(env, result, "qualityUpdateStatus", nativeStats.qualityUpdateStatus);
     SetObjectBool(env, result, "peerInstalled", nativeStats.peerInstalled);
+    SetObjectInt32(env, result, "peerInstalledState", nativeStats.peerInstalledState);
     SetObjectInt32(env, result, "peerSasState", nativeStats.peerSasState);
     SetObjectInt32(env, result, "peerScrollWire", nativeStats.peerScrollWire);
     SetObjectInt32(env, result, "virtualDisplayImpl", nativeStats.virtualDisplayImpl);
@@ -4493,6 +5168,9 @@ napi_value NapiGetSessionDiagnostics(napi_env env, napi_callback_info info) {
     SetObjectBool(env, result, "privacySupported", nativeStats.privacySupported);
     SetObjectInt32(env, result, "privacyState", nativeStats.privacyState);
     SetObjectInt64(env, result, "privacyGeneration", static_cast<int64_t>(nativeStats.privacyGeneration));
+    SetObjectInt32(env, result, "privacyImplMask", static_cast<int32_t>(nativeStats.privacyImplMask));
+    SetObjectInt32(env, result, "privacyAnswerImpl", nativeStats.privacyAnswerImpl);
+    SetObjectInt32(env, result, "privacyDetailsCode", nativeStats.privacyDetailsCode);
     SetObjectInt64(env, result, "videoMessages", static_cast<int64_t>(
         vncSession && counters ? counters->ingressFrames.load(std::memory_order_acquire) :
         nativeStats.videoMessages));
@@ -4601,6 +5279,50 @@ napi_value NapiGetSessionDiagnostics(napi_env env, napi_callback_info info) {
         counters ? counters->lastDirtyWidth.load(std::memory_order_acquire) : 0);
     SetObjectInt32(env, result, "lastDirtyHeight",
         counters ? counters->lastDirtyHeight.load(std::memory_order_acquire) : 0);
+    if (vncSession) {
+        SetObjectInt64(env, result, "vncWireReadBytes", static_cast<int64_t>(vncRuntime.wireReadBytes));
+        SetObjectInt64(env, result, "vncWireWriteBytes", static_cast<int64_t>(vncRuntime.wireWriteBytes));
+        SetObjectInt64(env, result, "vncServerMessages", static_cast<int64_t>(vncRuntime.serverMessages));
+        SetObjectInt64(env, result, "vncFramebufferUpdates",
+                       static_cast<int64_t>(vncRuntime.framebufferUpdates));
+        SetObjectInt64(env, result, "vncFramebufferRequests",
+                       static_cast<int64_t>(vncRuntime.framebufferRequests));
+        SetObjectInt64(env, result, "vncDeferredRequests",
+                       static_cast<int64_t>(vncRuntime.deferredRequests));
+        SetObjectInt64(env, result, "vncServerTimeouts", static_cast<int64_t>(vncRuntime.serverTimeouts));
+        SetObjectInt64(env, result, "vncRequestReissues", static_cast<int64_t>(vncRuntime.requestReissues));
+        std::string securityOffered;
+        for (uint64_t packed = vncRuntime.securityTypesOffered; packed != 0; packed >>= 8) {
+            if (!securityOffered.empty()) securityOffered += ',';
+            securityOffered += std::to_string(packed & 0xffU);
+        }
+        SetObjectString(env, result, "vncSecurityTypesOffered", securityOffered);
+        SetObjectInt32(env, result, "vncSourceEncoding",
+                       counters ? counters->sourceEncoding.load(std::memory_order_acquire) : -1);
+        SetObjectBool(env, result, "vncFirstPixelOverdue", vncRuntime.firstPixelOverdue);
+        SetObjectInt32(env, result, "vncFirstFrameSamples", vncRuntime.firstFrameSamples);
+        SetObjectInt32(env, result, "vncFirstFrameLitSamples", vncRuntime.firstFrameLitSamples);
+        SetObjectBool(env, result, "vncFlowAdvertised", vncRuntime.flowAdvertised);
+        SetObjectInt32(env, result, "vncFlowMode", vncRuntime.flowMode);
+        SetObjectBool(env, result, "vncFlowPeerContinuous", vncRuntime.flowPeerContinuous);
+        SetObjectBool(env, result, "vncFlowFenceConfirmed", vncRuntime.flowFenceConfirmed);
+        SetObjectBool(env, result, "vncRawQueueAvailable", vncRuntime.rawQueueAvailable);
+        SetObjectInt64(env, result, "vncRawQueueSubmitted", static_cast<int64_t>(vncRuntime.rawQueueSubmitted));
+        SetObjectInt64(env, result, "vncRawQueueDequeued", static_cast<int64_t>(vncRuntime.rawQueueDequeued));
+        SetObjectInt64(env, result, "vncRawQueueSuperseded", static_cast<int64_t>(vncRuntime.rawQueueSuperseded));
+        SetObjectInt64(env, result, "vncRawQueueRejected", static_cast<int64_t>(vncRuntime.rawQueueRejected));
+        SetObjectInt64(env, result, "vncRawQueueCopiedBytes", static_cast<int64_t>(vncRuntime.rawQueueCopiedBytes));
+        SetObjectInt64(env, result, "vncRawQueuePendingBytes", static_cast<int64_t>(vncRuntime.rawQueuePendingBytes));
+        SetObjectInt64(env, result, "vncRawQueueInFlightBytes", static_cast<int64_t>(vncRuntime.rawQueueInFlightBytes));
+        SetObjectInt64(env, result, "vncRawQueuePeakOwnedBytes", static_cast<int64_t>(vncRuntime.rawQueuePeakOwnedBytes));
+        SetObjectInt32(env, result, "vncServerInitWidth", vncRuntime.serverInitWidth);
+        SetObjectInt32(env, result, "vncServerInitHeight", vncRuntime.serverInitHeight);
+        SetObjectString(env, result, "vncPhase",
+                        vncHandshakePhaseName(static_cast<VncHandshakePhase>(vncRuntime.phase)));
+        SetObjectInt32(env, result, "vncRfbMinor", vncRuntime.rfbMinor);
+        SetObjectBool(env, result, "vncAppleRfb", vncRuntime.appleRfb);
+        SetObjectInt32(env, result, "vncSecurityType", vncRuntime.securityType);
+    }
     SetObjectString(env, result, "requestedColorDepth", vncSession && it != g_sessionRegistry.end() ?
         it->second->vncRequestedColorDepth : "");
     SetObjectInt32(env, result, "effectiveColorDepth",
@@ -4646,9 +5368,13 @@ napi_value NapiGetSessionDiagnostics(napi_env env, napi_callback_info info) {
     SetObjectInt64(env, result, "droppedFrames", static_cast<int64_t>(decoder.droppedFrames));
     const int sourceEncoding = counters ?
         counters->sourceEncoding.load(std::memory_order_acquire) : -1;
-    const std::string vncBackend = sourceEncoding == VncRfbProtocol::kZrleEncoding ? "ZRLE" :
-        (sourceEncoding == VncRfbProtocol::kCopyRectEncoding ? "CopyRect" :
-         (sourceEncoding == VncRfbProtocol::kRawEncoding ? "RAW" : "等待服务器"));
+    const bool sourceHasJpeg = counters && counters->sourceHasJpeg.load(std::memory_order_acquire);
+    const std::string vncBackend = sourceHasJpeg ?
+        (sourceEncoding == VncRfbProtocol::kTightEncoding ? "tight_jpeg" : "mixed_jpeg") : sourceEncoding == VncRfbProtocol::kZrleEncoding ? "zrle" :
+        (sourceEncoding == VncRfbProtocol::kHextileEncoding ? "Hextile" :
+         (sourceEncoding == VncRfbProtocol::kTightEncoding ? "tight_lossless" :
+         (sourceEncoding == VncRfbProtocol::kCopyRectEncoding ? "CopyRect" :
+         (sourceEncoding == VncRfbProtocol::kRawEncoding ? "raw" : "waiting"))));
     SetObjectString(env, result, "decoderBackend", vncSession ? vncBackend :
         (rdpSession ? "gdi" :
          (decoder.valid && decoder.ready ? (decoder.software ? "software" : "hardware") : "unknown")));
@@ -4769,7 +5495,7 @@ napi_value NapiGetLocalResourceStats(napi_env env, napi_callback_info info) {
     static LocalResourceSampleState state;
     if (!includePro) {
         std::lock_guard<std::mutex> lock(sampleMutex);
-        // Turning 专业性能数据 off also discards the CPU baseline. Re-enabling it
+        // Turning Pro off also discards the CPU baseline. Re-enabling Pro
         // must start with an unavailable first sample instead of reporting a
         // stale interval measured while the HUD was hidden.
         state = LocalResourceSampleState();
@@ -4998,8 +5724,8 @@ napi_value NapiConnect(napi_env env, napi_callback_info info) {
     } admission;
 
     try {
-    size_t argc = 1;
-    napi_value args[1];
+    size_t argc = 2;
+    napi_value args[2];
     napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
 
     napi_valuetype configType = napi_undefined;
@@ -5008,6 +5734,12 @@ napi_value NapiConnect(napi_env env, napi_callback_info info) {
         napi_value errVal;
         napi_create_int32(env, -2, &errVal);
         return errVal;
+    }
+
+    bool workspaceWithoutSurface = false;
+    if (argc > 1 && napi_get_value_bool(env, args[1], &workspaceWithoutSurface) != napi_ok) {
+        napi_throw_type_error(env, nullptr, "workspaceWithoutSurface must be a boolean");
+        return nullptr;
     }
 
     // 解析 config 对象
@@ -5099,7 +5831,7 @@ napi_value NapiConnect(napi_env env, napi_callback_info info) {
     const bool isSsh = protocolName == "ssh";
     const bool isRustDesk = protocolName == "rustdesk";
     const bool isVnc = protocolName == "vnc";
-    getString("host", cfg.host, remotedesk::endpoint::kMaxInputLength);
+    getString("host", cfg.host, isRustDesk ? remotedesk::rustdesk_transport::kMaxInputLength : remotedesk::endpoint::kMaxInputLength);
     bool hasPort = false;
     getInt("port", cfg.port, &hasPort);
     getString("username", cfg.username);
@@ -5140,13 +5872,25 @@ napi_value NapiConnect(napi_env env, napi_callback_info info) {
         getString("clientHostname", cfg.clientHostname, 253);
         getString("rdpEndpointMode", cfg.rdpEndpointMode, 64);
         getString("rdpGatewayTransport", cfg.rdpGatewayTransport, 64);
+        getString("rdpTransportPolicy", cfg.rdpTransportPolicy, 8);
+        if (cfg.rdpTransportPolicy != "tcp" && cfg.rdpTransportPolicy != "auto") {
+            invalidConfigField = true;
+        }
+        getString("rdpGraphicsMode", cfg.rdpGraphicsMode, 16);
+        if (!RdpPerformancePolicy::IsKnownUserGraphicsModeName(cfg.rdpGraphicsMode)) {
+            invalidConfigField = true;
+        }
         getString("rdpGatewayServerName", cfg.rdpGatewayServerName,
                   remotedesk::endpoint::kMaxInputLength);
+        // RDP-20: a separate RD Gateway account; absent fields keep the Gateway on the host's account.
+        getBool("rdpGatewaySeparateCredentials", cfg.rdpGatewaySeparateCredentials);
+        getString("rdpGatewayUsername", cfg.rdpGatewayUsername, 512);
+        getString("rdpGatewayPassword", cfg.rdpGatewayPassword, 4096);
+        getString("rdpGatewayDomain", cfg.rdpGatewayDomain, 512);
         getInt("monitorCount", cfg.monitorCount);
         getBool("multiMonitor", cfg.multiMonitor);
         getInt("colorDepth", cfg.colorDepth);
         getInt("rdpDesktopScaleFactor", cfg.rdpDesktopScaleFactor);
-        if (protocolName == "rdp") getBool("rdpSecurityKeyRedirect", cfg.rdpSecurityKeyRedirect);
         getInt("rdpDeviceScaleFactor", cfg.rdpDeviceScaleFactor);
         getInt("rdpDesktopPhysicalWidthMm", cfg.rdpDesktopPhysicalWidthMm);
         getInt("rdpDesktopPhysicalHeightMm", cfg.rdpDesktopPhysicalHeightMm);
@@ -5208,9 +5952,13 @@ napi_value NapiConnect(napi_env env, napi_callback_info info) {
         getString("authMethod", cfg.authMethod);
         getString("privateKeyPem", cfg.privateKeyPem);
         getString("privateKeyPassphrase", cfg.privateKeyPassphrase);
+        getBool("sshLegacyAlgorithms", cfg.sshLegacyAlgorithms);
+        getBool("sshCompression", cfg.sshCompression);
+        getBool("sshAgentForwarding", cfg.sshAgentForwarding);
         getString("expectedHostKeyRawBase64", cfg.expectedHostKeyRawBase64);
         getString("expectedHostKeyFingerprintSha256", cfg.expectedHostKeyFingerprintSha256);
         getBool("sshHostKeyPromptEnabled", cfg.sshHostKeyPromptEnabled);
+        getBool("sshTargetHostKeyStrict", cfg.sshTargetHostKeyStrict);
         getString("sshTrustHostId", cfg.sshTrustHostId);
         getString("sshHostKeyRouteIdentity", cfg.sshHostKeyRouteIdentity, 4096);
         getString("sshJumpHostKeyRawBase64", cfg.sshJumpHostKeyRawBase64);
@@ -5228,6 +5976,8 @@ napi_value NapiConnect(napi_env env, napi_callback_info info) {
         getInt("sshProxyPort", cfg.sshProxyPort);
         getString("sshProxyUsername", cfg.sshProxyUsername);
         getString("sshProxyPassword", cfg.sshProxyPassword);
+        getString("sshRustDeskServerKey", cfg.sshRustDeskServerKey, 4096);
+        getString("sshRustDeskToken", cfg.sshRustDeskToken, 4096);
         getString("sshProxyAuthMethod", cfg.sshProxyAuthMethod);
         getString("sshProxyPrivateKeyPem", cfg.sshProxyPrivateKeyPem);
         getString("sshProxyPrivateKeyPassphrase", cfg.sshProxyPrivateKeyPassphrase);
@@ -5271,6 +6021,7 @@ napi_value NapiConnect(napi_env env, napi_callback_info info) {
     if (isRdp || isRustDesk) {
         getBool("rdAudioEnabled", cfg.rdAudioEnabled);
         getBool("rdClipboardEnabled", cfg.rdClipboardEnabled);
+        getBool("micEnabled", cfg.micEnabled);
     } else {
         // ConnectionConfig predates VNC/SSH and defaults remote audio on.
         // Those protocols do not own this shared media flag.
@@ -5280,6 +6031,10 @@ napi_value NapiConnect(napi_env env, napi_callback_info info) {
     if (isRdp) {
         getString("rdDriveName", cfg.rdDriveName);
         getString("rdDrivePath", cfg.rdDrivePath);
+        // RDP-20: further shared folders, [name, path, ...]; anything malformed rejects the config.
+        if (!ReadRdpDriveExtraPairs(env, args[0], "rdDriveExtras", cfg.rdDriveExtras)) {
+            invalidConfigField = true;
+        }
         getString("expectedRdpCertificateFingerprintSha256",
                   cfg.expectedRdpCertificateFingerprintSha256);
         getString("expectedRdpGatewayCertificateFingerprintSha256",
@@ -5324,8 +6079,12 @@ napi_value NapiConnect(napi_env env, napi_callback_info info) {
         getString("vncPreferredEncoding", cfg.vncPreferredEncoding);
         getString("vncColorDepth", cfg.vncColorDepth);
         getInt("vncFrameRateLimit", cfg.vncFrameRateLimit);
+        getInt("vncJpegQuality", cfg.vncJpegQuality);
+        getBool("vncJpegEnabled", cfg.vncJpegEnabled);
         getString("vncExpectedCertificateFingerprintSha256",
                   cfg.vncExpectedCertificateFingerprintSha256);
+        getString("vncExpectedRsaAesKeyFingerprintSha256",
+                  cfg.vncExpectedRsaAesKeyFingerprintSha256);
     }
 
     if (isRustDesk && cfg.rdConnectionStrategy.empty()) {
@@ -5377,7 +6136,7 @@ napi_value NapiConnect(napi_env env, napi_callback_info info) {
     if ((isRdp || isSsh) && !hasGatewayPort) cfg.gatewayPort = 443;
     if (isRdp && cfg.colorDepth == 0) cfg.colorDepth = 32;
     if (isRustDesk) {
-        if (cfg.rdImageQuality < 0 || cfg.rdImageQuality > 2) cfg.rdImageQuality = 1;
+        cfg.rdImageQuality = RustDeskImageQualityPolicy::Normalize(cfg.rdImageQuality);
         if (cfg.rdFps < 0 || cfg.rdFps > 120) cfg.rdFps = 0;
         if (cfg.rdPasswordMode != 1) cfg.rdPasswordMode = 0;
         if (cfg.rdAuthMode != 1) cfg.rdAuthMode = 0;
@@ -5396,17 +6155,6 @@ napi_value NapiConnect(napi_env env, napi_callback_info info) {
         if (cfg.vncConnectTimeoutMs <= 0 || cfg.vncConnectTimeoutMs > 120000) cfg.vncConnectTimeoutMs = 10000;
         if (cfg.vncAuthTimeoutMs <= 0 || cfg.vncAuthTimeoutMs > 120000) cfg.vncAuthTimeoutMs = 15000;
         if (cfg.vncFirstFrameTimeoutMs <= 0 || cfg.vncFirstFrameTimeoutMs > 120000) cfg.vncFirstFrameTimeoutMs = 15000;
-        if (cfg.vncImageQualityPreset != "speed" && cfg.vncImageQualityPreset != "quality") {
-            cfg.vncImageQualityPreset = "balanced";
-        }
-        if (cfg.vncPreferredEncoding != "raw" && cfg.vncPreferredEncoding != "zrle") {
-            cfg.vncPreferredEncoding = "auto";
-        }
-        if (cfg.vncColorDepth != "32" && cfg.vncColorDepth != "16" && cfg.vncColorDepth != "8") {
-            cfg.vncColorDepth = "auto";
-        }
-        if (cfg.vncFrameRateLimit != 0 && cfg.vncFrameRateLimit != 15 &&
-            cfg.vncFrameRateLimit != 60) cfg.vncFrameRateLimit = 30;
         if (cfg.vncSecurityPolicy != "secure_only" && cfg.vncSecurityPolicy != "trusted_network" &&
             cfg.vncSecurityPolicy != "allow_plaintext") cfg.vncSecurityPolicy = "secure_only";
     }
@@ -5431,7 +6179,13 @@ napi_value NapiConnect(napi_env env, napi_callback_info info) {
     }
 
     bool endpointValid = true;
-    if (protocolName == "rdp" || protocolName == "ssh" || protocolName == "rustdesk") {
+    if (isRustDesk) {
+        endpointValid = remotedesk::rustdesk_transport::NormalizeEndpoint(
+            cfg.host, cfg.port, cfg.rdDirectIp);
+        if (endpointValid && !cfg.rdDirectIp) {
+            endpointValid = remotedesk::rustdesk_transport::NormalizeRelayOverride(cfg.rdRelayHost, cfg.rdRelayPort);
+        }
+    } else if (protocolName == "rdp" || protocolName == "ssh") {
         endpointValid = NormalizePersistedEndpoint(cfg.host, cfg.port);
     } else if (protocolName == "vnc") {
         if (cfg.vncTransport == "direct_tcp") {
@@ -5539,13 +6293,17 @@ napi_value NapiConnect(napi_env env, napi_callback_info info) {
     session->adapter = adapter;
     session->protocolName = protocolName;
     session->explicitPhone = protocolName == "rustdesk" && cfg.rdExplicitPhone;
+    session->rustDeskNativeSoftwareOutput.store(
+        protocolName == "rustdesk" && cfg.rdImageQuality == RustDeskImageQualityPolicy::kMaxQuality,
+        std::memory_order_relaxed);
     if (protocolName == "vnc") {
         session->vncConnectionPath =
             cfg.vncTransport == "ultravnc_repeater" ? "repeater" : "direct";
         session->vncRequestedColorDepth = cfg.vncColorDepth;
+        session->vncWorkspaceFrameDemand.emplace(workspaceWithoutSurface);
     }
 
-    int sessionId = g_nextSessionId++;
+    int sessionId = AllocateNativeSessionId();
     session->sessionId = static_cast<uint64_t>(sessionId);
     session->generation = g_nextSessionGeneration.fetch_add(1, std::memory_order_acq_rel);
     session->ownerToken = g_nextSessionOwnerToken.fetch_add(1, std::memory_order_acq_rel);
@@ -5585,10 +6343,13 @@ napi_value NapiConnect(napi_env env, napi_callback_info info) {
         const std::weak_ptr<SshAdapter> weakSshAdapter = sshAdapter;
         if (g_sshNativeFacade.registerSession(handle, cfg.host, cfg.port, sshAdapter,
             [weakSshAdapter](bool available, uint64_t networkGeneration) {
-                const std::shared_ptr<SshAdapter> adapter = weakSshAdapter.lock();
-                if (adapter) {
-                    adapter->onNetworkChanged(available, networkGeneration);
-                }
+                const auto deliver = [weakSshAdapter, available, networkGeneration]() {
+                    const std::shared_ptr<SshAdapter> adapter = weakSshAdapter.lock();
+                    if (adapter) {
+                        adapter->onNetworkChanged(available, networkGeneration);
+                    }
+                };
+                deliver();
             }) != SshSessionManagerResult::Ok) {
             admission.rollback();
             napi_value errVal;
@@ -5601,7 +6362,7 @@ napi_value NapiConnect(napi_env env, napi_callback_info info) {
         // R0: existing desktop protocols keep their established activation
         // order for compatibility. SSH commits the same context only after
         // its synchronous connect succeeds below.
-        if (!ActivateSessionContext(adapter, session->identity())) {
+        if (!ActivateSessionContext(adapter, session->identity(), !workspaceWithoutSurface)) {
             // Activation is the admission boundary for decoder/audio/input
             // sinks.  Do not start a protocol worker when that transaction
             // could not publish a complete owner; otherwise the adapter can
@@ -5618,7 +6379,7 @@ napi_value NapiConnect(napi_env env, napi_callback_info info) {
     const std::weak_ptr<ProtocolAdapter> weakAdapter = adapter;
     if (auto* rustdesk = dynamic_cast<RustDeskBridge*>(adapter.get())) {
         rustdesk->setContinuityGenerationCallback(
-            [weakSession, weakAdapter](uint64_t reconnectSessionId,
+            [weakSession, weakAdapter, workspaceWithoutSurface](uint64_t reconnectSessionId,
                                        uint64_t reconnectGeneration,
                                        uint64_t reconnectOwnerToken) {
                 const std::shared_ptr<SessionContext> session = weakSession.lock();
@@ -5657,10 +6418,10 @@ napi_value NapiConnect(napi_env env, napi_callback_info info) {
                 }
                 session->generation.store(reconnectGeneration, std::memory_order_release);
                 const bool activated = ActivateSessionContext(
-                    adapter, session->identity());
+                    adapter, session->identity(), !workspaceWithoutSurface);
                 if (!activated) {
                     session->generation.store(previousGeneration, std::memory_order_release);
-                    (void)ActivateSessionContext(adapter, session->identity());
+                    (void)ActivateSessionContext(adapter, session->identity(), !workspaceWithoutSurface);
                     return false;
                 }
                 OH_LOG_INFO(LOG_APP,
@@ -5696,7 +6457,9 @@ napi_value NapiConnect(napi_env env, napi_callback_info info) {
                     const SshSessionHandle handle {
                         session->sessionId, "shell",
                         session->generation.load(std::memory_order_acquire)};
-                    (void)g_sshNativeFacade.transition(handle, state, eventType, "{}");
+                    if (g_sshNativeFacade.transition(handle, state, eventType, "{}") == SshSessionManagerResult::Ok) {
+                        SshLifecycleNapi::Publish(session->sessionId, handle.generation);
+                    }
                 });
         }
     }
@@ -5716,6 +6479,27 @@ napi_value NapiConnect(napi_env env, napi_callback_info info) {
         });
     }
 
+    if (auto* vnc = dynamic_cast<VncAdapter*>(adapter.get())) {
+        // Mac 高性能 presents through its own decoder, never the VNC video
+        // callback below. Record its pictures so the UI learns the canvas and
+        // accepts touch input.
+        vnc->setPresentationTelemetryCallback([weakSession](int width, int height) {
+            const std::shared_ptr<SessionContext> session = weakSession.lock();
+            if (!IsSessionCallbackActive(session)) {
+                return;
+            }
+            const uint64_t nowMs = static_cast<uint64_t>(std::chrono::duration_cast<
+                std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+            session->diagnostics.ingressFrames.fetch_add(1, std::memory_order_relaxed);
+            session->diagnostics.lastCodec.store(static_cast<int>(CodecType::H264), std::memory_order_relaxed);
+            session->diagnostics.lastWidth.store(width, std::memory_order_relaxed);
+            session->diagnostics.lastHeight.store(height, std::memory_order_relaxed);
+            session->diagnostics.lastFrameAtMs.store(nowMs, std::memory_order_release);
+            session->diagnostics.presentedFrames.fetch_add(1, std::memory_order_relaxed);
+            session->diagnostics.lastPresentedAtMs.store(nowMs, std::memory_order_release);
+        });
+    }
+
     if (auto* rdp = dynamic_cast<FreeRdpAdapter*>(adapter.get())) {
         rdp->setVideoTelemetryCallback([weakSession](
             int width, int height, size_t bytes, bool submitted) {
@@ -5726,6 +6510,7 @@ napi_value NapiConnect(napi_env env, napi_callback_info info) {
             const uint64_t nowMs = static_cast<uint64_t>(std::chrono::duration_cast<
                 std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
             session->diagnostics.videoCallbacks.fetch_add(1, std::memory_order_relaxed);
+            session->videoActivity.recordFrame(bytes, width, height);
             session->diagnostics.ingressFrames.fetch_add(1, std::memory_order_relaxed);
             session->diagnostics.ingressBytes.fetch_add(static_cast<uint64_t>(bytes),
                                                         std::memory_order_relaxed);
@@ -5776,9 +6561,8 @@ napi_value NapiConnect(napi_env env, napi_callback_info info) {
         if (!IsSessionCallbackActive(session)) {
             return;
         }
-        // VNC produces a complete raw BGRA framebuffer. It is deliberately
-        // presented through the generation-safe raw renderer and never enters
-        // the shared H.264/VPx decoder pipeline.
+        // VNC produces raw BGRA framebuffers that bypass the H.264/HEVC decoder
+        // and present directly through GLRenderer.
         if (session->protocolName == "vnc" && frame.codec == CodecType::RAW_BGRA) {
             const size_t required = frame.stride > 0 && frame.height > 0 ?
                 static_cast<size_t>(frame.stride) * static_cast<size_t>(frame.height) : 0;
@@ -5805,16 +6589,27 @@ napi_value NapiConnect(napi_env env, napi_callback_info info) {
             session->diagnostics.effectiveColorDepth.store(frame.colorDepth, std::memory_order_relaxed);
             session->diagnostics.sourceEncoding.store(
                 frame.sourceEncoding, std::memory_order_relaxed);
+            session->diagnostics.sourceHasJpeg.store(frame.sourceHasJpeg, std::memory_order_relaxed);
             session->diagnostics.lastFrameAtMs.store(static_cast<uint64_t>(
                 std::chrono::duration_cast<std::chrono::milliseconds>(
                 std::chrono::steady_clock::now().time_since_epoch()).count()),
                 std::memory_order_release);
             // VNC is a raw framebuffer path, but it still counts as active
             // remote video for the background media/PIP registration layer.
-            recordRemoteVideoFrame(frame.size, frame.width, frame.height);
+            session->videoActivity.recordFrame(frame.size, frame.width, frame.height);
             RendererNapi::SetActiveSourceSize(session->identity(), frame.width, frame.height);
             const RdpPresentationTarget target =
                 RendererNapi::GetActivePresentationTarget(session->identity());
+            if (session->vncWorkspaceFrameDemand &&
+                session->vncWorkspaceFrameDemand->load(std::memory_order_acquire) != frame.workspaceRfbTarget.ready()) {
+                return;
+            }
+            if (frame.workspaceRfbTarget.ready() &&
+                (frame.workspaceRfbTarget.rendererGeneration != target.generation ||
+                 frame.workspaceRfbTarget.screenGeneration !=
+                    g_workspaceVncScreenGeneration.load(std::memory_order_acquire))) {
+                return;
+            }
             if (!target.ready()) {
                 session->diagnostics.presentationRejected.fetch_add(1, std::memory_order_relaxed);
                 OH_LOG_WARN(LOG_APP,
@@ -5838,10 +6633,10 @@ napi_value NapiConnect(napi_env env, napi_callback_info info) {
             if (present.presented()) {
                 session->diagnostics.presentedFrames.fetch_add(1, std::memory_order_relaxed);
                 session->diagnostics.decodeOk.fetch_add(1, std::memory_order_relaxed);
-                session->diagnostics.lastPresentedAtMs.store(static_cast<uint64_t>(
-                    std::chrono::duration_cast<std::chrono::milliseconds>(
-                    std::chrono::steady_clock::now().time_since_epoch()).count()),
-                    std::memory_order_release);
+                const uint64_t nowUs = static_cast<uint64_t>(
+                    std::chrono::duration_cast<std::chrono::microseconds>(
+                        std::chrono::steady_clock::now().time_since_epoch()).count());
+                session->diagnostics.lastPresentedAtMs.store(nowUs / 1000, std::memory_order_release);
             } else {
                 session->diagnostics.presentationRejected.fetch_add(1, std::memory_order_relaxed);
             }
@@ -5851,7 +6646,8 @@ napi_value NapiConnect(napi_env env, napi_callback_info info) {
             {
                 std::lock_guard<std::mutex> pressureLock(session->pressureSnapshotMutex);
                 session->videoPerf.recordIngressFrame(
-                    "vnc", frame.width, frame.height, frame.size, true);
+                    "vnc",
+                    frame.width, frame.height, frame.size, true);
                 session->videoPerf.recordDecodeResult(
                     present.presented() ? 0 : -1, 0, 0, 0,
                     session->generation.load(std::memory_order_acquire));
@@ -5934,9 +6730,10 @@ napi_value NapiConnect(napi_env env, napi_callback_info info) {
         session->diagnostics.lastFrameAtMs.store(static_cast<uint64_t>(std::chrono::duration_cast<
             std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count()),
             std::memory_order_release);
-        recordRemoteVideoFrame(frame.size, frame.width, frame.height);
-        session->videoPerf.recordIngressFrame("rustdesk", frame.width, frame.height,
-                                              frame.size, frame.isKeyFrame);
+        session->videoActivity.recordFrame(frame.size, frame.width, frame.height);
+        session->videoPerf.recordIngressFrame(
+            "rustdesk",
+            frame.width, frame.height, frame.size, frame.isKeyFrame);
         const auto decodeStartedAt = std::chrono::steady_clock::now();
         int32_t unseenCodec = -1;
         const int32_t observedCodec = static_cast<int32_t>(frame.codec);
@@ -5945,8 +6742,19 @@ napi_value NapiConnect(napi_env env, napi_callback_info info) {
         if (previousCodec >= 0 && previousCodec != observedCodec) {
             session->diagnostics.codecChanges.fetch_add(1, std::memory_order_relaxed);
         }
-        int ret = DecoderNapi::DecodeActiveNative(session->identity(), decodeFrame);
+        const auto owner = session->identity();
+        const int ret = DecoderNapi::DecodeActiveNative(owner, decodeFrame,
+            session->rustDeskNativeSoftwareOutput.load(std::memory_order_relaxed),
+            session->protocolName == "rustdesk");
         session->diagnostics.lastDecodeResult.store(ret, std::memory_order_release);
+        if (ret == DecoderNapi::kDecodeAv1Unavailable) {
+            // Keep dropped AV1 frames visible in diagnostics, including LAN v1 where the
+            // peer cannot be renegotiated and the report is ignored.
+            session->diagnostics.decodeErrors.fetch_add(1, std::memory_order_relaxed);
+            session->diagnostics.decodeRetOther.fetch_add(1, std::memory_order_relaxed);
+            ReportRustDeskAv1Unavailable(session, owner);
+            return;
+        }
         const int64_t decodeElapsedUs = std::chrono::duration_cast<std::chrono::microseconds>(
             std::chrono::steady_clock::now() - decodeStartedAt).count();
         if (ret < 0 || ret == DecoderNapi::kDecodeInactiveSession) {
@@ -5985,6 +6793,21 @@ napi_value NapiConnect(napi_env env, napi_callback_info info) {
             session->diagnostics.decodeOk.fetch_add(1, std::memory_order_relaxed);
         } else if (!latencyRecoveryDrop) {
             session->diagnostics.decodeErrors.fetch_add(1, std::memory_order_relaxed);
+        }
+        if (ret == -1 && session->referenceRecoveryThrottle.tryAcquire(
+                static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now().time_since_epoch()).count()))) {
+            // The frame never reached the decoder. Every later inter frame
+            // references it, so without an IDR the picture stays frozen
+            // while input keeps flowing.
+            const bool requested = RequestFrameRefreshForSession(
+                session, "decode_reference_chain_drop");
+            OH_LOG_WARN(LOG_APP,
+                "[ExtLoader] reference chain drop recovery session=%{public}llu frame#%{public}llu key=%{public}s requested=%{public}s",
+                static_cast<unsigned long long>(session->sessionId),
+                static_cast<unsigned long long>(frameCount),
+                frame.isKeyFrame ? "yes" : "no",
+                requested ? "yes" : "no");
         }
         switch (ret) {
             case -1: session->diagnostics.decodeRetNotReady.fetch_add(1, std::memory_order_relaxed); break;
@@ -6073,6 +6896,33 @@ napi_value NapiConnect(napi_env env, napi_callback_info info) {
                     static_cast<unsigned long long>(pressureWindow.bytesTotal),
                     resetTelemetry ? "yes" : "no");
             }
+            if (pressureWindowReady && !decoderTelemetry.software) {
+                const DecoderPresentationTelemetrySnapshot presentation =
+                    DecoderNapi::GetActivePresentationTelemetry(session->identity());
+                bool outputStalled = false;
+                if (presentation.valid && presentation.hardware) {
+                    const uint64_t nowMs = static_cast<uint64_t>(
+                        std::chrono::duration_cast<std::chrono::milliseconds>(
+                            now.time_since_epoch()).count());
+                    std::lock_guard<std::mutex> pressureLock(session->pressureSnapshotMutex);
+                    outputStalled = session->outputStallWatch.observe(
+                        nowMs, presentation.decoderGeneration,
+                        session->diagnostics.decodeOk.load(std::memory_order_relaxed),
+                        presentation.renderedOutputBuffers);
+                }
+                if (outputStalled) {
+                    const bool requested = RequestFrameRefreshForSession(
+                        session, "hardware_decoder_output_stall");
+                    OH_LOG_WARN(LOG_APP,
+                        "[ExtLoader] hardware decoder output stall session=%{public}llu decoderGeneration=%{public}llu rendered=%{public}llu decodeOk=%{public}llu requested=%{public}s",
+                        static_cast<unsigned long long>(session->sessionId),
+                        static_cast<unsigned long long>(presentation.decoderGeneration),
+                        static_cast<unsigned long long>(presentation.renderedOutputBuffers),
+                        static_cast<unsigned long long>(
+                            session->diagnostics.decodeOk.load(std::memory_order_relaxed)),
+                        requested ? "yes" : "no");
+                }
+            }
         }
         if (frameCount <= 3 || (ret != 0 && !latencyRecoveryDrop)) {
             OH_LOG_INFO(LOG_APP,
@@ -6098,6 +6948,61 @@ napi_value NapiConnect(napi_env env, napi_callback_info info) {
         }
     });
 
+    // VNC is demand-driven: a still desktop sends no update, so canvas
+    // transforms (pinch/pan) redraw the retained texture off the UI thread
+    // instead of waiting for the next RFB frame. Same contract as RDP.
+    if (auto vncAdapter = std::dynamic_pointer_cast<VncAdapter>(adapter)) {
+        if (session->vncWorkspaceFrameDemand) {
+            vncAdapter->setWorkspaceFrameTarget([weakSession]() -> std::optional<WorkspaceRfbFrameTarget> {
+                const std::shared_ptr<SessionContext> current = weakSession.lock();
+                if (!current) return WorkspaceRfbFrameTarget{};
+                if (!current->vncWorkspaceFrameDemand->load(std::memory_order_acquire)) return std::nullopt;
+                const auto screen = g_workspaceVncScreenGeneration.load(std::memory_order_acquire);
+                if (screen % 2 == 0 || !IsSessionCallbackActive(current)) return WorkspaceRfbFrameTarget{};
+                const auto target = RendererNapi::GetActivePresentationTarget(current->identity());
+                if (!target.ready() || screen != g_workspaceVncScreenGeneration.load(std::memory_order_acquire)) {
+                    return WorkspaceRfbFrameTarget{};
+                }
+                return WorkspaceRfbFrameTarget{target.generation, screen};
+            });
+        }
+        auto pump = std::make_shared<VncRedrawPump>([weakSession]() {
+            const std::shared_ptr<SessionContext> session = weakSession.lock();
+            if (!IsSessionCallbackActive(session) ||
+                session->diagnostics.presentedFrames.load(std::memory_order_acquire) == 0) {
+                return;
+            }
+            const bool workspaceRfb = session->vncWorkspaceFrameDemand &&
+                session->vncWorkspaceFrameDemand->load(std::memory_order_acquire);
+            const auto screen = workspaceRfb ? g_workspaceVncScreenGeneration.load(std::memory_order_acquire) : 0;
+            if (workspaceRfb && screen % 2 == 0) return;
+            const DecoderSessionIdentity owner = session->identity();
+            const RdpPresentationTarget target = RendererNapi::GetActivePresentationTarget(owner);
+            const bool demandChanged = session->vncWorkspaceFrameDemand &&
+                workspaceRfb != session->vncWorkspaceFrameDemand->load(std::memory_order_acquire);
+            if (!target.ready() || demandChanged || (workspaceRfb &&
+                screen != g_workspaceVncScreenGeneration.load(std::memory_order_acquire))) {
+                return;
+            }
+            (void)RendererNapi::PresentRetainedActive(owner, target.generation);
+        });
+        uint64_t redrawToken = 0;
+        if (pump->start()) {
+            const std::weak_ptr<VncRedrawPump> weakPump = pump;
+            redrawToken = RendererNapi::RegisterActiveRedrawCallback(
+                session->identity(), [weakPump]() {
+                    if (const auto live = weakPump.lock()) live->notify();
+                });
+        }
+        if (redrawToken != 0) {
+            vncAdapter->installRetainedRedraw(pump, redrawToken);
+        } else {
+            pump->stop();
+            OH_LOG_WARN(LOG_APP,
+                "[ExtLoader][VNC-DIAG] retained redraw unavailable; transforms apply on the next frame");
+        }
+    }
+
     // R2/R5 预留: video/audio callback 派发点
     // adapter->setVideoCallback([decoderHandle](const VideoFrame& frame) {
     //     DecoderNapi::dispatchFrame(decoderHandle, frame);
@@ -6115,7 +7020,8 @@ napi_value NapiConnect(napi_env env, napi_callback_info info) {
             const uint64_t audioCount = session->diagnostics.audioFrames.fetch_add(
                 1, std::memory_order_relaxed) + 1;
             int ret = AudioPlayerNapi::DispatchActiveNative(
-                session->identity(), data.data, data.size, data.sampleRate, data.channels);
+                session->identity(), data.data, data.size, data.sampleRate, data.channels,
+                data.interactive ? AudioLatencyProfile::Interactive : AudioLatencyProfile::Buffered);
             if (audioCount <= 10 || audioCount % 100 == 0 || ret < 0) {
                 OH_LOG_INFO(LOG_APP,
                     "[ExtLoader] audio callback #%{public}llu size=%{public}zu rate=%{public}d channels=%{public}d dispatchRet=%{public}d",
@@ -6161,10 +7067,11 @@ napi_value NapiConnect(napi_env env, napi_callback_info info) {
     }
 
     // 建立连接 — 回调必须先注册，避免 FreeRDP 连接线程早于 rdpsnd/OHAudio 回调。
-    int ret = adapter->connect(cfg);
+    const int ret = adapter->connect(cfg);
     // FreeRdpAdapter owns the independent session copy after connect().  The
     // NAPI stack copy is no longer needed even when thread creation fails.
     secureClearString(cfg.rdpRestrictedAdminHash);
+    secureClearString(cfg.password);
     if (ret != 0) {
         OH_LOG_ERROR(LOG_APP, "[ExtLoader] 连接失败: ret=%{public}d host=%{public}s:%{public}d auth=%{public}s",
             ret, logHost.c_str(), cfg.port, cfg.authMethod.c_str());
@@ -6211,6 +7118,8 @@ static void ClearSshConnectionSecrets(ConnectionConfig& config) {
     secureClearString(config.privateKeyPem);
     secureClearString(config.privateKeyPassphrase);
     secureClearString(config.sshProxyPassword);
+    secureClearString(config.sshRustDeskServerKey);
+    secureClearString(config.sshRustDeskToken);
     secureClearString(config.sshProxyPrivateKeyPem);
     secureClearString(config.sshProxyPrivateKeyPassphrase);
     for (std::string& response : config.sshKeyboardInteractiveResponses) {
@@ -6327,6 +7236,7 @@ static bool ParseSshConnectionConfig(napi_env env, napi_value value,
     getString("expectedHostKeyRawBase64", config.expectedHostKeyRawBase64);
     getString("expectedHostKeyFingerprintSha256", config.expectedHostKeyFingerprintSha256);
     getBool("sshHostKeyPromptEnabled", config.sshHostKeyPromptEnabled);
+    getBool("sshTargetHostKeyStrict", config.sshTargetHostKeyStrict);
     getString("sshTrustHostId", config.sshTrustHostId);
     getString("sshHostKeyRouteIdentity", config.sshHostKeyRouteIdentity, 4096);
     getString("sshJumpHostKeyRawBase64", config.sshJumpHostKeyRawBase64);
@@ -6337,6 +7247,8 @@ static bool ParseSshConnectionConfig(napi_env env, napi_value value,
     getInt("sshProxyPort", config.sshProxyPort);
     getString("sshProxyUsername", config.sshProxyUsername);
     getString("sshProxyPassword", config.sshProxyPassword);
+    getString("sshRustDeskServerKey", config.sshRustDeskServerKey, 4096);
+    getString("sshRustDeskToken", config.sshRustDeskToken, 4096);
     getString("sshProxyAuthMethod", config.sshProxyAuthMethod);
     getString("sshProxyPrivateKeyPem", config.sshProxyPrivateKeyPem);
     getString("sshProxyPrivateKeyPassphrase", config.sshProxyPrivateKeyPassphrase);
@@ -6449,7 +7361,7 @@ static bool RegisterSshConnectSession(SshConnectAsyncData& data) {
     }
     data.session->adapter = data.adapter;
     data.session->protocolName = "ssh";
-    data.sessionId = g_nextSessionId++;
+    data.sessionId = AllocateNativeSessionId();
     data.session->sessionId = static_cast<uint64_t>(data.sessionId);
     data.session->generation = g_nextSessionGeneration.fetch_add(1, std::memory_order_acq_rel);
     data.generation = data.session->generation.load(std::memory_order_acquire);
@@ -6464,10 +7376,13 @@ static bool RegisterSshConnectSession(SshConnectAsyncData& data) {
             data.session->generation.load(std::memory_order_acquire)},
             data.config.host, data.config.port, data.adapter,
             [weakAdapter](bool available, uint64_t networkGeneration) {
-                const std::shared_ptr<SshAdapter> adapter = weakAdapter.lock();
-                if (adapter) {
-                    adapter->onNetworkChanged(available, networkGeneration);
-                }
+                const auto deliver = [weakAdapter, available, networkGeneration]() {
+                    const std::shared_ptr<SshAdapter> adapter = weakAdapter.lock();
+                    if (adapter) {
+                        adapter->onNetworkChanged(available, networkGeneration);
+                    }
+                };
+                deliver();
             }) != SshSessionManagerResult::Ok) {
         g_sessionRegistry.eraseIf(data.sessionId, data.session);
         data.adapter.reset();
@@ -6498,7 +7413,9 @@ static bool RegisterSshConnectSession(SshConnectAsyncData& data) {
             const SshSessionHandle handle {
                 session->sessionId, "shell",
                 session->generation.load(std::memory_order_acquire)};
-            (void)g_sshNativeFacade.transition(handle, state, eventType, "{}");
+            if (g_sshNativeFacade.transition(handle, state, eventType, "{}") == SshSessionManagerResult::Ok) {
+                SshLifecycleNapi::Publish(session->sessionId, handle.generation);
+            }
         });
     return true;
 }
@@ -6720,6 +7637,7 @@ struct TeardownNativeResources {
     int64_t rendererHandle = -1;
     int64_t decoderHandle = -1;
     int64_t audioHandle = -1;
+    int64_t activeAudioHandle = -1;
     DecoderSessionIdentity owner;
     std::shared_ptr<AudioPlayer> activeAudioPlayer;
 };
@@ -6736,16 +7654,16 @@ static void DeactivateNativeResources(TeardownNativeResources& resources) {
     if (resources.owner.valid()) {
         RendererNapi::DeactivateRenderer(resources.rendererHandle, resources.owner);
         DecoderNapi::DeactivateDecoder(resources.decoderHandle, resources.owner);
-        resources.activeAudioPlayer = AudioPlayerNapi::TakeActiveNative(resources.owner);
+        int64_t takenAudioHandle = -1;
+        resources.activeAudioPlayer =
+            AudioPlayerNapi::TakeActiveNative(resources.owner, &takenAudioHandle);
+        resources.activeAudioHandle = takenAudioHandle;
+        if (resources.audioHandle <= 0 && takenAudioHandle > 0) {
+            resources.audioHandle = takenAudioHandle;
+        }
     } else {
         OH_LOG_WARN(LOG_APP,
             "[ExtLoader][SHUTDOWN] reject unowned native teardown to protect active session");
-    }
-    // Video activity is legacy process-wide state. Only the still-active
-    // owner may clear it; a stale S1 teardown must not blank S2's HUD state.
-    if (resources.owner.valid() &&
-        Render::SharedSessionSinkOwnerLease().accepts(resources.owner)) {
-        resetRemoteVideoActivity();
     }
 }
 
@@ -6763,6 +7681,11 @@ static void DestroyNativeResources(TeardownNativeResources resources) {
     OH_LOG_INFO(LOG_APP, "[ExtLoader][SHUTDOWN] phase=audio-destroy-begin");
     AudioPlayerNapi::DestroyDetachedNative(
         resources.audioHandle, std::move(resources.activeAudioPlayer), resources.owner);
+    if (resources.activeAudioHandle > 0 &&
+        resources.activeAudioHandle != resources.audioHandle) {
+        AudioPlayerNapi::DestroyDetachedNative(
+            resources.activeAudioHandle, nullptr, resources.owner);
+    }
     OH_LOG_INFO(LOG_APP, "[ExtLoader][SHUTDOWN] phase=audio-destroy-return");
 }
 
@@ -6792,6 +7715,9 @@ static void PrepareAdapterForTeardown(
     if (auto* rustdesk = dynamic_cast<RustDeskBridge*>(adapter.get())) {
         rustdesk->setDisplayStateCallback(nullptr);
     }
+    if (auto* vnc = dynamic_cast<VncAdapter*>(adapter.get())) {
+        RendererNapi::UnregisterActiveRedrawCallback(vnc->releaseRetainedRedraw());
+    }
 }
 
 static bool DisconnectAdapterAndDrainVnc(
@@ -6799,11 +7725,15 @@ static bool DisconnectAdapterAndDrainVnc(
     if (!adapter) {
         return true;
     }
+    if (auto* vnc = dynamic_cast<VncAdapter*>(adapter.get())) {
+        // Idempotent: a stale-owner teardown skipped PrepareAdapterForTeardown.
+        RendererNapi::UnregisterActiveRedrawCallback(vnc->releaseRetainedRedraw());
+    }
     adapter->disconnect();
     if (dynamic_cast<VncAdapter*>(adapter.get()) == nullptr) {
         return true;
     }
-    const bool drained = VncRfbEngine::drainDeferredJoinsWithin(
+    const bool drained = VncEngineLifecycle::drainDeferredJoinsWithin(
         std::chrono::seconds(10));
     if (!drained) {
         OH_LOG_ERROR(LOG_APP,
@@ -6923,15 +7853,22 @@ static NativeDisconnectCoreResult BeginSessionTeardown(
     // The lifecycle claim and TSFN removal share callbackRegistrationMutex.
     // A setOnDataCallback call that published before this claim is removed
     // here; a call after the claim is rejected before creating a TSFN.
+    // Stopping joins the SSH owner on this (the page's) thread. An owner still
+    // inside a connect ends within 100 ms once it is cancelled; uncancelled it
+    // would hold the page until the connect times out.
+    if (sshAdapter) {
+        sshAdapter->requestConnectCancel();
+    }
     StopSshDataRegistration(sessionId, sshAdapter);
     callbackRegistrationLock.unlock();
     // Lifecycle is now Disconnecting. New key transactions fail their active
     // check, while the one that held this lane before us completed all ups.
     keyDispatchLock.unlock();
 
+    uint32_t unregisterNetConnCallbackId = 0;
     if (session->protocolName == "rdp" || session->protocolName == "vnc" ||
         session->protocolName == "rustdesk") {
-        ClearNativeNetworkObserver(
+        unregisterNetConnCallbackId = TakeNativeNetworkObserverForUnregister(
             sessionId, session->generation.load(std::memory_order_acquire));
     }
     if (!resources.owner.valid()) {
@@ -6950,7 +7887,7 @@ static NativeDisconnectCoreResult BeginSessionTeardown(
     };
     auto publicationGate = std::make_shared<TeardownPublicationGate>();
     auto task = [sessionId, session, adapter, resources = std::move(resources),
-                 publicationGate]() mutable {
+                 unregisterNetConnCallbackId, publicationGate]() mutable {
         {
             std::unique_lock<std::mutex> lock(publicationGate->mutex);
             publicationGate->cv.wait(lock, [&]() { return publicationGate->published; });
@@ -6959,6 +7896,7 @@ static NativeDisconnectCoreResult BeginSessionTeardown(
         OH_LOG_INFO(LOG_APP,
             "[ExtLoader][SHUTDOWN] sessionId=%{public}d phase=executor-start",
             sessionId);
+        UnregisterNativeNetworkObserverCallback(unregisterNetConnCallbackId);
         bool failed = false;
         try {
             if (adapter) {
@@ -7246,6 +8184,35 @@ static napi_value CreateNativeDisconnectReceiptValue(
 }
 
 /** Return the exact native owner needed for an atomic teardown CAS. */
+static napi_value NapiSetWorkspaceVncFrameDemand(napi_env env, napi_callback_info info) {
+    size_t argc = 4;
+    napi_value args[4] {};
+    int32_t sessionId = 0;
+    int64_t generation = 0, ownerToken = 0;
+    bool enabled = false;
+    bool accepted = false;
+    if (napi_get_cb_info(env, info, &argc, args, nullptr, nullptr) == napi_ok && argc == 4 &&
+        ReadStrictNapiInt32Value(env, args[0], sessionId) && sessionId > 0 &&
+        ReadStrictNapiInt64Value(env, args[1], generation) && generation > 0 &&
+        ReadStrictNapiInt64Value(env, args[2], ownerToken) && ownerToken > 0 &&
+        napi_get_value_bool(env, args[3], &enabled) == napi_ok) {
+        const DecoderSessionIdentity expected {static_cast<uint64_t>(sessionId),
+            static_cast<uint64_t>(generation), static_cast<uint64_t>(ownerToken)};
+        const auto it = g_sessionRegistry.find(sessionId);
+        if (it != g_sessionRegistry.end() && it->second && it->second->vncWorkspaceFrameDemand) {
+            const auto& session = it->second;
+            std::lock_guard<std::mutex> lock(session->keyDispatchMutex);
+            if (session->identity() == expected && IsSessionCallbackActive(session)) {
+                session->vncWorkspaceFrameDemand->store(enabled, std::memory_order_release);
+                accepted = true;
+            }
+        }
+    }
+    napi_value result;
+    napi_get_boolean(env, accepted, &result);
+    return result;
+}
+
 napi_value NapiGetSessionOwnerIdentity(napi_env env, napi_callback_info info) {
     size_t argc = 1;
     napi_value args[1];
@@ -7380,6 +8347,9 @@ napi_value NapiDisconnectAll(napi_env env, napi_callback_info info) {
                 expected, SessionContext::Lifecycle::Disconnecting,
                 std::memory_order_acq_rel, std::memory_order_acquire)) {
             const auto sshAdapter = std::dynamic_pointer_cast<SshAdapter>(adapter);
+            if (sshAdapter) {
+                sshAdapter->requestConnectCancel();
+            }
             StopSshDataRegistration(item.first, sshAdapter);
             teardownSessions.push_back(item);
         }
@@ -7550,6 +8520,23 @@ napi_value NapiDisconnectAll(napi_env env, napi_callback_info info) {
 
     napi_value result;
     napi_create_int64(env, static_cast<int64_t>(requestId), &result);
+    return result;
+}
+
+static napi_value NapiGetPublishedSessionDisconnectRequest(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value args[1] = {nullptr};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    int32_t sessionId = 0;
+    int64_t request = 0;
+    // NativeSessionIdCounter assigns these process-local ids monotonically.
+    // A successful request remains attributable after the active registry
+    // drops the session, including account-level teardown submitted elsewhere.
+    if (argc == 1 && napi_get_value_int32(env, args[0], &sessionId) == napi_ok && sessionId > 0) {
+        request = static_cast<int64_t>(g_disconnectRequests.find(sessionId));
+    }
+    napi_value result;
+    napi_create_int64(env, request, &result);
     return result;
 }
 
@@ -7887,6 +8874,107 @@ napi_value NapiSendMouseWheelUnits(napi_env env, napi_callback_info info) {
     return result;
 }
 
+/** NAPI: sendMouseHorizontalWheel(sessionId, x, y, amount): boolean — positive scrolls right (RDP units, VNC clicks). */
+napi_value NapiSendMouseHorizontalWheel(napi_env env, napi_callback_info info) {
+    size_t argc = 4;
+    napi_value args[4];
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    int32_t sessionId = 0, x = 0, y = 0, amount = 0;
+    if (argc >= 4) {
+        napi_get_value_int32(env, args[0], &sessionId);
+        napi_get_value_int32(env, args[1], &x);
+        napi_get_value_int32(env, args[2], &y);
+        napi_get_value_int32(env, args[3], &amount);
+    }
+    bool accepted = false;
+    auto it = g_sessionRegistry.find(sessionId);
+    if (it != g_sessionRegistry.end() && it->second->adapter) {
+        accepted = it->second->adapter->sendMouseHorizontalWheel(x, y, amount);
+    }
+    napi_value result;
+    napi_get_boolean(env, accepted, &result);
+    return result;
+}
+
+/** NAPI: sendMouseWheelEx(sessionId, x, y, dx, dy, phase): boolean — combined 2D wheel with phase. */
+napi_value NapiSendMouseWheelEx(napi_env env, napi_callback_info info) {
+    size_t argc = 6;
+    napi_value args[6];
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    int32_t sessionId = 0, x = 0, y = 0, dx = 0, dy = 0, phase = 0;
+    if (argc >= 6) {
+        napi_get_value_int32(env, args[0], &sessionId);
+        napi_get_value_int32(env, args[1], &x);
+        napi_get_value_int32(env, args[2], &y);
+        napi_get_value_int32(env, args[3], &dx);
+        napi_get_value_int32(env, args[4], &dy);
+        napi_get_value_int32(env, args[5], &phase);
+    }
+    bool accepted = false;
+    auto it = g_sessionRegistry.find(sessionId);
+    if (it != g_sessionRegistry.end() && it->second->adapter) {
+        accepted = it->second->adapter->sendMouseWheelEx(x, y, dx, dy, static_cast<uint8_t>(phase));
+    }
+    napi_value result;
+    napi_get_boolean(env, accepted, &result);
+    return result;
+}
+
+/** NAPI: sendTouch(sessionId, id, action, x, y, pressure): boolean — direct touch forwarding. */
+napi_value NapiSendTouch(napi_env env, napi_callback_info info) {
+    size_t argc = 6;
+    napi_value args[6];
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    int32_t sessionId = 0, id = 0, action = 0, x = 0, y = 0, pressure = 0;
+    if (argc >= 6) {
+        napi_get_value_int32(env, args[0], &sessionId);
+        napi_get_value_int32(env, args[1], &id);
+        napi_get_value_int32(env, args[2], &action);
+        napi_get_value_int32(env, args[3], &x);
+        napi_get_value_int32(env, args[4], &y);
+        napi_get_value_int32(env, args[5], &pressure);
+    }
+    bool accepted = false;
+    auto it = g_sessionRegistry.find(sessionId);
+    if (it != g_sessionRegistry.end() && it->second->adapter) {
+        accepted = it->second->adapter->sendTouch(
+            static_cast<uint32_t>(id), static_cast<uint8_t>(action), x, y, static_cast<uint16_t>(pressure));
+    }
+    napi_value result;
+    napi_get_boolean(env, accepted, &result);
+    return result;
+}
+
+napi_value NapiSendTouchesBatch(napi_env env, napi_callback_info info) {
+    size_t argc = 2;
+    napi_value args[2]{};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    int32_t sessionId = 0;
+    napi_typedarray_type type = napi_int8_array;
+    size_t length = 0;
+    void* data = nullptr;
+    napi_value arrayBuffer;
+    size_t byteOffset = 0;
+    bool privateBuffer = false;
+    bool accepted = false;
+    if (argc == 2 && ReadStrictNapiInt32Value(env, args[0], sessionId) && sessionId > 0 &&
+        napi_get_typedarray_info(env, args[1], &type, &length, &data, &arrayBuffer, &byteOffset) == napi_ok &&
+        type == napi_int32_array && napi_is_arraybuffer(env, arrayBuffer, &privateBuffer) == napi_ok && privateBuffer) {
+        const auto it = g_sessionRegistry.find(sessionId);
+        const std::shared_ptr<SessionContext> session =
+            it == g_sessionRegistry.end() ? nullptr : it->second;
+        if (session && session->adapter) {
+            accepted = remotedesk::input::DispatchTouchBatch(static_cast<const int32_t*>(data), length,
+                [&](uint32_t id, uint8_t action, int32_t x, int32_t y, uint16_t pressure) {
+                    return session->adapter->sendTouch(id, action, x, y, pressure);
+                });
+        }
+    }
+    napi_value result;
+    napi_get_boolean(env, accepted, &result);
+    return result;
+}
+
 /** NAPI: sendRustDeskTrackpadScroll(sessionId, x, y): boolean — units (Windows peer) or pixels (macOS peer). */
 napi_value NapiSendRustDeskTrackpadScroll(napi_env env, napi_callback_info info) {
     size_t argc = 3;
@@ -7957,22 +9045,73 @@ static std::shared_ptr<RustDeskBridge> ActiveRustDeskBridge(int32_t sessionId, c
     return bridge;
 }
 
-/** NAPI: toggleRustDeskPrivacyMode(sessionId, on): boolean (the peer's answer arrives in the diagnostics). */
-napi_value NapiToggleRustDeskPrivacyMode(napi_env env, napi_callback_info info) {
+/** NAPI: getRustDeskWindowsSessions(sessionId): string (see RustDeskBridge::windowsSessionsText) */
+napi_value NapiGetRustDeskWindowsSessions(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value args[1];
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    int32_t sessionId = 0;
+    if (argc >= 1) {
+        napi_get_value_int32(env, args[0], &sessionId);
+    }
+    const char* rejection = "ffi-control-rejected";
+    const std::shared_ptr<RustDeskBridge> bridge = ActiveRustDeskBridge(sessionId, &rejection);
+    const std::string text = bridge ? bridge->windowsSessionsText() : std::string();
+    napi_value result;
+    napi_create_string_utf8(env, text.c_str(), text.size(), &result);
+    return result;
+}
+
+/** NAPI: selectRustDeskWindowsSession(sessionId, sid): boolean */
+napi_value NapiSelectRustDeskWindowsSession(napi_env env, napi_callback_info info) {
     size_t argc = 2;
     napi_value args[2];
     napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
     int32_t sessionId = 0;
+    uint32_t sid = 0;
+    bool validSid = false;
+    if (argc >= 2) {
+        napi_get_value_int32(env, args[0], &sessionId);
+        validSid = napi_get_value_uint32(env, args[1], &sid) == napi_ok;
+    }
+    const char* rejection = "ffi-control-rejected";
+    const std::shared_ptr<RustDeskBridge> bridge = ActiveRustDeskBridge(sessionId, &rejection);
+    const bool accepted = validSid && bridge && bridge->selectWindowsSession(sid);
+    OH_LOG_INFO(LOG_APP, "[ExtLoader] RustDesk windows session select session=%{public}d accepted=%{public}d "
+        "reason=%{public}s", sessionId, accepted ? 1 : 0, accepted ? "ok" : rejection);
+    napi_value result;
+    napi_get_boolean(env, accepted, &result);
+    return result;
+}
+
+/**
+ * NAPI: toggleRustDeskPrivacyMode(sessionId, on, impl?): boolean (the peer's answer arrives in the diagnostics).
+ * impl: 0 the default, 1 mag, 2 exclude-from-capture, 3 virtual display, 4 macOS.
+ */
+napi_value NapiToggleRustDeskPrivacyMode(napi_env env, napi_callback_info info) {
+    size_t argc = 3;
+    napi_value args[3];
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    int32_t sessionId = 0;
     bool on = false;
+    int32_t implCode = 0;
     if (argc >= 2) {
         napi_get_value_int32(env, args[0], &sessionId);
         napi_get_value_bool(env, args[1], &on);
     }
+    if (argc >= 3 && napi_get_value_int32(env, args[2], &implCode) != napi_ok) {
+        implCode = 0;
+    }
     const char* rejection = "ffi-control-rejected";
     const std::shared_ptr<RustDeskBridge> bridge = ActiveRustDeskBridge(sessionId, &rejection);
-    const bool accepted = bridge && bridge->togglePrivacyMode(on);
-    OH_LOG_INFO(LOG_APP, "[ExtLoader] RustDesk privacy mode session=%{public}d on=%{public}d accepted=%{public}d reason=%{public}s",
-        sessionId, on ? 1 : 0, accepted ? 1 : 0, accepted ? "ok" : rejection);
+    const bool validImpl = implCode >= 0 && implCode <= 4;
+    if (!validImpl) {
+        rejection = "invalid-impl";
+    }
+    const bool accepted = validImpl && bridge && bridge->togglePrivacyMode(on, implCode);
+    OH_LOG_INFO(LOG_APP, "[ExtLoader] RustDesk privacy mode session=%{public}d on=%{public}d impl=%{public}d "
+        "accepted=%{public}d reason=%{public}s",
+        sessionId, on ? 1 : 0, implCode, accepted ? 1 : 0, accepted ? "ok" : rejection);
     napi_value result;
     napi_get_boolean(env, accepted, &result);
     return result;
@@ -8024,6 +9163,163 @@ napi_value NapiSetRustDeskStreamOptions(napi_env env, napi_callback_info info) {
     return result;
 }
 
+/** NAPI: rustDeskVoiceCall(sessionId, connect): boolean — 语音对讲 request (true) or hang-up (false). */
+napi_value NapiRustDeskVoiceCall(napi_env env, napi_callback_info info) {
+    size_t argc = 2;
+    napi_value args[2];
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    int32_t sessionId = 0;
+    bool connect = false;
+    if (argc >= 2) {
+        napi_get_value_int32(env, args[0], &sessionId);
+        napi_get_value_bool(env, args[1], &connect);
+    }
+    const char* rejection = "ffi-control-rejected";
+    const std::shared_ptr<RustDeskBridge> bridge = ActiveRustDeskBridge(sessionId, &rejection);
+    const bool accepted = bridge && bridge->voiceCall(connect);
+    OH_LOG_INFO(LOG_APP, "[ExtLoader] RustDesk voice call session=%{public}d connect=%{public}d accepted=%{public}d reason=%{public}s",
+        sessionId, connect ? 1 : 0, accepted ? 1 : 0, accepted ? "ok" : rejection);
+    napi_value result;
+    napi_get_boolean(env, accepted, &result);
+    return result;
+}
+
+/**
+ * NAPI: getRustDeskVoiceCallState(sessionId): number — 0 idle, 1 requesting, 2 active, 3 rejected,
+ * 4 ended by peer, 5 failed. Polled by the session page; it also opens/closes the microphone to match.
+ */
+napi_value NapiGetRustDeskVoiceCallState(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value args[1];
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    int32_t sessionId = 0;
+    if (argc >= 1) { napi_get_value_int32(env, args[0], &sessionId); }
+    const char* rejection = "ffi-control-rejected";
+    const std::shared_ptr<RustDeskBridge> bridge = ActiveRustDeskBridge(sessionId, &rejection);
+    const int32_t state = bridge ? bridge->voiceCallState() : 0;
+    napi_value result;
+    napi_create_int32(env, state, &result);
+    return result;
+}
+
+/**
+ * NAPI: getRustDeskIncomingVoiceCall(sessionId): number — the request timestamp (ms) of a voice call the peer
+ * asked for, 0 when none. Polling marks it seen; unanswered requests are refused by the core (30 s, 5 s unseen).
+ */
+napi_value NapiGetRustDeskIncomingVoiceCall(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value args[1];
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    int32_t sessionId = 0;
+    if (argc >= 1) { napi_get_value_int32(env, args[0], &sessionId); }
+    const char* rejection = "ffi-control-rejected";
+    const std::shared_ptr<RustDeskBridge> bridge = ActiveRustDeskBridge(sessionId, &rejection);
+    const int64_t requested = bridge ? bridge->incomingVoiceCall() : 0;
+    napi_value result;
+    napi_create_int64(env, requested, &result);
+    return result;
+}
+
+/** NAPI: answerRustDeskVoiceCall(sessionId, accept, reqTimestamp): boolean — answer the peer's voice call. */
+napi_value NapiAnswerRustDeskVoiceCall(napi_env env, napi_callback_info info) {
+    size_t argc = 3;
+    napi_value args[3];
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    int32_t sessionId = 0;
+    bool accept = false;
+    int64_t reqTimestamp = -1;
+    if (argc >= 3) {
+        napi_get_value_int32(env, args[0], &sessionId);
+        napi_get_value_bool(env, args[1], &accept);
+        napi_get_value_int64(env, args[2], &reqTimestamp);
+    }
+    const char* rejection = "ffi-control-rejected";
+    const std::shared_ptr<RustDeskBridge> bridge = ActiveRustDeskBridge(sessionId, &rejection);
+    const bool answered = bridge && reqTimestamp >= 0 && bridge->answerVoiceCall(accept, reqTimestamp);
+    OH_LOG_INFO(LOG_APP, "[ExtLoader] RustDesk voice call answer session=%{public}d accept=%{public}d answered=%{public}d reason=%{public}s",
+        sessionId, accept ? 1 : 0, answered ? 1 : 0, answered ? "ok" : rejection);
+    napi_value result;
+    napi_get_boolean(env, answered, &result);
+    return result;
+}
+
+/** NAPI: sendRustDeskChatMessage(sessionId, text): boolean — chat text to the peer (never logged). */
+napi_value NapiSendRustDeskChatMessage(napi_env env, napi_callback_info info) {
+    size_t argc = 2;
+    napi_value args[2];
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    int32_t sessionId = 0;
+    std::string text;
+    if (argc >= 2) {
+        napi_get_value_int32(env, args[0], &sessionId);
+        text = GetNapiString(env, args[1]);
+    }
+    const char* rejection = "ffi-control-rejected";
+    const std::shared_ptr<RustDeskBridge> bridge = ActiveRustDeskBridge(sessionId, &rejection);
+    const bool sent = bridge && bridge->sendChatMessage(text);
+    OH_LOG_INFO(LOG_APP, "[ExtLoader] RustDesk chat send session=%{public}d bytes=%{public}zu sent=%{public}d reason=%{public}s",
+        sessionId, text.size(), sent ? 1 : 0, sent ? "ok" : rejection);
+    napi_value result;
+    napi_get_boolean(env, sent, &result);
+    return result;
+}
+
+/** NAPI: takeRustDeskChatMessage(sessionId): string — the oldest chat text from the peer, '' when none. */
+napi_value NapiTakeRustDeskChatMessage(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value args[1];
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    int32_t sessionId = 0;
+    if (argc >= 1) { napi_get_value_int32(env, args[0], &sessionId); }
+    const char* rejection = "ffi-control-rejected";
+    const std::shared_ptr<RustDeskBridge> bridge = ActiveRustDeskBridge(sessionId, &rejection);
+    std::string text;
+    if (bridge && bridge->takeChatMessage(text) != 1) {
+        text.clear();
+    }
+    napi_value result;
+    napi_create_string_utf8(env, text.c_str(), text.size(), &result);
+    return result;
+}
+
+/** NAPI: restartRustDeskRemote(sessionId): boolean — restart the peer; needs its restart permission. */
+napi_value NapiRestartRustDeskRemote(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value args[1];
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    int32_t sessionId = 0;
+    if (argc >= 1) { napi_get_value_int32(env, args[0], &sessionId); }
+    const char* rejection = "ffi-control-rejected";
+    const std::shared_ptr<RustDeskBridge> bridge = ActiveRustDeskBridge(sessionId, &rejection);
+    const bool sent = bridge && bridge->restartRemote();
+    OH_LOG_INFO(LOG_APP, "[ExtLoader] RustDesk remote restart session=%{public}d sent=%{public}d reason=%{public}s",
+        sessionId, sent ? 1 : 0, sent ? "ok" : rejection);
+    napi_value result;
+    napi_get_boolean(env, sent, &result);
+    return result;
+}
+
+/** NAPI: toggleRustDeskBlockInput(sessionId, on): boolean — block the peer's input; needs that permission. */
+napi_value NapiToggleRustDeskBlockInput(napi_env env, napi_callback_info info) {
+    size_t argc = 2;
+    napi_value args[2];
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    int32_t sessionId = 0;
+    bool on = false;
+    if (argc >= 2) {
+        napi_get_value_int32(env, args[0], &sessionId);
+        napi_get_value_bool(env, args[1], &on);
+    }
+    const char* rejection = "ffi-control-rejected";
+    const std::shared_ptr<RustDeskBridge> bridge = ActiveRustDeskBridge(sessionId, &rejection);
+    const bool sent = bridge && bridge->toggleBlockInput(on);
+    OH_LOG_INFO(LOG_APP, "[ExtLoader] RustDesk block input session=%{public}d on=%{public}d sent=%{public}d reason=%{public}s",
+        sessionId, on ? 1 : 0, sent ? 1 : 0, sent ? "ok" : rejection);
+    napi_value result;
+    napi_get_boolean(env, sent, &result);
+    return result;
+}
+
 /** NAPI: sendRustDeskCtrlAltDel(sessionId): boolean — the peer's real SAS request. */
 napi_value NapiSendRustDeskCtrlAltDel(napi_env env, napi_callback_info info) {
     size_t argc = 1;
@@ -8069,21 +9365,19 @@ napi_value NapiSetRustDeskCustomFps(napi_env env, napi_callback_info info) {
 
 /** NAPI: setRustDeskImageQuality(sessionId, quality): boolean */
 napi_value NapiSetRustDeskImageQuality(napi_env env, napi_callback_info info) {
-    size_t argc = 2;
-    napi_value args[2];
+    size_t argc = 3;
+    napi_value args[3];
     napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
     int32_t sessionId = 0;
     int32_t quality = -1;
-    if (argc >= 2) {
-        napi_get_value_int32(env, args[0], &sessionId);
-        napi_get_value_int32(env, args[1], &quality);
-    }
+    const bool validArgs = argc == 2 && ReadStrictNapiInt32Value(env, args[0], sessionId) &&
+        sessionId > 0 && ReadStrictNapiInt32Value(env, args[1], quality);
     bool accepted = false;
     auto it = g_sessionRegistry.find(sessionId);
     const std::shared_ptr<SessionContext> session =
         it == g_sessionRegistry.end() ? nullptr : it->second;
     const char* rejection = "unknown";
-    if (quality < 0 || quality > 2) {
+    if (!validArgs || !RustDeskImageQualityPolicy::IsValid(quality)) {
         rejection = "invalid-quality";
     } else if (!session) {
         rejection = "session-not-found";
@@ -8101,6 +9395,8 @@ napi_value NapiSetRustDeskImageQuality(napi_env env, napi_callback_info info) {
         }
     }
     if (accepted) {
+        session->rustDeskNativeSoftwareOutput.store(
+            quality == RustDeskImageQualityPolicy::kMaxQuality, std::memory_order_relaxed);
         OH_LOG_INFO(LOG_APP,
             "[ExtLoader] RustDesk image quality accepted session=%{public}d quality=%{public}d",
             sessionId, quality);
@@ -8284,12 +9580,15 @@ static napi_value CreateRustDeskMultiCanvasPipelineValue(
 /**
  * NAPI: attachRustDeskMultiCanvasPreview(sessionId, display, surfaceId,
  *   surfaceWidth, surfaceHeight, sourceWidth, sourceHeight, codec,
- *   visualFlipX?, visualFlipY?): snapshot
+ *   visualFlipX?, visualFlipY?, keepOtherPreviews?): snapshot
+ * keepOtherPreviews (default false: the new preview replaces the others)
+ * keeps the previews already shown when the memory budget allows all of them
+ * (up to kRustDeskMultiCanvasMaxDisplays canvases with the focused one).
  */
 napi_value NapiAttachRustDeskMultiCanvasPreview(napi_env env, napi_callback_info info) {
-    size_t argc = 10;
-    napi_value args[10] = {nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
-                           nullptr, nullptr};
+    size_t argc = 11;
+    napi_value args[11] = {nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+                           nullptr, nullptr, nullptr};
     napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
     int32_t sessionId = 0;
     int32_t display = -1;
@@ -8314,6 +9613,8 @@ napi_value NapiAttachRustDeskMultiCanvasPreview(napi_env env, napi_callback_info
     }
     if (argc >= 9) (void)napi_get_value_bool(env, args[8], &visualFlipX);
     if (argc >= 10) (void)napi_get_value_bool(env, args[9], &visualFlipY);
+    bool keepOtherPreviews = false;
+    if (argc >= 11) (void)napi_get_value_bool(env, args[10], &keepOtherPreviews);
     auto it = g_sessionRegistry.find(sessionId);
     const std::shared_ptr<SessionContext> session =
         it == g_sessionRegistry.end() ? nullptr : it->second;
@@ -8336,13 +9637,20 @@ napi_value NapiAttachRustDeskMultiCanvasPreview(napi_env env, napi_callback_info
         return CreateRustDeskMultiCanvasPipelineValue(env, session, nullptr,
                                                        "unsupported_target");
     }
-    const RustDeskMultiCanvasBudgetDecision budget =
-        RustDeskSelectMultiCanvasDisplays(
-            capabilities.currentDisplay, {display}, {{
-                capabilities.currentDisplay, capabilities.width,
-                capabilities.height, true}, {
-                display, sourceWidth, sourceHeight, true}});
-    if (!budget.accepted || budget.displays.size() != 2) {
+    std::vector<RustDeskMultiCanvasDisplayBudgetInput> keptPreviews;
+    if (keepOtherPreviews) {
+        std::lock_guard<std::mutex> lock(session->rustDeskMultiCanvasMutex);
+        for (const auto& entry : session->rustDeskMultiCanvasPipelines) {
+            if (entry.first != display && entry.second) {
+                keptPreviews.push_back({entry.first, entry.second->sourceWidth,
+                                        entry.second->sourceHeight, true});
+            }
+        }
+    }
+    const RustDeskMultiCanvasBudgetDecision budget = RustDeskPlanAdditionalPreview(
+        {capabilities.currentDisplay, capabilities.width, capabilities.height, true},
+        keptPreviews, {display, sourceWidth, sourceHeight, true});
+    if (!budget.accepted) {
         return CreateRustDeskMultiCanvasPipelineValue(env, session, nullptr,
                                                        "resource_budget_exceeded");
     }
@@ -8350,10 +9658,15 @@ napi_value NapiAttachRustDeskMultiCanvasPreview(napi_env env, napi_callback_info
     std::vector<std::shared_ptr<RustDeskMultiCanvasPipeline>> retired;
     {
         std::lock_guard<std::mutex> lock(session->rustDeskMultiCanvasMutex);
-        for (auto& entry : session->rustDeskMultiCanvasPipelines) {
-            retired.push_back(std::move(entry.second));
+        for (auto entry = session->rustDeskMultiCanvasPipelines.begin();
+             entry != session->rustDeskMultiCanvasPipelines.end();) {
+            if (keepOtherPreviews && entry->first != display) {
+                ++entry;
+                continue;
+            }
+            retired.push_back(std::move(entry->second));
+            entry = session->rustDeskMultiCanvasPipelines.erase(entry);
         }
-        session->rustDeskMultiCanvasPipelines.clear();
     }
     for (const auto& oldPipeline : retired) {
         DestroyRustDeskMultiCanvasPipeline(session->identity(), oldPipeline);
@@ -8565,12 +9878,19 @@ napi_value NapiGetVncDisplayCapabilities(napi_env env, napi_callback_info info) 
     int pendingMonitor = -1;
     uint64_t switchGeneration = 0;
     bool inputBlocked = false;
+    bool peerResizeSupported = false;
     std::string lastResult = "disconnected";
     auto it = g_sessionRegistry.find(sessionId);
     const std::shared_ptr<SessionContext> session =
         it == g_sessionRegistry.end() ? nullptr : it->second;
     if (IsSessionCallbackActive(session)) {
-        if (auto* vnc = dynamic_cast<VncAdapter*>(session->adapter.get())) {
+        std::shared_ptr<VncAdapter> vnc;
+        {
+            std::lock_guard<std::mutex> lock(session->adapterMutex);
+            vnc = std::dynamic_pointer_cast<VncAdapter>(session->adapter);
+        }
+        if (vnc) {
+            peerResizeSupported = vnc->supportsPeerResize();
             monitorCount = vnc->monitorCount();
             currentMonitor = vnc->currentMonitor();
             pendingMonitor = vnc->pendingMonitor();
@@ -8581,6 +9901,7 @@ napi_value NapiGetVncDisplayCapabilities(napi_env env, napi_callback_info info) 
     }
     napi_value result;
     napi_create_object(env, &result);
+    SetObjectBool(env, result, "peerResizeSupported", peerResizeSupported);
     const bool multiDisplaySupported = monitorCount > 1;
     SetObjectBool(env, result, "supported", multiDisplaySupported);
     SetObjectString(env, result, "mode",
@@ -8919,7 +10240,8 @@ napi_value NapiEnqueueSshTerminalInput(napi_env env, napi_callback_info info) {
 // The strong adapter reference retains the old object if teardown starts next;
 // each protocol still performs its own live/permission admission.
 static std::shared_ptr<ProtocolAdapter> TransferAdapterForOwner(
-    napi_env env, napi_value sessionArg, napi_value generationArg, bool requireActive = true) {
+    napi_env env, napi_value sessionArg, napi_value generationArg, bool requireActive = true,
+    std::shared_ptr<SessionContext>* owner = nullptr) {
     int32_t sessionId = 0;
     int64_t generation = 0;
     if (!ReadStrictNapiInt32Value(env, sessionArg, sessionId) || sessionId <= 0 ||
@@ -8930,7 +10252,29 @@ static std::shared_ptr<ProtocolAdapter> TransferAdapterForOwner(
     std::lock_guard<std::mutex> lock(session->adapterMutex);
     if (session->generation.load(std::memory_order_acquire) != static_cast<uint64_t>(generation) ||
         (requireActive && session->lifecycle.load(std::memory_order_acquire) != SessionContext::Lifecycle::Active)) return {};
+    if (owner != nullptr) *owner = session;
     return session->adapter;
+}
+
+static bool IsClipboardAuthoritySessionAlive(int32_t sessionId, uint64_t generation);
+
+static std::function<bool()> CaptureVncClipboardGrant(
+    const std::shared_ptr<SessionContext>& session, uint64_t generation) {
+    const auto id = static_cast<int32_t>(session->sessionId);
+    const auto grant = g_sessionClipboardAuthority.captureDeferredGrant(id, generation,
+        IsClipboardAuthoritySessionAlive);
+    if (!grant.current()) return {};
+    // The RFB worker needs no global clipboard or registry lock after capture.
+    try {
+        return [weak = std::weak_ptr<SessionContext>(session), generation, grant]() {
+            const auto active = weak.lock();
+            return active && grant.current() &&
+                active->generation.load(std::memory_order_acquire) == generation &&
+                active->lifecycle.load(std::memory_order_acquire) == SessionContext::Lifecycle::Active;
+        };
+    } catch (const std::bad_alloc&) {
+        return {};
+    }
 }
 
 static bool ReadClipboardContentBytes(napi_env env, napi_value object, const char* name,
@@ -9249,6 +10593,52 @@ napi_value NapiDisableSessionRdpDrive(napi_env env, napi_callback_info info) {
     napi_value result; napi_get_boolean(env, disabled, &result); return result;
 }
 
+napi_value NapiDisableSessionRdpDriveAsync(napi_env env, napi_callback_info info) {
+    napi_value args[3];
+    std::shared_ptr<RdpDriveRemovalResult> removal;
+    bool accepted = false;
+    if (ReadExactNapiCallbackArgs(env, info, 2, args, 3)) {
+        const auto adapter = TransferAdapterForOwner(env, args[0], args[1]);
+        auto* rdp = adapter ? dynamic_cast<FreeRdpAdapter*>(adapter.get()) : nullptr;
+        if (rdp) { accepted = rdp->requestDisableRdpDrive(removal); }
+    }
+    return RdpDriveAsyncNapi::WaitForRemoval(env, accepted, std::move(removal));
+}
+
+/** NAPI: enableSessionRdpDrives(sessionId, generation, path, name, extras): boolean — RDP-20 更多共享文件夹. */
+napi_value NapiEnableSessionRdpDrives(napi_env env, napi_callback_info info) {
+    napi_value args[6]; bool enabled = false;
+    if (ReadExactNapiCallbackArgs(env, info, 5, args, 6)) {
+        std::string path;
+        std::string name;
+        std::vector<std::string> extras;
+        if (ReadBoundedNapiStringValue(env, args[2], 4096, path) &&
+            ReadBoundedNapiStringValue(env, args[3], 64, name) && !path.empty() &&
+            ReadRdpDriveExtraPairArray(env, args[4], extras)) {
+            auto adapter = TransferAdapterForOwner(env, args[0], args[1]);
+            auto* rdp = adapter ? dynamic_cast<FreeRdpAdapter*>(adapter.get()) : nullptr;
+            if (rdp) enabled = rdp->enableRdpDrives(name, path, extras);
+        }
+    }
+    napi_value result; napi_get_boolean(env, enabled, &result); return result;
+}
+
+/** NAPI: enableSessionRdpDrive(sessionId, generation, path, name): boolean — hot mount 共享文件夹. */
+napi_value NapiEnableSessionRdpDrive(napi_env env, napi_callback_info info) {
+    napi_value args[5]; bool enabled = false;
+    if (ReadExactNapiCallbackArgs(env, info, 4, args, 5)) {
+        std::string path;
+        std::string name;
+        if (ReadBoundedNapiStringValue(env, args[2], 4096, path) &&
+            ReadBoundedNapiStringValue(env, args[3], 64, name) && !path.empty()) {
+            auto adapter = TransferAdapterForOwner(env, args[0], args[1]);
+            auto* rdp = adapter ? dynamic_cast<FreeRdpAdapter*>(adapter.get()) : nullptr;
+            if (rdp) enabled = rdp->enableRdpDrive(name, path);
+        }
+    }
+    napi_value result; napi_get_boolean(env, enabled, &result); return result;
+}
+
 napi_value NapiGetSessionTransferPermissions(napi_env env, napi_callback_info info) {
     napi_value args[3];
     uint32_t known = 0, enabled = 0;
@@ -9565,6 +10955,23 @@ napi_value NapiGetSessionRemoteDirectory(napi_env env, napi_callback_info info) 
     return result;
 }
 
+// RDK-03: RustDesk file resume records live in root/scope; another scope (or an empty one) removes them.
+napi_value NapiConfigureRustDeskFileResume(napi_env env, napi_callback_info info) {
+    napi_value args[3];
+    bool ok = false;
+    if (ReadExactNapiCallbackArgs(env, info, 2, args, 3)) {
+        std::string root, scope;
+        if (ReadBoundedNapiStringValue(env, args[0], 4096, root) && !root.empty() && root[0] == '/' &&
+            root.find('\0') == std::string::npos && ReadBoundedNapiStringValue(env, args[1], 64, scope) &&
+            scope.find('\0') == std::string::npos) {
+#ifdef RUSTDESK_USE_REAL_CORE
+            ok = rustdesk_configure_file_resume(root.c_str(), scope.c_str());
+#endif
+        }
+    }
+    napi_value result; napi_get_boolean(env, ok, &result); return result;
+}
+
 napi_value NapiDownloadSessionFileToFd(napi_env env, napi_callback_info info) {
     napi_value args[7]; int64_t id = -1;
     if (ReadExactNapiCallbackArgs(env, info, 6, args, 7)) {
@@ -9653,11 +11060,13 @@ napi_value NapiPublishSessionClipboard(napi_env env, napi_callback_info info) {
     uint64_t id = 0;
     uint32_t state = 0;
     if (ReadExactNapiCallbackArgs(env, info, 3, args, 4)) {
-        auto adapter = TransferAdapterForOwner(env, args[0], args[1]);
+        std::shared_ptr<SessionContext> session;
+        auto adapter = TransferAdapterForOwner(env, args[0], args[1], true, &session);
         void* data = nullptr;
         size_t length = 0;
+        const size_t maxBytes = 65536;
         if (adapter && napi_get_arraybuffer_info(env, args[2], &data, &length) == napi_ok &&
-            length <= 65536 && (data != nullptr || length == 0)) {
+            length <= maxBytes && (data != nullptr || length == 0)) {
             auto* rustdesk = dynamic_cast<RustDeskBridge*>(adapter.get());
             if (rustdesk) {
                 id = rustdesk->publishClipboardTracked(static_cast<const uint8_t*>(data), length);
@@ -9665,6 +11074,14 @@ napi_value NapiPublishSessionClipboard(napi_env env, napi_callback_info info) {
             } else if (auto* rdp = dynamic_cast<FreeRdpAdapter*>(adapter.get())) {
                 id = rdp->publishClipboardTracked(static_cast<const uint8_t*>(data), length);
                 state = rdp->getClipboardPublicationState(id);
+            } else if (auto* vnc = dynamic_cast<VncAdapter*>(adapter.get())) {
+                int64_t generation = 0;
+                if (ReadStrictNapiInt64Value(env, args[1], generation) && generation > 0 &&
+                    vnc->publishClipboardAuthorized(static_cast<const uint8_t*>(data), static_cast<uint32_t>(length),
+                        CaptureVncClipboardGrant(session, static_cast<uint64_t>(generation)))) {
+                    id = 1;
+                    state = 2; // Wire submission or negotiated offer admission, never peer persistence.
+                }
             } else if (adapter->publishClipboard(static_cast<const uint8_t*>(data), length)) {
                 id = 1;
                 state = 2; // Synchronous channel submission; never peer persistence.
@@ -9957,12 +11374,22 @@ napi_value NapiReadRemoteFileChunk(napi_env env, napi_callback_info info) {
 
 enum class SftpAsyncOperation {
     ListDirectory,
+    StatPath,
+    SetPermissions,
+    ReadSymlink,
     ReadChunk,
     WriteChunk,
     RemoveFile,
     RemoveDirectory,
     MakeDirectory,
-    RenamePath
+    RenamePath,
+    // No-SFTP fallback (SCP / shell cat): channel resolution and whole-file streams.
+    ResolveChannel,
+    StreamOpen,
+    SftpStreamOpen,
+    StreamWrite,
+    StreamRead,
+    StreamClose
 };
 
 struct SftpAsyncData {
@@ -9970,6 +11397,7 @@ struct SftpAsyncData {
     int32_t sessionId = 0;
     uint64_t expectedGeneration = 0;
     uint64_t sessionGeneration = 0;
+    uint64_t transportGeneration = 0;
     std::shared_ptr<SessionContext> session;
     std::shared_ptr<ProtocolAdapter> adapter;
     std::string remotePath;
@@ -9977,6 +11405,10 @@ struct SftpAsyncData {
     std::vector<uint8_t> input;
     std::vector<uint8_t> output;
     std::vector<SftpFileEntry> entries;
+    SftpFileEntry statEntry;
+    std::string symlinkTarget;
+    uint32_t permissions = 0;
+    bool pathFound = false;
     uint64_t offset = 0;
     uint32_t maxLen = 0;
     bool truncate = false;
@@ -9984,6 +11416,16 @@ struct SftpAsyncData {
     bool transportLost = false;
     int errorCode = ERR_SSH_SESSION_CLOSED;
     int bytesWritten = 0;
+    // Fallback channel / stream fields.
+    int fileChannel = 0;
+    bool durable = true;
+    bool fsyncDegraded = false;
+    bool streamUpload = false;
+    bool streamCommit = false;
+    uint64_t verifiedTransportGeneration = 0;
+    int64_t verifiedPartialMtime = -1;
+    uint32_t streamId = 0;
+    int64_t streamSize = -1;
     bool workerFailed = false;
     std::string errorMessage;
     napi_deferred deferred = nullptr;
@@ -10023,9 +11465,19 @@ static void ExecuteSftpAsync(napi_env /*env*/, void* rawData) {
         }
         const SftpOperationResult result = sshAdapter->executeSftpOperation(
             [data, sshAdapter]() -> int {
+            if (data->transportGeneration != sshAdapter->transportGeneration()) {
+                return ERR_SSH_SESSION_STALE;
+            }
             switch (data->operation) {
                 case SftpAsyncOperation::ListDirectory:
-                    return sshAdapter->listRemoteDir(data->remotePath, data->entries);
+                    return sshAdapter->listRemoteDirBounded(data->remotePath, data->entries,
+                        remotedesk::ssh::kSftpInteractiveDirectoryEntries);
+                case SftpAsyncOperation::StatPath:
+                    return sshAdapter->statRemotePath(data->remotePath, data->statEntry, data->pathFound);
+                case SftpAsyncOperation::SetPermissions:
+                    return sshAdapter->setRemotePermissions(data->remotePath, data->permissions);
+                case SftpAsyncOperation::ReadSymlink:
+                    return sshAdapter->readRemoteSymlink(data->remotePath, data->symlinkTarget);
                 case SftpAsyncOperation::ReadChunk:
                     return sshAdapter->readRemoteFileChunk(
                         data->remotePath, data->offset, data->maxLen, data->output);
@@ -10049,11 +11501,45 @@ static void ExecuteSftpAsync(napi_env /*env*/, void* rawData) {
                             data->remotePath, data->newRemotePath)
                         : sshAdapter->renameRemotePath(
                             data->remotePath, data->newRemotePath);
+                case SftpAsyncOperation::ResolveChannel: {
+                    remotedesk::ssh::SshFileChannel channel =
+                        remotedesk::ssh::SshFileChannel::Unknown;
+                    const int rc = sshAdapter->resolveFileChannel(channel);
+                    data->fileChannel = static_cast<int>(sshAdapter->currentFileChannel());
+                    return rc;
+                }
+                case SftpAsyncOperation::StreamOpen:
+                    return sshAdapter->openRemoteStream(
+                        data->remotePath, data->streamUpload, data->streamSize,
+                        data->streamId, data->streamSize);
+                case SftpAsyncOperation::SftpStreamOpen:
+                    return sshAdapter->openSftpTransferStream(
+                        data->remotePath, data->streamUpload, data->streamSize, data->offset,
+                        data->streamId, data->streamSize, data->verifiedTransportGeneration,
+                        data->verifiedPartialMtime);
+                case SftpAsyncOperation::StreamWrite:
+                    data->bytesWritten = sshAdapter->writeRemoteStream(
+                        data->streamId,
+                        data->input.empty() ? nullptr : data->input.data(),
+                        static_cast<uint32_t>(data->input.size()));
+                    return data->bytesWritten < 0 ? data->bytesWritten : 0;
+                case SftpAsyncOperation::StreamRead: {
+                    const int rc = sshAdapter->readRemoteStream(
+                        data->streamId, data->maxLen, data->output);
+                    return rc < 0 ? rc : 0;
+                }
+                case SftpAsyncOperation::StreamClose:
+                    return sshAdapter->closeRemoteStream(data->streamId, data->streamCommit, &data->fsyncDegraded);
             }
             return static_cast<int>(ERR_SSH_SESSION_CLOSED);
         });
         data->errorCode = result.errorCode;
         data->transportLost = result.transportLost;
+        const remotedesk::ssh::SshFileChannel resolvedChannel = sshAdapter->currentFileChannel();
+        data->durable = resolvedChannel == remotedesk::ssh::SshFileChannel::Sftp;
+        if (data->operation != SftpAsyncOperation::ResolveChannel) {
+            data->fileChannel = static_cast<int>(resolvedChannel);
+        }
     } catch (const std::exception& ex) {
         data->workerFailed = true;
         data->errorMessage = std::string("SFTP async work failed: ") + ex.what();
@@ -10099,7 +11585,49 @@ static napi_value CreateSftpAsyncResult(napi_env env, const SftpAsyncData& data)
     napi_get_boolean(env, data.transportLost, &transportLost);
     napi_set_named_property(env, result, "transportLost", transportLost);
 
+    napi_value fileChannel;
+    napi_create_int32(env, data.fileChannel, &fileChannel);
+    napi_set_named_property(env, result, "fileChannel", fileChannel);
+    if (data.operation == SftpAsyncOperation::ResolveChannel) return result;
+    if (data.operation == SftpAsyncOperation::StreamClose) {
+        napi_value degraded;
+        napi_get_boolean(env, data.errorCode == 0 && data.fsyncDegraded, &degraded);
+        napi_set_named_property(env, result, "fsyncDegraded", degraded);
+        return result;
+    }
+    if (data.operation == SftpAsyncOperation::ReadSymlink) {
+        napi_value target;
+        const std::string value = data.errorCode == 0 ? data.symlinkTarget : std::string{};
+        napi_create_string_utf8(env, value.data(), value.size(), &target);
+        napi_set_named_property(env, result, "target", target);
+        return result;
+    }
+    if (data.operation == SftpAsyncOperation::StatPath) {
+        napi_value transportGeneration;
+        napi_create_double(env, static_cast<double>(data.transportGeneration), &transportGeneration);
+        napi_set_named_property(env, result, "transportGeneration", transportGeneration);
+        napi_value entry;
+        if (data.errorCode == 0 && data.pathFound) {
+            napi_create_object(env, &entry);
+            SetSftpEntryValue(env, entry, data.statEntry);
+        } else {
+            napi_get_null(env, &entry);
+        }
+        napi_set_named_property(env, result, "entry", entry);
+        return result;
+    }
+    if (data.operation == SftpAsyncOperation::StreamOpen || data.operation == SftpAsyncOperation::SftpStreamOpen) {
+        napi_value value;
+        napi_create_uint32(env, data.streamId, &value);
+        napi_set_named_property(env, result, "streamId", value);
+        napi_create_double(env, static_cast<double>(data.streamSize), &value);
+        napi_set_named_property(env, result, "remoteSize", value);
+        return result;
+    }
     if (data.operation == SftpAsyncOperation::ListDirectory) {
+        napi_value truncated;
+        napi_get_boolean(env, data.errorCode == ERR_SSH_SFTP_DIRECTORY_LIMIT, &truncated);
+        napi_set_named_property(env, result, "truncated", truncated);
         napi_value entries;
         napi_create_array_with_length(env, data.entries.size(), &entries);
         for (size_t index = 0; index < data.entries.size(); ++index) {
@@ -10109,7 +11637,8 @@ static napi_value CreateSftpAsyncResult(napi_env env, const SftpAsyncData& data)
             napi_set_element(env, entries, static_cast<uint32_t>(index), item);
         }
         napi_set_named_property(env, result, "entries", entries);
-    } else if (data.operation == SftpAsyncOperation::ReadChunk) {
+    } else if (data.operation == SftpAsyncOperation::ReadChunk ||
+               data.operation == SftpAsyncOperation::StreamRead) {
         void* raw = nullptr;
         napi_value bytes;
         napi_create_arraybuffer(env, data.output.size(), &raw, &bytes);
@@ -10123,8 +11652,9 @@ static napi_value CreateSftpAsyncResult(napi_env env, const SftpAsyncData& data)
         napi_set_named_property(env, result, "bytesWritten", bytesWritten);
         if (data.operation == SftpAsyncOperation::WriteChunk) {
             napi_value durability;
-            const char* durabilityName = data.errorCode == 0 ? "durable" :
-                (data.errorCode == ERR_SSH_SFTP_DURABILITY_UNSUPPORTED ? "unsupported" : "failed");
+            const char* durabilityName = data.errorCode == 0
+                ? (data.durable ? "durable" : "unsupported")
+                : (data.errorCode == ERR_SSH_SFTP_DURABILITY_UNSUPPORTED ? "unsupported" : "failed");
             napi_create_string_utf8(env, durabilityName, NAPI_AUTO_LENGTH, &durability);
             napi_set_named_property(env, result, "durability", durability);
         }
@@ -10149,6 +11679,17 @@ static void CompleteSftpAsync(napi_env env, napi_status status, void* rawData) {
         napi_create_string_utf8(env, message.c_str(), NAPI_AUTO_LENGTH, &error);
         napi_reject_deferred(env, data->deferred, error);
     } else {
+        const bool metadata = data->operation == SftpAsyncOperation::ReadSymlink ||
+                              data->operation == SftpAsyncOperation::SetPermissions;
+        if (metadata && data->errorCode == 0) {
+            const auto adapter = std::dynamic_pointer_cast<SshAdapter>(data->adapter);
+            if (!data->session || !adapter ||
+                data->session->lifecycle.load(std::memory_order_acquire) != SessionContext::Lifecycle::Active ||
+                data->session->generation.load(std::memory_order_acquire) != data->sessionGeneration ||
+                adapter->transportGeneration() != data->transportGeneration) {
+                data->errorCode = ERR_SSH_SESSION_STALE;
+            }
+        }
         napi_value result = CreateSftpAsyncResult(env, *data);
         napi_resolve_deferred(env, data->deferred, result);
     }
@@ -10238,10 +11779,12 @@ static bool BindSftpSession(SftpAsyncData& data, uint64_t expectedGeneration) {
         std::lock_guard<std::mutex> lock(data.session->adapterMutex);
         data.adapter = data.session->adapter;
     }
-    if (!data.adapter) {
+    const auto sshAdapter = std::dynamic_pointer_cast<SshAdapter>(data.adapter);
+    if (!sshAdapter) {
         data.errorCode = ERR_SSH_SESSION_CLOSED;
         return false;
     }
+    data.transportGeneration = sshAdapter->transportGeneration();
     return true;
 }
 
@@ -10424,6 +11967,345 @@ napi_value NapiRenameRemotePathAsync(napi_env env, napi_callback_info info) {
     return QueueSftpAsync(env, data, "SshRenameRemotePathAsync");
 }
 
+// ---- 无 SFTP 后备通道（SCP / shell cat） ----
+
+static bool ParseSftpTrailingGeneration(napi_env env, napi_value value, uint64_t& generation) {
+    if (!ParseOptionalSftpGeneration(env, value, generation)) {
+        napi_throw_type_error(env, nullptr, "invalid SFTP session generation");
+        return false;
+    }
+    return true;
+}
+
+static bool ParseStreamId(napi_env env, napi_value value, uint32_t& streamId) {
+    double parsed = 0;
+    if (value == nullptr || napi_get_value_double(env, value, &parsed) != napi_ok ||
+        !std::isfinite(parsed) || std::floor(parsed) != parsed || parsed < 1 || parsed > 4294967295.0) {
+        napi_throw_range_error(env, nullptr, "invalid remote stream id");
+        return false;
+    }
+    streamId = static_cast<uint32_t>(parsed);
+    return true;
+}
+
+napi_value NapiSetSshFileChannelPreference(napi_env env, napi_callback_info info) {
+    size_t argc = 2;
+    napi_value args[2] = {nullptr, nullptr};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    int32_t sessionId = 0;
+    int32_t preference = 0;
+    if (argc > 0) { napi_get_value_int32(env, args[0], &sessionId); }
+    if (argc > 1) { napi_get_value_int32(env, args[1], &preference); }
+    bool applied = false;
+    const std::shared_ptr<SessionContext> session = FindSshSessionContext(sessionId);
+    if (session) {
+        std::shared_ptr<ProtocolAdapter> adapter;
+        {
+            std::lock_guard<std::mutex> lock(session->adapterMutex);
+            adapter = session->adapter;
+        }
+        auto sshAdapter = std::dynamic_pointer_cast<SshAdapter>(adapter);
+        if (sshAdapter) {
+            sshAdapter->setFileChannelPreference(preference);
+            applied = true;
+        }
+    }
+    napi_value result;
+    napi_get_boolean(env, applied, &result);
+    return result;
+}
+
+napi_value NapiGetSshFileChannelAsync(napi_env env, napi_callback_info info) {
+    size_t argc = 2;
+    napi_value args[2] = {nullptr, nullptr};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    auto* data = new (std::nothrow) SftpAsyncData();
+    if (data == nullptr) {
+        napi_throw_error(env, nullptr, "file channel async allocation failed");
+        return nullptr;
+    }
+    if (argc > 0) { napi_get_value_int32(env, args[0], &data->sessionId); }
+    uint64_t expectedGeneration = 0;
+    if (argc > 1 && !ParseSftpTrailingGeneration(env, args[1], expectedGeneration)) {
+        delete data;
+        return nullptr;
+    }
+    data->operation = SftpAsyncOperation::ResolveChannel;
+    (void)BindSftpSession(*data, expectedGeneration);
+    return QueueSftpAsync(env, data, "SshGetFileChannelAsync");
+}
+
+napi_value NapiStatRemotePathAsync(napi_env env, napi_callback_info info) {
+    size_t argc = 3;
+    napi_value args[3] = {nullptr, nullptr, nullptr};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    auto* data = new (std::nothrow) SftpAsyncData();
+    if (data == nullptr) {
+        napi_throw_error(env, nullptr, "SFTP stat async allocation failed");
+        return nullptr;
+    }
+    if (argc > 0) napi_get_value_int32(env, args[0], &data->sessionId);
+    if (argc > 1) data->remotePath = GetNapiString(env, args[1]);
+    uint64_t expectedGeneration = 0;
+    if (argc > 2 && !ParseSftpTrailingGeneration(env, args[2], expectedGeneration)) {
+        delete data;
+        return nullptr;
+    }
+    data->operation = SftpAsyncOperation::StatPath;
+    (void)BindSftpSession(*data, expectedGeneration);
+    return QueueSftpAsync(env, data, "SshStatRemotePathAsync");
+}
+
+napi_value NapiSetRemotePermissionsAsync(napi_env env, napi_callback_info info) {
+    size_t argc = 4;
+    napi_value args[4] = {};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    double sessionId = 0;
+    napi_valuetype pathType = napi_undefined;
+    if (argc < 4 || napi_get_value_double(env, args[0], &sessionId) != napi_ok ||
+        !(sessionId >= 1 && sessionId <= std::numeric_limits<int32_t>::max()) ||
+        sessionId != std::floor(sessionId) ||
+        napi_typeof(env, args[1], &pathType) != napi_ok || pathType != napi_string) {
+        napi_throw_type_error(env, nullptr, "A valid SSH session and remote path are required");
+        return nullptr;
+    }
+    double requested = -1;
+    if (napi_get_value_double(env, args[2], &requested) != napi_ok ||
+        !(requested >= 0 && requested <= 07777U) || requested != std::floor(requested)) {
+        napi_throw_range_error(env, nullptr, "Invalid SFTP permissions");
+        return nullptr;
+    }
+    uint64_t expected = 0;
+    if (!ParseSftpTrailingGeneration(env, args[3], expected)) { return nullptr; }
+    if (expected == 0) {
+        napi_throw_range_error(env, nullptr, "An exact SSH generation is required");
+        return nullptr;
+    }
+    auto data = std::unique_ptr<SftpAsyncData>(new (std::nothrow) SftpAsyncData());
+    if (!data) {
+        napi_throw_error(env, nullptr, "SFTP chmod async allocation failed");
+        return nullptr;
+    }
+    data->sessionId = static_cast<int32_t>(sessionId);
+    data->remotePath = GetNapiString(env, args[1]);
+    data->permissions = static_cast<uint32_t>(requested);
+    data->operation = SftpAsyncOperation::SetPermissions;
+    (void)BindSftpSession(*data, expected);
+    return QueueSftpAsync(env, data.release(), "SshSetRemotePermissionsAsync");
+}
+
+napi_value NapiReadRemoteSymlinkAsync(napi_env env, napi_callback_info info) {
+    size_t argc = 3;
+    napi_value args[3] = {};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    double sessionId = 0;
+    napi_valuetype pathType = napi_undefined;
+    if (argc < 3 || napi_get_value_double(env, args[0], &sessionId) != napi_ok ||
+        !(sessionId >= 1 && sessionId <= std::numeric_limits<int32_t>::max()) ||
+        sessionId != std::floor(sessionId) ||
+        napi_typeof(env, args[1], &pathType) != napi_ok || pathType != napi_string) {
+        napi_throw_type_error(env, nullptr, "A valid SSH session and remote path are required");
+        return nullptr;
+    }
+    uint64_t expected = 0;
+    if (!ParseSftpTrailingGeneration(env, args[2], expected)) { return nullptr; }
+    if (expected == 0) {
+        napi_throw_range_error(env, nullptr, "An exact SSH generation is required");
+        return nullptr;
+    }
+    auto data = std::unique_ptr<SftpAsyncData>(new (std::nothrow) SftpAsyncData());
+    if (!data) {
+        napi_throw_error(env, nullptr, "SFTP readlink async allocation failed");
+        return nullptr;
+    }
+    data->sessionId = static_cast<int32_t>(sessionId);
+    data->remotePath = GetNapiString(env, args[1]);
+    data->operation = SftpAsyncOperation::ReadSymlink;
+    (void)BindSftpSession(*data, expected);
+    return QueueSftpAsync(env, data.release(), "SshReadRemoteSymlinkAsync");
+}
+
+napi_value NapiOpenSftpTransferStreamAsync(napi_env env, napi_callback_info info) {
+    size_t argc = 8;
+    napi_value args[8] = {};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    auto* data = new (std::nothrow) SftpAsyncData();
+    if (data == nullptr) {
+        napi_throw_error(env, nullptr, "SFTP stream async allocation failed");
+        return nullptr;
+    }
+    if (argc > 0) napi_get_value_int32(env, args[0], &data->sessionId);
+    if (argc > 1) data->remotePath = GetNapiString(env, args[1]);
+    double size = -1;
+    double offset = -1;
+    constexpr double maxSafeInteger = 9007199254740991.0;
+    if (argc < 5 || napi_get_value_bool(env, args[2], &data->streamUpload) != napi_ok ||
+        napi_get_value_double(env, args[3], &size) != napi_ok ||
+        napi_get_value_double(env, args[4], &offset) != napi_ok ||
+        !std::isfinite(size) || !std::isfinite(offset) || std::floor(size) != size ||
+        std::floor(offset) != offset || size < 0 || size > maxSafeInteger || offset < 0 || offset > size) {
+        delete data;
+        napi_throw_range_error(env, nullptr, "invalid SFTP stream size or offset");
+        return nullptr;
+    }
+    uint64_t expectedGeneration = 0;
+    if (argc > 5 && !ParseSftpTrailingGeneration(env, args[5], expectedGeneration)) {
+        delete data;
+        return nullptr;
+    }
+    if (argc > 6 && !ParseSftpTrailingGeneration(env, args[6], data->verifiedTransportGeneration)) {
+        delete data;
+        return nullptr;
+    }
+    double verifiedMtime = -1;
+    if ((argc > 7 && napi_get_value_double(env, args[7], &verifiedMtime) != napi_ok) ||
+        !std::isfinite(verifiedMtime) || std::floor(verifiedMtime) != verifiedMtime ||
+        verifiedMtime < -1 || verifiedMtime > maxSafeInteger ||
+        (verifiedMtime >= 0 && data->verifiedTransportGeneration == 0) ||
+        (data->verifiedTransportGeneration != 0 && (!data->streamUpload || (offset > 0 && verifiedMtime < 0)))) {
+        delete data;
+        napi_throw_range_error(env, nullptr, "invalid SFTP upload proof");
+        return nullptr;
+    }
+    data->verifiedPartialMtime = static_cast<int64_t>(verifiedMtime);
+    data->streamSize = static_cast<int64_t>(size);
+    data->offset = static_cast<uint64_t>(offset);
+    data->operation = SftpAsyncOperation::SftpStreamOpen;
+    (void)BindSftpSession(*data, expectedGeneration);
+    return QueueSftpAsync(env, data, "SshOpenSftpTransferStreamAsync");
+}
+
+napi_value NapiOpenRemoteStreamAsync(napi_env env, napi_callback_info info) {
+    size_t argc = 5;
+    napi_value args[5] = {nullptr, nullptr, nullptr, nullptr, nullptr};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    auto* data = new (std::nothrow) SftpAsyncData();
+    if (data == nullptr) {
+        napi_throw_error(env, nullptr, "remote stream async allocation failed");
+        return nullptr;
+    }
+    if (argc > 0) { napi_get_value_int32(env, args[0], &data->sessionId); }
+    if (argc > 1) { data->remotePath = GetNapiString(env, args[1]); }
+    if (argc > 2) { napi_get_value_bool(env, args[2], &data->streamUpload); }
+    double size = -1;
+    if (argc > 3) { napi_get_value_double(env, args[3], &size); }
+    if (data->streamUpload && (size < 0 || size > 9.0e15)) {
+        delete data;
+        napi_throw_range_error(env, nullptr, "invalid remote stream size");
+        return nullptr;
+    }
+    uint64_t expectedGeneration = 0;
+    if (argc > 4 && !ParseSftpTrailingGeneration(env, args[4], expectedGeneration)) {
+        delete data;
+        return nullptr;
+    }
+    data->streamSize = static_cast<int64_t>(size);
+    data->operation = SftpAsyncOperation::StreamOpen;
+    (void)BindSftpSession(*data, expectedGeneration);
+    return QueueSftpAsync(env, data, "SshOpenRemoteStreamAsync");
+}
+
+napi_value NapiWriteRemoteStreamAsync(napi_env env, napi_callback_info info) {
+    size_t argc = 4;
+    napi_value args[4] = {nullptr, nullptr, nullptr, nullptr};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    auto* data = new (std::nothrow) SftpAsyncData();
+    if (data == nullptr) {
+        napi_throw_error(env, nullptr, "remote stream async allocation failed");
+        return nullptr;
+    }
+    if (argc > 0) { napi_get_value_int32(env, args[0], &data->sessionId); }
+    if (argc <= 1 || !ParseStreamId(env, args[1], data->streamId)) {
+        delete data;
+        return nullptr;
+    }
+    bool isArrayBuffer = false;
+    void* raw = nullptr;
+    size_t dataLen = 0;
+    if (argc <= 2 || napi_is_arraybuffer(env, args[2], &isArrayBuffer) != napi_ok ||
+        !isArrayBuffer || napi_get_arraybuffer_info(env, args[2], &raw, &dataLen) != napi_ok ||
+        dataLen > 16 * 1024 * 1024 || (dataLen > 0 && raw == nullptr)) {
+        delete data;
+        napi_throw_type_error(env, nullptr, "stream data must be an ArrayBuffer <= 16 MiB");
+        return nullptr;
+    }
+    if (dataLen > 0) {
+        data->input.assign(static_cast<const uint8_t*>(raw),
+                           static_cast<const uint8_t*>(raw) + dataLen);
+    }
+    uint64_t expectedGeneration = 0;
+    if (argc > 3 && !ParseSftpTrailingGeneration(env, args[3], expectedGeneration)) {
+        delete data;
+        return nullptr;
+    }
+    data->operation = SftpAsyncOperation::StreamWrite;
+    (void)BindSftpSession(*data, expectedGeneration);
+    return QueueSftpAsync(env, data, "SshWriteRemoteStreamAsync");
+}
+
+napi_value NapiReadRemoteStreamAsync(napi_env env, napi_callback_info info) {
+    size_t argc = 4;
+    napi_value args[4] = {nullptr, nullptr, nullptr, nullptr};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    auto* data = new (std::nothrow) SftpAsyncData();
+    if (data == nullptr) {
+        napi_throw_error(env, nullptr, "remote stream async allocation failed");
+        return nullptr;
+    }
+    if (argc > 0) { napi_get_value_int32(env, args[0], &data->sessionId); }
+    if (argc <= 1 || !ParseStreamId(env, args[1], data->streamId)) {
+        delete data;
+        return nullptr;
+    }
+    int32_t maxLen = 0;
+    if (argc > 2) { napi_get_value_int32(env, args[2], &maxLen); }
+    if (maxLen <= 0 || maxLen > 8 * 1024 * 1024) {
+        delete data;
+        napi_throw_range_error(env, nullptr, "invalid remote stream read length");
+        return nullptr;
+    }
+    uint64_t expectedGeneration = 0;
+    if (argc > 3 && !ParseSftpTrailingGeneration(env, args[3], expectedGeneration)) {
+        delete data;
+        return nullptr;
+    }
+    data->maxLen = static_cast<uint32_t>(maxLen);
+    data->operation = SftpAsyncOperation::StreamRead;
+    (void)BindSftpSession(*data, expectedGeneration);
+    return QueueSftpAsync(env, data, "SshReadRemoteStreamAsync");
+}
+
+napi_value NapiCloseRemoteStreamAsync(napi_env env, napi_callback_info info) {
+    size_t argc = 4;
+    napi_value args[4] = {nullptr, nullptr, nullptr, nullptr};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    auto* data = new (std::nothrow) SftpAsyncData();
+    if (data == nullptr) {
+        napi_throw_error(env, nullptr, "remote stream async allocation failed");
+        return nullptr;
+    }
+    if (argc > 0) { napi_get_value_int32(env, args[0], &data->sessionId); }
+    if (argc <= 1 || !ParseStreamId(env, args[1], data->streamId)) {
+        delete data;
+        return nullptr;
+    }
+    if (argc > 2) { napi_get_value_bool(env, args[2], &data->streamCommit); }
+    uint64_t expectedGeneration = 0;
+    if (argc > 3 && !ParseSftpTrailingGeneration(env, args[3], expectedGeneration)) {
+        delete data;
+        return nullptr;
+    }
+    data->operation = SftpAsyncOperation::StreamClose;
+    const bool bound = BindSftpSession(*data, expectedGeneration);
+    if (bound && !data->streamCommit) {
+        if (auto adapter = std::dynamic_pointer_cast<SshAdapter>(data->adapter)) {
+            // The owner may be yielding a blocked SFTP read/write. Signal it before queueing close.
+            adapter->cancelRemoteStream(data->streamId);
+        }
+    }
+    return QueueSftpAsync(env, data, "SshCloseRemoteStreamAsync");
+}
+
 /**
  * NAPI: removeRemoteFile/removeRemoteDir/makeRemoteDir/renameRemotePath
  */
@@ -10535,6 +12417,24 @@ static bool ReadClipboardAuthorityIdentity(napi_env env, const napi_value* args,
     return true;
 }
 
+static void BindVncClipboardReceiveGrant(int32_t sessionId, uint64_t generation, uint64_t token) {
+    const auto found = g_sessionRegistry.find(sessionId);
+    if (found == g_sessionRegistry.end() || !found->second) return;
+    const auto session = found->second;
+    std::shared_ptr<VncAdapter> vnc;
+    {
+        std::lock_guard<std::mutex> lock(session->adapterMutex);
+        vnc = std::dynamic_pointer_cast<VncAdapter>(session->adapter);
+    }
+    if (vnc) {
+        g_sessionClipboardAuthority.withAuthority(sessionId, generation, token,
+            IsClipboardAuthoritySessionAlive, [&]() {
+                vnc->setClipboardReceiveAuthority(CaptureVncClipboardGrant(session, generation));
+                return true;
+            });
+    }
+}
+
 napi_value NapiClaimSessionClipboardAuthority(napi_env env, napi_callback_info info) {
     size_t argc = 4;
     napi_value args[4] = {nullptr, nullptr, nullptr, nullptr};
@@ -10553,6 +12453,7 @@ napi_value NapiClaimSessionClipboardAuthority(napi_env env, napi_callback_info i
         if (validReplace) {
             token = g_sessionClipboardAuthority.claim(sessionId, generation, replaceExisting,
                 IsClipboardAuthoritySessionAlive);
+            if (token != 0) BindVncClipboardReceiveGrant(sessionId, generation, token);
         }
     }
     napi_value result;
@@ -10744,6 +12645,7 @@ napi_value NapiGetSessionClipboardSnapshot(napi_env env, napi_callback_info info
     SetObjectString(env, result, "kind", snapshot.kind);
     SetObjectString(env, result, "text", snapshot.text);
     SetObjectBool(env, result, "ready", snapshot.ready);
+    SetObjectBool(env, result, "receivePaused", snapshot.receivePaused);
     return result;
 }
 
@@ -11248,6 +13150,7 @@ static napi_value CreateRemoteCursorSnapshotValue(
     setInt32("height", snapshot.height);
     setInt32("hotX", snapshot.hotX);
     setInt32("hotY", snapshot.hotY);
+    setInt32("systemStyle", snapshot.systemStyle);
     napi_value fallbackShape;
     napi_get_boolean(env, snapshot.fallbackShape, &fallbackShape);
     napi_set_named_property(env, result, "fallbackShape", fallbackShape);
@@ -12140,6 +14043,108 @@ napi_value NapiMeasureSshLatencyAsync(napi_env env, napi_callback_info info) {
     return promise;
 }
 
+// BGW-13: active liveness of a live session's TCP connection (1.5-2 s budget). The worker nudges the peer through the
+// protocol's own small message, then watches the socket for its acknowledgement.
+struct SessionLivenessAsyncData {
+    std::shared_ptr<ProtocolAdapter> adapter;
+    int budgetMs = 1800;
+    bool retireHalfOpen = false;
+    int verdict = static_cast<int>(remotedesk::net::TcpLivenessVerdict::Unsupported);
+    napi_deferred deferred = nullptr;
+    napi_async_work work = nullptr;
+};
+
+static void ExecuteSessionLivenessAsync(napi_env /*env*/, void* rawData) {
+    auto* data = static_cast<SessionLivenessAsyncData*>(rawData);
+    if (data == nullptr || !data->adapter) {
+        return;
+    }
+    try {
+        const int duplicate = data->adapter->duplicateLivenessSocket();
+        if (duplicate < 0) {
+            return;
+        }
+        const bool nudged = data->adapter->sendLivenessNudge();
+        remotedesk::net::TcpLivenessVerdict verdict = remotedesk::net::ProbeTcpSocket(
+            duplicate, std::chrono::milliseconds(data->budgetMs), data->retireHalfOpen && nudged);
+        // Without a nudge an empty send queue proves nothing about the peer.
+        if (!nudged && verdict == remotedesk::net::TcpLivenessVerdict::Alive) {
+            verdict = remotedesk::net::TcpLivenessVerdict::Unknown;
+        }
+        data->verdict = static_cast<int>(verdict);
+    } catch (...) {
+        data->verdict = static_cast<int>(remotedesk::net::TcpLivenessVerdict::Unsupported);
+    }
+}
+
+static void CompleteSessionLivenessAsync(napi_env env, napi_status /*status*/, void* rawData) {
+    auto* data = static_cast<SessionLivenessAsyncData*>(rawData);
+    if (data == nullptr) {
+        return;
+    }
+    napi_value result;
+    napi_create_int32(env, data->verdict, &result);
+    napi_resolve_deferred(env, data->deferred, result);
+    napi_delete_async_work(env, data->work);
+    delete data;
+}
+
+/**
+ * NAPI: probeSessionLivenessAsync(sessionId, budgetMs, retireHalfOpen): Promise<number>
+ * 1 alive, 0 unknown (slow or not provable), -1 half-open, -2 dead, -3 unsupported by this protocol or platform.
+ */
+napi_value NapiProbeSessionLivenessAsync(napi_env env, napi_callback_info info) {
+    size_t argc = 3;
+    napi_value args[3] = {nullptr, nullptr, nullptr};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    int32_t sessionId = 0;
+    int32_t budgetMs = 1800;
+    bool retire = false;
+    if (argc < 1 || napi_get_value_int32(env, args[0], &sessionId) != napi_ok) {
+        napi_throw_type_error(env, nullptr, "sessionId is required");
+        return nullptr;
+    }
+    if (argc >= 2) { (void)napi_get_value_int32(env, args[1], &budgetMs); }
+    if (argc >= 3) { (void)napi_get_value_bool(env, args[2], &retire); }
+    auto* data = new (std::nothrow) SessionLivenessAsyncData();
+    if (data == nullptr) {
+        napi_throw_error(env, nullptr, "session liveness allocation failed");
+        return nullptr;
+    }
+    data->budgetMs = budgetMs < 200 ? 200 : (budgetMs > 2000 ? 2000 : budgetMs);
+    data->retireHalfOpen = retire;
+    auto it = g_sessionRegistry.find(sessionId);
+    if (it != g_sessionRegistry.end() && it->second &&
+        it->second->lifecycle.load(std::memory_order_acquire) == SessionContext::Lifecycle::Active) {
+        std::lock_guard<std::mutex> lock(it->second->adapterMutex);
+        data->adapter = it->second->adapter;
+    }
+    napi_value promise;
+    if (napi_create_promise(env, &data->deferred, &promise) != napi_ok) {
+        delete data;
+        napi_throw_error(env, nullptr, "session liveness promise creation failed");
+        return nullptr;
+    }
+    napi_value resource;
+    if (napi_create_string_utf8(env, "SessionLivenessProbe", NAPI_AUTO_LENGTH, &resource) != napi_ok ||
+        napi_create_async_work(env, resource, resource, ExecuteSessionLivenessAsync, CompleteSessionLivenessAsync,
+            data, &data->work) != napi_ok) {
+        napi_value result;
+        napi_create_int32(env, data->verdict, &result);
+        napi_resolve_deferred(env, data->deferred, result);
+        delete data;
+        return promise;
+    }
+    if (napi_queue_async_work(env, data->work) != napi_ok) {
+        napi_delete_async_work(env, data->work);
+        napi_value result;
+        napi_create_int32(env, data->verdict, &result);
+        napi_resolve_deferred(env, data->deferred, result);
+        delete data;
+    }
+    return promise;
+}
+
 // ============================================================
 // 推送式 SSH 数据回调 (TSFN — ThreadSafeFunction)
 // ============================================================
@@ -12153,6 +14158,13 @@ napi_value NapiMeasureSshLatencyAsync(napi_env env, napi_callback_info info) {
 static void FinalizeSshDataTsfn(napi_env /*env*/, void* finalizeData,
                                 void* /*finalizeHint*/) {
     delete static_cast<SshDataTsfnContext*>(finalizeData);
+}
+
+static void FinishSshDataBytes(
+    const std::shared_ptr<SshDataTsfnRegistration>& registration, size_t size) {
+    if (registration == nullptr) { return; }
+    registration->outstandingBytes->fetch_sub(static_cast<int64_t>(size), std::memory_order_acq_rel);
+    if (registration->adapter) { registration->adapter->terminalCallbackBacklogDrained(); }
 }
 
 static void DataTsfnCallJs(napi_env env, napi_value jsCallback,
@@ -12185,6 +14197,7 @@ static void DataTsfnCallJs(napi_env env, napi_value jsCallback,
         }
     }
     if (bytes != nullptr) {
+        FinishSshDataBytes(registration, bytes->size());
         if (!bytes->empty()) {
             volatile uint8_t* raw = bytes->data();
             for (size_t i = 0; i < bytes->size(); ++i) { raw[i] = 0; }
@@ -12217,13 +14230,14 @@ static void SshDataTsfnPump(
 
         bool delivered = false;
         bool closing = false;
+        const size_t heapSize = heapBytes->size();
         while (registration->accepting.load(std::memory_order_acquire)) {
             const napi_status status = napi_call_threadsafe_function(
                 registration->tsfn, heapBytes, napi_tsfn_nonblocking);
             if (status == napi_ok) {
                 delivered = true;
                 if (registration->adapter) {
-                    registration->adapter->recordTerminalCallbackAccepted(heapBytes->size());
+                    registration->adapter->recordTerminalCallbackAccepted(heapSize);
                 }
                 break;
             }
@@ -12261,6 +14275,7 @@ static void SshDataTsfnPump(
                     registration->adapter->recordTerminalCallbackDeliveryError(true);
                 }
             }
+            FinishSshDataBytes(registration, heapBytes->size());
             delete heapBytes;
         }
     }
@@ -12279,6 +14294,32 @@ static void StopSshDataRegistrationInstance(
     if (registration->pumpThread.joinable()) {
         registration->pumpThread.join();
     }
+}
+
+/** NAPI: setSshOutputPaused(sessionId: number, paused: boolean): void — the page's renderer is behind. */
+napi_value NapiSetSshOutputPaused(napi_env env, napi_callback_info info) {
+    size_t argc = 2;
+    napi_value args[2];
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    napi_value undefined;
+    napi_get_undefined(env, &undefined);
+    int32_t sessionId = 0;
+    bool paused = false;
+    if (argc < 2 || napi_get_value_int32(env, args[0], &sessionId) != napi_ok ||
+        napi_get_value_bool(env, args[1], &paused) != napi_ok) {
+        return undefined;
+    }
+    auto it = g_sessionRegistry.find(sessionId);
+    if (it == g_sessionRegistry.end() || !it->second) { return undefined; }
+    std::shared_ptr<ProtocolAdapter> adapter;
+    {
+        std::lock_guard<std::mutex> adapterLock(it->second->adapterMutex);
+        adapter = it->second->adapter;
+    }
+    if (auto sshAdapter = std::dynamic_pointer_cast<SshAdapter>(adapter)) {
+        sshAdapter->setTerminalOutputPaused(paused);
+    }
+    return undefined;
 }
 
 /**
@@ -12417,6 +14458,7 @@ napi_value NapiSetOnDataCallback(napi_env env, napi_callback_info info) {
     }
 
     // 绑定到 adapter — 每次 reader 拿到数据时调用
+    sshAdapter->setTerminalCallbackBacklog(registration->outstandingBytes);
     const std::weak_ptr<SshAdapter> weakAdapter = sshAdapter;
     sshAdapter->setOnDataCallback([registration, weakAdapter](const std::vector<uint8_t>& data) {
         if (data.empty()) { return; }
@@ -12435,7 +14477,19 @@ napi_value NapiSetOnDataCallback(napi_env env, napi_callback_info info) {
                 registration->pendingBytes + heapBytes->size() <=
                     SshDataTsfnRegistration::kMaxPendingBytes) {
                 registration->pendingBytes += heapBytes->size();
-                registration->pending.push_back(heapBytes);
+                registration->outstandingBytes->fetch_add(
+                    static_cast<int64_t>(heapBytes->size()), std::memory_order_acq_rel);
+                // Merge small reads while the JS thread is busy, so a chatty program cannot run out of chunk slots.
+                if (!registration->pending.empty() &&
+                    registration->pending.back()->size() + heapBytes->size() <=
+                        SshDataTsfnRegistration::kMergeBytes) {
+                    registration->pending.back()->insert(registration->pending.back()->end(),
+                        heapBytes->begin(), heapBytes->end());
+                    delete heapBytes;
+                    heapBytes = nullptr;
+                } else {
+                    registration->pending.push_back(heapBytes);
+                }
                 queued = true;
             }
         }
@@ -12544,6 +14598,41 @@ napi_value NapiDetachSshSession(napi_env env, napi_callback_info info) {
     }
     napi_value result;
     napi_get_boolean(env, detached, &result);
+    return result;
+}
+
+// Transfer the already detached SSH slot to a window-local/workspace facade.
+napi_value NapiIsolateDetachedSshSession(napi_env env, napi_callback_info info) {
+    size_t argc = 3;
+    napi_value args[3];
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    int32_t sessionId = 0;
+    int64_t generation = 0;
+    int64_t ownerToken = 0;
+    bool accepted = false;
+    if (argc == 3 && napi_get_value_int32(env, args[0], &sessionId) == napi_ok &&
+        napi_get_value_int64(env, args[1], &generation) == napi_ok &&
+        napi_get_value_int64(env, args[2], &ownerToken) == napi_ok &&
+        sessionId > 0 && generation > 0 && ownerToken > 0) {
+        const auto session = g_sessionRegistry.find(sessionId);
+        if (session != g_sessionRegistry.end() && session->second) {
+            const auto& context = session->second;
+            std::lock_guard<std::mutex> registrationLock(context->callbackRegistrationMutex);
+            std::lock_guard<std::mutex> callbacksLock(g_dataTsfnMutex);
+            const auto registration = g_dataTsfnMap.find(sessionId);
+            const auto current = context->identity();
+            if (context->lifecycle.load(std::memory_order_acquire) == SessionContext::Lifecycle::Active &&
+                context->protocolName == "ssh" && current.generation == static_cast<uint64_t>(generation) &&
+                current.ownerToken == static_cast<uint64_t>(ownerToken) &&
+                registration == g_dataTsfnMap.end() &&
+                !Render::SharedSessionSinkOwnerLease().ownerForSession(current.sessionId).valid()) {
+                context->sharedSinkForeground = false;
+                accepted = true;
+            }
+        }
+    }
+    napi_value result;
+    napi_get_boolean(env, accepted, &result);
     return result;
 }
 
@@ -12669,28 +14758,7 @@ napi_value NapiGenerateSshKeyPair(napi_env env, napi_callback_info info) {
 
     GeneratedSshKeyPair pair = generateSshKeyPair(keyType, bits, comment, passphrase);
 
-    // 构建返回对象
-    napi_value result;
-    napi_create_object(env, &result);
-
-    napi_value valOk, valPem, valPub, valFp, valType, valBits, valErr;
-    napi_get_boolean(env, pair.ok, &valOk);
-    napi_create_string_utf8(env, pair.privateKeyPem.c_str(), NAPI_AUTO_LENGTH, &valPem);
-    napi_create_string_utf8(env, pair.publicKeyOpenSsh.c_str(), NAPI_AUTO_LENGTH, &valPub);
-    napi_create_string_utf8(env, pair.fingerprintSha256.c_str(), NAPI_AUTO_LENGTH, &valFp);
-    napi_create_string_utf8(env, pair.keyType.c_str(), NAPI_AUTO_LENGTH, &valType);
-    napi_create_int32(env, pair.keyBits, &valBits);
-    napi_create_string_utf8(env, pair.error.c_str(), NAPI_AUTO_LENGTH, &valErr);
-
-    napi_set_named_property(env, result, "ok", valOk);
-    napi_set_named_property(env, result, "privateKeyPem", valPem);
-    napi_set_named_property(env, result, "publicKeyOpenSsh", valPub);
-    napi_set_named_property(env, result, "fingerprintSha256", valFp);
-    napi_set_named_property(env, result, "keyType", valType);
-    napi_set_named_property(env, result, "keyBits", valBits);
-    napi_set_named_property(env, result, "error", valErr);
-
-    return result;
+    return SshKeyToolNapi::MakeGeneratedValue(env, pair);
 }
 
 /**
@@ -12709,25 +14777,7 @@ napi_value NapiInspectSshPrivateKey(napi_env env, napi_callback_info info) {
 
     SshPrivateKeyInfo info_result = inspectSshPrivateKey(privateKeyPem, std::string(passBuf));
 
-    napi_value result;
-    napi_create_object(env, &result);
-
-    napi_value valOk, valType, valPub, valFp, valEnc, valErr;
-    napi_get_boolean(env, info_result.ok, &valOk);
-    napi_create_string_utf8(env, info_result.keyType.c_str(), NAPI_AUTO_LENGTH, &valType);
-    napi_create_string_utf8(env, info_result.publicKeyOpenSsh.c_str(), NAPI_AUTO_LENGTH, &valPub);
-    napi_create_string_utf8(env, info_result.fingerprintSha256.c_str(), NAPI_AUTO_LENGTH, &valFp);
-    napi_get_boolean(env, info_result.encrypted, &valEnc);
-    napi_create_string_utf8(env, info_result.error.c_str(), NAPI_AUTO_LENGTH, &valErr);
-
-    napi_set_named_property(env, result, "ok", valOk);
-    napi_set_named_property(env, result, "keyType", valType);
-    napi_set_named_property(env, result, "publicKeyOpenSsh", valPub);
-    napi_set_named_property(env, result, "fingerprintSha256", valFp);
-    napi_set_named_property(env, result, "encrypted", valEnc);
-    napi_set_named_property(env, result, "error", valErr);
-
-    return result;
+    return SshKeyToolNapi::MakeInspectionValue(env, info_result);
 }
 
 /**
@@ -13180,6 +15230,7 @@ enum class SshProductionOperationKind {
     ProbeHostKey,
     TestKeyAuth,
     InstallPublicKey,
+    WakeRelay,
 };
 
 static SshOperationRegistry& ProductionSshOperationRegistry() {
@@ -13195,12 +15246,15 @@ struct SshProductionOperationAsyncData {
         std::chrono::steady_clock::time_point::max();
     ConnectionConfig config {};
     std::string publicKey;
+    std::string wakeMac;
+    std::string wakeTemplate;
     std::shared_ptr<SshOperationControl> control;
     std::unique_ptr<NativeNetworkObserverLease> networkObserverLease;
     remotedesk::net::NetworkGenerationSnapshot networkSnapshot {};
     SshHostKeyInfo hostKeyResult {};
     SshAuthTestResult authResult {};
     SshPublicKeyInstallResult installResult {};
+    SshWakeRelayResult wakeResult {};
     bool workerFailed = false;
     std::string errorMessage;
     napi_deferred deferred = nullptr;
@@ -13238,6 +15292,11 @@ static void ApplySshProductionOperationCancellation(
             data.installResult = SshPublicKeyInstallResult {
                 false, false, false, code, message};
             break;
+        case SshProductionOperationKind::WakeRelay:
+            data.wakeResult = SshWakeRelayResult {};
+            data.wakeResult.code = code;
+            data.wakeResult.message = message;
+            break;
     }
 }
 
@@ -13263,7 +15322,8 @@ static void ExecuteSshProductionOperation(napi_env /*env*/, void* rawData) {
                 }
             });
         const SshOneShotAuthScope authScope =
-            data->kind == SshProductionOperationKind::InstallPublicKey
+            (data->kind == SshProductionOperationKind::InstallPublicKey ||
+             data->kind == SshProductionOperationKind::WakeRelay)
                 ? SshOneShotAuthScope::RouteAndTarget
                 : SshOneShotAuthScope::RouteOnly;
         const SshOperationNewSessionPolicy newSessionPolicy =
@@ -13292,6 +15352,11 @@ static void ExecuteSshProductionOperation(napi_env /*env*/, void* rawData) {
                     case SshProductionOperationKind::InstallPublicKey:
                         data->installResult = installSshPublicKeyForOperation(
                             data->config, data->publicKey, data->control,
+                            networkSnapshot, data->deadline);
+                        break;
+                    case SshProductionOperationKind::WakeRelay:
+                        data->wakeResult = sendWakeOnLanForOperation(
+                            data->config, data->wakeMac, data->wakeTemplate, data->control,
                             networkSnapshot, data->deadline);
                         break;
                 }
@@ -13323,6 +15388,17 @@ static napi_value CreateSshPublicKeyInstallResultValue(
     return result;
 }
 
+static napi_value CreateSshWakeRelayResultValue(
+    napi_env env, const SshWakeRelayResult& resultValue) {
+    napi_value result;
+    napi_create_object(env, &result);
+    SetObjectBool(env, result, "ok", resultValue.ok);
+    SetObjectString(env, result, "tool", resultValue.tool);
+    SetObjectInt32(env, result, "code", resultValue.code);
+    SetObjectString(env, result, "message", resultValue.message);
+    return result;
+}
+
 static void CompleteSshProductionOperation(
     napi_env env, napi_status status, void* rawData) {
     auto* data = static_cast<SshProductionOperationAsyncData*>(rawData);
@@ -13346,6 +15422,9 @@ static void CompleteSshProductionOperation(
                 break;
             case SshProductionOperationKind::InstallPublicKey:
                 result = CreateSshPublicKeyInstallResultValue(env, data->installResult);
+                break;
+            case SshProductionOperationKind::WakeRelay:
+                result = CreateSshWakeRelayResultValue(env, data->wakeResult);
                 break;
         }
         napi_resolve_deferred(env, data->deferred, result);
@@ -13371,9 +15450,11 @@ static bool ReadSshProductionOperationIdentity(
 
 static napi_value QueueSshProductionOperation(
     napi_env env, napi_callback_info info, SshProductionOperationKind kind) {
-    const size_t expectedArgs = kind == SshProductionOperationKind::InstallPublicKey ? 4 : 3;
+    const size_t expectedArgs = kind == SshProductionOperationKind::InstallPublicKey ? 4 :
+        (kind == SshProductionOperationKind::WakeRelay ? 5 : 3);
+    // Sized for the widest kind (WakeRelay takes 5); napi writes up to argc entries.
     size_t argc = expectedArgs;
-    napi_value args[4] = {nullptr, nullptr, nullptr, nullptr};
+    napi_value args[5] = {nullptr, nullptr, nullptr, nullptr, nullptr};
     napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
     std::unique_ptr<SshProductionOperationAsyncData> data(
         new (std::nothrow) SshProductionOperationAsyncData());
@@ -13382,14 +15463,18 @@ static napi_value QueueSshProductionOperation(
         return nullptr;
     }
     data->kind = kind;
-    const size_t operationIdIndex = kind == SshProductionOperationKind::InstallPublicKey ? 2 : 1;
+    const size_t operationIdIndex = kind == SshProductionOperationKind::InstallPublicKey ? 2 :
+        (kind == SshProductionOperationKind::WakeRelay ? 3 : 1);
     const size_t timeoutIndex = operationIdIndex + 1;
     if (argc != expectedArgs || !ParseSshConnectionConfig(env, args[0], data->config) ||
         !ReadSshProductionOperationIdentity(
             env, args[operationIdIndex], args[timeoutIndex],
             data->operationId, data->timeoutMs) ||
         (kind == SshProductionOperationKind::InstallPublicKey &&
-         !ReadBoundedNapiStringValue(env, args[1], 8192, data->publicKey))) {
+         !ReadBoundedNapiStringValue(env, args[1], 8192, data->publicKey)) ||
+        (kind == SshProductionOperationKind::WakeRelay &&
+         (!ReadBoundedNapiStringValue(env, args[1], 17, data->wakeMac) ||
+          !ReadBoundedNapiStringValue(env, args[2], 200, data->wakeTemplate)))) {
         napi_throw_type_error(env, nullptr, "invalid SSH production operation input");
         return nullptr;
     }
@@ -13472,6 +15557,12 @@ napi_value NapiInstallSshPublicKeyOperationAsync(napi_env env, napi_callback_inf
         env, info, SshProductionOperationKind::InstallPublicKey);
 }
 
+/** NAPI: sendWakeOnLanRelayOperationAsync(config, mac, commandTemplate, operationId, timeoutMs). */
+napi_value NapiSendWakeOnLanRelayOperationAsync(napi_env env, napi_callback_info info) {
+    return QueueSshProductionOperation(
+        env, info, SshProductionOperationKind::WakeRelay);
+}
+
 /** NAPI: cancelSshOperation(operationId): boolean. */
 napi_value NapiCancelSshOperation(napi_env env, napi_callback_info info) {
     size_t argc = 1;
@@ -13535,9 +15626,34 @@ napi_value NapiRequestFrameRefresh(napi_env env, napi_callback_info info) {
     return undefined;
 }
 
-static napi_value NapiIsVideoPlaybackActive(napi_env env, napi_callback_info /*info*/) {
+static napi_value NapiIsVideoPlaybackActive(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value args[1] = {nullptr};
+    int64_t sessionId = 0;
+    if (napi_get_cb_info(env, info, &argc, args, nullptr, nullptr) != napi_ok) {
+        sessionId = -1;
+    } else if (argc > 0 && args[0] != nullptr) {
+        napi_valuetype type = napi_undefined;
+        if (napi_typeof(env, args[0], &type) != napi_ok ||
+            (type != napi_undefined && napi_get_value_int64(env, args[0], &sessionId) != napi_ok)) {
+            sessionId = -1;
+        }
+    }
+    std::shared_ptr<SessionContext> session;
+    if (sessionId == 0) {
+        const auto owner = Render::SharedSessionSinkOwnerLease().snapshot();
+        if (owner.valid()) {
+            const auto lookup = g_sessionRegistry.find(owner.sessionId);
+            if (lookup != g_sessionRegistry.end() && lookup->second && lookup->second->identity() == owner) {
+                session = lookup->second;
+            }
+        }
+    } else if (sessionId > 0) {
+        const auto lookup = g_sessionRegistry.find(sessionId);
+        if (lookup != g_sessionRegistry.end()) { session = lookup->second; }
+    }
     napi_value active;
-    napi_get_boolean(env, isRemoteVideoPlaybackActive(), &active);
+    napi_get_boolean(env, IsSessionCallbackActive(session) && session->videoActivity.hasReceivedFrame(), &active);
     return active;
 }
 
@@ -13688,6 +15804,14 @@ napi_value ExtensionLoaderNapi::Init(napi_env env, napi_value exports) {
                          NapiProbeRdpCertificateAsync, nullptr, &fn);
     napi_set_named_property(env, exports, "probeRdpCertificateAsync", fn);
 
+    napi_create_function(env, "beginRdpCertificateProbeGroup", NAPI_AUTO_LENGTH,
+                         NapiBeginRdpCertificateProbeGroup, nullptr, &fn);
+    napi_set_named_property(env, exports, "beginRdpCertificateProbeGroup", fn);
+
+    napi_create_function(env, "cancelRdpCertificateProbeGroup", NAPI_AUTO_LENGTH,
+                         NapiCancelRdpCertificateProbeGroup, nullptr, &fn);
+    napi_set_named_property(env, exports, "cancelRdpCertificateProbeGroup", fn);
+
     napi_create_function(env, "probeRdpCertificateRouteAsync", NAPI_AUTO_LENGTH,
                          NapiProbeRdpCertificateRouteAsync, nullptr, &fn);
     napi_set_named_property(env, exports, "probeRdpCertificateRouteAsync", fn);
@@ -13707,6 +15831,11 @@ napi_value ExtensionLoaderNapi::Init(napi_env env, napi_value exports) {
     napi_create_function(env, "probeRustDeskPresenceAsync", NAPI_AUTO_LENGTH,
                          NapiProbeRustDeskPresenceAsync, nullptr, &fn);
     napi_set_named_property(env, exports, "probeRustDeskPresenceAsync", fn);
+    napi_create_function(env, "getRustDeskChannelCapabilities", NAPI_AUTO_LENGTH,
+                         NapiGetRustDeskChannelCapabilities, nullptr, &fn);
+    napi_set_named_property(env, exports, "getRustDeskChannelCapabilities", fn);
+    // The native terminal's session functions (rustDeskTerminalOpen and friends).
+    RustDeskTerminalSession::Register(env, exports);
     napi_create_function(env, "cancelRustDeskPresenceProbe", NAPI_AUTO_LENGTH,
                          NapiCancelRustDeskPresenceProbe, nullptr, &fn);
     napi_set_named_property(env, exports, "cancelRustDeskPresenceProbe", fn);
@@ -13727,6 +15856,15 @@ napi_value ExtensionLoaderNapi::Init(napi_env env, napi_value exports) {
     napi_create_function(env, "getSessionTrafficStats", NAPI_AUTO_LENGTH,
                          NapiGetSessionTrafficStats, nullptr, &fn);
     napi_set_named_property(env, exports, "getSessionTrafficStats", fn);
+    napi_create_function(env, "rdpUdpBuildAllowed", NAPI_AUTO_LENGTH,
+                         NapiRdpUdpBuildAllowed, nullptr, &fn);
+    napi_set_named_property(env, exports, "rdpUdpBuildAllowed", fn);
+    napi_create_function(env, "rdpGraphicsModeBuildAllowed", NAPI_AUTO_LENGTH,
+                         NapiRdpGraphicsModeBuildAllowed, nullptr, &fn);
+    napi_set_named_property(env, exports, "rdpGraphicsModeBuildAllowed", fn);
+    napi_create_function(env, "getRdpLastRejectedCertificate", NAPI_AUTO_LENGTH,
+                         NapiGetRdpLastRejectedCertificate, nullptr, &fn);
+    napi_set_named_property(env, exports, "getRdpLastRejectedCertificate", fn);
     napi_create_function(env, "getRdpRenderStats", NAPI_AUTO_LENGTH,
                          NapiGetRdpRenderStats, nullptr, &fn);
     napi_set_named_property(env, exports, "getRdpRenderStats", fn);
@@ -13736,12 +15874,18 @@ napi_value ExtensionLoaderNapi::Init(napi_env env, napi_value exports) {
     napi_create_function(env, "synchronizeRdpRendererGeometry", NAPI_AUTO_LENGTH,
                          NapiSynchronizeRdpRendererGeometry, nullptr, &fn);
     napi_set_named_property(env, exports, "synchronizeRdpRendererGeometry", fn);
+    napi_create_function(env, "getRdpRemoteMonitorRects", NAPI_AUTO_LENGTH,
+                         NapiGetRdpRemoteMonitorRects, nullptr, &fn);
+    napi_set_named_property(env, exports, "getRdpRemoteMonitorRects", fn);
     napi_create_function(env, "requestRdpDisplayLayout", NAPI_AUTO_LENGTH,
                          NapiRequestRdpDisplayLayout, nullptr, &fn);
     napi_set_named_property(env, exports, "requestRdpDisplayLayout", fn);
     napi_create_function(env, "cancelRdpDisplayLayout", NAPI_AUTO_LENGTH,
                          NapiCancelRdpDisplayLayout, nullptr, &fn);
     napi_set_named_property(env, exports, "cancelRdpDisplayLayout", fn);
+    napi_create_function(env, "requestVncViewSize", NAPI_AUTO_LENGTH,
+                         NapiRequestVncViewSize, nullptr, &fn);
+    napi_set_named_property(env, exports, "requestVncViewSize", fn);
     napi_create_function(env, "getSessionDiagnostics", NAPI_AUTO_LENGTH,
                          NapiGetSessionDiagnostics, nullptr, &fn);
     napi_set_named_property(env, exports, "getSessionDiagnostics", fn);
@@ -13789,6 +15933,9 @@ napi_value ExtensionLoaderNapi::Init(napi_env env, napi_value exports) {
     napi_create_function(env, "getDisconnectState", NAPI_AUTO_LENGTH,
                          NapiGetDisconnectState, nullptr, &fn);
     napi_set_named_property(env, exports, "getDisconnectState", fn);
+    napi_create_function(env, "getPublishedSessionDisconnectRequest", NAPI_AUTO_LENGTH,
+                         NapiGetPublishedSessionDisconnectRequest, nullptr, &fn);
+    napi_set_named_property(env, exports, "getPublishedSessionDisconnectRequest", fn);
 
     napi_create_function(env, "sendKey", NAPI_AUTO_LENGTH,
                          NapiSendKey, nullptr, &fn);
@@ -13822,6 +15969,22 @@ napi_value ExtensionLoaderNapi::Init(napi_env env, napi_value exports) {
                          NapiSendMouseWheelUnits, nullptr, &fn);
     napi_set_named_property(env, exports, "sendMouseWheelUnits", fn);
 
+    napi_create_function(env, "sendMouseHorizontalWheel", NAPI_AUTO_LENGTH,
+                         NapiSendMouseHorizontalWheel, nullptr, &fn);
+    napi_set_named_property(env, exports, "sendMouseHorizontalWheel", fn);
+
+    napi_create_function(env, "sendMouseWheelEx", NAPI_AUTO_LENGTH,
+                         NapiSendMouseWheelEx, nullptr, &fn);
+    napi_set_named_property(env, exports, "sendMouseWheelEx", fn);
+
+    napi_create_function(env, "sendTouch", NAPI_AUTO_LENGTH,
+                         NapiSendTouch, nullptr, &fn);
+    napi_set_named_property(env, exports, "sendTouch", fn);
+
+    napi_create_function(env, "sendTouchesBatch", NAPI_AUTO_LENGTH,
+                         NapiSendTouchesBatch, nullptr, &fn);
+    napi_set_named_property(env, exports, "sendTouchesBatch", fn);
+
     napi_create_function(env, "sendRustDeskTrackpadScroll", NAPI_AUTO_LENGTH,
                          NapiSendRustDeskTrackpadScroll, nullptr, &fn);
     napi_set_named_property(env, exports, "sendRustDeskTrackpadScroll", fn);
@@ -13838,6 +16001,14 @@ napi_value ExtensionLoaderNapi::Init(napi_env env, napi_value exports) {
                          NapiSetRustDeskCustomFps, nullptr, &fn);
     napi_set_named_property(env, exports, "setRustDeskCustomFps", fn);
 
+    napi_create_function(env, "getRustDeskWindowsSessions", NAPI_AUTO_LENGTH,
+                         NapiGetRustDeskWindowsSessions, nullptr, &fn);
+    napi_set_named_property(env, exports, "getRustDeskWindowsSessions", fn);
+
+    napi_create_function(env, "selectRustDeskWindowsSession", NAPI_AUTO_LENGTH,
+                         NapiSelectRustDeskWindowsSession, nullptr, &fn);
+    napi_set_named_property(env, exports, "selectRustDeskWindowsSession", fn);
+
     napi_create_function(env, "toggleRustDeskPrivacyMode", NAPI_AUTO_LENGTH,
                          NapiToggleRustDeskPrivacyMode, nullptr, &fn);
     napi_set_named_property(env, exports, "toggleRustDeskPrivacyMode", fn);
@@ -13849,6 +16020,38 @@ napi_value ExtensionLoaderNapi::Init(napi_env env, napi_value exports) {
     napi_create_function(env, "setRustDeskStreamOptions", NAPI_AUTO_LENGTH,
                          NapiSetRustDeskStreamOptions, nullptr, &fn);
     napi_set_named_property(env, exports, "setRustDeskStreamOptions", fn);
+
+    napi_create_function(env, "rustDeskVoiceCall", NAPI_AUTO_LENGTH,
+                         NapiRustDeskVoiceCall, nullptr, &fn);
+    napi_set_named_property(env, exports, "rustDeskVoiceCall", fn);
+
+    napi_create_function(env, "getRustDeskVoiceCallState", NAPI_AUTO_LENGTH,
+                         NapiGetRustDeskVoiceCallState, nullptr, &fn);
+    napi_set_named_property(env, exports, "getRustDeskVoiceCallState", fn);
+
+    napi_create_function(env, "getRustDeskIncomingVoiceCall", NAPI_AUTO_LENGTH,
+                         NapiGetRustDeskIncomingVoiceCall, nullptr, &fn);
+    napi_set_named_property(env, exports, "getRustDeskIncomingVoiceCall", fn);
+
+    napi_create_function(env, "answerRustDeskVoiceCall", NAPI_AUTO_LENGTH,
+                         NapiAnswerRustDeskVoiceCall, nullptr, &fn);
+    napi_set_named_property(env, exports, "answerRustDeskVoiceCall", fn);
+
+    napi_create_function(env, "sendRustDeskChatMessage", NAPI_AUTO_LENGTH,
+                         NapiSendRustDeskChatMessage, nullptr, &fn);
+    napi_set_named_property(env, exports, "sendRustDeskChatMessage", fn);
+
+    napi_create_function(env, "takeRustDeskChatMessage", NAPI_AUTO_LENGTH,
+                         NapiTakeRustDeskChatMessage, nullptr, &fn);
+    napi_set_named_property(env, exports, "takeRustDeskChatMessage", fn);
+
+    napi_create_function(env, "restartRustDeskRemote", NAPI_AUTO_LENGTH,
+                         NapiRestartRustDeskRemote, nullptr, &fn);
+    napi_set_named_property(env, exports, "restartRustDeskRemote", fn);
+
+    napi_create_function(env, "toggleRustDeskBlockInput", NAPI_AUTO_LENGTH,
+                         NapiToggleRustDeskBlockInput, nullptr, &fn);
+    napi_set_named_property(env, exports, "toggleRustDeskBlockInput", fn);
 
     napi_create_function(env, "getRustDeskDisplayCapabilities", NAPI_AUTO_LENGTH,
                          NapiGetRustDeskDisplayCapabilities, nullptr, &fn);
@@ -13921,6 +16124,37 @@ napi_value ExtensionLoaderNapi::Init(napi_env env, napi_value exports) {
     napi_create_function(env, "writeRemoteFileChunkAsync", NAPI_AUTO_LENGTH,
                          NapiWriteRemoteFileChunkAsync, nullptr, &fn);
     napi_set_named_property(env, exports, "writeRemoteFileChunkAsync", fn);
+
+    napi_create_function(env, "setSshFileChannelPreference", NAPI_AUTO_LENGTH,
+                         NapiSetSshFileChannelPreference, nullptr, &fn);
+    napi_set_named_property(env, exports, "setSshFileChannelPreference", fn);
+    napi_create_function(env, "getSshFileChannelAsync", NAPI_AUTO_LENGTH,
+                         NapiGetSshFileChannelAsync, nullptr, &fn);
+    napi_set_named_property(env, exports, "getSshFileChannelAsync", fn);
+    napi_create_function(env, "openRemoteStreamAsync", NAPI_AUTO_LENGTH,
+                         NapiOpenRemoteStreamAsync, nullptr, &fn);
+    napi_set_named_property(env, exports, "openRemoteStreamAsync", fn);
+    napi_create_function(env, "openSftpTransferStreamAsync", NAPI_AUTO_LENGTH,
+                         NapiOpenSftpTransferStreamAsync, nullptr, &fn);
+    napi_set_named_property(env, exports, "openSftpTransferStreamAsync", fn);
+    napi_create_function(env, "statRemotePathAsync", NAPI_AUTO_LENGTH,
+                         NapiStatRemotePathAsync, nullptr, &fn);
+    napi_set_named_property(env, exports, "statRemotePathAsync", fn);
+    napi_create_function(env, "setRemotePermissionsAsync", NAPI_AUTO_LENGTH,
+                         NapiSetRemotePermissionsAsync, nullptr, &fn);
+    napi_set_named_property(env, exports, "setRemotePermissionsAsync", fn);
+    napi_create_function(env, "readRemoteSymlinkAsync", NAPI_AUTO_LENGTH,
+                         NapiReadRemoteSymlinkAsync, nullptr, &fn);
+    napi_set_named_property(env, exports, "readRemoteSymlinkAsync", fn);
+    napi_create_function(env, "writeRemoteStreamAsync", NAPI_AUTO_LENGTH,
+                         NapiWriteRemoteStreamAsync, nullptr, &fn);
+    napi_set_named_property(env, exports, "writeRemoteStreamAsync", fn);
+    napi_create_function(env, "readRemoteStreamAsync", NAPI_AUTO_LENGTH,
+                         NapiReadRemoteStreamAsync, nullptr, &fn);
+    napi_set_named_property(env, exports, "readRemoteStreamAsync", fn);
+    napi_create_function(env, "closeRemoteStreamAsync", NAPI_AUTO_LENGTH,
+                         NapiCloseRemoteStreamAsync, nullptr, &fn);
+    napi_set_named_property(env, exports, "closeRemoteStreamAsync", fn);
 
     napi_create_function(env, "listRemoteDir", NAPI_AUTO_LENGTH,
                          NapiListRemoteDir, nullptr, &fn);
@@ -14028,6 +16262,8 @@ napi_value ExtensionLoaderNapi::Init(napi_env env, napi_value exports) {
     napi_set_named_property(env, exports, "renameSessionRemotePath", fn);
     napi_create_function(env, "downloadSessionFileToFd", NAPI_AUTO_LENGTH, NapiDownloadSessionFileToFd, nullptr, &fn);
     napi_set_named_property(env, exports, "downloadSessionFileToFd", fn);
+    napi_create_function(env, "configureRustDeskFileResume", NAPI_AUTO_LENGTH, NapiConfigureRustDeskFileResume, nullptr, &fn);
+    napi_set_named_property(env, exports, "configureRustDeskFileResume", fn);
     napi_create_function(env, "publishSessionRdpClipboardContent", NAPI_AUTO_LENGTH, NapiPublishSessionRdpClipboardContent, nullptr, &fn);
     napi_set_named_property(env, exports, "publishSessionRdpClipboardContent", fn);
     napi_create_function(env, "getSessionRdpClipboardFormats", NAPI_AUTO_LENGTH, NapiGetSessionRdpClipboardFormats, nullptr, &fn);
@@ -14058,6 +16294,13 @@ napi_value ExtensionLoaderNapi::Init(napi_env env, napi_value exports) {
     napi_set_named_property(env, exports, "getSessionRdpFileOfferProgress", fn);
     napi_create_function(env, "disableSessionRdpDrive", NAPI_AUTO_LENGTH, NapiDisableSessionRdpDrive, nullptr, &fn);
     napi_set_named_property(env, exports, "disableSessionRdpDrive", fn);
+    napi_create_function(env, "disableSessionRdpDriveAsync", NAPI_AUTO_LENGTH,
+                         NapiDisableSessionRdpDriveAsync, nullptr, &fn);
+    napi_set_named_property(env, exports, "disableSessionRdpDriveAsync", fn);
+    napi_create_function(env, "enableSessionRdpDrive", NAPI_AUTO_LENGTH, NapiEnableSessionRdpDrive, nullptr, &fn);
+    napi_set_named_property(env, exports, "enableSessionRdpDrive", fn);
+    napi_create_function(env, "enableSessionRdpDrives", NAPI_AUTO_LENGTH, NapiEnableSessionRdpDrives, nullptr, &fn);
+    napi_set_named_property(env, exports, "enableSessionRdpDrives", fn);
     napi_create_function(env, "getSessionTransferPermissions", NAPI_AUTO_LENGTH, NapiGetSessionTransferPermissions, nullptr, &fn);
     napi_set_named_property(env, exports, "getSessionTransferPermissions", fn);
     napi_create_function(env, "sendSessionFileFromFd", NAPI_AUTO_LENGTH, NapiSendSessionFileFromFd, nullptr, &fn);
@@ -14203,13 +16446,25 @@ napi_value ExtensionLoaderNapi::Init(napi_env env, napi_value exports) {
                          NapiMeasureSshLatencyAsync, nullptr, &fn);
     napi_set_named_property(env, exports, "measureSshLatencyAsync", fn);
 
+    napi_create_function(env, "probeSessionLivenessAsync", NAPI_AUTO_LENGTH,
+                         NapiProbeSessionLivenessAsync, nullptr, &fn);
+    napi_set_named_property(env, exports, "probeSessionLivenessAsync", fn);
+
     napi_create_function(env, "setOnDataCallback", NAPI_AUTO_LENGTH,
                          NapiSetOnDataCallback, nullptr, &fn);
     napi_set_named_property(env, exports, "setOnDataCallback", fn);
 
+    napi_create_function(env, "setSshOutputPaused", NAPI_AUTO_LENGTH,
+                         NapiSetSshOutputPaused, nullptr, &fn);
+    napi_set_named_property(env, exports, "setSshOutputPaused", fn);
+
     napi_create_function(env, "detachSshSession", NAPI_AUTO_LENGTH,
                          NapiDetachSshSession, nullptr, &fn);
     napi_set_named_property(env, exports, "detachSshSession", fn);
+
+    napi_create_function(env, "isolateDetachedSshSession", NAPI_AUTO_LENGTH,
+                         NapiIsolateDetachedSshSession, nullptr, &fn);
+    napi_set_named_property(env, exports, "isolateDetachedSshSession", fn);
 
     napi_create_function(env, "resumeSshSession", NAPI_AUTO_LENGTH,
                          NapiResumeSshSession, nullptr, &fn);
@@ -14222,6 +16477,14 @@ napi_value ExtensionLoaderNapi::Init(napi_env env, napi_value exports) {
     napi_create_function(env, "requestFrameRefresh", NAPI_AUTO_LENGTH,
                          NapiRequestFrameRefresh, nullptr, &fn);
     napi_set_named_property(env, exports, "requestFrameRefresh", fn);
+
+    napi_create_function(env, "setWorkspaceVncScreenActive", NAPI_AUTO_LENGTH,
+                         NapiSetWorkspaceVncScreenActive, nullptr, &fn);
+    napi_set_named_property(env, exports, "setWorkspaceVncScreenActive", fn);
+
+    napi_create_function(env, "setWorkspaceVncFrameDemand", NAPI_AUTO_LENGTH,
+                         NapiSetWorkspaceVncFrameDemand, nullptr, &fn);
+    napi_set_named_property(env, exports, "setWorkspaceVncFrameDemand", fn);
 
     napi_create_function(env, "isVideoPlaybackActive", NAPI_AUTO_LENGTH,
                          NapiIsVideoPlaybackActive, nullptr, &fn);
@@ -14246,6 +16509,7 @@ napi_value ExtensionLoaderNapi::Init(napi_env env, napi_value exports) {
     napi_create_function(env, "changeSshPrivateKeyPassphrase", NAPI_AUTO_LENGTH,
                          NapiChangeSshPrivateKeyPassphrase, nullptr, &fn);
     napi_set_named_property(env, exports, "changeSshPrivateKeyPassphrase", fn);
+    SshKeyToolNapi::RegisterAsync(env, exports);
 
     napi_create_function(env, "validatePublicKeyForAuthorizedKeys", NAPI_AUTO_LENGTH,
                          NapiValidatePublicKeyForAuthorizedKeys, nullptr, &fn);
@@ -14263,6 +16527,9 @@ napi_value ExtensionLoaderNapi::Init(napi_env env, napi_value exports) {
     napi_create_function(env, "installSshPublicKeyOperationAsync", NAPI_AUTO_LENGTH,
                          NapiInstallSshPublicKeyOperationAsync, nullptr, &fn);
     napi_set_named_property(env, exports, "installSshPublicKeyOperationAsync", fn);
+    napi_create_function(env, "sendWakeOnLanRelayOperationAsync", NAPI_AUTO_LENGTH,
+                         NapiSendWakeOnLanRelayOperationAsync, nullptr, &fn);
+    napi_set_named_property(env, exports, "sendWakeOnLanRelayOperationAsync", fn);
 
     napi_create_function(env, "cancelSshOperation", NAPI_AUTO_LENGTH,
                          NapiCancelSshOperation, nullptr, &fn);

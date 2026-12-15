@@ -75,13 +75,6 @@ export CFLAGS_aarch64_unknown_linux_ohos="--target=aarch64-linux-ohos --sysroot=
 export CXXFLAGS_aarch64_unknown_linux_ohos="$CFLAGS_aarch64_unknown_linux_ohos"
 export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_OHOS_LINKER="$ohos_native/llvm/bin/clang++"
 export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_OHOS_RUSTFLAGS="-C link-arg=--target=aarch64-linux-ohos -C link-arg=--sysroot=$ohos_native/sysroot"
-export CC_x86_64_unknown_linux_ohos="$ohos_native/llvm/bin/clang"
-export CXX_x86_64_unknown_linux_ohos="$ohos_native/llvm/bin/clang++"
-export AR_x86_64_unknown_linux_ohos="$ohos_native/llvm/bin/llvm-ar"
-export CFLAGS_x86_64_unknown_linux_ohos="--target=x86_64-linux-ohos --sysroot=$ohos_native/sysroot -D__MUSL__ -fPIC"
-export CXXFLAGS_x86_64_unknown_linux_ohos="$CFLAGS_x86_64_unknown_linux_ohos"
-export CARGO_TARGET_X86_64_UNKNOWN_LINUX_OHOS_LINKER="$ohos_native/llvm/bin/clang++"
-export CARGO_TARGET_X86_64_UNKNOWN_LINUX_OHOS_RUSTFLAGS="-C link-arg=--target=x86_64-linux-ohos -C link-arg=--sysroot=$ohos_native/sysroot"
 
 # The RustDesk-pinned kcp-sys build generates its small C ABI with libclang.
 # Apple's command-line libclang does not discover the SDK libc headers when it

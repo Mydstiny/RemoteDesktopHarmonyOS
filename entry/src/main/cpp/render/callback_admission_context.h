@@ -138,6 +138,12 @@ public:
         return Lease(this, Snapshot {token_, owner_, generation_}, std::move(keepAlive));
     }
 
+    /** Stop admitting new callbacks immediately without blocking the caller. */
+    void closeNonBlocking() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        accepting_ = false;
+    }
+
     /** Prevent new callbacks and drain admitted callbacks within a hard bound. */
     bool closeAndWait() {
         std::unique_lock<std::mutex> lock(mutex_);

@@ -1,9 +1,10 @@
-import { promptAction } from '@kit.ArkUI';
 import { AppSheetHeader } from './AppSheetHeader';
-import { settingsVisualIsModern } from '../services/SettingsVisualStylePolicy';
-import { SettingsSavedBadge } from './SettingsSavedBadge';
-import { appUiOnAccentText } from '../common/AppUiColorPolicy';
-import { AppTheme, Palette, buildDark, buildLight } from '../common/Theme';
+import { AppSettingsSwitchRow } from './AppSettingsSwitchRow';
+import { AppButton, AppButtonKind } from './ui/AppButton';
+import { AppGroup, AppGroupDivider, AppNote } from './ui/AppGroup';
+import { AppToastKind, appToast } from './ui/AppFeedback';
+import { AppRadius, AppSize, AppSpace, AppType } from '../common/AppTokens';
+import { Palette, themePalette } from '../common/Theme';
 import {
   EditableSecretKind,
   SecretPresentationPolicy,
@@ -15,13 +16,13 @@ import {
   serializeSecretPresentationPolicy,
   withSecretPresentationHidden
 } from '../services/SecretPresentationPolicy';
+import { t, I18N_STORAGE_REVISION_KEY } from '../services/i18n/I18nService';
 
 @Component
 export struct SecretVisibilitySettingsSheet {
+  @StorageProp(I18N_STORAGE_REVISION_KEY) i18nRevision: number = 0;
   @StorageProp('currentTheme') theme: string = 'light';
   @StorageProp('accentColor') accentColor: string = '#007DFF';
-  /** 设置 → 个性化 → 全新视觉: the shared sheet header, larger rows and full-size switches. */
-  @StorageProp('settingsVisualStyle') visualStyle: string = 'modern';
   @Prop initialPolicyJson: string = '';
   onClose: () => void = (): void => {};
   onSave: (policy: SecretPresentationPolicy) => boolean =
@@ -29,6 +30,8 @@ export struct SecretVisibilitySettingsSheet {
 
   @State policyJson: string = '';
   @State savedTick: number = 0;
+  /** Bumped when a save fails, so the tapped switch goes back to the saved value. */
+  @State saveRevision: number = 0;
   private readonly store: SecretPresentationStore = SecretPresentationStore.getInstance();
   private storeUnsubscribe: (() => void) | null = null;
 
@@ -48,10 +51,8 @@ export struct SecretVisibilitySettingsSheet {
     }
   }
 
-  private modern(): boolean { return settingsVisualIsModern(this.visualStyle); }
-
   private pal(): Palette {
-    return this.theme === 'light' ? buildLight(this.accentColor) : buildDark(this.accentColor);
+    return themePalette(this.theme, this.accentColor);
   }
 
   private policy(): SecretPresentationPolicy {
@@ -60,10 +61,9 @@ export struct SecretVisibilitySettingsSheet {
 
   private persist(policy: SecretPresentationPolicy): void {
     if (!this.onSave(policy)) {
-      promptAction.showToast({ message: '本机密码回显设置保存失败，已保留原设置', duration: 2400 });
-      // Same text as before the tap: change it once so the tapped Switch re-renders at the saved value.
-      this.policyJson = '';
+      appToast(t('settings.secretvisibilitysettingsshee.967aca', undefined, '本机密码回显设置保存失败，已保留原设置', this.i18nRevision), AppToastKind.ERROR);
       this.policyJson = this.store.getJson();
+      this.saveRevision++;
       return;
     }
     this.policyJson = serializeSecretPresentationPolicy(policy);
@@ -74,120 +74,67 @@ export struct SecretVisibilitySettingsSheet {
     this.persist(withSecretPresentationHidden(this.store.get(), kind, hidden));
   }
 
-  @Builder private header() {
-    Row() {
-      Column() {
-        Text('密码与秘密回显').fontSize(20).fontWeight(FontWeight.Bold)
-          .fontColor(this.pal().text).fontFamily(AppTheme.fontFamily)
-        Text('选择编辑时不读取、不显示旧值的密码类型')
-          .fontSize(11).fontColor(this.pal().text3).fontFamily(AppTheme.fontFamily)
-          .margin({ top: 3 })
-      }.alignItems(HorizontalAlign.Start).layoutWeight(1)
-      SettingsSavedBadge({ savedTick: this.savedTick }).margin({ right: 10 })
-      Text('完成').fontSize(13).fontColor(this.accentColor)
-        .fontFamily(AppTheme.fontFamily).onClick((): void => { this.onClose(); })
-    }.width('100%').padding({ left: 22, right: 22, top: 22, bottom: 14 })
-  }
-
   @Builder private secretRow(kind: EditableSecretKind, title: string, detail: string) {
-    Row() {
-      Column() {
-        Text(title).fontSize(this.modern() ? 15 : 14).fontWeight(FontWeight.Medium)
-          .fontColor(this.pal().text).fontFamily(AppTheme.fontFamily)
-        Text(detail).fontSize(this.modern() ? 12 : 11).fontColor(this.modern() ? this.pal().text2 : this.pal().text3)
-          .fontFamily(AppTheme.fontFamily).lineHeight(16).margin({ top: 3 })
-      }.alignItems(HorizontalAlign.Start).layoutWeight(1)
-      Toggle({
-        type: ToggleType.Switch,
-        isOn: secretPresentationHidden(this.policy(), kind)
-      }).selectedColor(this.accentColor).scale({ x: this.modern() ? 1 : 0.88, y: this.modern() ? 1 : 0.88 })
-        .accessibilityText('隐藏' + title + '的旧值')
-        .onChange((hidden: boolean): void => { this.toggle(kind, hidden); })
-    }.width('100%').constraintSize({ minHeight: this.modern() ? 56 : 0 })
-      .padding({ left: 15, right: 12, top: 10, bottom: 10 })
-  }
-
-  @Builder private divider() {
-    Divider().strokeWidth(0.5).color(this.pal().divider).margin({ left: 15, right: 15 })
+    AppSettingsSwitchRow({
+      title: title, detail: detail, isOn: secretPresentationHidden(this.policy(), kind), revision: this.saveRevision,
+      accessibilityLabel: t('settings.secretvisibility.hide_saved_a11y', [{ key: 'title', value: title }], '隐藏{title}的旧值', this.i18nRevision),
+      onChange: (hidden: boolean): void => { this.toggle(kind, hidden); }
+    })
   }
 
   @Builder private alwaysHiddenRow(title: string, detail: string) {
-    Row() {
-      SymbolGlyph($r('sys.symbol.lock_fill')).fontSize(17).fontColor([this.pal().text3])
-        .margin({ right: 10 })
-      Column() {
-        Text(title).fontSize(this.modern() ? 14 : 13).fontColor(this.pal().text).fontFamily(AppTheme.fontFamily)
-        Text(detail).fontSize(this.modern() ? 12 : 10).fontColor(this.modern() ? this.pal().text2 : this.pal().text3)
-          .fontFamily(AppTheme.fontFamily).margin({ top: 2 })
+    Row({ space: AppSpace.lg }) {
+      SymbolGlyph($r('sys.symbol.lock_fill')).fontSize(AppSize.iconMd).fontColor([this.pal().text3])
+        .accessibilityLevel('no')
+      Column({ space: AppSpace.xxs }) {
+        Text(title).fontSize(AppType.body.size).fontColor(this.pal().text).width('100%')
+        Text(detail).fontSize(AppType.caption.size).lineHeight(AppType.caption.lineHeight)
+          .fontColor(this.pal().text2).width('100%')
       }.alignItems(HorizontalAlign.Start).layoutWeight(1)
-      Text('始终隐藏').fontSize(this.modern() ? 12 : 10).fontColor(this.modern() ? this.pal().text2 : this.pal().text3)
-        .fontFamily(AppTheme.fontFamily)
-    }.width('100%').padding({ left: 15, right: 15, top: 9, bottom: 9 })
+      Text(t('settings.secretvisibilitysettingsshee.53ac96', undefined, '始终隐藏', this.i18nRevision)).fontSize(AppType.caption.size).fontColor(this.pal().text2)
+    }.width('100%').constraintSize({ minHeight: AppSize.settingsRowMinHeight })
+      .padding({ left: AppSpace.xl, right: AppSpace.xl, top: AppSpace.md, bottom: AppSpace.md })
+      .accessibilityGroup(true)
   }
 
   build() {
     Column() {
-      if (this.modern()) {
-        AppSheetHeader({ title: '密码与秘密回显', subtitle: '选择编辑时不读取、不显示旧值的密码类型，改动会立即保存',
-          savedTick: this.savedTick, whiteOnAccent: true, onClose: (): void => { this.onClose(); } })
-      } else {
-        this.header()
-      }
+      AppSheetHeader({ title: t('settings.search.r81.title', undefined, '密码与秘密回显', this.i18nRevision), subtitle: t('settings.secretvisibilitysettingsshee.6f9c31', undefined, '选择编辑时不读取、不显示旧值的密码类型，改动会立即保存', this.i18nRevision),
+        savedTick: this.savedTick, horizontalPadding: AppSpace.sheetPadding, onClose: (): void => { this.onClose(); } })
       Scroll() {
-        Column() {
-          Column() {
-            Text('隐藏后，旧密码只显示“已保存”。留空保存会保留旧值；输入新值才会覆盖。' +
-              '该选择仅保存在本机，不改变密码的加密、同步或连接方式。')
-              .fontSize(12).fontColor(this.pal().text2).fontFamily(AppTheme.fontFamily)
-              .lineHeight(18).width('100%')
-          }.width('100%').padding(13).borderRadius(12).backgroundColor(this.pal().surface)
-            .margin({ bottom: 14 })
+        Column({ space: AppSpace.xxl }) {
+          AppNote({ pal: this.pal(), text: t('settings.secretvisibilitysettingsshee.2f572f', undefined, '隐藏后，旧密码只显示「已保存」。留空保存会保留旧值；输入新值才会覆盖。', this.i18nRevision) +
+            t('settings.secretvisibilitysettingsshee.441738', undefined, '该选择仅保存在本机，不改变密码的加密、同步或连接方式。', this.i18nRevision) })
 
-          Row() {
-            Button('全部隐藏').layoutWeight(1).height(this.modern() ? 44 : 38).borderRadius(10)
-              .backgroundColor(this.accentColor).fontColor(appUiOnAccentText(this.accentColor)).fontSize(this.modern() ? 13 : 12)
-              .onClick((): void => { this.persist(allHiddenSecretPresentationPolicy()); })
-            Button('恢复兼容默认').layoutWeight(1).height(this.modern() ? 44 : 38).borderRadius(10)
-              .backgroundColor(this.pal().surface).fontColor(this.pal().text2).fontSize(this.modern() ? 13 : 12)
-              .margin({ left: 8 })
-              .onClick((): void => { this.persist(defaultSecretPresentationPolicy()); })
-          }.width('100%').margin({ bottom: 16 })
+          Row({ space: AppSpace.md }) {
+            AppButton({ label: t('settings.remotesessioncontrolbarsetti.facab5', undefined, '全部隐藏', this.i18nRevision), kind: AppButtonKind.PRIMARY, stretch: true,
+              onTap: (): void => { this.persist(allHiddenSecretPresentationPolicy()); } }).layoutWeight(1)
+            AppButton({ label: t('settings.secretvisibilitysettingsshee.10a0a4', undefined, '恢复默认', this.i18nRevision), kind: AppButtonKind.SECONDARY, stretch: true,
+              onTap: (): void => { this.persist(defaultSecretPresentationPolicy()); } }).layoutWeight(1)
+          }.width('100%')
 
-          Text('可选择隐藏').fontSize(12).fontWeight(FontWeight.Medium)
-            .fontColor(this.pal().text3).fontFamily(AppTheme.fontFamily)
-            .width('100%').margin({ left: 6, bottom: 7 })
-          Column() {
-            this.secretRow('rdp_host_password', 'RDP 主机密码', '主机记录中直接保存的 Windows 登录密码')
-            this.divider()
-            this.secretRow('rdp_saved_credential', 'Windows 凭据密码', 'RDP 凭据管理器中的共享账号密码')
-            this.divider()
-            this.secretRow('rustdesk_device_password', 'RustDesk 设备密码', '一次性或永久设备密码')
-            this.divider()
-            this.secretRow('ssh_host_password', 'SSH 登录密码', 'SSH 主机密码认证使用的秘密')
-            this.divider()
-            this.secretRow('ssh_key_passphrase', 'SSH 私钥口令', '主机绑定的加密私钥解锁口令')
-            this.divider()
-            this.secretRow('vnc_host_password', 'VNC 主机密码', '统一控制现有 VNC 不回显行为')
-          }.width('100%').borderRadius(14).backgroundColor(this.pal().card)
-            .border({ width: 0.5, color: this.pal().cardBorder })
+          AppGroup({ title: t('settings.secretvisibilitysettingsshee.dce8bc', undefined, '可选择隐藏', this.i18nRevision) }) {
+            this.secretRow('rdp_host_password', t('settings.secretvisibilitysettingsshee.69bb83', undefined, 'RDP 主机密码', this.i18nRevision), t('settings.secretvisibilitysettingsshee.e0d0c2', undefined, '主机记录中直接保存的 Windows 登录密码', this.i18nRevision))
+            AppGroupDivider({ pal: this.pal() })
+            this.secretRow('rdp_saved_credential', t('settings.secretvisibilitysettingsshee.af11d6', undefined, 'Windows 凭据密码', this.i18nRevision), t('settings.secretvisibilitysettingsshee.d9f877', undefined, 'RDP 凭据管理器中的共享账号密码', this.i18nRevision))
+            AppGroupDivider({ pal: this.pal() })
+            this.secretRow('rustdesk_device_password', t('settings.secretvisibilitysettingsshee.27e793', undefined, 'RustDesk 设备密码', this.i18nRevision), t('settings.secretvisibilitysettingsshee.aef3c1', undefined, '一次性或永久设备密码', this.i18nRevision))
+            AppGroupDivider({ pal: this.pal() })
+            this.secretRow('ssh_host_password', t('settings.secretvisibilitysettingsshee.7f1e2e', undefined, 'SSH 登录密码', this.i18nRevision), t('settings.secretvisibilitysettingsshee.421905', undefined, 'SSH 主机密码认证使用的密码', this.i18nRevision))
+            AppGroupDivider({ pal: this.pal() })
+            this.secretRow('ssh_key_passphrase', t('settings.secretvisibilitysettingsshee.d9d03c', undefined, 'SSH 私钥密码', this.i18nRevision), t('settings.secretvisibilitysettingsshee.ce5af7', undefined, '主机绑定的加密私钥的解锁密码', this.i18nRevision))
+            AppGroupDivider({ pal: this.pal() })
+            this.secretRow('vnc_host_password', t('settings.secretvisibilitysettingsshee.4c98a6', undefined, 'VNC 主机密码', this.i18nRevision), t('settings.secretvisibilitysettingsshee.c047fe', undefined, '编辑 VNC 主机时是否隐藏已保存的密码', this.i18nRevision))
+          }
 
-          Text('始终隐藏').fontSize(12).fontWeight(FontWeight.Medium)
-            .fontColor(this.pal().text3).fontFamily(AppTheme.fontFamily)
-            .width('100%').margin({ left: 6, top: 17, bottom: 7 })
-          Column() {
-            this.alwaysHiddenRow('高敏感认证材料', 'NTLM Hash、TOTP 种子与访问令牌')
-            this.divider()
-            this.alwaysHiddenRow('密钥材料', 'SSH 私钥正文、Moonlight 客户端身份与应用主密码')
-          }.width('100%').borderRadius(14).backgroundColor(this.pal().card)
-            .border({ width: 0.5, color: this.pal().cardBorder })
-          Blank().height(24)
-        }.width('100%').padding({ left: 22, right: 22 })
+          AppGroup({ title: t('settings.secretvisibilitysettingsshee.53ac96', undefined, '始终隐藏', this.i18nRevision) }) {
+            this.alwaysHiddenRow(t('settings.secretvisibilitysettingsshee.3aa995', undefined, '高敏感认证材料', this.i18nRevision), t('settings.secretvisibilitysettingsshee.7abe10', undefined, 'NTLM 哈希、TOTP 种子与访问令牌', this.i18nRevision))
+            AppGroupDivider({ pal: this.pal() })
+            this.alwaysHiddenRow(t('settings.secretvisibilitysettingsshee.f3f152', undefined, '密钥材料', this.i18nRevision), t('settings.secretvisibilitysettingsshee.24fbb0', undefined, 'SSH 私钥正文、Moonlight 客户端身份与应用主密码', this.i18nRevision))
+          }
+        }.width('100%').padding({ left: AppSpace.sheetPadding, right: AppSpace.sheetPadding, bottom: AppSpace.xxxl })
       }.layoutWeight(1).scrollBar(BarState.Auto).edgeEffect(EdgeEffect.Spring)
     }.width('100%').height('100%').backgroundColor(this.pal().sheetBg)
-      .borderRadius(this.breakpointRadius())
-  }
-
-  private breakpointRadius(): number {
-    return 20;
+      .borderRadius(AppRadius.xxl)
   }
 }

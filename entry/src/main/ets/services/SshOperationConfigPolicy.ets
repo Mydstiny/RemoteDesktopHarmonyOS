@@ -1,4 +1,5 @@
 import { RemoteHost } from '../model/RemoteHost';
+import { sshLegacyAlgorithmsFor } from './ssh/SshConnectionOptionsPolicy';
 import {
   SessionConfig,
   SshJumpHop,
@@ -15,6 +16,11 @@ import {
   SshProxyRuntimePlan,
   sshProxyRuntimeHasStrictJumpBindings
 } from './SshProxyRuntimePolicy';
+import {
+  cloneRustDeskRoutePart,
+  isRustDeskTunnelRouteType
+} from './rustdesktunnel/RustDeskTunnelRoutePolicy';
+import { t } from './i18n/I18nService';
 
 export type SshOperationPurpose = 'probe' | 'key_auth' | 'install';
 export type SshJumpHostKeyProbeTrust = 'trust_first' | 'trusted' | 'changed';
@@ -28,8 +34,12 @@ export interface SshOperationTargetAuth {
 }
 
 export interface SshOperationRouteSecrets {
+  /** HTTP/SOCKS proxy password; for a RustDesk tunnel, the RustDesk device password. */
   proxyPassword: string;
   jumpHandoffs: SshJumpHopHandoff[];
+  /** RustDesk tunnel only: the rendezvous server key and the Server Pro token. */
+  rustdeskServerKey?: string;
+  rustdeskToken?: string;
 }
 
 export class SshOperationConfigResult {
@@ -94,6 +104,12 @@ function cloneRoute(route: SshRoute): SshRoute {
     connectTimeoutMs: route.connectTimeoutMs
   };
   if (route.controlId !== undefined) { result.controlId = route.controlId; }
+  if (route.rustdesk !== undefined) {
+    result.rustdesk = cloneRustDeskRoutePart(route.rustdesk);
+    // An auxiliary operation can never ask a person (RT15/RT30): the interactive bit is cleared here, whatever the
+    // stored route says, and native clears it again for operation sessions.
+    result.rustdesk.allowInteractive = false;
+  }
   return result;
 }
 
@@ -101,35 +117,54 @@ function routeSecretsError(plan: SshProxyRuntimePlan,
   secrets: SshOperationRouteSecrets): SshOperationConfigResult | null {
   if ((plan.route.type === 'http_connect' || plan.route.type === 'socks5') &&
     plan.proxyAuthRequired && secrets.proxyPassword.length === 0) {
-    return invalid('E-SSH-OPERATION-PROXY-PASSWORD', '代理认证需要一次性密码');
+    return invalid('E-SSH-OPERATION-PROXY-PASSWORD', t('ssh.sshoperationconfigpolicy.400766', undefined, '代理认证需要一次性密码'));
+  }
+  if (isRustDeskTunnelRouteType(plan.route.type)) {
+    if (secrets.jumpHandoffs.length !== 0) {
+      return invalid('E-SSH-OPERATION-HANDOFF-NOT-ALLOWED', t('ssh.sshoperationconfigpolicy.b3a56c', undefined, '只有 ProxyJump 连接才能使用跳板凭据'));
+    }
+    const part = plan.route.rustdesk;
+    if (part === undefined) {
+      return invalid('E-SSH-OPERATION-RUSTDESK-ROUTE', t('ssh.sshoperationconfigpolicy.c6be4d', undefined, 'RustDesk 设备信息缺失'));
+    }
+    if (part.requestApproval) {
+      return invalid('E-SSH-OPERATION-RUSTDESK-APPROVAL', t('ssh.sshoperationconfigpolicy.4b68e3', undefined, '这个操作需要你确认：请先用「SSH 连接」连接一次'));
+    }
+    if (secrets.proxyPassword.length === 0) {
+      return invalid('E-SSH-OPERATION-RUSTDESK-PASSWORD', t('ssh.sshoperationconfigpolicy.73357a', undefined, 'RustDesk 访问密码不可用'));
+    }
+    return null;
+  }
+  if ((secrets.rustdeskServerKey || '').length !== 0 || (secrets.rustdeskToken || '').length !== 0) {
+    return invalid('E-SSH-OPERATION-HANDOFF-NOT-ALLOWED', t('ssh.sshoperationconfigpolicy.94a07c', undefined, '只有经 RustDesk 的连接才能使用设备凭据'));
   }
   if (plan.route.type !== 'ssh_jump') {
     if (secrets.jumpHandoffs.length !== 0) {
-      return invalid('E-SSH-OPERATION-HANDOFF-NOT-ALLOWED', '非 ProxyJump 路由不能携带跳板凭据');
+      return invalid('E-SSH-OPERATION-HANDOFF-NOT-ALLOWED', t('ssh.sshoperationconfigpolicy.b3a56c', undefined, '只有 ProxyJump 连接才能使用跳板凭据'));
     }
     return null;
   }
   if (!sshProxyRuntimeHasStrictJumpBindings(plan)) {
-    return invalid('E-SSH-OPERATION-JUMP-HOSTKEY', 'ProxyJump 每一跳都必须先绑定主机指纹');
+    return invalid('E-SSH-OPERATION-JUMP-HOSTKEY', t('ssh.sshoperationconfigpolicy.afbbaa', undefined, 'ProxyJump 每一跳都必须先确认主机指纹'));
   }
   if (secrets.jumpHandoffs.length !== plan.route.hops.length) {
-    return invalid('E-SSH-OPERATION-HANDOFF-COUNT', 'ProxyJump 凭据必须与每一跳一一对应');
+    return invalid('E-SSH-OPERATION-HANDOFF-COUNT', t('ssh.sshoperationconfigpolicy.ab71cb', undefined, 'ProxyJump 凭据必须与每一跳一一对应'));
   }
   for (let index: number = 0; index < plan.route.hops.length; index++) {
     const hop: SshJumpHop = plan.route.hops[index];
     const handoff: SshJumpHopHandoff = secrets.jumpHandoffs[index];
     if (hop.authMethod === 'password' && (handoff.password || '').length === 0) {
       return invalid('E-SSH-OPERATION-HOP-PASSWORD',
-        '第 ' + (index + 1).toString() + ' 跳缺少 SSH 密码');
+        t('ssh.sshterminal.f49534', undefined, '第 ') + (index + 1).toString() + t('ssh.sshoperationconfigpolicy.b8491b', undefined, ' 跳缺少 SSH 密码'));
     }
     if (hop.authMethod === 'publickey' && (handoff.privateKeyPem || '').length === 0) {
       return invalid('E-SSH-OPERATION-HOP-KEY',
-        '第 ' + (index + 1).toString() + ' 跳缺少 SSH 私钥');
+        t('ssh.sshterminal.f49534', undefined, '第 ') + (index + 1).toString() + t('ssh.sshoperationconfigpolicy.530463', undefined, ' 跳缺少 SSH 私钥'));
     }
     if (hop.authMethod === 'kbd-interactive' &&
       (handoff.keyboardInteractiveResponses || []).length === 0) {
       return invalid('E-SSH-OPERATION-HOP-INTERACTIVE',
-        '第 ' + (index + 1).toString() + ' 跳缺少键盘交互响应');
+        t('ssh.sshterminal.f49534', undefined, '第 ') + (index + 1).toString() + t('ssh.sshoperationconfigpolicy.c37aef', undefined, ' 跳缺少键盘交互内容'));
     }
   }
   return null;
@@ -139,16 +174,16 @@ function targetAuthError(purpose: SshOperationPurpose,
   auth: SshOperationTargetAuth): SshOperationConfigResult | null {
   if (purpose === 'probe') { return null; }
   if (purpose === 'key_auth' && auth.authMethod !== 'publickey') {
-    return invalid('E-SSH-OPERATION-TARGET-AUTH', 'SSH 密钥验证只能使用公钥认证');
+    return invalid('E-SSH-OPERATION-TARGET-AUTH', t('ssh.sshoperationconfigpolicy.573e9b', undefined, 'SSH 密钥验证只能使用公钥认证'));
   }
   if (auth.authMethod === 'password' && auth.password.length === 0) {
-    return invalid('E-SSH-OPERATION-TARGET-PASSWORD', '目标 SSH 密码不可用');
+    return invalid('E-SSH-OPERATION-TARGET-PASSWORD', t('ssh.sshoperationconfigpolicy.b07ee0', undefined, '目标 SSH 密码不可用'));
   }
   if (auth.authMethod === 'publickey' && auth.privateKeyPem.length === 0) {
-    return invalid('E-SSH-OPERATION-TARGET-KEY', '目标 SSH 私钥不可用');
+    return invalid('E-SSH-OPERATION-TARGET-KEY', t('ssh.sshoperationconfigpolicy.7b2a71', undefined, '目标 SSH 私钥不可用'));
   }
   if (auth.authMethod === 'kbd-interactive' && auth.keyboardInteractiveResponses.length === 0) {
-    return invalid('E-SSH-OPERATION-TARGET-INTERACTIVE', '目标 SSH 键盘交互响应不可用');
+    return invalid('E-SSH-OPERATION-TARGET-INTERACTIVE', t('ssh.sshoperationconfigpolicy.35e738', undefined, '目标 SSH 的键盘交互内容不可用'));
   }
   return null;
 }
@@ -164,11 +199,11 @@ export function buildSshOperationSessionConfig(host: RemoteHost,
   SshOperationConfigResult {
   if (host.protocol !== 'ssh' || !plan.valid) {
     return invalid(plan.code || 'E-SSH-OPERATION-ROUTE',
-      plan.message || 'SSH 连接路径无效');
+      plan.message || t('ssh.sshoperationconfigpolicy.a78905', undefined, 'SSH 连接路径无效'));
   }
   const binding: SshHostKeyRouteBinding = sshHostKeyRouteBinding(host, plan);
   if (!binding.ok) {
-    return invalid(binding.code, 'SSH 连接路径无法建立稳定的目标身份');
+    return invalid(binding.code, t('ssh.sshoperationconfigpolicy.371d70', undefined, '无法确认这条 SSH 连接的目标主机身份'));
   }
   const routeError: SshOperationConfigResult | null = routeSecretsError(plan, secrets);
   if (routeError !== null) { return routeError; }
@@ -178,7 +213,7 @@ export function buildSshOperationSessionConfig(host: RemoteHost,
   const pins: SshHostKeyPins = sshHostKeyPinsForRoute(host, plan);
   if (purpose !== 'probe' && !pins.trusted) {
     return invalid('E-SSH-OPERATION-TARGET-HOSTKEY',
-      '目标 SSH 指纹未绑定当前连接路径');
+      t('ssh.sshoperationconfigpolicy.f3bfeb', undefined, '这条连接还没有确认目标主机的指纹'));
   }
   const jumpHandoffs: SshJumpHopHandoff[] = secrets.jumpHandoffs.map(
     (value: SshJumpHopHandoff): SshJumpHopHandoff => cloneHandoff(value));
@@ -212,6 +247,8 @@ export function buildSshOperationSessionConfig(host: RemoteHost,
     sshProxyPort: plan.proxyPort,
     sshProxyUsername: plan.proxyUsername,
     sshProxyPassword: secrets.proxyPassword,
+    sshRustDeskServerKey: isRustDeskTunnelRouteType(plan.route.type) ? (secrets.rustdeskServerKey || '') : '',
+    sshRustDeskToken: isRustDeskTunnelRouteType(plan.route.type) ? (secrets.rustdeskToken || '') : '',
     sshProxyAuthMethod: firstHop === null ? undefined : firstHop.authMethod,
     sshProxyPrivateKeyPem: '',
     sshProxyPrivateKeyPassphrase: '',
@@ -220,6 +257,8 @@ export function buildSshOperationSessionConfig(host: RemoteHost,
     sshHostKeyPromptEnabled: false,
     sshTrustHostId: host.id,
     sshHostKeyRouteIdentity: binding.identity,
+    // Probe, key test and key install negotiate exactly what the session will.
+    sshLegacyAlgorithms: sshLegacyAlgorithmsFor(host),
     sshJumpHostKeyRawBase64: firstHop?.expectedHostKeyRawBase64 || '',
     sshJumpHostKeyFingerprintSha256: firstHop?.expectedHostKeyFingerprintSha256 || ''
   };

@@ -3,6 +3,10 @@ import { preferences } from '@kit.ArkData';
 import { VncRelayConfig, VncRelayJSON } from '../model/VncRelayConfig';
 import { VncGatewayService } from './VncGatewayService';
 import { VncGatewayValues } from './VncModelPolicy';
+import { AccountSessionCoordinator } from './AccountSessionCoordinator';
+import { subscribeActiveOwnerScopeChange } from './ActiveOwnerScopeBridge';
+import { legacyPrefsMigrationEligible, markLegacyPrefsStoreMigrated, normalizeMigrationOwnerScope } from './LegacyPrefsOwnerMigration';
+import { t } from './i18n/I18nService';
 
 const STORE_NAME: string = 'VncRelayConfigs';
 const RELAYS_KEY: string = 'relays';
@@ -17,7 +21,8 @@ const RELAYS_KEY: string = 'relays';
 export class VncRelayConfigService {
   private static instance: VncRelayConfigService;
   private context: common.Context | null = null;
-  private migrated: boolean = false;
+  private migratedOwners: Set<string> = new Set<string>();
+  private scopeListenerBound: boolean = false;
   private listeners: Array<() => void> = [];
 
   static getInstance(): VncRelayConfigService {
@@ -27,7 +32,15 @@ export class VncRelayConfigService {
 
   init(context: common.Context): void {
     this.context = context;
-    if (!this.migrated) { this.migrateOnce(); }
+    if (!this.scopeListenerBound) {
+      this.scopeListenerBound = true;
+      subscribeActiveOwnerScopeChange((): void => {
+        if (this.context !== null) {
+          this.migrateForCurrentOwner();
+        }
+      });
+    }
+    this.migrateForCurrentOwner();
   }
 
   onDataChange(callback: () => void): () => void {
@@ -63,10 +76,20 @@ export class VncRelayConfigService {
     return result;
   }
 
-  private migrateOnce(): void {
-    this.migrated = true;
+  private migrateForCurrentOwner(): void {
+    if (!this.context) { return; }
+    const currentOwner: string = normalizeMigrationOwnerScope(
+      AccountSessionCoordinator.getInstance().currentScope().ownerScopeId
+    );
+    if (this.migratedOwners.has(currentOwner)) { return; }
     const legacy: VncRelayConfig[] = this.readLegacy();
-    if (legacy.length === 0 || !this.context) { return; }
+    if (legacy.length === 0) {
+      this.migratedOwners.add(currentOwner);
+      return;
+    }
+    if (!legacyPrefsMigrationEligible(this.context, 'vnc_relay_configs_v1', currentOwner)) {
+      return;
+    }
     const gateways = VncGatewayService.getInstance();
     gateways.init(this.context);
     let migratedCount: number = 0;
@@ -87,14 +110,14 @@ export class VncRelayConfigService {
       if (result.ok) { migratedCount += 1; }
     }
     if (migratedCount === legacy.length) {
+      this.migratedOwners.add(currentOwner);
+      markLegacyPrefsStoreMigrated(this.context, 'vnc_relay_configs_v1', currentOwner);
       try {
         const prefs = preferences.getPreferencesSync(this.context, { name: STORE_NAME });
-        prefs.deleteSync(RELAYS_KEY);
         prefs.putSync('migrationVersion', 1);
         prefs.flushSync();
       } catch (_err) {
-        // Leave input intact when clearing the old store fails. The gateway
-        // owner remains the canonical copy and the next init is idempotent.
+        // Retain legacy input untouched on Copy-Verify-Switch-Retain policy.
       }
     }
     this.emitDataChange();
@@ -106,11 +129,11 @@ export class VncRelayConfigService {
   }
 
   save(_relay: VncRelayConfig): void {
-    throw new Error('VNC relay Preferences 已迁移，请使用 VncGatewayService');
+    throw new Error(t('vnc.vncrelayconfigservice.d1a481', undefined, 'VNC 中继设置已迁移，请在「中继服务器」页管理 VNC 网关'));
   }
 
   remove(_id: string): void {
-    throw new Error('VNC relay Preferences 已迁移，请使用 VncGatewayService');
+    throw new Error(t('vnc.vncrelayconfigservice.d1a481', undefined, 'VNC 中继设置已迁移，请在「中继服务器」页管理 VNC 网关'));
   }
 
   /** Kept for old callers that only used the service as a lifecycle signal. */

@@ -1,3 +1,4 @@
+import { t } from './i18n/I18nService';
 /**
  * Session-scoped VNC monitor switch state.
  *
@@ -120,5 +121,5 @@ export function observeVncDisplaySwitch(state: VncDisplaySwitchState,
 }
 
 export function vncMonitorLabel(monitor: number): string {
-  return monitor >= 0 ? '显示器 ' + (monitor + 1).toString() : '显示器';
+  return monitor >= 0 ? t('vnc.vncdisplayswitchpolicy.1ddb73', undefined, '显示器 ') + (monitor + 1).toString() : t('vnc.vncdisplayswitchpolicy.43b338', undefined, '显示器');
 }

@@ -1,0 +1,108 @@
+{
+  "string": [
+    {
+      "name": "EntryAbility_desc",
+      "value": "RemoteDesktop main entry"
+    },
+    {
+      "name": "EntryAbility_label",
+      "value": "RemoteDesktop"
+    },
+    {
+      "name": "biometric_permission_reason",
+      "value": "Used to verify your identity for host security lock and TOTP privacy protection only when you enable or unlock them. This app never reads fingerprint or facial biometric data"
+    },
+    {
+      "name": "btn_back",
+      "value": "Back"
+    },
+    {
+      "name": "btn_confirm_skip",
+      "value": "Skip sign-in"
+    },
+    {
+      "name": "btn_disconnect",
+      "value": "Disconnect"
+    },
+    {
+      "name": "btn_i_know",
+      "value": "Got it"
+    },
+    {
+      "name": "btn_login_huawei",
+      "value": "Sign in with HUAWEI ID"
+    },
+    {
+      "name": "btn_offline_mode",
+      "value": "Continue offline"
+    },
+    {
+      "name": "btn_return_login",
+      "value": "Back to sign in"
+    },
+    {
+      "name": "camera_permission_reason",
+      "value": "Used to scan QR codes when adding 2FA authenticators. No photos or videos are captured, and the camera is only enabled when you tap the scan button"
+    },
+    {
+      "name": "connecting",
+      "value": "Connecting…"
+    },
+    {
+      "name": "connection_error",
+      "value": "Connection failed"
+    },
+    {
+      "name": "datasync_reason",
+      "value": "Used only when you enable cross-device continuation or connection sharing to transfer an active remote session between devices signed in to the same HUAWEI ID"
+    },
+    {
+      "name": "enterprise_info_desc1",
+      "value": "HMS Account Kit requires enterprise developer verification."
+    },
+    {
+      "name": "enterprise_info_desc2",
+      "value": "Individual developers can use offline mode with all data stored locally."
+    },
+    {
+      "name": "enterprise_info_title",
+      "value": "HUAWEI ID sign-in info"
+    },
+    {
+      "name": "grip_reason",
+      "value": "Detects hand grip posture to optimize one-handed layout. Does not collect contacts, location, or other personal data"
+    },
+    {
+      "name": "intercept_input_event_reason",
+      "value": "Used only while a remote desktop session is in the foreground, so system shortcuts such as Alt+Tab and the Windows key are sent to the remote computer instead of being handled by this device"
+    },
+    {
+      "name": "microphone_reason",
+      "value": "Captures audio for voice input and remote desktop microphone forwarding, only when you turn them on"
+    },
+    {
+      "name": "module_desc",
+      "value": "Multi-protocol remote desktop workbench for HarmonyOS NEXT"
+    },
+    {
+      "name": "offline_warning_desc",
+      "value": "You can sign in later from the main screen"
+    },
+    {
+      "name": "offline_warning_title",
+      "value": "Without signing in, host data cannot sync to the cloud"
+    },
+    {
+      "name": "pasteboard_permission_reason",
+      "value": "Reads file paths when pasting files into a remote desktop"
+    },
+    {
+      "name": "tagline",
+      "value": "HarmonyOS NEXT · 5-protocol remote workbench"
+    },
+    {
+      "name": "version_info",
+      "value": "v1.3.1 · RDP + RustDesk + SSH + VNC + Moonlight"
+    }
+  ]
+}

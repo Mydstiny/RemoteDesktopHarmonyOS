@@ -1,9 +1,8 @@
-import { settingsVisualIsModern } from '../services/SettingsVisualStylePolicy';
 /**
  * RustDeskRelayPage.ets — RustDesk 中继服务器管理页面 v2
  *
  * v2 改进:
- * - 卡片样式对齐 HostCard/SshKeyCard/TotpCodeCard (圆角14, 无阴影, padding 12)
+ * - 卡片与首页主机卡同一套外观：圆角方块图标、appElevation、悬停/按压叠色、键盘焦点环、44vp 操作热区
  * - 顶部概览条: 中继/在线/异常/账户统计
  * - PC端 ⋯ popup 菜单替代4个文字按钮 (对齐 SshKeyCard)
  * - 移动端 swipeAction 右滑测试+编辑, 左滑删除 (对齐 KeyVaultPage)
@@ -12,9 +11,24 @@ import { settingsVisualIsModern } from '../services/SettingsVisualStylePolicy';
  * - 账户行样式对齐 TotpCodeCard
  * - FAB + bindSheet 添加/编辑流程保持不变
  */
-import { promptAction, curves } from '@kit.ArkUI';
+import { ColorMetrics, LengthMetrics } from '@kit.ArkUI';
 import { pasteboard } from '@kit.BasicServicesKit';
-import { appUiOnAccentText } from '../common/AppUiColorPolicy';
+import {
+  appUiAccentInk,
+  appUiButtonFill,
+  appUiLayer,
+  appUiOnAccentText
+} from '../common/AppUiColorPolicy';
+import {
+  AppElevationLevel, AppRadius, AppSize, AppSpace, AppStroke, AppType, AppWeight, appElevation
+} from '../common/AppTokens';
+import { AppButton, AppButtonKind, AppButtonSize } from '../components/ui/AppButton';
+import { AppIconButton, AppIconTone } from '../components/ui/AppIconButton';
+import { AppBanner, AppBannerKind } from '../components/ui/AppBanner';
+import { AppToastKind, appConfirm, appToast } from '../components/ui/AppFeedback';
+import { AppSheetHeader } from '../components/AppSheetHeader';
+import { AppSettingsSwitchRow } from '../components/AppSettingsSwitchRow';
+import { SlidingSegment, SlidingSegmentTone } from '../components/SlidingSegment';
 import {
   RelayProbeDetail,
   RelayProbeSummary,
@@ -24,30 +38,66 @@ import {
   relaySaveStageLabel,
   relayEndpointSignature,
   summarizeRustDeskRelayProbe,
+  summarizeRustDeskAdvertisedRelayProbe,
   vncGatewayCheckMessage,
   vncGatewayDeleteMessage
 } from '../services/RelayDirectoryPolicy';
 import { VncHostService } from '../services/VncHostService';
-import { socket } from '@kit.NetworkKit';
+import { socket, webSocket } from '@kit.NetworkKit';
+import { parseRustDeskTransportEndpoint, rustDeskIsWebSocket, rustDeskTransportLabel } from '../services/RustDeskTransportEndpointPolicy';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { common } from '@kit.AbilityKit';
 import { RustDeskRelayConfig } from '../model/RustDeskRelayConfig';
 import { RustDeskProAccountState } from '../model/RustDeskProModels';
+import { CloudStore } from '../services/CloudStore';
+import {
+  RustDeskConnectionContext,
+  resolveRustDeskConnectionContext
+} from '../services/RustDeskConnectionContextPolicy';
 import { HostSyncService } from '../services/HostSyncService';
 import { RustDeskProSyncService } from '../services/RustDeskProSyncService';
+import {
+  normalizeRustDeskProVerificationCode,
+  rustDeskProVerificationCodeHint,
+  rustDeskProSyncWarning,
+  RustDeskProApiError,
+  RustDeskProLoginChallenge,
+  RustDeskProOidcProvider
+} from '../services/RustDeskProApiPolicy';
 import {
   rustDeskRelayHealthAddress, rustDeskRelayHealthFamilies,
   rustDeskRelayHealthPort, snapshotSelectedRelay
 } from '../services/RustDeskRelayHealthPolicy';
-import { Palette, buildDark, buildLight, AppTheme } from '../common/Theme';
+import { Palette, AppMotion, AppTheme, themePalette } from '../common/Theme';
 import { ResourceFabPicker } from '../components/resourceadd/ResourceFabPicker';
 import { RustDeskRelayImportService, RustDeskRelayImportResult } from '../services/RustDeskRelayImportService';
-import { RustDeskRelayKeyMode, resolveRustDeskRelayKey } from '../services/RustDeskRelayKeyPolicy';
 import {
+  RustDeskRelayConnectionKey,
+  RustDeskRelayKeyMode,
+  RustDeskRelayKeyResolution,
+  resolveRustDeskRelayKey,
+  rustDeskRelayKeyForConnection
+} from '../services/RustDeskRelayKeyPolicy';
+import {
+  RustDeskRelayKeyVerdict,
+  RUSTDESK_RELAY_KEY_PROBE_TIMEOUT_MS,
+  rustDeskRelayKeyProbePeerId,
+  rustDeskRelayKeyVerdict,
+  rustDeskRelayKeyVerdictMessage
+} from '../services/RustDeskRelayKeyVerificationPolicy';
+import { RustDeskHostEndpoint, resolveRustDeskHostEndpoint } from '../services/RustDeskHostConfigPolicy';
+import { RustDeskPresenceResult } from '../types/rdpnapi';
+import { util } from '@kit.ArkTS';
+import {
+  RustDeskAddressBookMode,
   RustDeskControlPlaneProfile,
   RUSTDESK_CONTROL_PLANE_DEFAULT,
+  rustDeskAddressBookModeFor,
+  rustDeskAddressBookTitle,
   rustDeskControlPlaneProfileDescription,
-  rustDeskControlPlaneProfileLabel
+  rustDeskControlPlaneProfileLabel,
+  rustDeskDefaultAddressBookApi,
+  rustDeskProfileForAddressBookMode
 } from '../services/RustDeskControlPlanePolicy';
 import { RustDeskRelayConfigPasteSheet } from '../components/resourceadd/modern/RustDeskRelayConfigPasteSheet';
 import { VncGatewayAddFlow } from '../components/resourceadd/VncGatewayAddFlow';
@@ -89,10 +139,13 @@ import {
 } from '../services/RustDeskRelaySetupCoordinator';
 import { DataMutationStage } from '../services/DataMutationResult';
 import { rustDeskRelayDirectoryBottomClearance } from '../services/RustDeskRelayLayoutPolicy';
+import { KeyboardStableBox } from '../components/ui/KeyboardStableBox';
 import {
   resolveHostAddSheetContentMode,
   resolveHostAddSheetKeyboardAvoidMode
 } from '../services/HostAddSheetLayoutPolicy';
+import { I18N_STORAGE_REVISION_KEY } from '../services/i18n/I18nManifest.generated';
+import { t, tp } from '../services/i18n/I18nService';
 
 class TcpTestResult {
   ok: boolean = false;
@@ -106,6 +159,12 @@ function relayContentHash(text: string): string {
     hash = ((hash << 5) + hash + text.charCodeAt(i)) | 0;
   }
   return (hash >>> 0).toString(36);
+}
+
+/** One key check, valid only while the relay still has the endpoint and key it tested. */
+interface RelayKeyCheck {
+  verdict: RustDeskRelayKeyVerdict;
+  signature: string;
 }
 
 interface ProSyncToastResult {
@@ -127,11 +186,13 @@ interface VncDeepCheckBinding {
 
 
 interface RelayFormFieldArgs {
+  enabled?: boolean
   label: string;
   hint: string;
   value: string;
   onChange: (v: string) => void;
   password?: boolean;
+  numeric?: boolean;
 }
 
 interface RelayStatItem {
@@ -139,8 +200,21 @@ interface RelayStatItem {
   value: string;
   color: string;
 }
+
+interface RelayIconTileArgs {
+  icon: Resource;
+  color: string;
+  size: number;
+}
+
+interface RelaySelectionBarArgs {
+  selected: boolean;
+}
 @Component
 export struct RustDeskRelayPage {
+  @StorageProp(I18N_STORAGE_REVISION_KEY) i18nRevision: number = 0;
+  /** The AI entry, the same on every tab: shown while the account may use the assistant; a tap asks the host page
+   * (which owns the AI island) to open it. */
   @StorageLink('currentTheme') theme: string = 'light';
   @StorageLink('accentColor') accentColor: string = '#007DFF';
   @Prop @Watch('onAddTrigger') addTrigger: number = 0;
@@ -148,13 +222,15 @@ export struct RustDeskRelayPage {
   @Prop @Watch('onVncAddTrigger') vncAddTrigger: number = 0;
   @Prop hideTabBar: boolean = false;
   @Prop returnToHostAdd: boolean = false;
+  /** > 0: the page is drawn under a parent's title bar of this height (below the top safe area), which replaces
+   * its own title. */
+  @Prop embeddedHeaderBody: number = 0;
   onReturnToHostAdd: (relayId: string) => void =
     (_relayId: string): void => {};
   /** PC detail 绑定主机 · 查看: the host page shows the hosts that use this relay. */
   onShowRelayHosts: (relayId: string) => void = (_relayId: string): void => {};
   @StorageProp('currentBreakpoint') breakpoint: string = 'sm';
   @StorageProp('isDesktopDevice') isDesktopDevice: boolean = false;
-  @StorageProp('settingsVisualStyle') visualStyle: string = 'modern';
   @StorageProp('topRectHeight') topRectHeight: number = 0;
   @State relays: RustDeskRelayConfig[] = [];
   @State vncGateways: VncGatewayView[] = [];
@@ -179,6 +255,10 @@ export struct RustDeskRelayPage {
   @State formKeyMode: RustDeskRelayKeyMode = 'auto';
   @State formControlPlaneProfile: RustDeskControlPlaneProfile = RUSTDESK_CONTROL_PLANE_DEFAULT;
   @State showRelayAdvanced: boolean = false;
+  // Key verification against hbbs after a save: '' until it ran.
+  @State relayKeyChecking: boolean = false;
+  @State relayKeyVerdict: string = '';
+  @State relayKeyVerdictMessage: string = '';
   @State formTestResult: string = '';
   @State importingRelayConfig: boolean = false;
   @State relaySaving: boolean = false;
@@ -199,6 +279,9 @@ export struct RustDeskRelayPage {
   @State formProServer: string = '';
   @State formProUser: string = '';
   @State formProPwd: string = '';
+  /** Second login step (official email_check / tfa_check); memory-only, dropped with the sheet. */
+  @State proChallenge: RustDeskProLoginChallenge | null = null;
+  @State formProCode: string = '';
   @State formProError: string = '';
   @State proBusy: boolean = false;
   /** Relays being tested; every test entry of a relay is disabled while it is in here. */
@@ -210,19 +293,36 @@ export struct RustDeskRelayPage {
   /** Per-endpoint results of this session's tests (the stored record keeps the overall status only). */
   @State relayProbeRevision: number = 0;
   private relayProbeDetails: Map<string, RelayProbeDetail> = new Map<string, RelayProbeDetail>();
+  private relayKeyChecks: Map<string, RelayKeyCheck> = new Map<string, RelayKeyCheck>();
+  // Bumped whenever the form a running key check belongs to goes away.
+  private relayKeyCheckToken: number = 0;
+  /** Whether the last key check of a relay carried its account, and why not when it did not. */
+  private relayKeyTokenSent: Map<string, boolean> = new Map<string, boolean>();
+  private relayKeyAccountReason: Map<string, string> = new Map<string, string>();
+  // The API address typed before choosing 不使用, restored when switching back.
+  private apiServerBeforeNone: string = '';
   @State proSyncingIds: string[] = [];
   /** Pro login worked for the address book but not for connections: said in the sheet, which stays open. */
   @State formProNotice: string = '';
+  @State proOidcProviders: RustDeskProOidcProvider[] = [];
+  @State proOidcApiServer: string = '';
+  @State proOidcWaiting: boolean = false;
   @State relayCloudRetrying: boolean = false;
   @State formTestOk: boolean = false;
   /** The window's height, for scroll areas in sheets. */
   @State pageViewportHeight: number = 0;
+  /** The card or list row under the pointer / finger ('' for none), for its hover and press look. */
+  @State hoveredCardKey: string = '';
+  @State pressedCardKey: string = '';
+  /** The relay form field that has keyboard focus (its label), for its accent outline. */
+  @State focusedRelayField: string = '';
   /** Runs once the sheet has closed (a test or a recheck that must not start under a closing sheet). */
   private afterSheetDismiss: (() => void) | null = null;
   @State relaySheetClosing: boolean = false;
   /** The relay form and the Pro sign-in as opened: a difference is input closing would throw away. */
   private relayFormBaseline: string = '';
   private proFormBaseline: string = '';
+  private proLoginAttempt: number = 0;
   /** Unsaved input reported by the paste sheet and the VNC gateway flow. */
   private pasteConfigDirty: boolean = false;
   private vncGatewayDirty: boolean = false;
@@ -262,13 +362,15 @@ export struct RustDeskRelayPage {
   private pageActive: boolean = false;
 
   private pal(): Palette {
-    return this.theme === 'light' ? buildLight(this.accentColor) : buildDark(this.accentColor);
+    return themePalette(this.theme, this.accentColor);
   }
   private font(): string { return AppTheme.fontFamily; }
   private topSafeH(): number { return this.topRectHeight > 0 ? px2vp(this.topRectHeight) : AppTheme.layout.statusBarH; }
   private titleBarH(): number { return this.topSafeH() + 66; }
   private titleOffsetY(): number { return 8; }
-  private contentTopSpacer(): number { return this.titleBarH() + 14; }
+  private contentTopSpacer(): number {
+    return this.embeddedHeaderBody > 0 ? this.topSafeH() + this.embeddedHeaderBody + 12 : this.titleBarH() + 14;
+  }
 
   aboutToAppear(): void {
     this.pageActive = true;
@@ -406,7 +508,7 @@ export struct RustDeskRelayPage {
 
   private isRelayExpanded(id: string): boolean { return this.expandedRelayIds.includes(id); }
   private toggleRelayExpanded(id: string): void {
-    animateTo({ duration: 280, curve: curves.interpolatingSpring(0, 0.82, 260, 22) }, () => {
+    this.getUIContext().animateTo(AppMotion.spring(AppMotion.springStandard()), () => {
       if (this.isRelayExpanded(id)) {
         this.expandedRelayIds = this.expandedRelayIds.filter((relayId: string): boolean => relayId !== id);
       } else {
@@ -441,13 +543,13 @@ export struct RustDeskRelayPage {
   }
 
   private relayStatusLabel(relay: RustDeskRelayConfig): string {
-    if (this.isRelayTesting(relay.id)) { return '检测中'; }
+    if (this.isRelayTesting(relay.id)) { return t('rustdesk.rustdeskrelaypage.769ff6', undefined, '正在检测…', this.i18nRevision); }
     if (relay.healthStatus === 'online') {
-      return relay.healthLatency > 0 ? '在线 · ' + relay.healthLatency + 'ms' : '在线';
+      return relay.healthLatency > 0 ? t('rustdesk.rustdeskrelaypage.f998db', undefined, '在线 · ', this.i18nRevision) + relay.healthLatency + 'ms' : t('rustdesk.rustdeskrelaypage.0373ff', undefined, '在线', this.i18nRevision);
     }
-    if (relay.healthStatus === 'offline') { return '离线'; }
-    if (relay.healthStatus === 'error') { return '部分不可达'; }
-    return '未检测';
+    if (relay.healthStatus === 'offline') { return t('rustdesk.rustdeskrelaypage.211357', undefined, '离线', this.i18nRevision); }
+    if (relay.healthStatus === 'error') { return t('rustdesk.rustdeskrelaypage.b3b53a', undefined, '部分不可达', this.i18nRevision); }
+    return t('rustdesk.rustdeskrelaypage.90b749', undefined, '未检测', this.i18nRevision);
   }
 
   private relayKindForProfile(profile: RustDeskControlPlaneProfile): string {
@@ -460,22 +562,22 @@ export struct RustDeskRelayPage {
   private relayCheckedAtLabel(relay: RustDeskRelayConfig): string {
     if (relay.healthCheckedAt <= 0) { return ''; }
     const diff: number = Date.now() - relay.healthCheckedAt;
-    if (diff < 60000) { return '刚刚'; }
-    if (diff < 3600000) { return Math.floor(diff / 60000) + '分钟前'; }
-    if (diff < 86400000) { return Math.floor(diff / 3600000) + '小时前'; }
-    return Math.floor(diff / 86400000) + '天前';
+    if (diff < 60000) { return t('rustdesk.rustdeskrelaypage.9e6366', undefined, '刚刚', this.i18nRevision); }
+    if (diff < 3600000) { return Math.floor(diff / 60000) + t('rustdesk.rustdeskrelaypage.7c7355', undefined, '分钟前', this.i18nRevision); }
+    if (diff < 86400000) { return Math.floor(diff / 3600000) + t('rustdesk.rustdeskrelaypage.7814a2', undefined, '小时前', this.i18nRevision); }
+    return Math.floor(diff / 86400000) + t('rustdesk.rustdeskrelaypage.d85226', undefined, '天前', this.i18nRevision);
   }
 
   private vncGatewayStatusLabel(gateway: VncGatewayView): string {
-    if (!gateway.enabled) { return '已停用'; }
-    if (this.testingVncGatewayId === gateway.id) { return '检测中'; }
+    if (!gateway.enabled) { return t('rustdesk.rustdeskrelaypage.6c7dcb', undefined, '已停用', this.i18nRevision); }
+    if (this.testingVncGatewayId === gateway.id) { return t('rustdesk.rustdeskrelaypage.769ff6', undefined, '正在检测…', this.i18nRevision); }
     const availability = vncGatewayAvailability(gateway.transport, gateway.tls,
       gateway.tokenConfigured, gateway.repeaterMode);
-    if (!availability.enabled) { return '不可用'; }
+    if (!availability.enabled) { return t('rustdesk.rustdeskdiagnosticshud.beff4a', undefined, '不可用', this.i18nRevision); }
     if (this.vncTestResultId === gateway.id && this.vncTestState === 'ok') { return this.vncTestResult; }
     if (this.vncTestResultId === gateway.id && this.vncTestState === 'failed') { return this.vncTestResult; }
-    if (this.vncTestResultId === gateway.id && this.vncTestState === 'cancelled') { return '检查已取消'; }
-    return '未检测 · 协议未验证';
+    if (this.vncTestResultId === gateway.id && this.vncTestState === 'cancelled') { return t('rustdesk.rustdeskrelaypage.6cbede', undefined, '检查已取消', this.i18nRevision); }
+    return t('rustdesk.rustdeskrelaypage.ed25a0', undefined, '未检测 · 协议未验证', this.i18nRevision);
   }
 
   private vncGatewayStatusColor(gateway: VncGatewayView): string {
@@ -520,9 +622,9 @@ export struct RustDeskRelayPage {
   private unsavedProbeMessage(id: string, tested: string): string {
     const current: RustDeskRelayConfig | undefined =
       this.srv.getAllRelays().find((item: RustDeskRelayConfig): boolean => item.id === id);
-    if (current === undefined) { return '这个中继已被删除'; }
+    if (current === undefined) { return t('rustdesk.rustdeskrelaypage.8777de', undefined, '这个中继已被删除', this.i18nRevision); }
     return relayEndpointSignature(current.idServer, current.idServerPort, current.relayServer, current.relayPort) !== tested ?
-      '中继地址刚刚改过，请重新测试' : '测试结果没有保存，请重试';
+      t('rustdesk.rustdeskrelaypage.fcbdf4', undefined, '中继地址刚刚改过，请重新测试', this.i18nRevision) : t('rustdesk.rustdeskrelaypage.68ccc6', undefined, '测试结果没有保存，请重试', this.i18nRevision);
   }
 
   /** List keys: a card is rebuilt only when what it shows changed, not on every reload. */
@@ -540,9 +642,9 @@ export struct RustDeskRelayPage {
   private copyDiagnostic(text: string): void {
     try {
       pasteboard.getSystemPasteboard().setDataSync(pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, text));
-      promptAction.showToast({ message: '诊断信息已复制', duration: 1500 });
+      appToast(t('rustdesk.rustdeskrelaypage.b56895', undefined, '诊断信息已复制', this.i18nRevision), AppToastKind.SUCCESS);
     } catch (_error) {
-      promptAction.showToast({ message: '复制失败', duration: 1500 });
+      appToast(t('rustdesk.rustdeskrelaypage.f2c6b5', undefined, '复制失败', this.i18nRevision), AppToastKind.ERROR);
     }
   }
 
@@ -559,7 +661,7 @@ export struct RustDeskRelayPage {
 
   private redactedVncTarget(value: string): string {
     const normalized: string = value.trim();
-    if (normalized.length <= 4) { return normalized === '' ? '未填写' : '•••'; }
+    if (normalized.length <= 4) { return normalized === '' ? t('rustdesk.rustdeskrelaypage.287a1d', undefined, '未填写', this.i18nRevision) : '•••'; }
     return normalized.substring(0, 2) + '…' + normalized.substring(normalized.length - 2);
   }
 
@@ -615,6 +717,8 @@ export struct RustDeskRelayPage {
 
   private closeSheet(): void {
     if (!this.showSheet) { return; }
+    this.proLoginAttempt++;
+    this.proOidcWaiting = false;
     this.relaySheetClosing = true;
     this.showSheet = false;
   }
@@ -637,6 +741,8 @@ export struct RustDeskRelayPage {
     this.formProServer = '';
     this.formProUser = '';
     this.formProPwd = '';
+    this.proChallenge = null;
+    this.formProCode = '';
     this.formProError = '';
     this.proBusy = false;
     this.savedRelayId = '';
@@ -644,6 +750,8 @@ export struct RustDeskRelayPage {
     this.vncGatewayFromPicker = false;
     this.relayFormFromPicker = false;
     this.formProNotice = '';
+    this.proOidcProviders = [];
+    this.proOidcWaiting = false;
     this.relayCloudRetrying = false;
     // A deep check that is running keeps running, and the last result stays shown: only the sheet resets.
     this.load();
@@ -672,7 +780,11 @@ export struct RustDeskRelayPage {
     this.formControlPlaneProfile = relay.controlPlaneProfile;
     this.relayKind = this.relayKindForProfile(relay.controlPlaneProfile);
     this.relayFormBaseline = this.relayFormSnapshot();
-    this.showRelayAdvanced = true;
+    // Advanced opens only when the relay actually uses something in it.
+    this.showRelayAdvanced = relay.idServerPort !== 21116 || relay.relayServer.trim() !== '' ||
+      relay.keyMode === 'shared_access_key' || relay.controlPlaneProfile === 'third_party_control_plane';
+    this.cancelRelayKeyCheck();
+    this.apiServerBeforeNone = '';
     this.formTestResult = '';
     this.relaySaveError = '';
     this.relaySaveRecovery = 'none';
@@ -713,10 +825,59 @@ export struct RustDeskRelayPage {
     return preferred;
   }
 
+  private proSheetRelay(): RustDeskRelayConfig | undefined {
+    return this.relays.find((item: RustDeskRelayConfig): boolean => item.id === this.proRelayId);
+  }
+
+  private proSheetIsServerPro(): boolean {
+    const relay: RustDeskRelayConfig | undefined = this.proSheetRelay();
+    return relay !== undefined && relay.controlPlaneProfile === 'official_server_pro_token';
+  }
+
+  private proSheetTitle(): string {
+    return this.proSheetIsServerPro() ? ' Server Pro ' : t('rustdesk.rustdeskrelaypage.b53b0d', undefined, '地址簿', this.i18nRevision);
+  }
+
+  private proSheetDescription(): string {
+    if (this.proSheetIsServerPro()) {
+      return t('rustdesk.rustdeskrelaypage.ed99b8', undefined, '使用 Server Pro 网页控制台的账号：同步地址簿，连接时附带账号令牌。', this.i18nRevision);
+    }
+    return t('rustdesk.rustdeskrelaypage.7d8b7a', undefined, '支持 Server Pro 与 rustdesk-api 等兼容服务：只同步设备列表，连接仍使用中继 Key。', this.i18nRevision);
+  }
+
+  private proSheetAccount(): RustDeskProAccountState | undefined {
+    if (this.proAccountId === '' || this.proCreateNewAccount) { return undefined; }
+    return this.proAccounts.find((item: RustDeskProAccountState): boolean => item.id === this.proAccountId);
+  }
+
+  private proAgoLabel(at: number): string {
+    const diff: number = Date.now() - at;
+    if (diff < 60000) { return t('rustdesk.rustdeskrelaypage.9e6366', undefined, '刚刚', this.i18nRevision); }
+    if (diff < 3600000) { return Math.floor(diff / 60000) + t('rustdesk.rustdeskrelaypage.7230a5', undefined, ' 分钟前', this.i18nRevision); }
+    if (diff < 86400000) { return Math.floor(diff / 3600000) + t('rustdesk.rustdeskrelaypage.53119a', undefined, ' 小时前', this.i18nRevision); }
+    return Math.floor(diff / 86400000) + t('rustdesk.rustdeskrelaypage.73a4bf', undefined, ' 天前', this.i18nRevision);
+  }
+
+  private proAccountServerLabel(account: RustDeskProAccountState): string {
+    return account.serverUrl.replace(/^https?:\/\//i, '').replace(/\/+$/, '');
+  }
+
+  private proAccountSyncLabel(account: RustDeskProAccountState): string {
+    if (this.proSyncingIds.indexOf(account.id) >= 0) { return t('rustdesk.rustdeskrelaypage.6a3d67', undefined, '正在同步设备…', this.i18nRevision); }
+    const devices: string = this.hostCountForAccount(account.relayId, account.id).toString() + t('rustdesk.rustdeskrelaypage.a6fc1e', undefined, ' 台设备', this.i18nRevision);
+    if (account.lastSyncAt <= 0) { return t('rustdesk.rustdeskrelaypage.d318c6', undefined, '尚未同步 · ', this.i18nRevision) + devices; }
+    return t('rustdesk.rustdeskrelaypage.862d6c', undefined, '上次同步 ', this.i18nRevision) + this.proAgoLabel(account.lastSyncAt) + ' · ' + devices;
+  }
+
+  /** The relay card's address-book heading: Server Pro only when the relay is one. */
+  private addressBookHeading(relay: RustDeskRelayConfig): string {
+    return relay.controlPlaneProfile === 'official_server_pro_token' ? t('rustdesk.rustdeskrelaypage.4c9bf2', undefined, 'Server Pro 地址簿', this.i18nRevision) : t('rustdesk.rustdeskrelaypage.b53b0d', undefined, '地址簿', this.i18nRevision);
+  }
+
   private proStatusLabel(account: RustDeskProAccountState): string {
-    if (account.loginStatus === 'logged_in') { return '已登录'; }
-    if (account.loginStatus === 'expired') { return '登录过期'; }
-    return '未登录';
+    if (account.loginStatus === 'logged_in') { return t('rustdesk.rustdeskrelaypage.00e69b', undefined, '已登录', this.i18nRevision); }
+    if (account.loginStatus === 'expired') { return t('rustdesk.rustdeskrelaypage.16833e', undefined, '登录已失效', this.i18nRevision); }
+    return t('rustdesk.rustdeskrelaypage.e8041a', undefined, '未登录', this.i18nRevision);
   }
 
   private proStatusColor(account: RustDeskProAccountState): string {
@@ -727,6 +888,10 @@ export struct RustDeskRelayPage {
 
   private openProAccountSheet(relay: RustDeskRelayConfig, account?: RustDeskProAccountState): void {
     if (this.relaySheetClosing) { return; }
+    this.proLoginAttempt++;
+    this.formProNotice = '';
+    this.proOidcProviders = [];
+    this.proOidcWaiting = false;
     // A relay normally has one Pro identity.  The compact header used to
     // open a fresh account every time, leaving the first endpoint/token in
     // the credential store and making later syncs look stale.  Reuse the
@@ -735,9 +900,12 @@ export struct RustDeskRelayPage {
     this.proRelayId = relay.id;
     this.proAccountId = storedAccount ? storedAccount.id : '';
     this.proCreateNewAccount = false;
-    this.formProServer = storedAccount ? storedAccount.serverUrl : relay.apiServer;
+    this.formProServer = storedAccount ? storedAccount.serverUrl :
+      (relay.apiServer.trim() !== '' ? relay.apiServer : rustDeskDefaultAddressBookApi(relay.idServer));
     this.formProUser = storedAccount ? storedAccount.username : '';
     this.formProPwd = '';
+    this.proChallenge = null;
+    this.formProCode = '';
     this.formProError = '';
     this.proBusy = false;
     this.proFormBaseline = this.proFormSnapshot();
@@ -747,12 +915,19 @@ export struct RustDeskRelayPage {
 
   private openNewProAccountSheet(relay: RustDeskRelayConfig): void {
     if (this.relaySheetClosing) { return; }
+    this.proLoginAttempt++;
+    this.formProNotice = '';
+    this.proOidcProviders = [];
+    this.proOidcWaiting = false;
     this.proRelayId = relay.id;
     this.proAccountId = '';
     this.proCreateNewAccount = true;
-    this.formProServer = relay.apiServer;
+    this.formProServer = relay.apiServer.trim() !== '' ? relay.apiServer :
+      rustDeskDefaultAddressBookApi(relay.idServer);
     this.formProUser = '';
     this.formProPwd = '';
+    this.proChallenge = null;
+    this.formProCode = '';
     this.formProError = '';
     this.proBusy = false;
     this.proFormBaseline = this.proFormSnapshot();
@@ -766,35 +941,46 @@ export struct RustDeskRelayPage {
     loginFlow: boolean
   ): ProSyncToastResult {
     const status = this.proSync.getConnectionCapabilityStatus(accountId);
+    const account = this.proSync.getAccount(accountId);
+    if (account !== undefined && account.loginStatus === 'logged_in' && account.lastSyncError !== '') {
+      return { capabilityReady: false, message: rustDeskProSyncWarning(account.lastSyncError) };
+    }
     if (status !== undefined && status.tokenProjected) {
       return {
         capabilityReady: true,
         message: loginFlow
           ? (count > 0
-            ? '已登录并同步 ' + count.toString() + ' 台设备，连接时可以使用这个账户'
-            : '已登录，地址簿为空；连接时可以使用这个账户')
+            ? t('rustdesk.rustdeskrelaypage.f7cd4d', undefined, '已登录并同步 ', this.i18nRevision) + tp('rustdesk.synced_device_count_usable', count, undefined, '{count} 台设备，连接时可以使用这个账号', this.i18nRevision)
+            : t('rustdesk.rustdeskrelaypage.e6b0e1', undefined, '已登录，地址簿为空；连接时可以使用这个账号', this.i18nRevision))
           : (count > 0
-            ? '已同步 ' + count.toString() + ' 台设备'
-            : '同步完成')
+            ? t('rustdesk.rustdeskrelaypage.4a3c56', undefined, '已同步 ', this.i18nRevision) + count.toString() + t('rustdesk.rustdeskrelaypage.a6fc1e', undefined, ' 台设备', this.i18nRevision)
+            : t('rustdesk.rustdeskrelaypage.d28a04', undefined, '同步完成', this.i18nRevision))
       };
     }
     if (status !== undefined && !status.requiresAccount) {
+      // Address-book-only: syncing the device list is the whole job, and the
+      // connection deliberately keeps using the relay Key alone.
       return {
-        capabilityReady: false,
-        message: '地址簿已同步。这个中继的类型是「' + rustDeskControlPlaneProfileLabel(status.profile) +
-          '」，登录只用于同步地址簿，连接时不会使用这个账户'
+        capabilityReady: true,
+        message: loginFlow
+          ? (count > 0 ? t('rustdesk.rustdeskrelaypage.f7cd4d', undefined, '已登录并同步 ', this.i18nRevision) + count.toString() + t('rustdesk.rustdeskrelaypage.a6fc1e', undefined, ' 台设备', this.i18nRevision) : t('rustdesk.rustdeskrelaypage.991b05', undefined, '已登录，地址簿暂时为空', this.i18nRevision))
+          : (count > 0 ? t('rustdesk.rustdeskrelaypage.4a3c56', undefined, '已同步 ', this.i18nRevision) + count.toString() + t('rustdesk.rustdeskrelaypage.a6fc1e', undefined, ' 台设备', this.i18nRevision) : t('rustdesk.rustdeskrelaypage.6fc5f1', undefined, '同步完成，没有新设备', this.i18nRevision))
       };
     }
+    // The account did not check out against this relay: connections still go
+    // ahead with the Key alone (no token), which third-party panels and resold
+    // sub-panels accept; only a server that insists on a login will refuse.
     return {
       capabilityReady: false,
-      message: '地址簿已同步，但连接时还不能使用这个账户。' +
-        '请检查账号、地址簿地址、ID/中继服务器地址和服务器密钥是否属于同一套服务器'
+      message: (count > 0 ? t('rustdesk.rustdeskrelaypage.f7cd4d', undefined, '已登录并同步 ', this.i18nRevision) + tp('rustdesk.synced_device_count', count, undefined, '{count} 台设备。', this.i18nRevision) : t('rustdesk.rustdeskrelaypage.b146d2', undefined, '已登录，地址簿已同步。', this.i18nRevision)) +
+        t('rustdesk.rustdeskrelaypage.6568a3', undefined, '本次尚未满足携带账号的条件。请核对中继 Key、API 地址及绑定的账号；如果服务器要求登录，请完成这些配置后重试。', this.i18nRevision)
     };
   }
 
   // ==================== Relay CRUD ====================
 
   private resetRelayForm(): void {
+    this.apiServerBeforeNone = '';
     this.editingRelayId = ''; this.formIdServer = ''; this.formIdPortText = '21116';
     this.formRelayServer = ''; this.formRelayPortText = '21117';
     this.formApiServer = ''; this.formKey = ''; this.formKeyMode = 'auto';
@@ -805,7 +991,21 @@ export struct RustDeskRelayPage {
     this.relaySaveDiagnostic = ''; this.relaySaveStage = 'idle';
     this.relayCloudSyncState = 'not_configured';
     this.relayCloudFailureKind = '';
+    this.cancelRelayKeyCheck();
     this.relayFormBaseline = this.relayFormSnapshot();
+  }
+
+  /** Clears a shown verdict (the form changed); a check still running is not affected. */
+  private clearRelayKeyVerdict(): void {
+    this.relayKeyVerdict = '';
+    this.relayKeyVerdictMessage = '';
+  }
+
+  /** Forgets a running check: its late answer belongs to a form that is gone. */
+  private cancelRelayKeyCheck(): void {
+    this.relayKeyCheckToken++;
+    this.relayKeyChecking = false;
+    this.clearRelayKeyVerdict();
   }
 
   private relayFormSnapshot(): string {
@@ -813,31 +1013,157 @@ export struct RustDeskRelayPage {
       this.formApiServer, this.formKey, this.formKeyMode, this.formControlPlaneProfile]);
   }
 
-  private formKeyDescription(): string {
+  /** Live feedback under the Key field: what will be sent, before the server is asked. */
+  private formKeyStatus(): string {
     if (this.formKeyMode === 'shared_access_key') {
-      return '按原样发送，不会去掉空格或 =；这种方式无法验证服务器身份。';
+      return this.formKey.length === 0 ? t('rustdesk.rustdeskrelaypage.530b52', undefined, '共享密钥不能为空', this.i18nRevision) :
+        t('rustdesk.rustdeskrelaypage.9225ac', undefined, '共享密钥模式：按原样发送，不验证服务器身份。只有服务器启动参数 -k 是自定义文本时才需要它。', this.i18nRevision);
     }
-    if (this.formKeyMode === 'server_public_key') {
-      return '请填写服务商提供的公钥或官方 64 字节服务器密钥材料；留空仅适用于不校验 Key 的服务器。';
-    }
-    const resolved = resolveRustDeskRelayKey(this.formKey, 'auto', false);
+    const resolved: RustDeskRelayKeyResolution = resolveRustDeskRelayKey(this.formKey, this.formKeyMode, false);
     if (!resolved.ok) { return resolved.error; }
     if (resolved.detection === 'empty') {
-      return 'Key 留空，按官方兼容方式发送空值；只有服务端关闭 Key 校验时才适用。';
+      return t('rustdesk.rustdeskrelaypage.5f1c55', undefined, '还没有填写 Key。自建 RustDesk 服务器默认要求 Key，留空会被拒绝；服务器 id_ed25519.pub 文件里的内容就是 Key。', this.i18nRevision);
     }
     if (resolved.detection === 'server_secret_key') {
-      return '检测到官方 64 字节服务器密钥材料，已自动取后 32 字节公钥发送给 hbbs/hbbr。';
+      return t('rustdesk.rustdeskrelaypage.7f48d7', undefined, '已识别为服务器密钥材料，会自动换算成公钥发送。', this.i18nRevision);
     }
     if (resolved.detection === 'shared_access_key') {
-      return '检测到旧版 -k 共享密钥，将按原样发送且不会验证服务器身份；需要服务商确认密钥。';
+      return t('rustdesk.rustdeskrelaypage.1bc972', undefined, '不是公钥格式，将作为共享密钥（-k）发送，并且不验证服务器身份。若这不是你想要的，请重新复制 id_ed25519.pub 的内容。', this.i18nRevision);
     }
-    return resolved.ambiguousWithSharedKey
-      ? '检测为 RustDesk 公钥（也可能是恰好呈 Base64 形态的自定义 -k 文本）；若服务商明确要求 -k，请在高级设置选择共享密钥。'
-      : '自动识别只改变本机发送方式，不会把共享密钥转换成公钥。';
+    return t('rustdesk.rustdeskrelaypage.247e3a', undefined, '已识别为服务器公钥。保存时会向服务器验证。', this.i18nRevision);
+  }
+
+  /** 'ok' | 'warn' | 'error': the colour of formKeyStatus(). */
+  private formKeyStatusTone(): string {
+    if (this.formKeyMode === 'shared_access_key') { return this.formKey.length === 0 ? 'error' : 'warn'; }
+    const resolved: RustDeskRelayKeyResolution = resolveRustDeskRelayKey(this.formKey, this.formKeyMode, false);
+    if (!resolved.ok) { return 'error'; }
+    if (resolved.detection === 'empty' || resolved.detection === 'shared_access_key') { return 'warn'; }
+    return 'ok';
+  }
+
+  private toneColor(tone: string): string {
+    if (tone === 'ok') { return this.pal().success; }
+    if (tone === 'error') { return this.pal().danger; }
+    return this.pal().warning;
+  }
+
+  private formAddressBookMode(): RustDeskAddressBookMode {
+    return rustDeskAddressBookModeFor(this.formControlPlaneProfile, this.formApiServer);
+  }
+
+  private selectAddressBookMode(mode: RustDeskAddressBookMode): void {
+    this.formControlPlaneProfile = rustDeskProfileForAddressBookMode(mode, this.formKeyMode,
+      this.formControlPlaneProfile);
+    this.relayKind = this.relayKindForProfile(this.formControlPlaneProfile);
+    if (mode === 'none') {
+      if (this.formApiServer.trim() !== '') { this.apiServerBeforeNone = this.formApiServer; }
+      this.formApiServer = '';
+    } else if (this.formApiServer.trim() === '') {
+      // A signed-in account is bound to its API origin: bring back what was
+      // there before 不使用 rather than a guessed default. Otherwise both
+      // Server Pro and the open-source address-book servers default to port
+      // 21114 on the same host; shown in the field, so it is editable.
+      this.formApiServer = this.apiServerBeforeNone !== '' ? this.apiServerBeforeNone :
+        rustDeskDefaultAddressBookApi(this.formIdServer);
+    }
+  }
+
+  private addressBookModeDescription(mode: RustDeskAddressBookMode): string {
+    if (mode === 'sync') {
+      return t('rustdesk.rustdeskrelaypage.9b87a4', undefined, '只同步设备列表，连接时不带账号，只用上面的 Key。适合不要求登录就能连接的服务器；如果连接时提示需要登录，请改选「Server Pro」。', this.i18nRevision);
+    }
+    if (mode === 'server_pro') {
+      return t('rustdesk.rustdeskrelaypage.9a7318', undefined, '登录后同步设备列表，连接时也会带上账号。服务器要求「登录后才能连接」时选这个，包括官方 Server Pro 和卖家搭建的面板（只给了 ID 服务器、API 地址和 Key 的，大多属于这种）。', this.i18nRevision);
+    }
+    if (this.editingRelayId !== '' && this.proAccountsForRelay(this.editingRelayId).length > 0) {
+      return t('rustdesk.rustdeskrelaypage.113566', undefined, '只用 ID 服务器和 Key 连接。这个中继已有地址簿账号：账号不会被删除，再次同步时会重新启用地址簿；要彻底停用，请在中继卡片上删除账号。', this.i18nRevision);
+    }
+    return t('rustdesk.rustdeskrelaypage.f6368d', undefined, '只用 ID 服务器和 Key 连接，不登录任何账号。以后需要同步设备列表时，可在中继卡片上登录地址簿。', this.i18nRevision);
+  }
+
+  private relayKeyCheckSignature(relay: RustDeskRelayConfig): string {
+    return relayContentHash([relay.idServer, relay.idServerPort.toString(), relay.key, relay.keyMode].join('|'));
+  }
+
+  /** The last key check of this relay in this session, while its endpoint and key are unchanged. */
+  private relayKeyCheckFor(relay: RustDeskRelayConfig, _revision: number): RustDeskRelayKeyVerdict | undefined {
+    const check: RelayKeyCheck | undefined = this.relayKeyChecks.get(relay.id);
+    if (check === undefined || check.signature !== this.relayKeyCheckSignature(relay)) { return undefined; }
+    return check.verdict;
+  }
+
+  /**
+   * Ask hbbs whether it accepts this relay's Key: a route request for a
+   * random unregistered ID is refused with LICENSE_MISMATCH before the ID is
+   * even looked up when the Key is wrong. No real device is contacted.
+   */
+  /**
+   * The account a real connection on this relay would carry, through the same gate as a connection: a relay
+   * that requires a login is then tested as a logged-in client instead of always looking refused.
+   */
+  private relayAccountContext(relay: RustDeskRelayConfig): RustDeskConnectionContext {
+    const candidates: RustDeskProAccountState[] = this.proSync.getAccounts()
+      .filter((item: RustDeskProAccountState): boolean =>
+        item.relayId === relay.id && item.loginStatus === 'logged_in' && item.accessToken.trim() !== '');
+    const account: RustDeskProAccountState | undefined = candidates.length >= 1 ? candidates[0] : undefined;
+    return resolveRustDeskConnectionContext({
+      direct: false,
+      relayId: relay.id,
+      profile: relay.controlPlaneProfile,
+      keyMode: relay.keyMode,
+      accountId: account === undefined ? '' : account.id,
+      accountRelayId: account === undefined ? '' : account.relayId,
+      accountPresent: account !== undefined,
+      accountLoginStatus: account === undefined ? 'none' : account.loginStatus,
+      accessToken: account === undefined ? '' : account.accessToken,
+      accessTokenFingerprint: account === undefined ? '' : account.accessTokenFingerprint,
+      tokenGeneration: account === undefined ? 0 : account.tokenGeneration,
+      ownerScopeId: CloudStore.getInstance().currentScope().ownerScopeId,
+      accountApiServer: account === undefined ? '' : account.serverUrl,
+      configuredApiServer: relay.apiServer,
+      idServer: relay.idServer,
+      idServerPort: relay.idServerPort,
+      relayServer: relay.relayServer,
+      relayPort: relay.relayPort,
+      serverKeyMode: relay.keyMode,
+      serverKey: relay.key,
+      capabilityProof: account === undefined ? undefined : account.controlPlaneCapabilityProof
+    });
+  }
+
+  private async verifyRelayKey(relay: RustDeskRelayConfig): Promise<RustDeskRelayKeyVerdict> {
+    const endpoint: RustDeskHostEndpoint = resolveRustDeskHostEndpoint(relay, '', false, '', 0);
+    const key: RustDeskRelayConnectionKey = rustDeskRelayKeyForConnection(relay.key, relay.keyMode);
+    const signature: string = this.relayKeyCheckSignature(relay);
+    let verdict: RustDeskRelayKeyVerdict = 'unverified';
+    const accountContext: RustDeskConnectionContext = this.relayAccountContext(relay);
+    const token: string = accountContext.accessToken;
+    this.relayKeyTokenSent.set(relay.id, token !== '');
+    this.relayKeyAccountReason.set(relay.id, token === '' ? accountContext.message : '');
+    // Locked DataCrypto text is not a key: hbbs would call it a mismatch.
+    if (endpoint.host.trim() !== '' && endpoint.port > 0 && !key.locked) {
+      try {
+        const result: RustDeskPresenceResult = await this.extensionLoader.probeRustDeskPresenceAsync(
+          endpoint.host, endpoint.port, key.key, rustDeskRelayKeyProbePeerId(util.generateRandomUUID(false)),
+          token, false, key.ffiMode, RUSTDESK_RELAY_KEY_PROBE_TIMEOUT_MS);
+        verdict = rustDeskRelayKeyVerdict(result.state, result.errorCode);
+        hilog.info(0x0001, 'RustDeskRelay', 'key check relayId=' + rustDeskRelayIdFingerprint(relay.id) +
+          ' verdict=' + verdict + ' code=' + result.errorCode.toString() +
+          ' key=' + (key.empty ? 'empty' : (key.ffiMode === 2 ? 'shared' : 'public')) +
+          ' account=' + accountContext.code + ' token=' + (token !== '' ? 'sent' : 'withheld'));
+      } catch (_err) {
+        verdict = 'unverified';
+      }
+    }
+    this.relayKeyChecks.set(relay.id, { verdict: verdict, signature: signature });
+    this.relayProbeRevision++;
+    return verdict;
   }
 
   private proFormSnapshot(): string {
-    return JSON.stringify([this.formProServer, this.formProUser, this.formProPwd]);
+    return JSON.stringify([this.formProServer, this.formProUser, this.formProPwd, this.formProCode,
+      this.proChallenge !== null]);
   }
 
   /** What closing the sheet now would throw away ('' when nothing): typed input that is not saved yet. */
@@ -845,10 +1171,10 @@ export struct RustDeskRelayPage {
     // The relay form keeps what was typed while the paste sheet, the picker or the VNC flow is on screen.
     const relayFormTyped: boolean = (this.sheetContent === 1 || this.sheetContent === 5 || this.sheetContent === 9 ||
       this.sheetContent === 10) && !this.relaySaving && this.relayFormSnapshot() !== this.relayFormBaseline;
-    if (this.sheetContent === 9 && this.pasteConfigDirty) { return relayFormTyped ? '中继配置和粘贴内容' : '粘贴内容'; }
-    if (this.sheetContent === 10 && this.vncGatewayDirty) { return relayFormTyped ? '中继配置' : 'VNC 中继配置'; }
-    if (relayFormTyped) { return '中继配置'; }
-    if (this.sheetContent === 3 && !this.proBusy && this.proFormSnapshot() !== this.proFormBaseline) { return '登录信息'; }
+    if (this.sheetContent === 9 && this.pasteConfigDirty) { return relayFormTyped ? t('rustdesk.rustdeskrelaypage.0ebdf6', undefined, '中继配置和粘贴内容', this.i18nRevision) : t('rustdesk.rustdeskrelaypage.dd8321', undefined, '粘贴内容', this.i18nRevision); }
+    if (this.sheetContent === 10 && this.vncGatewayDirty) { return relayFormTyped ? t('rustdesk.rustdeskrelaypage.0a8a0e', undefined, '中继配置', this.i18nRevision) : t('rustdesk.rustdeskrelaypage.a1a25b', undefined, 'VNC 中继配置', this.i18nRevision); }
+    if (relayFormTyped) { return t('rustdesk.rustdeskrelaypage.0a8a0e', undefined, '中继配置', this.i18nRevision); }
+    if (this.sheetContent === 3 && !this.proBusy && this.proFormSnapshot() !== this.proFormBaseline) { return t('rustdesk.rustdeskrelaypage.ee6942', undefined, '登录信息', this.i18nRevision); }
     return '';
   }
 
@@ -857,13 +1183,12 @@ export struct RustDeskRelayPage {
     const label: string = this.relaySheetUnsavedLabel();
     if (label === '') { proceed(); return; }
     const dismissCount: number = this.relaySheetDismissCount;
-    promptAction.showDialog({
-      title: '放弃未保存的' + label + '？',
-      message: '填写的内容还没有保存，放弃后不会保留。',
-      buttons: [{ text: '继续编辑', color: this.pal().text2 }, { text: '放弃', color: this.pal().danger }]
-    }).then((result: Object): void => {
-      const value: Record<string, number> = result as Record<string, number>;
-      if (value['index'] !== 1) { return; }
+    void appConfirm({
+      title: t('rustdesk.rustdeskrelaypage.0b9052', undefined, '放弃未保存的', this.i18nRevision) + label + t('common.punct.question', undefined, '？'),
+      message: t('rustdesk.rustdeskrelaypage.09f458', undefined, '填写的内容还没有保存，放弃后不会保留。', this.i18nRevision),
+      cancelLabel: t('rustdesk.rustdeskrelayconfigpasteshee.3a481b', undefined, '继续编辑', this.i18nRevision), confirmLabel: t('rustdesk.rustdeskrelayconfigpasteshee.b8a81b', undefined, '放弃', this.i18nRevision), destructive: true
+    }).then((discard: boolean): void => {
+      if (!discard) { return; }
       // The sheet closed some other way meanwhile: nothing left to close.
       if (this.relaySheetDismissCount !== dismissCount || !this.showSheet) { return; }
       this.relayFormBaseline = this.relayFormSnapshot();
@@ -871,7 +1196,7 @@ export struct RustDeskRelayPage {
       this.pasteConfigDirty = false;
       this.vncGatewayDirty = false;
       proceed();
-    }).catch((): void => {});
+    });
   }
 
   /** 取消 / ✕: the same question as a swipe-down when something typed would be lost. */
@@ -887,9 +1212,14 @@ export struct RustDeskRelayPage {
   }
 
   private async doSaveRelay(): Promise<void> {
-    if (this.relaySaving) { return; }
+    if (this.relaySaving || this.relayKeyChecking) { return; }
     this.relaySaveError = '';
     this.relaySaveRecovery = 'none';
+    this.clearRelayKeyVerdict();
+    if (this.formAddressBookMode() !== 'none' && this.formApiServer.trim() === '') {
+      this.relaySaveError = t('rustdesk.rustdeskrelaypage.fb58ea', undefined, '请填写地址簿 API 地址，或在「地址簿」中选择「不使用」。', this.i18nRevision);
+      return;
+    }
     const isNew: boolean = this.editingRelayId === '';
     const draft = new RustDeskRelaySetupDraft();
     draft.operation = isNew ? 'create' : 'update';
@@ -949,9 +1279,46 @@ export struct RustDeskRelayPage {
       result.cloudSyncFailureKind;
     this.load();
     this.savedRelayId = result.relayId;
+    // Stored on this device already: closing loses nothing typed.
+    this.editingRelayId = result.relayId;
+    this.relayFormBaseline = this.relayFormSnapshot();
     if (this.returnToHostAdd) {
-      this.pendingHostAddReturnRelayId =
-        result.relayId;
+      // Set now: however the sheet closes from here, the host form gets the saved relay.
+      this.pendingHostAddReturnRelayId = result.relayId;
+    }
+    const savedRelay: RustDeskRelayConfig | undefined = this.srv.getAllRelays()
+      .find((item: RustDeskRelayConfig): boolean => item.id === result.relayId);
+    if (savedRelay !== undefined) {
+      // A wrong Key only surfaced as 中继鉴权失败 at the first connection.
+      // Ask hbbs now, while the user still has the form in front of them.
+      const token: number = ++this.relayKeyCheckToken;
+      const savedSnapshot: string = this.relayFormSnapshot();
+      this.relayKeyChecking = true;
+      const verdict: RustDeskRelayKeyVerdict = await this.verifyRelayKey(savedRelay);
+      // The sheet closed or was reset meanwhile: the answer has no form to go to.
+      if (token !== this.relayKeyCheckToken || !this.showSheet) { return; }
+      this.relayKeyChecking = false;
+      // Edited while the check ran: the answer is about values no longer on
+      // screen; the next save checks the new ones.
+      if (this.relayFormSnapshot() !== savedSnapshot) { return; }
+      this.relayKeyVerdict = verdict;
+      this.relayKeyVerdictMessage = rustDeskRelayKeyVerdictMessage(verdict,
+        rustDeskRelayKeyForConnection(savedRelay.key, savedRelay.keyMode).empty,
+        savedRelay.controlPlaneProfile === 'official_server_pro_token',
+        this.relayKeyTokenSent.get(savedRelay.id) === true, this.relayKeyAccountReason.get(savedRelay.id) ?? '');
+      if (verdict === 'rejected') {
+        // Saved, but every connection would fail: stay on the form with the reason.
+        this.showRelayAdvanced = this.showRelayAdvanced || this.formKeyMode !== 'auto';
+        return;
+      }
+    }
+    this.finishRelaySaveFlow();
+  }
+
+  /** After a save (or 仍然完成 on a rejected key): back to the host form, or the saved summary. */
+  private finishRelaySaveFlow(): void {
+    if (this.returnToHostAdd) {
+      this.pendingHostAddReturnRelayId = this.savedRelayId;
       this.closeSheet();
       return;
     }
@@ -987,10 +1354,16 @@ export struct RustDeskRelayPage {
     // Imported official exports should stay in the compatibility-first mode;
     // the description below still shows the detected shape before save.
     this.formKeyMode = 'auto';
-    this.showRelayAdvanced = result.apiServer !== '' ||
-      result.idServerPort !== 21116 || result.relayPort !== 21117 ||
-      result.relayServer !== result.idServer ||
-      resolveRustDeskRelayKey(result.key, 'auto', false).detection === 'shared_access_key';
+    // An exported API address means the user syncs an address book there;
+    // keep an explicit Server Pro choice made before the import.
+    if (result.apiServer !== '' && this.formControlPlaneProfile !== 'official_server_pro_token') {
+      this.formControlPlaneProfile = rustDeskProfileForAddressBookMode('sync', this.formKeyMode,
+        this.formControlPlaneProfile);
+    }
+    this.cancelRelayKeyCheck();
+    this.apiServerBeforeNone = '';
+    this.showRelayAdvanced = result.idServerPort !== 21116 || result.relayPort !== 21117 ||
+      (result.relayServer !== '' && result.relayServer !== result.idServer);
   }
 
   private importAndSavePastedRelay(result: RustDeskRelayImportResult): string {
@@ -998,8 +1371,8 @@ export struct RustDeskRelayPage {
     this.pasteConfigDirty = false;
     this.sheetContent = 1;
     this.formTestOk = true;
-    this.formTestResult = '已填入粘贴的配置，请确认后保存';
-    promptAction.showToast({ message: '已填入配置，请确认后保存', duration: 1600 });
+    this.formTestResult = t('rustdesk.rustdeskrelaypage.cfce4f', undefined, '已填入粘贴的配置，请确认后保存', this.i18nRevision);
+    appToast(t('rustdesk.rustdeskrelaypage.131466', undefined, '已填入配置，请确认后保存', this.i18nRevision), AppToastKind.SUCCESS);
     return '';
   }
 
@@ -1010,16 +1383,45 @@ export struct RustDeskRelayPage {
     this.importingRelayConfig = false;
     if (result === null) { return; }
     if (!result.ok) {
-      promptAction.showToast({ message: result.error, duration: 2400 });
+      appToast(result.error, AppToastKind.ERROR);
       return;
     }
     this.applyRelayImport(result);
     this.formTestOk = true;
-    this.formTestResult = '已导入 ' + result.fileName + '，请确认后保存';
+    this.formTestResult = t('rustdesk.rustdeskrelaypage.b3099a', undefined, '已导入 ', this.i18nRevision) + result.fileName + t('rustdesk.rustdeskrelaypage.468c53', undefined, '，请确认后保存', this.i18nRevision);
   }
 
-  // TCP socket 连通性测试
+  private async webSocketTest(url: string): Promise<TcpTestResult> {
+    const start = Date.now();
+    const client = webSocket.createWebSocket();
+    return await new Promise<TcpTestResult>((resolve: (value: TcpTestResult) => void): void => {
+      let finished = false;
+      let timer: number = -1;
+      const finish = (ok: boolean): void => {
+        if (finished) { return; }
+        finished = true;
+        if (timer >= 0) { clearTimeout(timer); }
+        const result = new TcpTestResult();
+        result.ok = ok;
+        result.lat = ok ? Date.now() - start : 0;
+        void client.close().catch((): void => {});
+        resolve(result);
+      };
+      client.on('open', (): void => { finish(true); });
+      client.on('error', (): void => { finish(false); });
+      client.on('close', (): void => { finish(false); });
+      timer = setTimeout((): void => { finish(false); }, 5000);
+      void client.connect(url).catch((): void => { finish(false); });
+    });
+  }
+
+  // TCP probes socket reachability; WS/WSS also requires a successful upgrade.
   private async tcpTest(host: string, port: number): Promise<TcpTestResult> {
+    if (rustDeskIsWebSocket(host)) {
+      const endpoint = parseRustDeskTransportEndpoint(host, port);
+      if (endpoint.ok) { return await this.webSocketTest(endpoint.webSocketUrl); }
+      return new TcpTestResult();
+    }
     const result: TcpTestResult = new TcpTestResult();
     const families: number[] = rustDeskRelayHealthFamilies(host);
     const address: string = rustDeskRelayHealthAddress(host);
@@ -1057,15 +1459,23 @@ export struct RustDeskRelayPage {
     const relayProbePort: number = rustDeskRelayHealthPort(relay.relayServer, relay.relayPort);
     const tested: string = relayEndpointSignature(relay.idServer, relay.idServerPort, relayProbeHost, relayProbePort);
     const relayId: string = rustDeskRelayIdFingerprint(id);
-    hilog.info(0x0001, 'RustDeskRelay', 'health test start relayId=' + relayId + ' relayEndpoint=configured');
+    // Blank Relay: hbbs names the relay per connection, so there is nothing of ours to probe.
+    const relayAdvertised: boolean = relay.relayServer.trim() === '';
+    hilog.info(0x0001, 'RustDeskRelay', 'health test start relayId=' + relayId +
+      ' relayEndpoint=' + (relayAdvertised ? 'advertised' : 'configured'));
     try {
+      // The key check runs alongside: reachable servers still refuse a wrong Key.
+      const keyCheck: Promise<RustDeskRelayKeyVerdict> = this.verifyRelayKey(relay);
       // Both endpoints: the ID server finds the peer, the relay carries the session; either one down breaks it.
+      const idTest: Promise<TcpTestResult> = this.tcpTest(relay.idServer, relay.idServerPort);
       const results: TcpTestResult[] = await Promise.all([
-        this.tcpTest(relay.idServer, relay.idServerPort),
-        this.tcpTest(relayProbeHost, relayProbePort)
+        idTest,
+        relayAdvertised ? idTest : this.tcpTest(relayProbeHost, relayProbePort)
       ]);
-      const summary: RelayProbeSummary = summarizeRustDeskRelayProbe(results[0].ok, results[0].lat,
-        results[1].ok, results[1].lat);
+      const keyVerdict: RustDeskRelayKeyVerdict = await keyCheck;
+      const summary: RelayProbeSummary = relayAdvertised ?
+        summarizeRustDeskAdvertisedRelayProbe(results[0].ok, results[0].lat) :
+        summarizeRustDeskRelayProbe(results[0].ok, results[0].lat, results[1].ok, results[1].lat);
       const checkedAt: number = Date.now();
       // Only the health fields are written, into the record as it is now, and only while it still has the
       // endpoints that were tested: an edit saved meanwhile is kept, and its new address is not marked.
@@ -1081,8 +1491,22 @@ export struct RustDeskRelayPage {
       }
       if (this.pageActive) {
         this.load();
-        promptAction.showToast({ message: saved ? relayProbeToast(summary) : this.unsavedProbeMessage(id, tested),
-          duration: 2000 });
+        const keyEmpty: boolean = rustDeskRelayKeyForConnection(relay.key, relay.keyMode).empty;
+        // A login demand matters only while the relay would connect without an account.
+        const keyProblem: boolean = keyVerdict === 'rejected' || keyVerdict === 'license_overuse' ||
+          keyVerdict === 'server_refused' ||
+          (keyVerdict === 'login_required' && relay.controlPlaneProfile !== 'official_server_pro_token');
+        const webSocketRoute: boolean = rustDeskIsWebSocket(relay.idServer) || rustDeskIsWebSocket(relay.relayServer);
+        const endpointMessage: string = saved ? (webSocketRoute ?
+          (summary.status === 'online' ? t('rustdesk.rustdeskrelaypage.bdfc35', undefined, '已通过入口检查；远端在线、账号权限和会话仍以实际连接为准', this.i18nRevision) :
+            t('rustdesk.rustdeskrelaypage.76ae5c', undefined, '入口检查未通过：请核对 ID 与中继的完整 WS/WSS 地址、代理升级配置、网络与证书；WSS 需有效可信证书', this.i18nRevision)) :
+          relayProbeToast(summary)) : this.unsavedProbeMessage(id, tested);
+        appToast(keyProblem ? rustDeskRelayKeyVerdictMessage(keyVerdict, keyEmpty,
+            relay.controlPlaneProfile === 'official_server_pro_token',
+            this.relayKeyTokenSent.get(relay.id) === true, this.relayKeyAccountReason.get(relay.id) ?? '') :
+            (keyVerdict === 'accepted' && summary.status === 'online' ? endpointMessage + t('rustdesk.rustdeskrelaypage.9f766d', undefined, ' · Key 已验证', this.i18nRevision) : endpointMessage),
+          keyProblem || !saved || summary.status !== 'online' ? AppToastKind.ERROR : AppToastKind.SUCCESS,
+          keyProblem ? 4000 : 0);
       }
     } finally {
       this.setRelayTesting(id, false);
@@ -1094,29 +1518,28 @@ export struct RustDeskRelayPage {
   private saveVncGateway(values: VncGatewayValues, id: string, accessToken: string,
     plainStorageConfirmed: boolean = false): void {
     if (!this.vncGatewayService.isReady()) {
-      promptAction.showToast({ message: 'VNC 服务尚未完成云同步初始化，请稍后重试', duration: 2200 });
+      appToast(t('rustdesk.rustdeskrelaypage.49f363', undefined, 'VNC 数据还在准备，请稍后重试', this.i18nRevision), AppToastKind.ERROR);
       return;
     }
     const result = this.vncGatewayService.save(values, id, accessToken, plainStorageConfirmed);
     if (!result.ok) {
-      promptAction.showToast({ message: result.message || 'VNC Gateway 保存失败', duration: 2400 });
+      appToast(result.message || t('rustdesk.rustdeskrelaypage.88036a', undefined, 'VNC 网关保存失败', this.i18nRevision), AppToastKind.ERROR);
       return;
     }
     this.loadVncGateways();
-    promptAction.showToast({ message: id === '' ? 'VNC Gateway 已保存' : 'VNC Gateway 已更新', duration: 1800 });
+    appToast(id === '' ? t('rustdesk.rustdeskrelaypage.b82e8b', undefined, 'VNC 网关已保存', this.i18nRevision) : t('rustdesk.rustdeskrelaypage.aa9f84', undefined, 'VNC 网关已更新', this.i18nRevision), AppToastKind.SUCCESS);
     this.closeSheet();
   }
 
   private doDeleteVncGateway(gateway: VncGatewayView): void {
-    promptAction.showDialog({
-      title: '删除 VNC Gateway',
+    void appConfirm({
+      title: t('rustdesk.rustdeskrelaypage.0324ac', undefined, '删除 VNC 网关', this.i18nRevision),
       message: vncGatewayDeleteMessage(gateway.label, this.gatewayHostCount(gateway.id)),
-      buttons: [{ text: '取消', color: this.pal().text2 }, { text: '删除', color: this.pal().danger }]
-    }).then((result: Object): void => {
-      const values: Record<string, number> = result as Record<string, number>;
-      if (values['index'] !== 1) { return; }
+      confirmLabel: t('rustdesk.shared.3755f5', undefined, '删除', this.i18nRevision), destructive: true
+    }).then((confirmed: boolean): void => {
+      if (!confirmed) { return; }
       if (!this.vncGatewayService.remove(gateway.id)) {
-        promptAction.showToast({ message: 'VNC Gateway 没有删除，请重试', duration: 2200 });
+        appToast(t('rustdesk.rustdeskrelaypage.c12ad8', undefined, 'VNC 网关没有删除，请重试', this.i18nRevision), AppToastKind.ERROR);
         return;
       }
       this.vncGateways = this.vncGateways.filter((item: VncGatewayView): boolean => item.id !== gateway.id);
@@ -1124,8 +1547,8 @@ export struct RustDeskRelayPage {
         this.selectedPcVncGateway = null;
       }
       this.vncViewRevision += 1;
-      promptAction.showToast({ message: '已删除 VNC Gateway', duration: 1500 });
-    }).catch((): void => {});
+      appToast(t('rustdesk.rustdeskrelaypage.040cf6', undefined, '已删除 VNC 网关', this.i18nRevision), AppToastKind.SUCCESS);
+    });
   }
 
   private async doTestVncGateway(gateway: VncGatewayView): Promise<void> {
@@ -1136,7 +1559,7 @@ export struct RustDeskRelayPage {
       return;
     }
     this.testingVncGatewayId = gateway.id;
-    this.setVncCheck(gateway.id, 'running', '正在检测端口…');
+    this.setVncCheck(gateway.id, 'running', t('rustdesk.rustdeskrelaypage.7919af', undefined, '正在检测端口…', this.i18nRevision));
     const result = await this.tcpTest(gateway.host, gateway.port);
     if (result.ok) {
       const health: VncGatewayHealthResult = classifyVncGatewayHealth({
@@ -1154,7 +1577,7 @@ export struct RustDeskRelayPage {
         deepCheckAttempted: false,
         errorCode: ''
       });
-      this.setVncCheck(gateway.id, 'ok', '端口可达 · ' + result.lat.toString() + 'ms（尚未验证 VNC 协议，可做深度测试）');
+      this.setVncCheck(gateway.id, 'ok', t('rustdesk.rustdeskrelaypage.3e3437', undefined, '端口可达 · ', this.i18nRevision) + result.lat.toString() + t('rustdesk.rustdeskrelaypage.747f7b', undefined, 'ms（尚未验证 VNC 协议，可做深度检查）', this.i18nRevision));
     } else {
       const health: VncGatewayHealthResult = classifyVncGatewayHealth({
         transport: gateway.transport,
@@ -1285,7 +1708,7 @@ export struct RustDeskRelayPage {
     this.vncDeepBinding = binding;
     const attemptGeneration: number = ++this.vncDeepAttemptGeneration;
     this.testingVncGatewayId = gateway.id;
-    this.setVncCheck(gateway.id, 'running', '正在检查 VNC 协议链路…');
+    this.setVncCheck(gateway.id, 'running', t('rustdesk.rustdeskrelaypage.7f3d45', undefined, '正在检查 VNC 连接…', this.i18nRevision));
     let requestId: number = 0;
     try {
       const probe = this.extensionLoader.probeVncGatewayDeepAsync(
@@ -1317,7 +1740,7 @@ export struct RustDeskRelayPage {
         this.pendingVncTrustBinding = binding;
         this.pendingTrustGatewayId = result.certificateFingerprintSha256 === '' ? '' : gateway.id;
         this.setVncCheck(gateway.id, 'failed', result.certificateFingerprintSha256 === '' ?
-          '需要确认证书，但没有取到证书指纹，请重新检查' : '', result.code);
+          t('rustdesk.rustdeskrelaypage.876100', undefined, '需要确认证书，但没有取到证书指纹，请重新检查', this.i18nRevision) : '', result.code);
         // Opens by itself only when no other sheet is up; otherwise 确认证书 on the card opens it later.
         if (result.certificateFingerprintSha256 !== '' && !this.showSheet && !this.relaySheetClosing &&
           !this.relaySheetMounted) {
@@ -1327,7 +1750,7 @@ export struct RustDeskRelayPage {
         return;
       }
       if (result.protocolReady) {
-        this.setVncCheck(gateway.id, 'ok', result.message === '' ? 'VNC 协议链路已验证' : result.message);
+        this.setVncCheck(gateway.id, 'ok', result.message === '' ? t('rustdesk.rustdeskrelaypage.2897a4', undefined, 'VNC 连接已验证', this.i18nRevision) : result.message);
       } else {
         this.setVncCheck(gateway.id, 'failed', result.message, result.code);
       }
@@ -1356,7 +1779,7 @@ export struct RustDeskRelayPage {
     this.testingVncGatewayRequestId = 0;
     this.testingVncGatewayId = '';
     this.vncDeepBinding = null;
-    this.setVncCheck(gatewayId, 'cancelled', '已取消深度检查');
+    this.setVncCheck(gatewayId, 'cancelled', t('rustdesk.rustdeskrelaypage.05e7b5', undefined, '已取消深度检查', this.i18nRevision));
   }
 
   private canConfirmPendingVncTrust(): boolean {
@@ -1394,7 +1817,7 @@ export struct RustDeskRelayPage {
   private openPendingVncCertificateTrust(): void {
     if (this.relaySheetClosing) { return; }
     if (this.pendingVncTrustEndpoint === null || this.pendingVncTrustFingerprint === '') {
-      promptAction.showToast({ message: '没有待确认的证书，请先重新做一次深度测试', duration: 2200 });
+      appToast(t('rustdesk.rustdeskrelaypage.240229', undefined, '没有待确认的证书，请先重新做一次深度检查', this.i18nRevision), AppToastKind.INFO);
       return;
     }
     this.sheetContent = 11;
@@ -1405,7 +1828,7 @@ export struct RustDeskRelayPage {
   private recheckGatewayAfterTrust(trust: VncTrustView): void {
     if (trust.ownerType !== 'gateway') {
       // A host's certificate is checked when that host connects.
-      promptAction.showToast({ message: '主机的证书会在连接这台主机时重新检查', duration: 2200 });
+      appToast(t('rustdesk.rustdeskrelaypage.d81972', undefined, '主机的证书会在连接这台主机时重新检查', this.i18nRevision), AppToastKind.INFO);
       return;
     }
     const gatewayId: string = trust.ownerId;
@@ -1419,38 +1842,84 @@ export struct RustDeskRelayPage {
 
   private doDeleteRelay(id: string): void {
     const relay: RustDeskRelayConfig | undefined = this.relays.find((item: RustDeskRelayConfig): boolean => item.id === id);
-    promptAction.showDialog({
-      title: '删除中继服务器' + (relay === undefined ? '' : '“' + relay.displayName() + '”') + '？',
+    void appConfirm({
+      title: t('rustdesk.rustdeskrelaypage.a19685', undefined, '删除中继服务器', this.i18nRevision) + (relay === undefined ? '' : '“' + relay.displayName() + t('common.punct.quote_close', undefined, '」')) + t('common.punct.question', undefined, '？'),
       message: relayDeleteMessage(this.hostCountForRelay(id), this.accountCountForRelay(id)),
-      buttons: [{ text: '取消', color: this.pal().text2 }, { text: '删除', color: this.pal().danger }]
-    }).then((result: Object): void => {
-      const r: Record<string, number> = result as Record<string, number>;
-      if (r['index'] !== 1) { return; }
+      confirmLabel: t('rustdesk.shared.3755f5', undefined, '删除', this.i18nRevision), destructive: true
+    }).then((confirmed: boolean): void => {
+      if (!confirmed) { return; }
       if (!this.srv.removeRelay(id)) {
-        promptAction.showToast({ message: '中继服务器没有删除，请重试', duration: 2200 });
+        appToast(t('rustdesk.rustdeskrelaypage.593723', undefined, '中继服务器没有删除，请重试', this.i18nRevision), AppToastKind.ERROR);
         return;
       }
-      animateTo({ duration: 280, curve: curves.interpolatingSpring(0, 0.82, 260, 22) }, () => {
+      this.getUIContext().animateTo(AppMotion.spring(AppMotion.springStandard()), () => {
         this.expandedRelayIds = this.expandedRelayIds.filter((relayId: string): boolean => relayId !== id);
         this.relays = this.relays.filter((item: RustDeskRelayConfig): boolean => item.id !== id);
       });
       if (this.selectedPcRelay !== null && this.selectedPcRelay.id === id) { this.selectedPcRelay = null; }
-      promptAction.showToast({ message: '已删除中继服务器', duration: 1500 });
-    }).catch((): void => {});
+      appToast(t('rustdesk.rustdeskrelaypage.150a21', undefined, '已删除中继服务器', this.i18nRevision), AppToastKind.SUCCESS);
+    });
   }
 
-  private async doProLogin(): Promise<void> {
+  private async loadProOidcProviders(): Promise<void> {
+    if (this.proBusy) { return; }
+    const serverUrl: string = this.formProServer.trim();
+    if (serverUrl === '') { this.formProError = t('rustdesk.rustdeskrelaypage.cd5498', undefined, '请先填写地址簿 API 地址', this.i18nRevision); return; }
+    const attempt: number = ++this.proLoginAttempt;
+    this.proBusy = true;
+    this.proOidcProviders = [];
+    this.formProError = '';
+    try {
+      const providers = await this.proSync.getOidcProviders(serverUrl);
+      if (attempt !== this.proLoginAttempt || !this.showSheet || this.sheetContent !== 3 ||
+        serverUrl !== this.formProServer.trim()) { return; }
+      this.proOidcApiServer = serverUrl;
+      this.proOidcProviders = providers;
+      if (providers.length === 0) { this.formProError = t('rustdesk.rustdeskrelaypage.4fdddc', undefined, '这个 API 没有提供兼容的网页登录方式，请使用账号密码，或向管理员确认 API 地址', this.i18nRevision); }
+    } catch (err) {
+      if (attempt === this.proLoginAttempt && this.showSheet && this.sheetContent === 3) {
+        this.formProError = err instanceof Error ? err.message : t('rustdesk.rustdeskrelaypage.ccb256', undefined, '无法读取网页登录方式，请稍后重试', this.i18nRevision);
+      }
+    } finally {
+      if (attempt === this.proLoginAttempt) { this.proBusy = false; }
+    }
+  }
+
+  private cancelProOidc(): void {
+    this.proLoginAttempt++;
+    this.proBusy = false;
+    this.proOidcWaiting = false;
+    this.formProError = t('rustdesk.rustdeskrelaypage.39d674', undefined, '已取消等待网页授权，迟到的授权结果不会保存。', this.i18nRevision);
+  }
+
+  private async doProLogin(oidcProvider: string = ''): Promise<void> {
+    if (this.proBusy) { return; }
     const serverUrl = this.formProServer.trim();
     const username = this.formProUser.trim();
     const password = this.formProPwd;
-    if (this.proRelayId === '' || serverUrl === '' || username === '' || password === '') {
-      this.formProError = '服务器地址、用户名和密码不能为空';
+    const challenge: RustDeskProLoginChallenge | null = this.proChallenge;
+    let verificationCode: string = '';
+    if (challenge !== null) {
+      verificationCode = normalizeRustDeskProVerificationCode(challenge.kind, this.formProCode);
+      if (verificationCode === '') {
+        this.formProError = challenge.kind === 'tfa' ? t('rustdesk.rustdeskrelaypage.b869e7', undefined, '请输入身份验证器中的 6 位数字验证码', this.i18nRevision) : t('rustdesk.rustdeskrelaypage.ee4931', undefined, '请输入邮件中的验证码', this.i18nRevision);
+        return;
+      }
+    } else if (this.proRelayId === '' || serverUrl === '' ||
+      (oidcProvider === '' && (username === '' || password === ''))) {
+      this.formProError = t('rustdesk.rustdeskrelaypage.ed4897', undefined, '服务器地址、用户名和密码不能为空', this.i18nRevision);
       return;
     }
     this.proBusy = true;
+    this.proOidcWaiting = oidcProvider !== '';
     this.formProError = '';
     this.formProServer = serverUrl;
     this.formProUser = username;
+    const attempt: number = ++this.proLoginAttempt;
+    const relayId: string = this.proRelayId;
+    const snapshot: string = this.proFormSnapshot();
+    const isCurrent = (): boolean => this.pageActive && this.showSheet && this.sheetContent === 3 &&
+      attempt === this.proLoginAttempt && this.proRelayId === relayId && this.proFormSnapshot() === snapshot;
     const existing = this.proCreateNewAccount ? undefined : this.preferredProAccountForRelay(this.proRelayId);
     const accountId = this.proAccountId !== ''
       ? this.proAccountId
@@ -1458,30 +1927,76 @@ export struct RustDeskRelayPage {
     try {
       const result = await this.proSync.loginAndSync({
         id: accountId,
-        relayId: this.proRelayId,
+        relayId,
         serverUrl,
         username,
-        password
+        password,
+        challenge: challenge ?? undefined,
+        verificationCode,
+        isCurrent,
+        oidcProvider: oidcProvider === '' ? undefined : oidcProvider,
+        openAuthorization: async (url: string): Promise<void> => {
+          if (!isCurrent()) { throw new Error(t('rustdesk.rustdeskrelaypage.4985a1', undefined, '网页登录已取消', this.i18nRevision)); }
+          const context = getContext(this) as common.UIAbilityContext;
+          try {
+            await context.startAbility({ action: 'ohos.want.action.viewData', uri: url,
+              entities: ['entity.system.browsable'] });
+          } catch (_err) { throw new Error(t('rustdesk.rustdeskrelaypage.5c5212', undefined, '无法打开系统浏览器，请检查浏览器是否可用后重试', this.i18nRevision)); }
+        }
       });
+      if (!isCurrent()) { return; }
       this.loadProAccounts();
+      this.proAccountId = accountId;
       this.formProPwd = '';
+      this.proChallenge = null;
+      this.formProCode = '';
       // Signed in: nothing typed is left to lose.
       this.proFormBaseline = this.proFormSnapshot();
       const count = result.addedIds.length + result.updatedIds.length;
       const toast = this.proSyncToastResult(accountId, count, true);
-      if (!toast.capabilityReady) {
+      if (result.syncWarning !== undefined || !toast.capabilityReady) {
         // Readable, and still there to read: the sheet stays open with the reason and a 完成 button.
         this.formProError = '';
-        this.formProNotice = toast.message;
+        this.formProNotice = result.syncWarning ?? toast.message;
         return;
       }
-      promptAction.showToast({ message: toast.message, duration: 2200 });
+      appToast(toast.message, AppToastKind.SUCCESS);
       this.closeSheet();
     } catch (err) {
-      this.formProError = err instanceof Error ? err.message : 'Pro 登录失败';
+      if (!isCurrent()) { return; }
+      const nextChallenge: RustDeskProLoginChallenge | undefined =
+        err instanceof RustDeskProApiError ? err.challenge : undefined;
+      if (nextChallenge !== undefined) {
+        // Password accepted, the server wants a code: switch the sheet to the code step.
+        const firstStep: boolean = this.proChallenge === null;
+        this.proChallenge = nextChallenge;
+        this.formProPwd = '';
+        if (firstStep) { this.formProCode = ''; }
+        this.formProError = firstStep ? '' : (err as RustDeskProApiError).message;
+      } else {
+        this.formProError = err instanceof Error ? err.message : t('rustdesk.rustdeskrelaypage.aeb6c8', undefined, '登录失败', this.i18nRevision);
+      }
     } finally {
-      this.proBusy = false;
+      if (attempt === this.proLoginAttempt) { this.proBusy = false; this.proOidcWaiting = false; }
     }
+  }
+
+  /** Leaves the code step; the password has to be entered again for a new challenge. */
+  private cancelProVerification(): void {
+    this.proChallenge = null;
+    this.formProCode = '';
+    this.formProPwd = '';
+    this.formProError = '';
+  }
+
+  private proVerificationDescription(challenge: RustDeskProLoginChallenge): string {
+    if (challenge.kind === 'tfa') {
+      return t('rustdesk.rustdeskrelaypage.fe3b44', undefined, '这个账号开启了两步验证。请打开身份验证器（如 Google Authenticator），输入「', this.i18nRevision) +
+        challenge.username + t('rustdesk.rustdeskrelaypage.a2234e', undefined, '」当前显示的验证码。', this.i18nRevision);
+    }
+    return challenge.email !== ''
+      ? t('rustdesk.rustdeskrelaypage.b874c6', undefined, '服务器已向 ', this.i18nRevision) + challenge.email + t('rustdesk.rustdeskrelaypage.22ff11', undefined, ' 发送验证码，请输入邮件中的验证码。', this.i18nRevision)
+      : t('rustdesk.rustdeskrelaypage.30bd01', undefined, '服务器已向账号绑定的邮箱发送验证码，请输入邮件中的验证码。', this.i18nRevision);
   }
 
   private async doProSync(accountId: string): Promise<void> {
@@ -1492,27 +2007,29 @@ export struct RustDeskRelayPage {
       this.loadProAccounts();
       const count = result.addedIds.length + result.updatedIds.length;
       const toast = this.proSyncToastResult(accountId, count, false);
-      promptAction.showToast({
-        message: toast.message,
-        duration: toast.capabilityReady ? 2200 : 3600
-      });
+      if (this.showSheet && this.sheetContent === 3 && this.proAccountId === accountId) {
+        this.formProNotice = toast.message;
+        this.formProError = '';
+      }
+      appToast(toast.message, toast.capabilityReady ? AppToastKind.SUCCESS : AppToastKind.INFO,
+        toast.capabilityReady ? 0 : 3600);
     } catch (err) {
-      this.formProError = err instanceof Error ? err.message : 'Pro 同步失败';
-      promptAction.showToast({ message: this.formProError, duration: 2200 });
+      this.formProError = err instanceof Error ? err.message : t('rustdesk.rustdeskrelaypage.a8f14c', undefined, '同步失败', this.i18nRevision);
+      this.loadProAccounts();
+      appToast(this.formProError, AppToastKind.ERROR);
     } finally {
       this.proSyncingIds = this.proSyncingIds.filter((id: string): boolean => id !== accountId);
     }
   }
 
   private doProLogout(accountId: string): void {
-    promptAction.showDialog({
-      title: '删除这个 Server Pro 账户？',
-      message: '会先在服务器上退出登录，再从本机删除这个账户；通过它同步的主机会保留。',
-      buttons: [{ text: '取消', color: this.pal().text2 }, { text: '删除', color: this.pal().danger }]
-    }).then((result: Object): void => {
-      const r: Record<string, number> = result as Record<string, number>;
-      if (r['index'] === 1) { void this.removeProAccount(accountId); }
-    }).catch((): void => {});
+    void appConfirm({
+      title: t('rustdesk.rustdeskrelaypage.877744', undefined, '删除这个地址簿账号？', this.i18nRevision),
+      message: t('rustdesk.rustdeskrelaypage.bba248', undefined, '会先在服务器上退出登录，再从本机删除这个账号；通过它同步的主机会保留。', this.i18nRevision),
+      confirmLabel: t('rustdesk.shared.3755f5', undefined, '删除', this.i18nRevision), destructive: true
+    }).then((confirmed: boolean): void => {
+      if (confirmed) { void this.removeProAccount(accountId); }
+    });
   }
 
   /** Logs out on the server when it can be reached (offline it is skipped there), then removes the account here. */
@@ -1523,10 +2040,10 @@ export struct RustDeskRelayPage {
     try {
       await this.proSync.logout(accountId);
       this.loadProAccounts();
-      promptAction.showToast({ message: '已删除 Pro 账户', duration: 1800 });
+      appToast(t('rustdesk.rustdeskrelaypage.9161cc', undefined, '已删除地址簿账号', this.i18nRevision), AppToastKind.SUCCESS);
       this.closeSheet();
     } catch (err) {
-      this.formProError = '没有删除：' + (err instanceof Error && err.message !== '' ? err.message : '请重试');
+      this.formProError = t('rustdesk.rustdeskrelaypage.93efd9', undefined, '没有删除：', this.i18nRevision) + (err instanceof Error && err.message !== '' ? err.message : t('rustdesk.rustdeskrelaypage.f74140', undefined, '请重试', this.i18nRevision));
     } finally {
       this.proBusy = false;
     }
@@ -1540,7 +2057,7 @@ export struct RustDeskRelayPage {
     if (this.breakpoint === 'md') { return 2; }
     return 1;
   }
-  private cardGap(): number { return 10; }
+  private cardGap(): number { return AppSpace.lg; }
   private gridColumnsTemplate(): string {
     const columns: number = this.cardColumns();
     if (columns >= 4) { return '1fr 1fr 1fr 1fr'; }
@@ -1549,9 +2066,9 @@ export struct RustDeskRelayPage {
     return '1fr';
   }
   private contentSidePadding(): number {
-    if (this.breakpoint === 'xl') { return 24; }
-    if (this.breakpoint === 'lg') { return 22; }
-    return 16;
+    if (this.breakpoint === 'xl') { return AppSpace.xxxl; }
+    if (this.breakpoint === 'lg') { return AppSpace.xxl; }
+    return AppSpace.xl;
   }
 
   private isPC(): boolean {
@@ -1565,6 +2082,120 @@ export struct RustDeskRelayPage {
     return resolveHostAddSheetKeyboardAvoidMode(this.sheetContent === 10 ? 'vnc' : '', this.breakpoint) === 'resize'
       ? SheetKeyboardAvoidMode.RESIZE_ONLY
       : SheetKeyboardAvoidMode.TRANSLATE_AND_SCROLL;
+  }
+
+  // ==================== Card look (hover, press, focus, elevation) ====================
+
+  private onCardHover(key: string, hovering: boolean): void {
+    if (hovering) {
+      this.hoveredCardKey = key;
+    } else if (this.hoveredCardKey === key) {
+      this.hoveredCardKey = '';
+    }
+  }
+
+  private onCardTouch(key: string, event: TouchEvent): void {
+    if (event.type === TouchType.Down) { this.pressedCardKey = key; }
+    if ((event.type === TouchType.Up || event.type === TouchType.Cancel) && this.pressedCardKey === key) {
+      this.pressedCardKey = '';
+    }
+  }
+
+  /** A card's fill with the hover / press overlay laid over it, so a selected row keeps its colour. */
+  private cardFill(key: string, base: string): string {
+    if (this.pressedCardKey === key) { return appUiLayer(base, this.pal().pressedOverlay); }
+    return this.hoveredCardKey === key ? appUiLayer(base, this.pal().hoverOverlay) : base;
+  }
+
+  /** A pressed card gives a little. */
+  private cardScale(key: string): number {
+    return this.pressedCardKey === key ? 0.98 : 1;
+  }
+
+  /** Cards rest low; the one under the pointer lifts a level (as the home host cards). */
+  private cardShadow(key: string): ShadowOptions {
+    return appElevation(this.hoveredCardKey === key ? AppElevationLevel.MID : AppElevationLevel.LOW,
+      this.theme === 'dark');
+  }
+
+  private focusRing(): FocusBoxStyle {
+    return {
+      margin: LengthMetrics.vp(AppStroke.focus),
+      strokeColor: ColorMetrics.resourceColor(appUiButtonFill(this.accentColor)),
+      strokeWidth: LengthMetrics.vp(AppStroke.focus)
+    };
+  }
+
+  /** The rounded-square tile behind a card's icon: the home host cards' shape. */
+  private iconTileSize(): number {
+    return this.breakpoint === 'sm' ? AppSize.controlMd : AppSize.minTouchTarget;
+  }
+
+  /** Type badges only say something when RustDesk relays and VNC Gateways share the list. */
+  private showTypeBadges(): boolean {
+    return this.relays.length > 0 && this.vncGateways.length > 0;
+  }
+
+  /** Cards come in from below and leave sideways; the timing follows the animateTo that adds or removes them. */
+  private listItemTransition(): TransitionEffect {
+    if (AppMotion.reduced()) { return TransitionEffect.OPACITY; }
+    return TransitionEffect.asymmetric(
+      TransitionEffect.translate({ y: 18 }).combine(TransitionEffect.OPACITY),
+      TransitionEffect.translate({ x: -160, y: -AppSpace.md })
+        .combine(TransitionEffect.scale({ x: 0.82, y: 0.82 }))
+        .combine(TransitionEffect.OPACITY)
+    );
+  }
+
+  /** An expanding section: fades in while it settles down from just above. */
+  private expandTransition(): TransitionEffect {
+    if (AppMotion.reduced()) { return TransitionEffect.OPACITY.animation({ duration: 0 }); }
+    return TransitionEffect.OPACITY.animation(AppMotion.ease(AppMotion.standard))
+      .combine(TransitionEffect.translate({ y: -AppSpace.md }).animation(AppMotion.spring(AppMotion.springStandard())));
+  }
+
+  private toggleRelayMenu(relayId: string): void {
+    this.getUIContext().animateTo(AppMotion.ease(AppMotion.quick), (): void => {
+      this.menuVisibleRelayId = (this.menuVisibleRelayId === relayId) ? '' : relayId;
+    });
+  }
+
+  private relaySaveRecoveryHint(): string {
+    if (this.relaySaveRecovery === 'unlock') { return t('rustdesk.rustdeskrelaypage.16b675', undefined, '请先在「数据安全」中解锁；返回后草稿仍会保留。', this.i18nRevision); }
+    if (this.relaySaveRecovery === 'wait_for_restore') { return t('rustdesk.rustdeskrelaypage.36f690', undefined, '等数据恢复完成后再重试，无需重新填写。', this.i18nRevision); }
+    if (this.relaySaveRecovery === 'review_account') { return t('rustdesk.rustdeskrelaypage.a7d069', undefined, '该记录属于另一账号；请切回原账号，或关闭后重新添加。', this.i18nRevision); }
+    return '';
+  }
+
+  private relayKeyVerdictBanner(verdict: string): AppBannerKind {
+    if (verdict === 'accepted') { return AppBannerKind.SUCCESS; }
+    if (verdict === 'rejected' || verdict === 'license_overuse') { return AppBannerKind.ERROR; }
+    return AppBannerKind.WARNING;
+  }
+
+  private addressBookModeIndex(): number {
+    const mode: RustDeskAddressBookMode = this.formAddressBookMode();
+    if (mode === 'sync') { return 1; }
+    if (mode === 'server_pro') { return 2; }
+    return 0;
+  }
+
+  private addressBookModeAt(index: number): RustDeskAddressBookMode {
+    if (index === 1) { return 'sync'; }
+    if (index === 2) { return 'server_pro'; }
+    return 'none';
+  }
+
+  private keyModeIndex(): number {
+    if (this.formKeyMode === 'server_public_key') { return 1; }
+    if (this.formKeyMode === 'shared_access_key') { return 2; }
+    return 0;
+  }
+
+  private keyModeAt(index: number): RustDeskRelayKeyMode {
+    if (index === 1) { return 'server_public_key'; }
+    if (index === 2) { return 'shared_access_key'; }
+    return 'auto';
   }
 
   // ==================== Build ====================
@@ -1626,7 +2257,7 @@ export struct RustDeskRelayPage {
       }
     })
     .overlay(this.TitleBarOverlay(), { align: Alignment.Top })
-    .bindSheet($$this.showSheet, this.relaySheetBuilder(), {
+    .bindSheet($$this.showSheet, this.relaySheetBuilderKeyboardStable(), {
       height: this.relaySheetHeight(),
       preferType: this.breakpoint === 'sm' ? SheetType.BOTTOM : SheetType.CENTER,
       dragBar: false,
@@ -1654,17 +2285,17 @@ export struct RustDeskRelayPage {
 
   private statItems(): RelayStatItem[] {
     return [
-      { label: '中继', value: this.totalRelayCount().toString(), color: this.pal().text },
-      { label: '在线', value: this.onlineCount().toString(), color: this.pal().success },
-      { label: '异常', value: this.errorCount().toString(), color: this.pal().danger },
-      { label: '账户', value: this.totalAccountCount().toString(), color: this.pal().text },
-      { label: '主机', value: this.totalHostCount().toString(), color: this.pal().text }
+      { label: t('rustdesk.rustdeskrelaypage.f7ee5d', undefined, '中继', this.i18nRevision), value: this.totalRelayCount().toString(), color: this.pal().text },
+      { label: t('rustdesk.rustdeskrelaypage.0373ff', undefined, '在线', this.i18nRevision), value: this.onlineCount().toString(), color: this.pal().success },
+      { label: t('rustdesk.rustdeskrelaypage.5caf27', undefined, '异常', this.i18nRevision), value: this.errorCount().toString(), color: this.pal().danger },
+      { label: t('rustdesk.rustdeskrelaypage.c3d92b', undefined, '账号', this.i18nRevision), value: this.totalAccountCount().toString(), color: this.pal().text },
+      { label: t('rustdesk.rustdeskrelaypage.2e8a0c', undefined, '主机', this.i18nRevision), value: this.totalHostCount().toString(), color: this.pal().text }
     ];
   }
 
   @Builder statsBar() {
     Scroll() {
-      Row() {
+      Row({ space: AppSpace.md }) {
         // Rendered from data: a @Builder given plain values does not refresh when the counts change.
         ForEach(this.statItems(), (item: RelayStatItem): void => {
           this._statChip(item.label, item.value, item.color)
@@ -1672,24 +2303,20 @@ export struct RustDeskRelayPage {
       }
     }
     .scrollable(ScrollDirection.Horizontal).scrollBar(BarState.Off)
-    .width('100%').padding({ bottom: 14 }).align(Alignment.Start)
-  }
-
-  /** 全新视觉: 44vp card buttons (32 in the classic look). */
-  private relayButtonSize(): number {
-    return 32;
+    .width('100%').padding({ bottom: AppSpace.lg }).align(Alignment.Start)
   }
 
   @Builder _statChip(label: string, value: string, color: string) {
-    Row() {
-      Text(label).fontSize(settingsVisualIsModern(this.visualStyle) ? 13 : 11).fontColor(this.pal().text3).fontFamily(this.font())
-      Text(value).fontSize(settingsVisualIsModern(this.visualStyle) ? 13 : 11).fontWeight(FontWeight.Bold).fontColor(color)
-        .fontFamily(this.font()).margin({ left: 3 })
+    Row({ space: AppSpace.xs }) {
+      Text(label).fontSize(AppType.footnote.size).lineHeight(AppType.footnote.lineHeight)
+        .maxFontScale(AppType.denseMaxFontScale).fontColor(this.pal().text3).fontFamily(this.font())
+      Text(value).fontSize(AppType.footnote.size).lineHeight(AppType.footnote.lineHeight)
+        .maxFontScale(AppType.denseMaxFontScale).fontWeight(AppWeight.bold).fontColor(color).fontFamily(this.font())
     }
-    .padding({ left: 10, right: 10, top: 5, bottom: 5 })
-    .borderRadius(10)
+    .padding({ left: AppSpace.md, right: AppSpace.md, top: AppSpace.xs, bottom: AppSpace.xs })
+    .borderRadius(AppRadius.md)
     .backgroundColor(this.pal().surface)
-    .margin({ right: 8 })
+    .accessibilityGroup(true).accessibilityText(label + ' ' + value)
   }
 
   // ==================== Empty State ====================
@@ -1698,14 +2325,15 @@ export struct RustDeskRelayPage {
     Column() {
       SymbolGlyph(protocolIcon('rustdesk_relay'))
         .fontSize(48)
-        .fontColor([this.pal().text3])
-      Text('还没有中继服务器')
-        .fontSize(17).fontWeight(FontWeight.Medium).fontColor(this.pal().text).fontFamily(this.font())
-        .margin({ top: 16 })
-      Text('点击 + 添加 RustDesk 中继或 VNC Gateway')
-        .fontSize(13).fontColor(this.pal().text3).fontFamily(this.font())
-        .textAlign(TextAlign.Center).margin({ top: 6 })
-        .lineHeight(20)
+        .fontColor([this.pal().text3]).accessibilityLevel('no')
+      Text(t('rustdesk.rustdeskrelaypage.7643d5', undefined, '还没有中继服务器', this.i18nRevision))
+        .fontSize(AppType.callout.size).lineHeight(AppType.callout.lineHeight).fontWeight(AppWeight.semibold)
+        .fontColor(this.pal().text).fontFamily(this.font())
+        .margin({ top: AppSpace.xl })
+      Text(t('rustdesk.rustdeskrelaypage.1de05f', undefined, '点「+」添加 RustDesk 中继或 VNC 网关', this.i18nRevision))
+        .fontSize(AppType.footnote.size).lineHeight(AppType.footnote.lineHeight)
+        .fontColor(this.pal().text3).fontFamily(this.font())
+        .textAlign(TextAlign.Center).margin({ top: AppSpace.sm })
     }
     .width('100%').constraintSize({ minHeight: 420 })
     .justifyContent(FlexAlign.Center).alignItems(HorizontalAlign.Center)
@@ -1730,27 +2358,13 @@ export struct RustDeskRelayPage {
           },
           edgeEffect: SwipeEdgeEffect.Spring
         })
-        .transition(
-          TransitionEffect.asymmetric(
-            TransitionEffect.translate({ y: 18 }).combine(TransitionEffect.OPACITY),
-            TransitionEffect.translate({ x: -160, y: -8 })
-              .combine(TransitionEffect.scale({ x: 0.82, y: 0.82 }))
-              .combine(TransitionEffect.OPACITY)
-          )
-        )
+        .transition(this.listItemTransition())
       }, (relay: RustDeskRelayConfig): string => this.relayCardKey(relay))
       ForEach(this.vncGateways, (gateway: VncGatewayView) => {
         ListItem() {
           this.vncGatewayCardContent(gateway)
         }
-        .transition(
-          TransitionEffect.asymmetric(
-            TransitionEffect.translate({ y: 18 }).combine(TransitionEffect.OPACITY),
-            TransitionEffect.translate({ x: -160, y: -8 })
-              .combine(TransitionEffect.scale({ x: 0.82, y: 0.82 }))
-              .combine(TransitionEffect.OPACITY)
-          )
-        )
+        .transition(this.listItemTransition())
       }, (gateway: VncGatewayView): string => this.gatewayCardKey(gateway))
       ListItem() {
         Column().height(rustDeskRelayDirectoryBottomClearance(this.breakpoint))
@@ -1765,51 +2379,49 @@ export struct RustDeskRelayPage {
 
   // Right swipe: test + edit (same pattern as KeyVaultPage editLockRow)
   @Builder rightSwipeActions(relay: RustDeskRelayConfig) {
-    Row() {
+    Row({ space: AppSpace.xs }) {
       Button() {
-        SymbolGlyph($r('sys.symbol.bolt_fill')).fontSize(17).fontColor([appUiOnAccentText(this.accentColor)])
+        SymbolGlyph($r('sys.symbol.bolt_fill')).fontSize(AppSize.iconSm).fontColor([appUiOnAccentText(this.accentColor)])
       }
-      .width(48).height(48).borderRadius(12)
-      .backgroundColor(this.accentColor)
+      .width(AppSize.controlLg).height(AppSize.controlLg).borderRadius(AppRadius.lg)
+      .backgroundColor(appUiButtonFill(this.accentColor))
       .enabled(!this.isRelayTesting(relay.id)).opacity(this.isRelayTesting(relay.id) ? 0.5 : 1)
-      .accessibilityText(this.isRelayTesting(relay.id) ? '检测中' : '测试连接')
+      .accessibilityText(this.isRelayTesting(relay.id) ? t('rustdesk.rustdeskrelaypage.769ff6', undefined, '正在检测…', this.i18nRevision) : t('rustdesk.rustdeskrelaypage.10b7d8', undefined, '测试连接', this.i18nRevision))
       .onClick(() => { void this.doTestRelay(relay); })
 
       Button() {
-        SymbolGlyph($r('sys.symbol.square_and_pencil')).fontSize(17).fontColor([Color.White])
+        SymbolGlyph($r('sys.symbol.square_and_pencil')).fontSize(AppSize.iconSm).fontColor([Color.White])
       }
-      .width(48).height(48).borderRadius(12)
+      .width(AppSize.controlLg).height(AppSize.controlLg).borderRadius(AppRadius.lg)
       .backgroundColor(this.pal().editColor)
-      .margin({ left: 4 })
-      .accessibilityText('编辑')
+      .accessibilityText(t('rustdesk.rustdeskrelaypage.a7f814', undefined, '编辑', this.i18nRevision))
       .onClick(() => { this.openEditRelaySheet(relay); })
     }
     .height('100%').alignItems(VerticalAlign.Center)
-    .borderRadius(14)
+    .padding({ left: AppSpace.xs, right: AppSpace.xs })
   }
 
-  // Left swipe: delete — square 60×60 all breakpoints
+  // Left swipe: test + delete
   @Builder leftSwipeActions(relay: RustDeskRelayConfig) {
-    Row() {
+    Row({ space: AppSpace.xs }) {
       Button() {
-        SymbolGlyph($r('sys.symbol.bolt_fill')).fontSize(17).fontColor([appUiOnAccentText(this.accentColor)])
+        SymbolGlyph($r('sys.symbol.bolt_fill')).fontSize(AppSize.iconSm).fontColor([appUiOnAccentText(this.accentColor)])
       }
-      .width(48).height(48).borderRadius(12)
-      .backgroundColor(this.accentColor)
+      .width(AppSize.controlLg).height(AppSize.controlLg).borderRadius(AppRadius.lg)
+      .backgroundColor(appUiButtonFill(this.accentColor))
       .enabled(!this.isRelayTesting(relay.id)).opacity(this.isRelayTesting(relay.id) ? 0.5 : 1)
-      .accessibilityText(this.isRelayTesting(relay.id) ? '检测中' : '测试连接')
+      .accessibilityText(this.isRelayTesting(relay.id) ? t('rustdesk.rustdeskrelaypage.769ff6', undefined, '正在检测…', this.i18nRevision) : t('rustdesk.rustdeskrelaypage.10b7d8', undefined, '测试连接', this.i18nRevision))
       .onClick(() => { void this.doTestRelay(relay); })
       Button() {
-        SymbolGlyph($r('sys.symbol.ohos_trash')).fontSize(17).fontColor([Color.White])
+        SymbolGlyph($r('sys.symbol.ohos_trash')).fontSize(AppSize.iconSm).fontColor([Color.White])
       }
-      .width(48).height(48).borderRadius(12)
+      .width(AppSize.controlLg).height(AppSize.controlLg).borderRadius(AppRadius.lg)
       .backgroundColor(this.pal().danger)
-      .margin({ left: 4 })
-      .accessibilityText('删除')
+      .accessibilityText(t('rustdesk.shared.3755f5', undefined, '删除', this.i18nRevision))
       .onClick(() => { this.doDeleteRelay(relay.id); })
     }
     .height('100%').alignItems(VerticalAlign.Center)
-    .borderRadius(14)
+    .padding({ left: AppSpace.xs, right: AppSpace.xs })
   }
 
   // ==================== Tablet Grid ====================
@@ -1820,27 +2432,13 @@ export struct RustDeskRelayPage {
         GridItem() {
           this.relayCardContent(relay, true)
         }
-        .transition(
-          TransitionEffect.asymmetric(
-            TransitionEffect.translate({ y: 18 }).combine(TransitionEffect.OPACITY),
-            TransitionEffect.translate({ x: -160, y: -8 })
-              .combine(TransitionEffect.scale({ x: 0.82, y: 0.82 }))
-              .combine(TransitionEffect.OPACITY)
-          )
-        )
+        .transition(this.listItemTransition())
       }, (relay: RustDeskRelayConfig): string => this.relayCardKey(relay))
       ForEach(this.vncGateways, (gateway: VncGatewayView) => {
         GridItem() {
           this.vncGatewayCardContent(gateway)
         }
-        .transition(
-          TransitionEffect.asymmetric(
-            TransitionEffect.translate({ y: 18 }).combine(TransitionEffect.OPACITY),
-            TransitionEffect.translate({ x: -160, y: -8 })
-              .combine(TransitionEffect.scale({ x: 0.82, y: 0.82 }))
-              .combine(TransitionEffect.OPACITY)
-          )
-        )
+        .transition(this.listItemTransition())
       }, (gateway: VncGatewayView): string => this.gatewayCardKey(gateway))
     }
     .columnsTemplate(this.gridColumnsTemplate())
@@ -1870,9 +2468,9 @@ export struct RustDeskRelayPage {
         }
         .width('100%').layoutWeight(1)
         .scrollBar(BarState.Off).edgeEffect(EdgeEffect.Spring)
-        .divider({ strokeWidth: 4, color: Color.Transparent })
+        .divider({ strokeWidth: AppSpace.xs, color: Color.Transparent })
       }
-      .width(300).padding({ right: 12 })
+      .width(300).padding({ right: AppSpace.lg })
 
       // Right: detail panel — card with explicit height constraint
       Column() {
@@ -1882,14 +2480,10 @@ export struct RustDeskRelayPage {
               this.pcDetailPanelContent()
             }
             .width('100%').height('100%')
-            .borderRadius(20).backgroundColor(this.pal().card).backgroundBlurStyle(BlurStyle.Regular)
-            .border({ width: 0.5, color: this.pal().cardBorder, style: BorderStyle.Solid })
-            .shadow({ radius: 24, color: 'rgba(0,0,0,0.10)', offsetY: 8 })
-            .transition(
-              TransitionEffect.OPACITY.animation({ duration: 200, curve: Curve.EaseOut })
-                .combine(TransitionEffect.scale({ x: 0.96, y: 0.96 })
-                  .animation({ duration: 280, curve: Curve.FastOutSlowIn }))
-            )
+            .borderRadius(AppRadius.xxl).backgroundColor(this.pal().card).backgroundBlurStyle(BlurStyle.Regular)
+            .border({ width: AppStroke.hairline, color: this.pal().cardBorder, style: BorderStyle.Solid })
+            .shadow(appElevation(AppElevationLevel.MID, this.theme === 'dark'))
+            .transition(AppMotion.fadeScaleTransition())
           }, (id: string): string => id)
         } else if (this.selectedPcVncGateway !== null) {
           ForEach([(this.selectedPcVncGateway as VncGatewayView).id], (id: string) => {
@@ -1897,48 +2491,79 @@ export struct RustDeskRelayPage {
               this.vncGatewayDetailPanelContent()
             }
             .width('100%').height('100%')
-            .borderRadius(20).backgroundColor(this.pal().card).backgroundBlurStyle(BlurStyle.Regular)
-            .border({ width: 0.5, color: this.pal().cardBorder, style: BorderStyle.Solid })
-            .shadow({ radius: 24, color: 'rgba(0,0,0,0.10)', offsetY: 8 })
+            .borderRadius(AppRadius.xxl).backgroundColor(this.pal().card).backgroundBlurStyle(BlurStyle.Regular)
+            .border({ width: AppStroke.hairline, color: this.pal().cardBorder, style: BorderStyle.Solid })
+            .shadow(appElevation(AppElevationLevel.MID, this.theme === 'dark'))
+            .transition(AppMotion.fadeScaleTransition())
           }, (id: string): string => id)
         } else {
           Column() {
             SymbolGlyph(protocolIcon('rustdesk_relay'))
-              .fontSize(36).fontColor([this.pal().text3])
-            Text('选择一个服务器').fontSize(14).fontColor(this.pal().text2).fontFamily(this.font()).margin({ top: 8 })
-            Text('查看详细信息').fontSize(12).fontColor(this.pal().text3).fontFamily(this.font()).margin({ top: 2 })
+              .fontSize(36).fontColor([this.pal().text3]).accessibilityLevel('no')
+            Text(t('rustdesk.rustdeskrelaypage.69cb0b', undefined, '选择一个服务器', this.i18nRevision)).fontSize(AppType.body.size).lineHeight(AppType.body.lineHeight)
+              .fontColor(this.pal().text2).fontFamily(this.font()).margin({ top: AppSpace.md })
+            Text(t('rustdesk.rustdeskrelaypage.59d927', undefined, '查看详细信息', this.i18nRevision)).fontSize(AppType.caption.size).lineHeight(AppType.caption.lineHeight)
+              .fontColor(this.pal().text3).fontFamily(this.font()).margin({ top: AppSpace.xxs })
           }.width('100%').height('100%').justifyContent(FlexAlign.Center).alignItems(HorizontalAlign.Center)
         }
       }.layoutWeight(1).height('100%')
     }.width('100%').layoutWeight(1).constraintSize({ minHeight: 420 })
   }
 
+  /** The left edge of a selected PC list row: an accent bar, so the choice does not rest on the fill alone. */
+  @Builder pcSelectionBar(args: RelaySelectionBarArgs) {
+    Column()
+      .width(3).height(AppSize.iconLg).borderRadius(AppRadius.full)
+      .backgroundColor(args.selected ? appUiButtonFill(this.accentColor) : 'rgba(0,0,0,0)')
+      .margin({ right: AppSpace.sm })
+  }
+
+  /** One object argument, so the tile follows a status colour that changes while the card stays. */
+  @Builder relayIconTile(args: RelayIconTileArgs) {
+    Column() {
+      SymbolGlyph(args.icon)
+        .fontSize(args.size >= AppSize.minTouchTarget ? AppSize.iconLg : AppSize.iconMd)
+        .fontColor([args.color])
+    }
+    .width(args.size).height(args.size)
+    .borderRadius(AppRadius.lg)
+    .backgroundColor(this.pal().surface)
+    .justifyContent(FlexAlign.Center)
+    .accessibilityLevel('no')
+  }
+
   @Builder pcListItem(relay: RustDeskRelayConfig) {
     Row() {
-      SymbolGlyph(protocolIcon('rustdesk_relay'))
-        .fontSize(22)
-        .fontColor([this.relayStatusColor(relay)])
-        .margin({ right: 10 })
-      Column() {
+      this.pcSelectionBar({ selected: this.selectedPcRelay !== null &&
+        (this.selectedPcRelay as RustDeskRelayConfig).id === relay.id })
+      this.relayIconTile({ icon: protocolIcon('rustdesk_relay'), color: this.relayStatusColor(relay),
+        size: AppSize.controlMd })
+      Column({ space: AppSpace.xxs }) {
         Row() {
-          this.relayTypeBadge('RustDesk 中继')
-          Text(relay.displayName()).fontSize(15).fontWeight(FontWeight.Medium)
-            .fontColor(this.pal().text).fontFamily(this.font()).margin({ left: 6 })
-            .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+          if (this.showTypeBadges()) { this.relayTypeBadge(t('rustdesk.rustdeskdiagnosticshud.fa5cd5', undefined, 'RustDesk 中继', this.i18nRevision)) }
+          Text(relay.displayName()).fontSize(AppType.callout.size).lineHeight(AppType.callout.lineHeight)
+            .maxFontScale(AppType.denseMaxFontScale).fontWeight(AppWeight.semibold)
+            .fontColor(this.pal().text).fontFamily(this.font())
+            .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).flexShrink(1)
         }.width('100%')
         Row() {
-          Column().width(6).height(6).borderRadius(3).backgroundColor(this.relayStatusColor(relay))
-          Text(this.relayStatusLabel(relay)).fontSize(12).fontColor(this.relayStatusColor(relay)).margin({ left: 4 })
-          Text(' · ' + this.hostCountForRelay(relay.id) + '台').fontSize(11).fontColor(this.pal().text3)
-          Text(' · ' + this.accountCountForRelay(relay.id) + '账户').fontSize(11).fontColor(this.pal().text3)
-        }.margin({ top: 2 })
-      }.alignItems(HorizontalAlign.Start).layoutWeight(1)
+          Column().width(AppSpace.sm).height(AppSpace.sm).borderRadius(AppRadius.full)
+            .backgroundColor(this.relayStatusColor(relay))
+          Text(this.relayStatusLabel(relay)).fontSize(AppType.caption.size).lineHeight(AppType.caption.lineHeight)
+            .maxFontScale(AppType.denseMaxFontScale).fontColor(this.relayStatusColor(relay))
+            .fontFamily(this.font()).margin({ left: AppSpace.xs })
+          Text(' · ' + this.hostCountForRelay(relay.id) + t('rustdesk.rustdeskrelaypage.dda4f8', undefined, '台主机', this.i18nRevision)).fontSize(AppType.caption.size)
+            .maxFontScale(AppType.denseMaxFontScale).fontColor(this.pal().text3).fontFamily(this.font())
+          Text(' · ' + this.accountCountForRelay(relay.id) + t('rustdesk.rustdeskrelaypage.c3d92b', undefined, '账号', this.i18nRevision)).fontSize(AppType.caption.size)
+            .maxFontScale(AppType.denseMaxFontScale).fontColor(this.pal().text3).fontFamily(this.font())
+        }
+      }.alignItems(HorizontalAlign.Start).layoutWeight(1).margin({ left: AppSpace.md })
       // ⋯ menu
-      Button() {
-        Text('⋯').fontSize(20).fontColor(this.pal().text)
+      Column() {
+        AppIconButton({ symbol: $r('sys.symbol.dot_grid_2x2'), label: t('rustdesk.rustdeskrelaypage.77836d', undefined, '更多操作', this.i18nRevision), tone: AppIconTone.SURFACE,
+          diameter: AppSize.controlMd, iconSize: AppSize.iconSm,
+          onTap: (): void => { this.toggleRelayMenu(relay.id); } })
       }
-      .width(40).height(40).borderRadius(20).padding(0).accessibilityText('更多操作')
-      .backgroundColor(this.pal().surface)
       .bindPopup(this.menuVisibleRelayId === relay.id, {
         builder: this.pcMenuBuilder(relay),
         placement: Placement.BottomRight,
@@ -1950,15 +2575,19 @@ export struct RustDeskRelayPage {
           if (!ev['isVisible']) { this.menuVisibleRelayId = ''; }
         }
       })
-      .onClick(() => {
-        animateTo({ duration: 200, curve: Curve.FastOutSlowIn }, () => {
-          this.menuVisibleRelayId = (this.menuVisibleRelayId === relay.id) ? '' : relay.id;
-        });
-      })
     }
-    .width('100%').padding({ left: 12, right: 12, top: 10, bottom: 10 })
-    .borderRadius(10)
-    .backgroundColor(this.selectedPcRelay !== null && (this.selectedPcRelay as RustDeskRelayConfig).id === relay.id ? this.pal().surface : Color.Transparent)
+    .width('100%').padding({ left: AppSpace.xs, right: AppSpace.sm, top: AppSpace.md, bottom: AppSpace.md })
+    .borderRadius(AppRadius.lg)
+    .backgroundColor(this.cardFill('pc-relay:' + relay.id,
+      this.selectedPcRelay !== null && (this.selectedPcRelay as RustDeskRelayConfig).id === relay.id ?
+        this.pal().surface : 'rgba(0,0,0,0)'))
+    .focusable(true).focusBox(this.focusRing())
+    .accessibilityGroup(true).accessibilityRole(AccessibilityRoleType.BUTTON)
+    .accessibilityText(relay.displayName() + t('common.punct.comma_sep', undefined, '，', this.i18nRevision) + this.relayStatusLabel(relay))
+    .accessibilitySelected(this.selectedPcRelay !== null &&
+      (this.selectedPcRelay as RustDeskRelayConfig).id === relay.id)
+    .onHover((hovering: boolean): void => { this.onCardHover('pc-relay:' + relay.id, hovering); })
+    .onTouch((event: TouchEvent): void => { this.onCardTouch('pc-relay:' + relay.id, event); })
     .onClick(() => {
       this.selectedPcRelay = relay;
       this.selectedPcVncGateway = null;
@@ -1967,24 +2596,36 @@ export struct RustDeskRelayPage {
 
   @Builder pcVncGatewayListItem(gateway: VncGatewayView) {
     Row() {
-      SymbolGlyph(protocolIcon('vnc_gateway'))
-        .fontSize(22).fontColor([this.vncGatewayStatusColor(gateway)]).margin({ right: 10 })
-      Column() {
+      this.pcSelectionBar({ selected: this.selectedPcVncGateway !== null &&
+        this.selectedPcVncGateway.id === gateway.id })
+      this.relayIconTile({ icon: protocolIcon('vnc_gateway'), color: this.vncGatewayStatusColor(gateway),
+        size: AppSize.controlMd })
+      Column({ space: AppSpace.xxs }) {
         Row() {
-          this.relayTypeBadge('VNC Gateway')
-          Text(gateway.label).fontSize(15).fontWeight(FontWeight.Medium).fontColor(this.pal().text)
-            .fontFamily(this.font()).margin({ left: 6 }).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
-        }
-        Text(this.vncGatewayStatusLabel(gateway)).fontSize(12).fontColor(this.vncGatewayStatusColor(gateway))
-          .margin({ top: 3 })
-      }.alignItems(HorizontalAlign.Start).layoutWeight(1)
-      Button() { SymbolGlyph($r('sys.symbol.square_and_pencil')).fontSize(16).fontColor([this.pal().text2]) }
-        .width(36).height(36).borderRadius(18).backgroundColor(this.pal().surface)
-        .accessibilityText('编辑').onClick((): void => { this.openEditVncGatewaySheet(gateway); })
+          if (this.showTypeBadges()) { this.relayTypeBadge('VNC Gateway') }
+          Text(gateway.label).fontSize(AppType.callout.size).lineHeight(AppType.callout.lineHeight)
+            .maxFontScale(AppType.denseMaxFontScale).fontWeight(AppWeight.semibold).fontColor(this.pal().text)
+            .fontFamily(this.font()).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).flexShrink(1)
+        }.width('100%')
+        Text(this.vncGatewayStatusLabel(gateway)).fontSize(AppType.caption.size)
+          .lineHeight(AppType.caption.lineHeight).maxFontScale(AppType.denseMaxFontScale)
+          .fontColor(this.vncGatewayStatusColor(gateway)).fontFamily(this.font())
+      }.alignItems(HorizontalAlign.Start).layoutWeight(1).margin({ left: AppSpace.md })
+      AppIconButton({ symbol: $r('sys.symbol.square_and_pencil'), label: t('rustdesk.rustdeskrelaypage.a7f814', undefined, '编辑', this.i18nRevision), tone: AppIconTone.SURFACE,
+        diameter: AppSize.controlMd, iconSize: AppSize.iconSm,
+        onTap: (): void => { this.openEditVncGatewaySheet(gateway); } })
     }
-    .width('100%').padding({ left: 12, right: 8, top: 10, bottom: 10 }).borderRadius(10)
-    .backgroundColor(this.selectedPcVncGateway !== null && this.selectedPcVncGateway.id === gateway.id
-      ? this.pal().surface : Color.Transparent)
+    .width('100%').padding({ left: AppSpace.xs, right: AppSpace.sm, top: AppSpace.md, bottom: AppSpace.md })
+    .borderRadius(AppRadius.lg)
+    .backgroundColor(this.cardFill('pc-gateway:' + gateway.id,
+      this.selectedPcVncGateway !== null && this.selectedPcVncGateway.id === gateway.id ?
+        this.pal().surface : 'rgba(0,0,0,0)'))
+    .focusable(true).focusBox(this.focusRing())
+    .accessibilityGroup(true).accessibilityRole(AccessibilityRoleType.BUTTON)
+    .accessibilityText(gateway.label + t('common.punct.comma_sep', undefined, '，', this.i18nRevision) + this.vncGatewayStatusLabel(gateway))
+    .accessibilitySelected(this.selectedPcVncGateway !== null && this.selectedPcVncGateway.id === gateway.id)
+    .onHover((hovering: boolean): void => { this.onCardHover('pc-gateway:' + gateway.id, hovering); })
+    .onTouch((event: TouchEvent): void => { this.onCardTouch('pc-gateway:' + gateway.id, event); })
     .onClick((): void => {
       this.selectedPcVncGateway = gateway;
       this.selectedPcRelay = null;
@@ -1992,13 +2633,13 @@ export struct RustDeskRelayPage {
   }
 
   private pcMenuWidth(): number {
-    const labels: string[] = ['测试连接', '编辑', '删除'];
+    const labels: string[] = [t('rustdesk.rustdeskrelaypage.10b7d8', undefined, '测试连接', this.i18nRevision), t('rustdesk.rustdeskrelaypage.a7f814', undefined, '编辑', this.i18nRevision), t('rustdesk.shared.3755f5', undefined, '删除', this.i18nRevision)];
     let longestTextVp: number = 0;
     const uiContext = this.getUIContext();
     labels.forEach((label: string): void => {
       const measuredPx: number = uiContext.getMeasureUtils().measureText({
         textContent: label,
-        fontSize: 13
+        fontSize: AppType.footnote.size
       });
       longestTextVp = Math.max(longestTextVp, uiContext.px2vp(measuredPx));
     });
@@ -2009,63 +2650,76 @@ export struct RustDeskRelayPage {
   @Builder pcMenuBuilder(relay: RustDeskRelayConfig) {
     Column() {
       Button() {
-        Row() {
-          SymbolGlyph($r('sys.symbol.bolt_fill')).fontSize(16).fontColor([this.pal().text])
-          Text(this.isRelayTesting(relay.id) ? '检测中…' : '测试连接').fontSize(13).fontColor(this.pal().text)
-            .margin({ left: 8 })
+        Row({ space: AppSpace.md }) {
+          SymbolGlyph($r('sys.symbol.bolt_fill')).fontSize(AppSize.iconSm).fontColor([this.pal().text])
+          Text(this.isRelayTesting(relay.id) ? t('rustdesk.rustdeskrelaypage.f2f55d', undefined, '正在检测…', this.i18nRevision) : t('rustdesk.rustdeskrelaypage.10b7d8', undefined, '测试连接', this.i18nRevision)).fontSize(AppType.footnote.size)
+            .fontColor(this.pal().text)
         }.width('100%')
       }
-      .width('100%').constraintSize({ minHeight: 42 }).backgroundColor(Color.Transparent)
-      .borderRadius(8).padding({ left: 8, right: 8 })
+      .width('100%').constraintSize({ minHeight: AppSize.minTouchTarget }).backgroundColor(Color.Transparent)
+      .borderRadius(AppRadius.sm).padding({ left: AppSpace.md, right: AppSpace.md })
       .enabled(!this.isRelayTesting(relay.id))
       .onClick(() => { this.menuVisibleRelayId = ''; void this.doTestRelay(relay); })
 
-      Divider().strokeWidth(0.5).color(this.pal().cardBorder).width('100%')
+      Divider().strokeWidth(AppStroke.hairline).color(this.pal().cardBorder).width('100%')
 
       Button() {
-        Row() {
-          SymbolGlyph($r('sys.symbol.square_and_pencil')).fontSize(16).fontColor([this.pal().text])
-          Text('编辑').fontSize(13).fontColor(this.pal().text).margin({ left: 8 })
+        Row({ space: AppSpace.md }) {
+          SymbolGlyph($r('sys.symbol.square_and_pencil')).fontSize(AppSize.iconSm).fontColor([this.pal().text])
+          Text(t('rustdesk.rustdeskrelaypage.a7f814', undefined, '编辑', this.i18nRevision)).fontSize(AppType.footnote.size).fontColor(this.pal().text)
         }.width('100%')
       }
-      .width('100%').constraintSize({ minHeight: 42 }).backgroundColor(Color.Transparent)
-      .borderRadius(8).padding({ left: 8, right: 8 })
+      .width('100%').constraintSize({ minHeight: AppSize.minTouchTarget }).backgroundColor(Color.Transparent)
+      .borderRadius(AppRadius.sm).padding({ left: AppSpace.md, right: AppSpace.md })
       .onClick(() => { this.menuVisibleRelayId = ''; this.openEditRelaySheet(relay); })
 
-      Divider().strokeWidth(0.5).color(this.pal().cardBorder).width('100%')
+      Divider().strokeWidth(AppStroke.hairline).color(this.pal().cardBorder).width('100%')
 
       Button() {
-        Row() {
-          SymbolGlyph($r('sys.symbol.ohos_trash')).fontSize(16).fontColor([this.pal().danger])
-          Text('删除').fontSize(13).fontColor(this.pal().danger).margin({ left: 8 })
+        Row({ space: AppSpace.md }) {
+          SymbolGlyph($r('sys.symbol.ohos_trash')).fontSize(AppSize.iconSm).fontColor([this.pal().danger])
+          Text(t('rustdesk.shared.3755f5', undefined, '删除', this.i18nRevision)).fontSize(AppType.footnote.size).fontColor(this.pal().danger)
         }.width('100%')
       }
-      .width('100%').constraintSize({ minHeight: 42 }).backgroundColor(Color.Transparent)
-      .borderRadius(8).padding({ left: 8, right: 8 })
+      .width('100%').constraintSize({ minHeight: AppSize.minTouchTarget }).backgroundColor(Color.Transparent)
+      .borderRadius(AppRadius.sm).padding({ left: AppSpace.md, right: AppSpace.md })
       .onClick(() => { this.menuVisibleRelayId = ''; this.doDeleteRelay(relay.id); })
     }
-    .width('100%').padding(4).borderRadius(12)
+    .width('100%').padding(AppSpace.xs).borderRadius(AppRadius.lg)
   }
 
   /** A VNC Gateway check's result: colour by state, the code small below for support, 确认证书 when asked. */
   @Builder vncCheckResultView(gateway: VncGatewayView, size: number) {
-    Column({ space: 4 }) {
-      Text(this.vncTestResult).fontSize(size)
+    Column({ space: AppSpace.xs }) {
+      Text(this.vncTestResult).fontSize(size >= 12 ? AppType.footnote.size : AppType.caption.size)
+        .lineHeight(size >= 12 ? AppType.footnote.lineHeight : AppType.caption.lineHeight)
         .fontColor(this.vncTestState === 'ok' ? this.pal().success :
           (this.vncTestState === 'failed' ? this.pal().danger : this.pal().text2))
         .width('100%')
       if (this.vncTestCode !== '') {
-        Text('代码 ' + this.vncTestCode).fontSize(Math.max(10, size - 2)).fontColor(this.pal().text3)
+        Text(t('rustdesk.rustdeskrelaypage.9a7b38', undefined, '代码 ', this.i18nRevision) + this.vncTestCode).fontSize(AppType.caption.size).fontColor(this.pal().text3)
           .width('100%').copyOption(CopyOptions.InApp)
       }
       if (this.gatewayAwaitsCertificate(gateway)) {
-        Button('确认证书').height(36).fontSize(12).borderRadius(9).margin({ top: 4 })
-          .backgroundColor(this.pal().surface).fontColor(this.accentColor)
-          .onClick((): void => { this.openPendingVncCertificateTrust(); })
+        Column() {
+          AppButton({ label: t('rustdesk.rustdeskrelaypage.30c449', undefined, '确认证书', this.i18nRevision), kind: AppButtonKind.TONAL, buttonSize: AppButtonSize.SM,
+            onTap: (): void => { this.openPendingVncCertificateTrust(); } })
+        }.margin({ top: AppSpace.xs })
       }
     }.alignItems(HorizontalAlign.Start).width('100%')
-    .padding(size >= 12 ? 12 : 0).borderRadius(10)
+    .padding(size >= 12 ? AppSpace.lg : 0).borderRadius(AppRadius.md)
     .backgroundColor(size >= 12 ? this.pal().surface : Color.Transparent)
+  }
+
+  @Builder _pcSectionTitle(title: string) {
+    Text(title).fontSize(AppType.footnote.size).lineHeight(AppType.footnote.lineHeight)
+      .fontColor(this.pal().text3).fontFamily(this.font()).fontWeight(AppWeight.medium)
+      .width('100%').margin({ bottom: AppSpace.md })
+  }
+
+  @Builder _pcDivider() {
+    Row().width('100%').height(AppStroke.hairline).backgroundColor(this.pal().divider)
+      .margin({ top: AppSpace.xs, bottom: AppSpace.xs })
   }
 
   @Builder vncGatewayDetailPanelContent() {
@@ -2074,63 +2728,63 @@ export struct RustDeskRelayPage {
       Column() {
         Row() {
           Column() {
-            Row() {
-              SymbolGlyph(protocolIcon('vnc_gateway')).fontSize(25).fontColor([this.accentColor])
-              Text('VNC Gateway').fontSize(11).fontColor(this.accentColor).margin({ left: 8 })
+            Row({ space: AppSpace.md }) {
+              SymbolGlyph(protocolIcon('vnc_gateway')).fontSize(AppSize.iconLg)
+                .fontColor([appUiAccentInk(this.accentColor, this.pal().text)])
+              Text('VNC Gateway').fontSize(AppType.caption.size)
+                .fontColor(appUiAccentInk(this.accentColor, this.pal().text)).fontFamily(this.font())
             }
             Text((this.selectedPcVncGateway as VncGatewayView).label)
-              .fontSize(28).fontWeight(FontWeight.Bold).fontColor(this.pal().text).fontFamily(this.font())
-              .margin({ top: 8 }).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+              .fontSize(AppType.title1.size).lineHeight(AppType.title1.lineHeight).fontWeight(AppWeight.bold)
+              .fontColor(this.pal().text).fontFamily(this.font())
+              .margin({ top: AppSpace.md }).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
             Text(this.vncGatewayStatusLabel(this.selectedPcVncGateway as VncGatewayView))
-              .fontSize(14).fontColor(this.vncGatewayStatusColor(this.selectedPcVncGateway as VncGatewayView))
-              .margin({ top: 5 })
+              .fontSize(AppType.body.size).lineHeight(AppType.body.lineHeight)
+              .fontColor(this.vncGatewayStatusColor(this.selectedPcVncGateway as VncGatewayView))
+              .fontFamily(this.font()).margin({ top: AppSpace.xs })
           }.alignItems(HorizontalAlign.Start).layoutWeight(1)
-          Row() {
-            Button(this.testingVncGatewayId === (this.selectedPcVncGateway as VncGatewayView).id ? '检测中…' : '测试 TCP')
-              .fontSize(13).height(36).backgroundColor(this.accentColor).fontColor(appUiOnAccentText(this.accentColor))
-              .borderRadius(8)
-              .padding({ left: 14, right: 14 }).enabled(this.testingVncGatewayId === '')
-              .onClick((): void => { void this.doTestVncGateway(this.selectedPcVncGateway as VncGatewayView); })
-            Button(this.testingVncGatewayId === (this.selectedPcVncGateway as VncGatewayView).id
-              && this.testingVncGatewayRequestId > 0 ? '取消检查' : '深度测试')
-              .fontSize(13).height(36).backgroundColor(this.pal().surface)
-              .fontColor(this.accentColor).borderRadius(8).margin({ left: 8 })
-              .padding({ left: 14, right: 14 })
-              .enabled(this.testingVncGatewayId === '' ||
+          Row({ space: AppSpace.md }) {
+            AppButton({ label: this.testingVncGatewayId === (this.selectedPcVncGateway as VncGatewayView).id ?
+              t('rustdesk.rustdeskrelaypage.f2f55d', undefined, '正在检测…', this.i18nRevision) : t('rustdesk.rustdeskrelaypage.ee7037', undefined, '测试 TCP', this.i18nRevision), kind: AppButtonKind.PRIMARY, buttonSize: AppButtonSize.SM,
+              isEnabled: this.testingVncGatewayId === '',
+              onTap: (): void => { void this.doTestVncGateway(this.selectedPcVncGateway as VncGatewayView); } })
+            AppButton({ label: this.testingVncGatewayId === (this.selectedPcVncGateway as VncGatewayView).id &&
+              this.testingVncGatewayRequestId > 0 ? t('rustdesk.rustdeskrelaypage.b83947', undefined, '取消检查', this.i18nRevision) : t('rustdesk.rustdeskrelaypage.8be526', undefined, '深度检查', this.i18nRevision),
+              kind: AppButtonKind.TONAL, buttonSize: AppButtonSize.SM,
+              isEnabled: this.testingVncGatewayId === '' ||
                 (this.testingVncGatewayId === (this.selectedPcVncGateway as VncGatewayView).id &&
-                this.testingVncGatewayRequestId > 0))
-              .onClick((): void => {
+                this.testingVncGatewayRequestId > 0),
+              onTap: (): void => {
                 const gateway: VncGatewayView = this.selectedPcVncGateway as VncGatewayView;
                 if (this.testingVncGatewayRequestId > 0 && this.testingVncGatewayId === gateway.id) {
                   this.cancelDeepTestVncGateway(gateway.id);
                 } else {
                   void this.doDeepTestVncGateway(gateway);
                 }
-              })
-            Button('编辑').fontSize(13).height(36).backgroundColor(this.pal().surface).fontColor(this.pal().text2)
-              .borderRadius(8).margin({ left: 8 }).padding({ left: 14, right: 14 })
-              .onClick((): void => { this.openEditVncGatewaySheet(this.selectedPcVncGateway as VncGatewayView); })
+              } })
+            AppButton({ label: t('rustdesk.rustdeskrelaypage.a7f814', undefined, '编辑', this.i18nRevision), kind: AppButtonKind.SECONDARY, buttonSize: AppButtonSize.SM,
+              onTap: (): void => { this.openEditVncGatewaySheet(this.selectedPcVncGateway as VncGatewayView); } })
           }
-        }.width('100%').padding({ bottom: 16 }).border({ width: { bottom: 0.5 }, color: this.pal().divider })
-          .margin({ bottom: 16 })
-        Text('服务器').fontSize(13).fontColor(this.pal().text3).fontWeight(FontWeight.Medium)
-          .width('100%').margin({ bottom: 8 })
+        }.width('100%').padding({ bottom: AppSpace.xl })
+        .border({ width: { bottom: AppStroke.hairline }, color: this.pal().divider })
+        .margin({ bottom: AppSpace.xl })
+        this._pcSectionTitle(t('rustdesk.rustdeskrelaypage.30d94c', undefined, '服务器', this.i18nRevision))
         Column() {
-          this._pcEndpointRow('端点', (this.selectedPcVncGateway as VncGatewayView).host,
+          this._pcEndpointRow(t('rustdesk.rustdeskrelaypage.2a1cad', undefined, '地址', this.i18nRevision), (this.selectedPcVncGateway as VncGatewayView).host,
             (this.selectedPcVncGateway as VncGatewayView).port)
           if ((this.selectedPcVncGateway as VncGatewayView).path !== '') {
-            Row().width('100%').height(0.5).backgroundColor(this.pal().divider).margin({ top: 5, bottom: 5 })
-            this._pcEndpointRow('路径', (this.selectedPcVncGateway as VncGatewayView).path, 0)
+            this._pcDivider()
+            this._pcEndpointRow(t('rustdesk.rustdeskdiagnosticshud.9132e0', undefined, '路径', this.i18nRevision), (this.selectedPcVncGateway as VncGatewayView).path, 0)
           }
           if ((this.selectedPcVncGateway as VncGatewayView).targetId !== '') {
-            Row().width('100%').height(0.5).backgroundColor(this.pal().divider).margin({ top: 5, bottom: 5 })
-            this._pcEndpointRow('目标', this.redactedVncTarget((this.selectedPcVncGateway as VncGatewayView).targetId), 0)
+            this._pcDivider()
+            this._pcEndpointRow(t('rustdesk.rustdeskrelaypage.941f08', undefined, '目标', this.i18nRevision), this.redactedVncTarget((this.selectedPcVncGateway as VncGatewayView).targetId), 0)
           }
-          Row().width('100%').height(0.5).backgroundColor(this.pal().divider).margin({ top: 5, bottom: 5 })
-          this._pcEndpointRow('安全', (this.selectedPcVncGateway as VncGatewayView).tls ? 'TLS' : '明文', 0)
-        }.width('100%').borderRadius(10).backgroundColor(this.pal().surface).padding(14).margin({ bottom: 14 })
-        Text('健康诊断').fontSize(13).fontColor(this.pal().text3).fontWeight(FontWeight.Medium)
-          .width('100%').margin({ bottom: 8 })
+          this._pcDivider()
+          this._pcEndpointRow(t('rustdesk.rustdeskrelaypage.8e662a', undefined, '安全', this.i18nRevision), (this.selectedPcVncGateway as VncGatewayView).tls ? 'TLS' : t('rustdesk.rustdeskrelaypage.f69a12', undefined, '明文', this.i18nRevision), 0)
+        }.width('100%').borderRadius(AppRadius.md).backgroundColor(this.pal().surface).padding(AppSpace.lg)
+        .margin({ bottom: AppSpace.lg })
+        this._pcSectionTitle(t('rustdesk.rustdeskrelaypage.5d74a0', undefined, '健康诊断', this.i18nRevision))
         if (this.vncTestResultId === (this.selectedPcVncGateway as VncGatewayView).id && this.vncTestResult !== '') {
           this.vncCheckResultView(this.selectedPcVncGateway as VncGatewayView, 12)
         } else {
@@ -2138,20 +2792,20 @@ export struct RustDeskRelayPage {
             (this.selectedPcVncGateway as VncGatewayView).tls,
             (this.selectedPcVncGateway as VncGatewayView).tokenConfigured,
             (this.selectedPcVncGateway as VncGatewayView).repeaterMode).message ||
-            '尚未执行 Gateway 检查；TCP 端口测试不等于协议链路就绪')
-            .fontSize(12).fontColor(this.pal().text3).width('100%').padding(12)
-            .borderRadius(10).backgroundColor(this.pal().surface)
+            t('rustdesk.rustdeskrelaypage.008e9f', undefined, '还没有检查网关；TCP 测试通过不代表 VNC 可以连接', this.i18nRevision))
+            .fontSize(AppType.footnote.size).lineHeight(AppType.footnote.lineHeight).fontColor(this.pal().text3)
+            .width('100%').padding(AppSpace.lg)
+            .borderRadius(AppRadius.md).backgroundColor(this.pal().surface)
         }
-        Blank().height(24)
-        Button('删除此 VNC Gateway').width('100%').height(40).borderRadius(10)
-          .backgroundColor(Color.Transparent).fontColor(this.pal().danger)
-          .onClick((): void => { this.doDeleteVncGateway(this.selectedPcVncGateway as VncGatewayView); })
-      }.width('100%').padding({ left: 24, right: 24, top: 20, bottom: 20 })
+        Blank().height(AppSpace.xxxl)
+        AppButton({ label: t('rustdesk.rustdeskrelaypage.8257bc', undefined, '删除此 VNC 网关', this.i18nRevision), kind: AppButtonKind.DANGER, stretch: true,
+          onTap: (): void => { this.doDeleteVncGateway(this.selectedPcVncGateway as VncGatewayView); } })
+      }.width('100%').padding({ left: AppSpace.xxxl, right: AppSpace.xxxl, top: AppSpace.xxl, bottom: AppSpace.xxl })
       }.width('100%').height('100%').scrollBar(BarState.Auto).edgeEffect(EdgeEffect.Spring).align(Alignment.Top)
     }
   }
 
-  // PC detail panel — horizontal landscape layout with two columns (no scroll)
+  // PC detail panel — horizontal landscape layout with two columns
   @Builder pcDetailPanelContent() {
     Scroll() {
     Column() {
@@ -2159,126 +2813,163 @@ export struct RustDeskRelayPage {
           // ===== Header bar: name + status + actions =====
           Row() {
             Column() {
-              Text('RustDesk 中继').fontSize(11).fontColor(this.accentColor).fontFamily(this.font())
+              Text(t('rustdesk.rustdeskdiagnosticshud.fa5cd5', undefined, 'RustDesk 中继', this.i18nRevision)).fontSize(AppType.caption.size)
+                .fontColor(appUiAccentInk(this.accentColor, this.pal().text)).fontFamily(this.font())
               Text((this.selectedPcRelay as RustDeskRelayConfig).displayName())
-                .fontSize(28).fontWeight(FontWeight.Bold).fontColor(this.pal().text).fontFamily(this.font())
-                .margin({ top: 4 })
+                .fontSize(AppType.title1.size).lineHeight(AppType.title1.lineHeight).fontWeight(AppWeight.bold)
+                .fontColor(this.pal().text).fontFamily(this.font())
+                .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+                .margin({ top: AppSpace.xs })
               Row() {
-                Column().width(8).height(8).borderRadius(4)
+                Column().width(AppSpace.md).height(AppSpace.md).borderRadius(AppRadius.full)
                   .backgroundColor(this.relayStatusColor(this.selectedPcRelay as RustDeskRelayConfig))
                 Text(this.relayStatusLabel(this.selectedPcRelay as RustDeskRelayConfig))
-                  .fontSize(14).fontColor(this.relayStatusColor(this.selectedPcRelay as RustDeskRelayConfig))
-                  .fontFamily(this.font()).margin({ left: 5 })
+                  .fontSize(AppType.body.size).fontColor(this.relayStatusColor(this.selectedPcRelay as RustDeskRelayConfig))
+                  .fontFamily(this.font()).margin({ left: AppSpace.sm })
                 if ((this.selectedPcRelay as RustDeskRelayConfig).healthCheckedAt > 0) {
                   Text(' · ' + this.relayCheckedAtLabel(this.selectedPcRelay as RustDeskRelayConfig))
-                    .fontSize(13).fontColor(this.pal().text3).fontFamily(this.font())
+                    .fontSize(AppType.footnote.size).fontColor(this.pal().text3).fontFamily(this.font())
                 }
-              }.margin({ top: 4 })
+              }.margin({ top: AppSpace.xs })
             }.alignItems(HorizontalAlign.Start).layoutWeight(1)
-            Row() {
-              Button(this.isRelayTesting((this.selectedPcRelay as RustDeskRelayConfig).id) ? '检测中…' : '测试连接')
-                .fontSize(14).height(36)
-                .backgroundColor(this.accentColor).fontColor(appUiOnAccentText(this.accentColor)).borderRadius(8)
-                .padding({ left: 16, right: 16 }).fontWeight(FontWeight.Medium)
-                .enabled(!this.isRelayTesting((this.selectedPcRelay as RustDeskRelayConfig).id))
-                .onClick(() => { void this.doTestRelay(this.selectedPcRelay as RustDeskRelayConfig); })
-              Button('编辑').fontSize(14).height(36)
-                .backgroundColor(this.pal().surface).fontColor(this.pal().text2).borderRadius(8)
-                .margin({ left: 8 }).padding({ left: 16, right: 16 })
-                .onClick(() => { this.openEditRelaySheet(this.selectedPcRelay as RustDeskRelayConfig); })
+            Row({ space: AppSpace.md }) {
+              AppButton({ label: this.isRelayTesting((this.selectedPcRelay as RustDeskRelayConfig).id) ? t('rustdesk.rustdeskrelaypage.f2f55d', undefined, '正在检测…', this.i18nRevision) : t('rustdesk.rustdeskrelaypage.10b7d8', undefined, '测试连接', this.i18nRevision),
+                kind: AppButtonKind.PRIMARY,
+                loading: this.isRelayTesting((this.selectedPcRelay as RustDeskRelayConfig).id),
+                onTap: (): void => { void this.doTestRelay(this.selectedPcRelay as RustDeskRelayConfig); } })
+              AppButton({ label: t('rustdesk.rustdeskrelaypage.a7f814', undefined, '编辑', this.i18nRevision), kind: AppButtonKind.SECONDARY,
+                onTap: (): void => { this.openEditRelaySheet(this.selectedPcRelay as RustDeskRelayConfig); } })
             }
-          }.width('100%').padding({ bottom: 16 })
-          .border({ width: { bottom: 0.5 }, color: this.pal().divider }).margin({ bottom: 16 })
+          }.width('100%').padding({ bottom: AppSpace.xl })
+          .border({ width: { bottom: AppStroke.hairline }, color: this.pal().divider }).margin({ bottom: AppSpace.xl })
 
           // ===== Two-column body =====
           Row() {
             // Left column: 服务器 + 健康诊断
             Column() {
               // 服务器信息
-              Text('服务器').fontSize(13).fontColor(this.pal().text3).fontFamily(this.font())
-                .fontWeight(FontWeight.Medium).margin({ bottom: 8 }).width('100%')
+              this._pcSectionTitle(t('rustdesk.rustdeskrelaypage.30d94c', undefined, '服务器', this.i18nRevision))
               Column() {
                 this._pcEndpointRow('ID', (this.selectedPcRelay as RustDeskRelayConfig).idServer,
                   (this.selectedPcRelay as RustDeskRelayConfig).idServerPort)
-                Row().width('100%').height(0.5).backgroundColor(this.pal().divider).margin({ top: 5, bottom: 5 })
+                this._pcDivider()
                 this._pcEndpointRow('Relay', (this.selectedPcRelay as RustDeskRelayConfig).relayServer,
                   (this.selectedPcRelay as RustDeskRelayConfig).relayPort)
                 if ((this.selectedPcRelay as RustDeskRelayConfig).apiServer !== '') {
-                  Row().width('100%').height(0.5).backgroundColor(this.pal().divider).margin({ top: 5, bottom: 5 })
+                  this._pcDivider()
                   this._pcEndpointRow('API', (this.selectedPcRelay as RustDeskRelayConfig).apiServer, 0)
                 }
-                Row().width('100%').height(0.5).backgroundColor(this.pal().divider).margin({ top: 5, bottom: 5 })
+                this._pcDivider()
                 Row() {
-                  Text('控制面').fontSize(14).fontColor(this.pal().text3).fontFamily(this.font()).width(48)
+                  Text(t('rustdesk.rustdeskrelaypage.b53b0d', undefined, '地址簿', this.i18nRevision)).fontSize(AppType.body.size).fontColor(this.pal().text3).fontFamily(this.font()).constraintSize({ minWidth: 48 }).margin({ right: AppSpace.md })
                   Text(rustDeskControlPlaneProfileLabel(
                     (this.selectedPcRelay as RustDeskRelayConfig).controlPlaneProfile))
-                    .fontSize(14).fontColor(this.pal().text2).fontFamily(this.font())
+                    .fontSize(AppType.body.size).fontColor(this.pal().text2).fontFamily(this.font())
                   Blank()
-                }.width('100%').padding({ top: 4, bottom: 2 })
+                }.width('100%').padding({ top: AppSpace.xs, bottom: AppSpace.xxs })
                 Text(rustDeskControlPlaneProfileDescription(
                   (this.selectedPcRelay as RustDeskRelayConfig).controlPlaneProfile))
-                  .fontSize(11).fontColor(this.pal().text3).fontFamily(this.font())
-                  .lineHeight(16).width('100%').margin({ bottom: 3 })
-                Row().width('100%').height(0.5).backgroundColor(this.pal().divider).margin({ top: 5, bottom: 5 })
+                  .fontSize(AppType.caption.size).lineHeight(AppType.caption.lineHeight)
+                  .fontColor(this.pal().text3).fontFamily(this.font())
+                  .width('100%').margin({ bottom: AppSpace.xs })
+                this._pcDivider()
                 Row() {
-                  Text('密钥').fontSize(14).fontColor(this.pal().text3).fontFamily(this.font()).width(48)
-                  Text((this.selectedPcRelay as RustDeskRelayConfig).key !== '' ? '已配置' : '默认 (官方)')
-                    .fontSize(14).fontColor((this.selectedPcRelay as RustDeskRelayConfig).key !== '' ? this.pal().success : this.pal().text3)
-                    .fontFamily(this.font())
+                  Text(t('rustdesk.rustdeskrelaypage.0d1965', undefined, '密钥', this.i18nRevision)).fontSize(AppType.body.size).fontColor(this.pal().text3).fontFamily(this.font()).constraintSize({ minWidth: 48 }).margin({ right: AppSpace.md })
+                  Text(this.relayKeySummary(this.selectedPcRelay as RustDeskRelayConfig, this.relayProbeRevision))
+                    .fontSize(AppType.body.size).fontColor(this.relayKeyNeedsAttention(this.selectedPcRelay as RustDeskRelayConfig,
+                      this.relayProbeRevision) ? this.pal().warning : this.pal().text2)
+                    .fontFamily(this.font()).layoutWeight(1)
                   Blank()
-                }.width('100%').padding({ top: 4, bottom: 4 })
+                }.width('100%').padding({ top: AppSpace.xs, bottom: AppSpace.xs })
               }
-              .width('100%').borderRadius(10).backgroundColor(this.pal().surface).padding(14).margin({ bottom: 14 })
+              .width('100%').borderRadius(AppRadius.md).backgroundColor(this.pal().surface).padding(AppSpace.lg)
+              .margin({ bottom: AppSpace.lg })
 
               // 健康诊断
-              Text('健康诊断').fontSize(13).fontColor(this.pal().text3).fontFamily(this.font())
-                .fontWeight(FontWeight.Medium).margin({ bottom: 8 }).width('100%')
-              this._pcHealthCard('ID 服务器',
-                (this.selectedPcRelay as RustDeskRelayConfig).idServer + ':' + (this.selectedPcRelay as RustDeskRelayConfig).idServerPort,
+              this._pcSectionTitle(t('rustdesk.rustdeskrelaypage.5d74a0', undefined, '健康诊断', this.i18nRevision))
+              this._pcHealthCard(t('rustdesk.rustdeskrelaypage.f27c88', undefined, 'ID 服务器', this.i18nRevision),
+                rustDeskTransportLabel((this.selectedPcRelay as RustDeskRelayConfig).idServer, (this.selectedPcRelay as RustDeskRelayConfig).idServerPort),
                 this.endpointHealth(this.selectedPcRelay as RustDeskRelayConfig, true))
-              Blank().height(8)
-              this._pcHealthCard('中继服务器',
-                (this.selectedPcRelay as RustDeskRelayConfig).relayServer + ':' + (this.selectedPcRelay as RustDeskRelayConfig).relayPort,
+              Blank().height(AppSpace.md)
+              this._pcHealthCard(t('rustdesk.rustdeskrelaypage.3ce790', undefined, '中继服务器', this.i18nRevision),
+                (this.selectedPcRelay as RustDeskRelayConfig).relayServer.trim() === '' ? t('rustdesk.rustdeskrelaypage.b1eba4', undefined, '由 ID 服务器自动分配', this.i18nRevision) :
+                  rustDeskTransportLabel((this.selectedPcRelay as RustDeskRelayConfig).relayServer, (this.selectedPcRelay as RustDeskRelayConfig).relayPort),
                 this.endpointHealth(this.selectedPcRelay as RustDeskRelayConfig, false))
               if ((this.selectedPcRelay as RustDeskRelayConfig).apiServer !== '') {
-                Blank().height(8)
-                this._pcHealthCard('地址簿 API', (this.selectedPcRelay as RustDeskRelayConfig).apiServer,
+                Blank().height(AppSpace.md)
+                this._pcHealthCard(t('rustdesk.rustdeskrelaypage.31e901', undefined, '地址簿 API', this.i18nRevision), (this.selectedPcRelay as RustDeskRelayConfig).apiServer,
                   this.apiHealth(this.selectedPcRelay as RustDeskRelayConfig))
               }
-            }.width('50%').padding({ right: 10 }).alignItems(HorizontalAlign.Start)
+            }.width('50%').padding({ right: AppSpace.md }).alignItems(HorizontalAlign.Start)
 
             // Right column: 账户 + 绑定主机 — top-aligned
             Column() {
               this.proAccountSection(this.selectedPcRelay as RustDeskRelayConfig)
 
               // 绑定主机
-              Text('绑定主机').fontSize(13).fontColor(this.pal().text3).fontFamily(this.font())
-                .fontWeight(FontWeight.Medium).margin({ bottom: 8 }).width('100%')
+              this._pcSectionTitle(t('rustdesk.rustdeskrelaypage.29a07e', undefined, '绑定主机', this.i18nRevision))
               Column() {
                 Row() {
-                  SymbolGlyph($r('sys.symbol.desktop_fill')).fontSize(18).fontColor([this.pal().text3])
-                  Text((this.hostCountForRelay((this.selectedPcRelay as RustDeskRelayConfig).id)) + ' 台主机已绑定')
-                    .fontSize(15).fontColor(this.pal().text).fontFamily(this.font()).margin({ left: 8 })
+                  SymbolGlyph($r('sys.symbol.desktop_fill')).fontSize(AppSize.iconMd).fontColor([this.pal().text3])
+                  Text(tp('rustdesk.relay_bound_host_count', this.hostCountForRelay((this.selectedPcRelay as RustDeskRelayConfig).id), undefined, '{count} 台主机已绑定', this.i18nRevision))
+                    .fontSize(AppType.body.size).fontColor(this.pal().text).fontFamily(this.font())
+                    .margin({ left: AppSpace.md })
                   Blank()
                   if (this.hostCountForRelay((this.selectedPcRelay as RustDeskRelayConfig).id) > 0) {
-                    Button('查看主机').height(32).fontSize(13).borderRadius(8)
-                      .backgroundColor(this.pal().card).fontColor(this.accentColor)
-                      .onClick((): void => { this.onShowRelayHosts((this.selectedPcRelay as RustDeskRelayConfig).id); })
+                    AppButton({ label: t('rustdesk.rustdeskrelaypage.eab977', undefined, '查看主机', this.i18nRevision), kind: AppButtonKind.TONAL, buttonSize: AppButtonSize.SM,
+                      onTap: (): void => { this.onShowRelayHosts((this.selectedPcRelay as RustDeskRelayConfig).id); } })
                   }
-                }.width('100%').padding({ left: 10, right: 10, top: 8, bottom: 8 })
+                }.width('100%').padding({ left: AppSpace.md, right: AppSpace.xs, top: AppSpace.xs, bottom: AppSpace.xs })
               }
-              .width('100%').borderRadius(10).backgroundColor(this.pal().surface).padding(10)
-            }.width('50%').padding({ left: 10 })
+              .width('100%').borderRadius(AppRadius.md).backgroundColor(this.pal().surface).padding(AppSpace.md)
+            }.width('50%').padding({ left: AppSpace.md })
           }.width('100%').alignItems(VerticalAlign.Top)
 
-          Blank().height(32)
+          Blank().height(AppSpace.huge)
         }
-      }.width('100%').padding({ left: 24, right: 24, top: 20, bottom: 20 })
+      }.width('100%').padding({ left: AppSpace.xxxl, right: AppSpace.xxxl, top: AppSpace.xxl, bottom: AppSpace.xxl })
     }.width('100%').height('100%').scrollBar(BarState.Auto).edgeEffect(EdgeEffect.Spring).align(Alignment.Top)
+  }
+
+  /** Card subtitle: how the relay is used, plus a Key warning when one is known. */
+  private relayCardSubtitle(relay: RustDeskRelayConfig, revision: number): string {
+    const mode: RustDeskAddressBookMode = rustDeskAddressBookModeFor(relay.controlPlaneProfile, relay.apiServer);
+    const usage: string = mode === 'server_pro' ? 'Server Pro' : (mode === 'sync' ? t('rustdesk.rustdeskrelaypage.f9126f', undefined, '地址簿同步', this.i18nRevision) : t('rustdesk.rustdeskrelaypage.278582', undefined, '仅中继', this.i18nRevision));
+    const verdict: RustDeskRelayKeyVerdict | undefined = this.relayKeyCheckFor(relay, revision);
+    if (verdict === 'rejected') { return usage + t('rustdesk.rustdeskrelaypage.7f23df', undefined, ' · Key 被服务器拒绝', this.i18nRevision); }
+    if (verdict === 'license_overuse') { return usage + t('rustdesk.rustdeskrelaypage.4aa264', undefined, ' · 授权设备数已满', this.i18nRevision); }
+    if (verdict === 'login_required') {
+      return usage + (mode === 'server_pro' ? t('rustdesk.rustdeskrelaypage.ead202', undefined, ' · 连接需要登录', this.i18nRevision) : t('rustdesk.rustdeskrelaypage.91c563', undefined, ' · 服务器要求登录，请改选 Server Pro', this.i18nRevision));
+    }
+    if (rustDeskRelayKeyForConnection(relay.key, relay.keyMode).empty) { return usage + t('rustdesk.rustdeskrelaypage.c4274f', undefined, ' · 未填写 Key', this.i18nRevision); }
+    if (verdict === 'accepted') { return usage + t('rustdesk.rustdeskrelaypage.9f766d', undefined, ' · Key 已验证', this.i18nRevision); }
+    return usage;
+  }
+
+  private relayKeyNeedsAttention(relay: RustDeskRelayConfig, revision: number): boolean {
+    const verdict: RustDeskRelayKeyVerdict | undefined = this.relayKeyCheckFor(relay, revision);
+    if (verdict === 'accepted') { return false; }
+    if (verdict === 'login_required') { return relay.controlPlaneProfile !== 'official_server_pro_token'; }
+    return verdict === 'rejected' || verdict === 'license_overuse' ||
+      rustDeskRelayKeyForConnection(relay.key, relay.keyMode).empty;
+  }
+
+  private relayKeySummary(relay: RustDeskRelayConfig, revision: number): string {
+    const key: RustDeskRelayConnectionKey = rustDeskRelayKeyForConnection(relay.key, relay.keyMode);
+    const kind: string = key.empty ? t('rustdesk.rustdeskrelaypage.287a1d', undefined, '未填写', this.i18nRevision) : (key.ffiMode === 2 ? t('rustdesk.rustdeskrelaypage.cb4b89', undefined, '共享密钥', this.i18nRevision) : t('rustdesk.rustdeskrelaypage.ce3490', undefined, '服务器公钥', this.i18nRevision));
+    const verdict: RustDeskRelayKeyVerdict | undefined = this.relayKeyCheckFor(relay, revision);
+    if (verdict === undefined) { return kind + t('rustdesk.rustdeskrelaypage.0c2c9e', undefined, ' · 点「测试连接」验证', this.i18nRevision); }
+    if (verdict === 'accepted') { return kind + t('rustdesk.rustdeskrelaypage.3ac399', undefined, ' · 已通过验证', this.i18nRevision); }
+    if (verdict === 'rejected') { return kind + t('rustdesk.rustdeskrelaypage.2ca81a', undefined, ' · 被服务器拒绝', this.i18nRevision); }
+    if (verdict === 'license_overuse') { return kind + t('rustdesk.rustdeskrelaypage.4aa264', undefined, ' · 授权设备数已满', this.i18nRevision); }
+    if (verdict === 'login_required') { return kind + t('rustdesk.rustdeskrelaypage.800755', undefined, ' · 服务器要求登录后才能连接', this.i18nRevision); }
+    return kind + t('rustdesk.rustdeskrelaypage.dc38f0', undefined, ' · 暂未验证', this.i18nRevision);
   }
 
   /** ID or relay endpoint: this session's own result when tested here, else what the overall status implies. */
   private endpointHealth(relay: RustDeskRelayConfig, idEndpoint: boolean): string {
+    // Nothing to probe: hbbs assigns the relay per connection.
+    if (!idEndpoint && relay.relayServer.trim() === '') { return 'advertised'; }
     if (this.isRelayTesting(relay.id)) { return 'testing'; }
     const detail: RelayProbeDetail | undefined = this.relayProbeDetail(relay, this.relayProbeRevision);
     if (detail !== undefined) {
@@ -2300,116 +2991,128 @@ export struct RustDeskRelayPage {
 
   @Builder _pcEndpointRow(label: string, host: string, port: number) {
     Row() {
-      Text(label).fontSize(14).fontColor(this.pal().text3).fontFamily(this.font()).width(48)
-      Text(host).fontSize(14).fontColor(this.pal().text).fontFamily(this.font())
+      Text(label).fontSize(AppType.body.size).fontColor(this.pal().text3).fontFamily(this.font()).width(48)
+      Text(host).fontSize(AppType.body.size).fontColor(this.pal().text).fontFamily(this.font())
         .textOverflow({ overflow: TextOverflow.Ellipsis }).maxLines(1).layoutWeight(1)
       if (port > 0) {
-        Text(':' + port.toString()).fontSize(13).fontColor(this.pal().text3).fontFamily(this.font())
-          .margin({ left: 4 })
+        Text(':' + port.toString()).fontSize(AppType.footnote.size).fontColor(this.pal().text3).fontFamily(this.font())
+          .margin({ left: AppSpace.xs })
       }
-    }.width('100%').padding({ top: 3, bottom: 3 })
+    }.width('100%').padding({ top: AppSpace.xxs, bottom: AppSpace.xxs })
   }
 
   @Builder _pcHealthCard(label: string, endpoint: string, status: string) {
     Column() {
       Row() {
-        Text(label).fontSize(13).fontColor(this.pal().text3).fontFamily(this.font())
+        Text(label).fontSize(AppType.footnote.size).fontColor(this.pal().text3).fontFamily(this.font())
         Blank()
         if (status === 'online' || status === 'api_ok') {
-          Row({ space: 4 }) {
-            SymbolGlyph($r('sys.symbol.checkmark')).fontSize(16).fontColor([this.pal().success])
-            Text(status === 'api_ok' ? '已登录' : '可达').fontSize(12).fontColor(this.pal().success)
+          Row({ space: AppSpace.xs }) {
+            SymbolGlyph($r('sys.symbol.checkmark')).fontSize(AppSize.iconSm).fontColor([this.pal().success])
+            Text(status === 'api_ok' ? t('rustdesk.rustdeskrelaypage.00e69b', undefined, '已登录', this.i18nRevision) : t('rustdesk.rustdeskrelaypage.3705c6', undefined, '可达', this.i18nRevision)).fontSize(AppType.caption.size).fontColor(this.pal().success)
           }
         } else if (status === 'offline' || status === 'error') {
-          Row({ space: 4 }) {
-            SymbolGlyph($r('sys.symbol.xmark')).fontSize(16).fontColor([this.pal().danger])
-            Text('不可达').fontSize(12).fontColor(this.pal().danger)
+          Row({ space: AppSpace.xs }) {
+            SymbolGlyph($r('sys.symbol.xmark')).fontSize(AppSize.iconSm).fontColor([this.pal().danger])
+            Text(t('rustdesk.rustdeskrelaypage.358801', undefined, '不可达', this.i18nRevision)).fontSize(AppType.caption.size).fontColor(this.pal().danger)
           }
         } else {
-          Text(status === 'testing' ? '检测中…' : status === 'partial' ? '部分不可达，请重新测试' :
-            status === 'api_none' ? '未登录地址簿' : status === 'api_signed_out' ? '登录已失效' : '未检测')
-            .fontSize(12).fontColor(status === 'partial' || status === 'api_signed_out' ? this.pal().danger : this.pal().text3)
+          Text(status === 'advertised' ? t('rustdesk.rustdeskrelaypage.b5828a', undefined, '连接时确定', this.i18nRevision) : status === 'testing' ? t('rustdesk.rustdeskrelaypage.f2f55d', undefined, '正在检测…', this.i18nRevision) : status === 'partial' ? t('rustdesk.rustdeskrelaypage.c6836f', undefined, '部分不可达，请重新测试', this.i18nRevision) :
+            status === 'api_none' ? t('rustdesk.rustdeskrelaypage.7841b1', undefined, '未登录地址簿', this.i18nRevision) : status === 'api_signed_out' ? t('rustdesk.rustdeskrelaypage.3ca253', undefined, '登录已失效', this.i18nRevision) : t('rustdesk.rustdeskrelaypage.90b749', undefined, '未检测', this.i18nRevision))
+            .fontSize(AppType.caption.size)
+            .fontColor(status === 'partial' || status === 'api_signed_out' ? this.pal().danger : this.pal().text3)
             .fontFamily(this.font())
         }
       }.width('100%')
-      Text(endpoint).fontSize(13).fontColor(this.pal().text2).fontFamily(this.font())
-        .textOverflow({ overflow: TextOverflow.Ellipsis }).maxLines(1).margin({ top: 4 })
+      Text(endpoint).fontSize(AppType.footnote.size).fontColor(this.pal().text2).fontFamily(this.font())
+        .textOverflow({ overflow: TextOverflow.Ellipsis }).maxLines(1).margin({ top: AppSpace.xs })
     }
-    .width('100%').padding(12).borderRadius(10).backgroundColor(this.pal().surface)
+    .width('100%').padding(AppSpace.lg).borderRadius(AppRadius.md).backgroundColor(this.pal().surface)
   }
 
   @Builder vncGatewayCardContent(gateway: VncGatewayView) {
     Column() {
       Row() {
-        SymbolGlyph(protocolIcon('vnc_gateway')).fontSize(this.breakpoint === 'sm' ? 22 : 24)
-          .fontColor([this.vncGatewayStatusColor(gateway)])
-        Column() {
+        this.relayIconTile({ icon: protocolIcon('vnc_gateway'), color: this.vncGatewayStatusColor(gateway),
+          size: this.iconTileSize() })
+        Column({ space: AppSpace.xxs }) {
           Row() {
-            this.relayTypeBadge('VNC Gateway')
-            Text(gateway.label).fontSize(this.breakpoint === 'sm' ? 15 : 17)
-              .fontWeight(FontWeight.Medium).fontColor(this.pal().text).fontFamily(this.font())
-              .margin({ left: 7 }).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
-          }
-          Text(this.vncGatewayStatusLabel(gateway)).fontSize(this.breakpoint === 'sm' ? 11 : 13)
-            .fontColor(this.vncGatewayStatusColor(gateway)).fontFamily(this.font()).margin({ top: 3 })
-        }.alignItems(HorizontalAlign.Start).layoutWeight(1).margin({ left: 10 })
-        Button() { SymbolGlyph($r('sys.symbol.square_and_pencil')).fontSize(15).fontColor([this.pal().text2]) }
-          .width(32).height(32).borderRadius(16).backgroundColor(this.pal().surface)
-          .onClick((): void => { this.openEditVncGatewaySheet(gateway); })
+            if (this.showTypeBadges()) { this.relayTypeBadge('VNC Gateway') }
+            Text(gateway.label)
+              .fontSize(this.breakpoint === 'sm' ? AppType.callout.size : AppType.headline.size)
+              .lineHeight(this.breakpoint === 'sm' ? AppType.callout.lineHeight : AppType.headline.lineHeight)
+              .maxFontScale(AppType.denseMaxFontScale)
+              .fontWeight(AppWeight.semibold).fontColor(this.pal().text).fontFamily(this.font())
+              .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).flexShrink(1)
+          }.width('100%')
+          Text(this.vncGatewayStatusLabel(gateway)).fontSize(AppType.caption.size)
+            .lineHeight(AppType.caption.lineHeight).maxFontScale(AppType.denseMaxFontScale)
+            .fontColor(this.vncGatewayStatusColor(gateway)).fontFamily(this.font())
+        }.alignItems(HorizontalAlign.Start).layoutWeight(1)
+        .margin({ left: this.breakpoint === 'sm' ? AppSpace.md : AppSpace.lg })
+        AppIconButton({ symbol: $r('sys.symbol.square_and_pencil'), label: t('rustdesk.rustdeskrelaypage.a7f814', undefined, '编辑', this.i18nRevision), tone: AppIconTone.SURFACE,
+          diameter: AppSize.controlMd, iconSize: AppSize.iconSm,
+          onTap: (): void => { this.openEditVncGatewaySheet(gateway); } })
       }.width('100%')
       Column() {
-        this._cardInfoRow('端点', gateway.host + ':' + gateway.port.toString())
-        if (gateway.path !== '') { this._cardInfoRow('路径', gateway.path) }
+        this._cardInfoRow(t('rustdesk.rustdeskrelaypage.2a1cad', undefined, '地址', this.i18nRevision), gateway.host + ':' + gateway.port.toString())
+        if (gateway.path !== '') { this._cardInfoRow(t('rustdesk.rustdeskdiagnosticshud.9132e0', undefined, '路径', this.i18nRevision), gateway.path) }
         if (gateway.targetId !== '') {
-          this._cardInfoRow('目标', this.redactedVncTarget(gateway.targetId) + ' · ' + gateway.repeaterMode)
+          this._cardInfoRow(t('rustdesk.rustdeskrelaypage.941f08', undefined, '目标', this.i18nRevision), this.redactedVncTarget(gateway.targetId) + ' · ' + gateway.repeaterMode)
         }
-        this._cardInfoRow('安全', (gateway.tls ? 'TLS' : '明文') +
-          (gateway.tokenConfigured ? ' · 令牌已配置' : ' · 无令牌'))
+        this._cardInfoRow(t('rustdesk.rustdeskrelaypage.8e662a', undefined, '安全', this.i18nRevision), (gateway.tls ? 'TLS' : t('rustdesk.rustdeskrelaypage.f69a12', undefined, '明文', this.i18nRevision)) +
+          (gateway.tokenConfigured ? t('rustdesk.rustdeskrelaypage.bdb65d', undefined, ' · 令牌已配置', this.i18nRevision) : t('rustdesk.rustdeskrelaypage.673f78', undefined, ' · 无令牌', this.i18nRevision)))
         if (!this.gatewayAvailability(gateway).enabled) {
-          Text(this.gatewayAvailability(gateway).message).fontSize(10).fontColor(this.pal().danger).lineHeight(16)
-            .width('100%').margin({ top: 5 })
+          Text(this.gatewayAvailability(gateway).message).fontSize(AppType.caption.size)
+            .lineHeight(AppType.caption.lineHeight).fontColor(this.pal().danger)
+            .width('100%').margin({ top: AppSpace.xs })
         }
         if (this.vncTestResultId === gateway.id && this.vncTestResult !== '') {
-          Column() { this.vncCheckResultView(gateway, 10) }.width('100%').margin({ top: 5 })
+          Column() { this.vncCheckResultView(gateway, 10) }.width('100%').margin({ top: AppSpace.xs })
         }
-      }.width('100%').borderRadius(10).backgroundColor(this.pal().surface)
-        .padding({ left: 10, right: 10, top: 6, bottom: 6 }).margin({ top: 9 })
-      Row() {
-        Button(this.testingVncGatewayId === gateway.id ? '检测中…' : '测试 TCP')
-          .layoutWeight(1).height(32).fontSize(11).borderRadius(8)
-          .backgroundColor(this.pal().surface).fontColor(this.accentColor)
-          .enabled(this.testingVncGatewayId === '')
-          .onClick((): void => { void this.doTestVncGateway(gateway); })
-        Button(this.testingVncGatewayId === gateway.id && this.testingVncGatewayRequestId > 0
-          ? '取消检查' : '深度测试')
-          .layoutWeight(1).height(32).fontSize(11).borderRadius(8)
-          .backgroundColor(this.pal().surface).fontColor(this.accentColor)
-          .enabled(this.testingVncGatewayId === '' ||
-            (this.testingVncGatewayId === gateway.id && this.testingVncGatewayRequestId > 0))
-          .onClick((): void => {
+      }.width('100%').borderRadius(AppRadius.md).backgroundColor(this.pal().surface)
+        .padding({ left: AppSpace.md, right: AppSpace.md, top: AppSpace.sm, bottom: AppSpace.sm })
+        .margin({ top: AppSpace.md })
+      Row({ space: AppSpace.sm }) {
+        AppButton({ label: this.testingVncGatewayId === gateway.id ? t('rustdesk.rustdeskrelaypage.f2f55d', undefined, '正在检测…', this.i18nRevision) : t('rustdesk.rustdeskrelaypage.ee7037', undefined, '测试 TCP', this.i18nRevision),
+          kind: AppButtonKind.TONAL, buttonSize: AppButtonSize.SM, stretch: true,
+          isEnabled: this.testingVncGatewayId === '',
+          onTap: (): void => { void this.doTestVncGateway(gateway); } })
+          .layoutWeight(1)
+        AppButton({ label: this.testingVncGatewayId === gateway.id && this.testingVncGatewayRequestId > 0
+          ? t('rustdesk.rustdeskrelaypage.b83947', undefined, '取消检查', this.i18nRevision) : t('rustdesk.rustdeskrelaypage.8be526', undefined, '深度检查', this.i18nRevision), kind: AppButtonKind.TONAL, buttonSize: AppButtonSize.SM, stretch: true,
+          isEnabled: this.testingVncGatewayId === '' ||
+            (this.testingVncGatewayId === gateway.id && this.testingVncGatewayRequestId > 0),
+          onTap: (): void => {
             if (this.testingVncGatewayRequestId > 0 && this.testingVncGatewayId === gateway.id) {
               this.cancelDeepTestVncGateway(gateway.id);
             } else {
               void this.doDeepTestVncGateway(gateway);
             }
-          })
-        Button('删除').layoutWeight(1).height(32).fontSize(11).borderRadius(8)
-          .backgroundColor(this.pal().surface).fontColor(this.pal().danger).margin({ left: 7 })
-          .onClick((): void => { this.doDeleteVncGateway(gateway); })
-      }.width('100%').margin({ top: 9 })
+          } })
+          .layoutWeight(1)
+        AppButton({ label: t('rustdesk.shared.3755f5', undefined, '删除', this.i18nRevision), kind: AppButtonKind.DANGER, buttonSize: AppButtonSize.SM, stretch: true,
+          onTap: (): void => { this.doDeleteVncGateway(gateway); } })
+          .layoutWeight(1)
+      }.width('100%').margin({ top: AppSpace.md })
     }
-    .width('100%').constraintSize({ minHeight: this.breakpoint === 'sm' ? 66 : 80 })
-    .padding(this.breakpoint === 'sm' ? 12 : 14).borderRadius(14)
-    .backgroundColor(this.pal().card).backgroundBlurStyle(BlurStyle.Regular)
-    .border({ width: 0.5, color: this.pal().cardBorder, style: BorderStyle.Solid })
+    .width('100%')
+    .padding(AppSpace.lg).borderRadius(AppRadius.xl)
+    .backgroundColor(this.cardFill('gateway:' + gateway.id, this.pal().card)).backgroundBlurStyle(BlurStyle.Regular)
+    .border({ width: AppStroke.hairline, color: this.pal().cardBorder, style: BorderStyle.Solid })
+    .shadow(this.cardShadow('gateway:' + gateway.id))
+    .animation(AppMotion.spring(AppMotion.springSnappy()))
+    .onHover((hovering: boolean): void => { this.onCardHover('gateway:' + gateway.id, hovering); })
   }
 
   // ==================== Relay Card Content (shared by mobile & tablet) ====================
 
   @Builder relayTypeBadge(label: string) {
-    Text(label).fontSize(10).fontColor(this.accentColor).fontFamily(this.font())
-      .padding({ left: 6, right: 6, top: 2, bottom: 2 })
-      .borderRadius(6).backgroundColor(this.pal().surface).margin({ right: 6 })
+    Text(label).fontSize(AppType.caption.size).lineHeight(AppType.caption.lineHeight)
+      .maxFontScale(AppType.denseMaxFontScale)
+      .fontColor(appUiAccentInk(this.accentColor, this.pal().text)).fontFamily(this.font())
+      .padding({ left: AppSpace.sm, right: AppSpace.sm, top: AppSpace.xxs, bottom: AppSpace.xxs })
+      .borderRadius(AppRadius.sm).backgroundColor(this.pal().surface).margin({ right: AppSpace.sm })
   }
 
   @Builder relayProtocolChoiceSheet() {
@@ -2428,98 +3131,106 @@ export struct RustDeskRelayPage {
     })
   }
 
+  /** The card's test action: a spinner in its place while the relay is being tested. */
+  @Builder relayTestButton(relay: RustDeskRelayConfig) {
+    if (this.isRelayTesting(relay.id)) {
+      Column() {
+        LoadingProgress().width(AppSize.spinnerSm).height(AppSize.spinnerSm)
+          .color(appUiAccentInk(this.accentColor, this.pal().text))
+      }
+      .width(AppSize.minTouchTarget).height(AppSize.minTouchTarget).justifyContent(FlexAlign.Center)
+      .accessibilityText(t('rustdesk.rustdeskrelaypage.769ff6', undefined, '正在检测…', this.i18nRevision))
+    } else {
+      AppIconButton({ symbol: $r('sys.symbol.bolt_fill'), label: t('rustdesk.rustdeskrelaypage.10b7d8', undefined, '测试连接', this.i18nRevision), tone: AppIconTone.SURFACE,
+        diameter: AppSize.controlMd, iconSize: AppSize.iconSm,
+        onTap: (): void => { void this.doTestRelay(relay); } })
+    }
+  }
+
   @Builder relayCardContent(relay: RustDeskRelayConfig, enableTap: boolean) {
     Column() {
       // Card header.  Keep the health action and overflow menu outside the
       // expand hit target so a tap expands while a horizontal swipe can still
       // be handled continuously by ListItem.swipeAction.
       Row() {
-        SymbolGlyph(protocolIcon('rustdesk_relay'))
-          .fontSize(this.breakpoint === 'sm' ? 22 : 24)
-          .fontColor([this.accentColor])
+        this.relayIconTile({ icon: protocolIcon('rustdesk_relay'),
+          color: appUiAccentInk(this.accentColor, this.pal().text), size: this.iconTileSize() })
         // The title/status/chevron region is the expand hit target.  A click
         // is delivered only after a tap; ListItem.swipeAction keeps ownership
         // of horizontal drags, so swipe-to-reveal remains continuous.
         Row() {
-          Column() {
+          Column({ space: AppSpace.xxs }) {
             Row() {
-              this.relayTypeBadge('RustDesk 中继')
+              if (this.showTypeBadges()) { this.relayTypeBadge(t('rustdesk.rustdeskdiagnosticshud.fa5cd5', undefined, 'RustDesk 中继', this.i18nRevision)) }
               Text(relay.displayName())
-                .fontSize(this.breakpoint === 'sm' ? 15 : 17).fontWeight(FontWeight.Medium)
-                .fontColor(this.pal().text).fontFamily(this.font()).margin({ left: 7 })
-                .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+                .fontSize(this.breakpoint === 'sm' ? AppType.callout.size : AppType.headline.size)
+                .lineHeight(this.breakpoint === 'sm' ? AppType.callout.lineHeight : AppType.headline.lineHeight)
+                .maxFontScale(AppType.denseMaxFontScale).fontWeight(AppWeight.semibold)
+                .fontColor(this.pal().text).fontFamily(this.font())
+                .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).flexShrink(1)
             }.width('100%')
             Row() {
-              Column().width(this.breakpoint === 'sm' ? 6 : 7)
-                .height(this.breakpoint === 'sm' ? 6 : 7)
-                .borderRadius(this.breakpoint === 'sm' ? 3 : 4)
-                .backgroundColor(this.relayStatusColor(relay))
-              Text(this.relayStatusLabel(relay))
-                .fontSize(this.breakpoint === 'sm' ? 11 : 13)
-                .fontColor(this.relayStatusColor(relay)).fontFamily(this.font())
-                .margin({ left: this.breakpoint === 'sm' ? 4 : 5 })
-              Text(' · ' + this.hostCountForRelay(relay.id) + '台')
-                .fontSize(this.breakpoint === 'sm' ? 11 : 12)
-                .fontColor(this.pal().text3).fontFamily(this.font())
-              Text(' · ' + this.accountCountForRelay(relay.id) + '账户')
-                .fontSize(this.breakpoint === 'sm' ? 11 : 12)
-                .fontColor(this.pal().text3).fontFamily(this.font())
-            }.margin({ top: this.breakpoint === 'sm' ? 2 : 3 })
-            Text(rustDeskControlPlaneProfileLabel(relay.controlPlaneProfile))
-              .fontSize(this.breakpoint === 'sm' ? 10 : 11).fontColor(this.pal().text3)
-              .fontFamily(this.font()).margin({ top: 3 })
+              Column().width(AppSpace.sm).height(AppSpace.sm).borderRadius(AppRadius.full)
+                .backgroundColor(this.relayStatusColor(relay)).flexShrink(0)
+              Text() {
+                Span(this.relayStatusLabel(relay))
+                  .fontColor(this.relayStatusColor(relay))
+                Span(' · ' + tp('rustdesk.relay.card_hosts', this.hostCountForRelay(relay.id), undefined, '{count} 台', this.i18nRevision) +
+                  ' · ' + tp('rustdesk.relay.card_accounts', this.accountCountForRelay(relay.id), undefined, '{count} 个账号', this.i18nRevision))
+                  .fontColor(this.pal().text3)
+              }
+              .fontSize(AppType.caption.size).lineHeight(AppType.caption.lineHeight)
+              .maxFontScale(AppType.denseMaxFontScale).fontFamily(this.font())
+              .margin({ left: AppSpace.xs }).layoutWeight(1)
+              .maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis })
+            }.width('100%').alignItems(VerticalAlign.Center)
+            Text(this.relayCardSubtitle(relay, this.relayProbeRevision))
+              .fontSize(AppType.caption.size).lineHeight(AppType.caption.lineHeight)
+              .maxFontScale(AppType.denseMaxFontScale)
+              .fontColor(this.relayKeyNeedsAttention(relay, this.relayProbeRevision) ? this.pal().warning : this.pal().text3)
+              .fontFamily(this.font()).maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis })
           }.alignItems(HorizontalAlign.Start).layoutWeight(1)
 
           if (!this.isPC()) {
             SymbolGlyph($r('sys.symbol.chevron_right'))
-              .fontSize(14).fontColor([this.pal().text3])
+              .fontSize(this.breakpoint === 'sm' ? AppSize.iconSm : AppSize.iconMd).fontColor([this.pal().text3])
               .rotate({ angle: this.isRelayExpanded(relay.id) ? 90 : 0 })
-              .animation({ duration: 250, curve: Curve.FastOutSlowIn })
-              .margin({ left: 8, right: this.breakpoint !== 'sm' ? 10 : 0 })
+              .animation(AppMotion.spring(AppMotion.springSnappy()))
+              .margin({ left: AppSpace.md, right: AppSpace.xs })
           }
         }
         .layoutWeight(1)
-        .margin({ left: this.breakpoint === 'sm' ? 10 : 12 })
+        .margin({ left: this.breakpoint === 'sm' ? AppSpace.md : AppSpace.lg })
+        .focusable(true).focusBox(this.focusRing())
+        .accessibilityGroup(true).accessibilityRole(AccessibilityRoleType.BUTTON)
+        .accessibilityText(relay.displayName() + t('common.punct.comma_sep', undefined, '，', this.i18nRevision) + this.relayStatusLabel(relay) +
+          (this.isRelayExpanded(relay.id) ? t('rustdesk.shared.6d1b7f', undefined, '，已展开', this.i18nRevision) : t('rustdesk.shared.f62b97', undefined, '，已收起', this.i18nRevision)))
+        .onTouch((event: TouchEvent): void => { this.onCardTouch('relay:' + relay.id, event); })
         .onClick(() => {
           if (enableTap || !this.isPC()) { this.toggleRelayExpanded(relay.id); }
         })
 
         // Controls outside the expand hit target.
         if (!this.isPC() && this.breakpoint === 'sm') {
-          Button() {
-            SymbolGlyph($r('sys.symbol.bolt_fill')).fontSize(15).fontColor([this.accentColor])
-          }
-          .width(this.relayButtonSize()).height(this.relayButtonSize()).borderRadius(this.relayButtonSize() / 2)
-          .backgroundColor(this.pal().surface)
-          .enabled(!this.isRelayTesting(relay.id))
-          .accessibilityText(this.isRelayTesting(relay.id) ? '检测中' : '测试连接')
-          .onClick(() => { void this.doTestRelay(relay); })
-          .margin({ left: 6 })
+          this.relayTestButton(relay)
         }
-        if (this.breakpoint !== 'sm' || settingsVisualIsModern(this.visualStyle)) {
-          Button() {
-            Text('⋯').fontSize(18).fontColor(this.pal().text)
-          }
-          .width(this.relayButtonSize()).height(this.relayButtonSize()).borderRadius(this.relayButtonSize() / 2)
-          .padding(0).backgroundColor(this.pal().surface).accessibilityText('更多操作')
-          .bindPopup(this.menuVisibleRelayId === relay.id, {
-            builder: this.pcMenuBuilder(relay),
-            placement: Placement.BottomRight,
-            enableArrow: true,
-            popupColor: this.pal().card,
-            width: this.pcMenuWidth(),
-            onStateChange: (e: Object) => {
-              const ev: Record<string, boolean> = e as Record<string, boolean>;
-              if (!ev['isVisible']) { this.menuVisibleRelayId = ''; }
-            }
-          })
-          .onClick(() => {
-            animateTo({ duration: 200, curve: Curve.FastOutSlowIn }, () => {
-              this.menuVisibleRelayId = (this.menuVisibleRelayId === relay.id) ? '' : relay.id;
-            });
-          })
-          .margin({ left: 6 })
+        Column() {
+          AppIconButton({ symbol: $r('sys.symbol.dot_grid_2x2'), label: t('rustdesk.rustdeskrelaypage.77836d', undefined, '更多操作', this.i18nRevision), tone: AppIconTone.SURFACE,
+            diameter: AppSize.controlMd, iconSize: AppSize.iconSm,
+            onTap: (): void => { this.toggleRelayMenu(relay.id); } })
         }
+        .bindPopup(this.menuVisibleRelayId === relay.id, {
+          builder: this.pcMenuBuilder(relay),
+          placement: Placement.BottomRight,
+          enableArrow: true,
+          popupColor: this.pal().card,
+          width: this.pcMenuWidth(),
+          onStateChange: (e: Object) => {
+            const ev: Record<string, boolean> = e as Record<string, boolean>;
+            if (!ev['isVisible']) { this.menuVisibleRelayId = ''; }
+          }
+        })
+        .margin({ left: AppSpace.xs })
       }
       .width('100%')
 
@@ -2528,378 +3239,371 @@ export struct RustDeskRelayPage {
         Column() {
           // Server endpoints
           Column() {
-            this._cardInfoRow('ID', relay.idServer + ':' + relay.idServerPort)
-            this._cardInfoRow('Relay', relay.relayServer.trim() === '' ? '由 ID 服务器广播' :
-              relay.relayServer + ':' + relay.relayPort)
+            this._cardInfoRow('ID', rustDeskTransportLabel(relay.idServer, relay.idServerPort))
+            // Read directly: a @Builder given a plain value does not refresh when a key check lands.
+            Row() {
+              Text('Key').fontSize(AppType.caption.size).fontColor(this.pal().text3).fontFamily(this.font()).width(40)
+              Text(this.relayKeySummary(relay, this.relayProbeRevision)).fontSize(AppType.caption.size)
+                .fontColor(this.relayKeyNeedsAttention(relay, this.relayProbeRevision) ? this.pal().warning : this.pal().text2)
+                .fontFamily(this.font())
+                .textOverflow({ overflow: TextOverflow.Ellipsis }).maxLines(1).layoutWeight(1)
+            }.width('100%').padding({ top: AppSpace.xxs, bottom: AppSpace.xxs })
+            this._cardInfoRow('Relay', relay.relayServer.trim() === '' ? t('rustdesk.rustdeskrelaypage.a2b8ef', undefined, '由 ID 服务器自动分配', this.i18nRevision) :
+              rustDeskTransportLabel(relay.relayServer, relay.relayPort))
             if (relay.apiServer !== '') {
               this._cardInfoRow('API', relay.apiServer)
             }
           }
-          .width('100%').borderRadius(10).backgroundColor(this.pal().surface)
-          .padding({ left: 10, right: 10, top: 6, bottom: 6 }).margin({ top: 8 })
+          .width('100%').borderRadius(AppRadius.md).backgroundColor(this.pal().surface)
+          .padding({ left: AppSpace.md, right: AppSpace.md, top: AppSpace.sm, bottom: AppSpace.sm })
+          .margin({ top: AppSpace.md })
 
           // Account directory: keep manual credentials and Server Pro in one
           // clearly grouped surface so they read as different sources, not
           // two competing login cards.
           this.compactAccountDirectory(relay)
         }
-        .transition(
-          TransitionEffect.OPACITY
-            .animation({ duration: 250, curve: Curve.FastOutSlowIn })
-            .combine(
-              TransitionEffect.translate({ y: -8 })
-                .animation({ duration: 280, curve: curves.interpolatingSpring(0, 0.82, 260, 22) })
-            )
-        )
+        .transition(this.expandTransition())
       }
     }
     .width('100%')
-    .constraintSize({ minHeight: this.breakpoint === 'sm' ? 66 : 80 })
-    .padding(this.breakpoint === 'sm' ? 12 : 14)
-    .borderRadius(14)
-    .backgroundColor(this.pal().card)
+    .padding(AppSpace.lg)
+    .borderRadius(AppRadius.xl)
+    .backgroundColor(this.cardFill('relay:' + relay.id, this.pal().card))
     .backgroundBlurStyle(BlurStyle.Regular)
-    .border({ width: 0.5, color: this.pal().cardBorder, style: BorderStyle.Solid })
+    .border({ width: AppStroke.hairline, color: this.pal().cardBorder, style: BorderStyle.Solid })
+    .shadow(this.cardShadow('relay:' + relay.id))
+    .scale({ x: this.cardScale('relay:' + relay.id), y: this.cardScale('relay:' + relay.id) })
+    .animation(AppMotion.spring(AppMotion.springSnappy()))
+    .onHover((hovering: boolean): void => { this.onCardHover('relay:' + relay.id, hovering); })
   }
 
   @Builder _cardInfoRow(label: string, value: string) {
     Row() {
-      Text(label).fontSize(11).fontColor(this.pal().text3).fontFamily(this.font()).width(32)
-      Text(value).fontSize(12).fontColor(this.pal().text2).fontFamily(this.font())
+      Text(label).fontSize(AppType.caption.size).fontColor(this.pal().text3).fontFamily(this.font()).width(40)
+      Text(value).fontSize(AppType.caption.size).fontColor(this.pal().text2).fontFamily(this.font())
         .textOverflow({ overflow: TextOverflow.Ellipsis }).maxLines(1).layoutWeight(1)
-    }.width('100%').padding({ top: 2, bottom: 2 })
+    }.width('100%').padding({ top: AppSpace.xxs, bottom: AppSpace.xxs })
+  }
+
+  /** One signed-in (or signed-out) account of a relay: who, its state, 同步 and 管理. */
+  @Builder proAccountRow(relay: RustDeskRelayConfig, account: RustDeskProAccountState, fill: string) {
+    Row() {
+      SymbolGlyph($r('sys.symbol.person_crop_circle_fill')).fontSize(AppSize.iconSm)
+        .fontColor([this.proStatusColor(account)]).accessibilityLevel('no')
+      Column({ space: AppSpace.xxs }) {
+        Text(account.displayName.length > 0 ? account.displayName : account.username)
+          .fontSize(AppType.footnote.size).fontColor(this.pal().text).fontFamily(this.font())
+          .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+        Text(this.proStatusLabel(account) + ' · ' + account.serverUrl)
+          .fontSize(AppType.caption.size).fontColor(this.pal().text3).fontFamily(this.font())
+          .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+      }.alignItems(HorizontalAlign.Start).layoutWeight(1).margin({ left: AppSpace.md })
+      if (account.loginStatus === 'logged_in') {
+        AppButton({ label: this.proSyncingIds.indexOf(account.id) >= 0 ? t('rustdesk.rustdeskrelaypage.915d37', undefined, '正在同步…', this.i18nRevision) : t('rustdesk.rustdeskrelaypage.e88ab5', undefined, '同步', this.i18nRevision),
+          kind: AppButtonKind.TEXT, buttonSize: AppButtonSize.SM,
+          isEnabled: !(this.proSyncingIds.indexOf(account.id) >= 0),
+          onTap: (): void => { void this.doProSync(account.id); } })
+      }
+      AppButton({ label: t('rustdesk.rustdeskrelaypage.4989b5', undefined, '管理', this.i18nRevision), kind: AppButtonKind.TEXT, buttonSize: AppButtonSize.SM,
+        onTap: (): void => { this.openProAccountSheet(relay, account); } })
+    }
+    .width('100%').padding({ left: AppSpace.md, right: AppSpace.xxs, top: AppSpace.xxs, bottom: AppSpace.xxs })
+    .borderRadius(AppRadius.sm).backgroundColor(fill)
   }
 
   @Builder compactAccountDirectory(relay: RustDeskRelayConfig) {
-    Column() {
+    Column({ space: AppSpace.xs }) {
       Row() {
-        Text('账户与地址簿').fontSize(13).fontColor(this.pal().text3).fontFamily(this.font())
-          .fontWeight(FontWeight.Medium)
+        Text(t('rustdesk.rustdeskrelaypage.a4cc49', undefined, '账号与地址簿', this.i18nRevision)).fontSize(AppType.footnote.size).fontColor(this.pal().text3).fontFamily(this.font())
+          .fontWeight(AppWeight.medium)
         Blank()
-        Text(this.proAccountsForRelay(relay.id).length + ' 个 Pro 账户')
-          .fontSize(11).fontColor(this.pal().text3).fontFamily(this.font())
-        Text('新增账户').fontSize(11).fontColor(this.accentColor).fontFamily(this.font()).margin({ left: 10 })
-          .onClick((): void => { this.openNewProAccountSheet(relay); })
-      }.width('100%').margin({ bottom: 9 })
+        Text(tp('rustdesk.relay_account_count', this.proAccountsForRelay(relay.id).length, undefined, '{count} 个账号', this.i18nRevision))
+          .fontSize(AppType.caption.size).fontColor(this.pal().text3).fontFamily(this.font())
+        AppButton({ label: t('rustdesk.rustdeskrelaypage.91365d', undefined, '新增账号', this.i18nRevision), kind: AppButtonKind.TEXT, buttonSize: AppButtonSize.SM,
+          onTap: (): void => { this.openNewProAccountSheet(relay); } })
+      }.width('100%')
 
       Row() {
-        SymbolGlyph($r('sys.symbol.person_crop_circle_fill')).fontSize(16).fontColor([this.accentColor])
-        Column() {
-          Text('Server Pro 地址簿').fontSize(12).fontColor(this.pal().text).fontFamily(this.font())
-          Text(this.proAccountsForRelay(relay.id).length > 0 ? '同步云端主机并显示设备平台' : '用于同步云端主机与平台信息')
-            .fontSize(10).fontColor(this.pal().text3).fontFamily(this.font())
-        }.alignItems(HorizontalAlign.Start).layoutWeight(1).margin({ left: 8 })
-        Text(this.proAccountsForRelay(relay.id).length > 0 ? '管理' : '登录')
-          .fontSize(12).fontColor(this.accentColor).fontFamily(this.font())
-          .onClick(() => { this.openProAccountSheet(relay); })
-      }.width('100%').padding({ left: 10, right: 10, top: 8, bottom: 8 })
-        .borderRadius(9).backgroundColor(this.pal().card)
+        SymbolGlyph($r('sys.symbol.person_crop_circle_fill')).fontSize(AppSize.iconSm)
+          .fontColor([appUiAccentInk(this.accentColor, this.pal().text)]).accessibilityLevel('no')
+        Column({ space: AppSpace.xxs }) {
+          Text(this.addressBookHeading(relay)).fontSize(AppType.footnote.size).fontColor(this.pal().text)
+            .fontFamily(this.font())
+          Text(this.proAccountsForRelay(relay.id).length > 0 ? t('rustdesk.rustdeskrelaypage.6be93b', undefined, '同步设备列表并显示设备平台', this.i18nRevision) :
+            t('rustdesk.rustdeskrelaypage.f2d718', undefined, '支持 Server Pro 和 rustdesk-api 等兼容服务', this.i18nRevision))
+            .fontSize(AppType.caption.size).fontColor(this.pal().text3).fontFamily(this.font())
+        }.alignItems(HorizontalAlign.Start).layoutWeight(1).margin({ left: AppSpace.md })
+        AppButton({ label: this.proAccountsForRelay(relay.id).length > 0 ? t('rustdesk.rustdeskrelaypage.4989b5', undefined, '管理', this.i18nRevision) : t('rustdesk.rustdeskrelaypage.21f1e8', undefined, '登录', this.i18nRevision),
+          kind: AppButtonKind.TEXT, buttonSize: AppButtonSize.SM,
+          onTap: (): void => { this.openProAccountSheet(relay); } })
+      }.width('100%').padding({ left: AppSpace.md, right: AppSpace.xxs, top: AppSpace.xxs, bottom: AppSpace.xxs })
+        .borderRadius(AppRadius.sm).backgroundColor(this.pal().card)
 
       if (this.proAccountsForRelay(relay.id).length === 0) {
-        Text('尚未连接 Server Pro 地址簿')
-          .fontSize(11).fontColor(this.pal().text3).fontFamily(this.font())
-          .width('100%').textAlign(TextAlign.Center).padding({ top: 8, bottom: 2 })
+        Text(t('rustdesk.rustdeskrelaypage.5b0f24', undefined, '尚未登录地址簿', this.i18nRevision))
+          .fontSize(AppType.caption.size).fontColor(this.pal().text3).fontFamily(this.font())
+          .width('100%').textAlign(TextAlign.Center).padding({ top: AppSpace.md, bottom: AppSpace.xxs })
       }
       ForEach(this.proAccountsForRelay(relay.id), (account: RustDeskProAccountState) => {
-        Row() {
-          SymbolGlyph($r('sys.symbol.person_crop_circle_fill')).fontSize(15).fontColor([this.proStatusColor(account)])
-          Column() {
-            Text(account.displayName.length > 0 ? account.displayName : account.username)
-              .fontSize(13).fontColor(this.pal().text).fontFamily(this.font())
-            Text(this.proStatusLabel(account) + ' · ' + account.serverUrl)
-              .fontSize(10).fontColor(this.pal().text3).fontFamily(this.font())
-              .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
-          }.alignItems(HorizontalAlign.Start).layoutWeight(1).margin({ left: 7 })
-          if (account.loginStatus === 'logged_in') {
-            Text(this.proSyncingIds.indexOf(account.id) >= 0 ? '同步中…' : '同步').fontSize(11)
-              .fontColor(this.proSyncingIds.indexOf(account.id) >= 0 ? this.pal().text3 : this.accentColor)
-              .fontFamily(this.font()).margin({ right: 8 })
-              .onClick(() => { void this.doProSync(account.id); })
-          }
-          Text('管理').fontSize(11).fontColor(this.accentColor).fontFamily(this.font())
-            .onClick(() => { this.openProAccountSheet(relay, account); })
-        }
-        .width('100%').padding({ left: 9, right: 9, top: 7, bottom: 7 })
-        .borderRadius(9).backgroundColor(this.pal().surface).margin({ top: 4 })
+        this.proAccountRow(relay, account, this.pal().surface)
       }, (account: RustDeskProAccountState): string =>
         account.id + ':' + this.proViewRevision.toString())
     }
-    .width('100%').borderRadius(12).backgroundColor(this.pal().surface)
-    .padding(10).margin({ top: 12, bottom: 14 })
+    .width('100%').borderRadius(AppRadius.lg).backgroundColor(this.pal().surface)
+    .padding(AppSpace.md).margin({ top: AppSpace.lg, bottom: AppSpace.xs })
   }
 
   @Builder proAccountSection(relay: RustDeskRelayConfig) {
-    Column() {
+    Column({ space: AppSpace.xs }) {
       Row() {
-        Row() {
-          SymbolGlyph($r('sys.symbol.person_crop_circle_fill')).fontSize(16).fontColor([this.accentColor])
-          Text('Server Pro 地址簿').fontSize(13).fontColor(this.pal().text3).fontFamily(this.font()).margin({ left: 6 })
+        Row({ space: AppSpace.sm }) {
+          SymbolGlyph($r('sys.symbol.person_crop_circle_fill')).fontSize(AppSize.iconSm)
+            .fontColor([appUiAccentInk(this.accentColor, this.pal().text)]).accessibilityLevel('no')
+          Text(this.addressBookHeading(relay)).fontSize(AppType.footnote.size).fontColor(this.pal().text3)
+            .fontFamily(this.font())
         }
         Blank()
-        Text('新增账户').fontSize(13).fontColor(this.accentColor).fontFamily(this.font())
-          .onClick(() => { this.openNewProAccountSheet(relay); })
-      }.width('100%').margin({ bottom: 7 })
+        AppButton({ label: t('rustdesk.rustdeskrelaypage.91365d', undefined, '新增账号', this.i18nRevision), kind: AppButtonKind.TEXT, buttonSize: AppButtonSize.SM,
+          onTap: (): void => { this.openNewProAccountSheet(relay); } })
+      }.width('100%')
       if (this.proAccountsForRelay(relay.id).length === 0) {
-        Text('Server Pro 地址簿未连接').fontSize(12).fontColor(this.pal().text3).fontFamily(this.font())
-          .width('100%').textAlign(TextAlign.Center).padding({ top: 8, bottom: 8 })
+        Text(t('rustdesk.rustdeskrelaypage.5b0f24', undefined, '尚未登录地址簿', this.i18nRevision)).fontSize(AppType.caption.size).fontColor(this.pal().text3).fontFamily(this.font())
+          .width('100%').textAlign(TextAlign.Center).padding({ top: AppSpace.md, bottom: AppSpace.md })
       }
       ForEach(this.proAccountsForRelay(relay.id), (account: RustDeskProAccountState) => {
-        Row() {
-          SymbolGlyph($r('sys.symbol.person_crop_circle_fill')).fontSize(15).fontColor([this.proStatusColor(account)])
-          Column() {
-            Text(account.displayName.length > 0 ? account.displayName : account.username)
-              .fontSize(13).fontColor(this.pal().text).fontFamily(this.font())
-            Text(this.proStatusLabel(account) + ' · ' + account.serverUrl)
-              .fontSize(10).fontColor(this.pal().text3).fontFamily(this.font())
-              .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
-          }.alignItems(HorizontalAlign.Start).layoutWeight(1).margin({ left: 7 })
-          if (account.loginStatus === 'logged_in') {
-            Text(this.proSyncingIds.indexOf(account.id) >= 0 ? '同步中…' : '同步').fontSize(11)
-              .fontColor(this.proSyncingIds.indexOf(account.id) >= 0 ? this.pal().text3 : this.accentColor)
-              .fontFamily(this.font()).margin({ right: 8 })
-              .onClick(() => { void this.doProSync(account.id); })
-          }
-          Text('管理').fontSize(11).fontColor(this.accentColor).fontFamily(this.font())
-            .onClick(() => { this.openProAccountSheet(relay, account); })
-        }
-        .width('100%').padding({ left: 9, right: 9, top: 7, bottom: 7 })
-        .borderRadius(9).backgroundColor(this.pal().card).margin({ bottom: 3 })
+        this.proAccountRow(relay, account, this.pal().card)
       }, (account: RustDeskProAccountState): string =>
         account.id + ':' + this.proViewRevision.toString())
     }
-    .width('100%').borderRadius(10).backgroundColor(this.pal().surface).padding(10).margin({ bottom: 14 })
+    .width('100%').borderRadius(AppRadius.md).backgroundColor(this.pal().surface).padding(AppSpace.md)
+    .margin({ bottom: AppSpace.lg })
   }
 
   // ==================== Title Bar ====================
 
   @Builder TitleBarOverlay() {
     Stack() {
+      if (this.embeddedHeaderBody <= 0) {
       Column() {
         Row().width('100%').height(this.topSafeH() + this.titleOffsetY())
         Row() {
-          Text('中继服务器').fontSize(27).fontWeight(FontWeight.Bold)
-            .fontColor(this.pal().text).fontFamily(this.font())
+          Text(t('rustdesk.rustdeskrelaypage.3ce790', undefined, '中继服务器', this.i18nRevision)).fontSize(AppType.title1.size).lineHeight(AppType.title1.lineHeight)
+            .fontWeight(AppWeight.bold).fontColor(this.pal().text).fontFamily(this.font())
+            .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
           Blank()
-        }.width('100%').padding({ left: 24, right: 24, bottom: 8 })
+        }.width('100%').padding({ left: AppSpace.xxxl, right: AppSpace.xxxl, bottom: AppSpace.md })
       }.width('100%').backgroundColor(Color.Transparent)
+      }
     }.width('100%').height(this.titleBarH()).hitTestBehavior(HitTestMode.Transparent)
   }
 
-  // ==================== Sheets (unchanged from original) ====================
+  // ==================== Sheets ====================
 
   @Builder relayEditSheet() {
     Column() {
-      Row() {
+      Row({ space: AppSpace.sm }) {
         // Reached through 添加中继服务器's picker: back returns there, as the host-add flows do.
         if (this.relayFormFromPicker && this.editingRelayId === '') {
-          Button() { SymbolGlyph($r('sys.symbol.chevron_left')).fontSize(18).fontColor([this.pal().text2]) }
-            .width(36).height(36).borderRadius(18).padding(0).backgroundColor(this.pal().surface)
-            .margin({ right: 10 }).enabled(!this.relaySaving).accessibilityText('返回协议')
-            .onClick((): void => { this.relayFormFromPicker = false; this.sheetContent = 5; })
+          AppIconButton({ symbol: $r('sys.symbol.chevron_left'), label: t('rustdesk.rustdeskrelaypage.1dc375', undefined, '返回协议', this.i18nRevision), tone: AppIconTone.SURFACE,
+            isEnabled: !this.relaySaving,
+            onTap: (): void => { this.relayFormFromPicker = false; this.sheetContent = 5; } })
         }
-        Text(this.editingRelayId !== '' ? '编辑 RustDesk 中继' : '添加 RustDesk 中继')
-          .fontSize(19).fontWeight(FontWeight.Bold).fontColor(this.pal().text).fontFamily(this.font())
+        AppSheetHeader({ title: this.editingRelayId !== '' ? t('rustdesk.rustdeskrelaypage.e6cc93', undefined, '编辑 RustDesk 中继', this.i18nRevision) : t('rustdesk.rustdeskrelaypage.79e807', undefined, '添加 RustDesk 中继', this.i18nRevision),
+          subtitle: t('rustdesk.rustdeskrelaypage.3a59ab', undefined, '填写服务器地址和 Key 即可连接；地址簿同步是可选项。', this.i18nRevision), horizontalPadding: 0,
+          // 取消 is off while saving; so is ✕.
+          closeEnabled: !this.relaySaving,
+          onClose: (): void => { if (!this.relaySaving) { this.closeSheetByUser(); } } })
           .layoutWeight(1)
-      }.width('100%')
-      Text('默认只需 ID 服务器和 Key；Relay/API 可按服务器能力在高级设置中补充。')
-        .fontSize(11).fontColor(this.pal().text3).fontFamily(this.font())
-        .width('100%').lineHeight(17).margin({ top: 5, bottom: 14 })
+      }.width('100%').margin({ bottom: AppSpace.md })
       Scroll() {
         Column() {
-          Button('粘贴 RustDesk 加密配置')
-            .width('100%').height(36).fontSize(13).backgroundColor(this.pal().surface)
-            .fontColor(this.accentColor).borderRadius(8).enabled(!this.importingRelayConfig)
-            .margin({ bottom: 6 }).onClick((): void => { this.pasteConfigDirty = false; this.sheetContent = 9; })
-          Button('从文件导入配置')
-            .width('100%').height(32).fontSize(12).backgroundColor(this.pal().surface)
-            .fontColor(this.pal().text2).borderRadius(8).enabled(!this.importingRelayConfig)
-            .margin({ bottom: 10 }).onClick((): void => { void this.importRelayConfig(); })
-          this._f({ label: '服务器地址', hint: 'hbbs.example.com', value: this.formIdServer, onChange: (v: string): void => { this.formIdServer = v; } })
-          Button() {
-            Row() {
-              Text('AUTO').fontSize(12).fontWeight(FontWeight.Bold)
-                .fontColor(this.formKeyMode === 'auto' ? appUiOnAccentText(this.accentColor) : this.accentColor)
-                .width(44)
-              Column() {
-                Text(this.formKeyMode === 'auto' ? '自动识别（推荐）' : '切换为自动识别')
-                  .fontSize(14).fontWeight(FontWeight.Medium)
-                  .fontColor(this.formKeyMode === 'auto' ? appUiOnAccentText(this.accentColor) : this.pal().text)
-                  .width('100%').textAlign(TextAlign.Start)
-                Text('兼容官方公钥、64 字节服务器密钥和旧版 -k 文本')
-                  .fontSize(10)
-                  .fontColor(this.formKeyMode === 'auto' ? appUiOnAccentText(this.accentColor) : this.pal().text3)
-                  .width('100%').textAlign(TextAlign.Start).margin({ top: 3 })
-              }.alignItems(HorizontalAlign.Start).layoutWeight(1)
-              Text(this.formKeyMode === 'auto' ? '已选' : '兼容模式')
-                .fontSize(11)
-                .fontColor(this.formKeyMode === 'auto' ? appUiOnAccentText(this.accentColor) : this.pal().text3)
-            }.width('100%').alignItems(VerticalAlign.Center)
-          }
-          .width('100%').height(58).padding({ left: 12, right: 12 })
-          .borderRadius(12)
-          .backgroundColor(this.formKeyMode === 'auto' ? this.accentColor : this.pal().surface)
-          .border({ width: 0.5, color: this.formKeyMode === 'auto' ? this.accentColor : this.pal().divider })
-          .margin({ bottom: 10 })
-          .onClick((): void => { this.formKeyMode = 'auto'; })
-          this._f({ label: this.formKeyMode === 'shared_access_key' ? '共享密钥' :
-            (this.formKeyMode === 'server_public_key' ? '服务器公钥' : '服务器 Key'),
-            hint: this.formKeyMode === 'shared_access_key' ? '与服务器启动参数 -k 的值完全一致' :
-              (this.formKeyMode === 'server_public_key' ? '服务商提供的 .pub 公钥或 64 字节 KEY' : '粘贴公钥、服务器 KEY 或旧版 -k 文本'),
-            value: this.formKey, onChange: (v: string) => { this.formKey = v; }, password: this.formKeyMode === 'shared_access_key' })
-          Text(this.formKeyDescription())
-            .fontSize(10).fontColor(this.pal().text3).fontFamily(this.font()).width('100%')
-            .lineHeight(15).margin({ top: -5, bottom: 8 })
+          Row({ space: AppSpace.md }) {
+            AppButton({ label: t('rustdesk.rustdeskrelaypage.8c5377', undefined, '粘贴配置', this.i18nRevision), kind: AppButtonKind.TONAL, buttonSize: AppButtonSize.SM, stretch: true,
+              isEnabled: !this.importingRelayConfig && !this.relayKeyChecking,
+              onTap: (): void => { this.pasteConfigDirty = false; this.sheetContent = 9; } })
+              .layoutWeight(1)
+            AppButton({ label: t('rustdesk.rustdeskrelaypage.58333d', undefined, '从文件导入', this.i18nRevision), kind: AppButtonKind.TONAL, buttonSize: AppButtonSize.SM, stretch: true,
+              isEnabled: !this.importingRelayConfig && !this.relayKeyChecking,
+              loading: this.importingRelayConfig,
+              onTap: (): void => { void this.importRelayConfig(); } })
+              .layoutWeight(1)
+          }.width('100%').margin({ bottom: AppSpace.xl })
 
-          Button(this.showRelayAdvanced ? '收起高级设置' : '展开高级设置')
-            .width('100%').height(34).fontSize(12).borderRadius(8)
-            .backgroundColor(this.pal().surface).fontColor(this.accentColor)
-            .onClick((): void => { this.showRelayAdvanced = !this.showRelayAdvanced; })
+          this._sectionTitle(t('rustdesk.rustdeskrelaypage.30d94c', undefined, '服务器', this.i18nRevision))
+          this._f({ label: t('rustdesk.rustdeskrelaypage.4c1d7d', undefined, 'ID 服务器地址', this.i18nRevision), hint: t('rustdesk.rustdeskrelaypage.76a84a', undefined, 'hbbs.example.com 或 IP', this.i18nRevision), value: this.formIdServer,
+            onChange: (v: string): void => { this.formIdServer = v; } })
+          this._f({ label: this.formKeyMode === 'shared_access_key' ? t('rustdesk.rustdeskrelaypage.4ecf01', undefined, '共享密钥（-k）', this.i18nRevision) : 'Key',
+            hint: this.formKeyMode === 'shared_access_key' ? t('rustdesk.rustdeskrelaypage.33645f', undefined, '与服务器启动参数 -k 的值完全一致', this.i18nRevision) :
+              t('rustdesk.rustdeskrelaypage.f03b49', undefined, '粘贴服务器 id_ed25519.pub 中的公钥', this.i18nRevision),
+            value: this.formKey, onChange: (v: string) => { this.formKey = v; this.clearRelayKeyVerdict(); },
+            password: this.formKeyMode === 'shared_access_key' })
+          Text(this.formKeyStatus())
+            .fontSize(AppType.caption.size).lineHeight(AppType.caption.lineHeight)
+            .fontColor(this.toneColor(this.formKeyStatusTone())).fontFamily(this.font())
+            .width('100%').margin({ top: -AppSpace.sm, bottom: AppSpace.md })
+          if (this.relayKeyChecking || this.relayKeyVerdict !== '') {
+            Row({ space: AppSpace.sm }) {
+              if (this.relayKeyChecking) {
+                LoadingProgress().width(AppSize.iconSm).height(AppSize.iconSm)
+                  .color(appUiAccentInk(this.accentColor, this.pal().text))
+              } else {
+                SymbolGlyph(this.relayKeyVerdict === 'accepted' ? $r('sys.symbol.checkmark_circle_fill') :
+                  $r('sys.symbol.exclamationmark_circle_fill'))
+                  .fontSize(AppSize.iconSm).fontColor([this.relayKeyVerdictColor(this.relayKeyVerdict)])
+              }
+              Text(this.relayKeyChecking ? t('rustdesk.rustdeskrelaypage.d6157a', undefined, '已保存，正在向服务器验证 Key…', this.i18nRevision) : this.relayKeyVerdictMessage)
+                .fontSize(AppType.footnote.size).lineHeight(AppType.footnote.lineHeight)
+                .fontColor(this.relayKeyChecking ? this.pal().text2 : this.relayKeyVerdictColor(this.relayKeyVerdict))
+                .fontFamily(this.font()).layoutWeight(1)
+            }.width('100%').padding(AppSpace.md).borderRadius(AppRadius.sm).alignItems(VerticalAlign.Top)
+            .backgroundColor(this.pal().surface)
+            .margin({ bottom: AppSpace.md })
+            .transition(AppMotion.fadeTransition())
+          }
+
+          this._sectionTitle(t('rustdesk.rustdeskrelaypage.fce3e4', undefined, '地址簿（可选）', this.i18nRevision))
+          Column() {
+            SlidingSegment({ labels: [t('rustdesk.rustdeskrelaypage.c3f69f', undefined, '不使用', this.i18nRevision), t('rustdesk.rustdeskrelaypage.40933f', undefined, '同步地址簿', this.i18nRevision), 'Server Pro'], selected: this.addressBookModeIndex(),
+              tone: SlidingSegmentTone.ACCENT, a11yPrefix: t('rustdesk.rustdeskrelaypage.c8cf2a', undefined, '地址簿：', this.i18nRevision),
+              onSelect: (index: number): void => { this.selectAddressBookMode(this.addressBookModeAt(index)); } })
+          }.width('100%').margin({ bottom: AppSpace.sm })
+          Text(this.addressBookModeDescription(this.formAddressBookMode()))
+            .fontSize(AppType.caption.size).lineHeight(AppType.caption.lineHeight)
+            .fontColor(this.pal().text3).fontFamily(this.font())
+            .width('100%').margin({ bottom: AppSpace.md })
+          if (this.formAddressBookMode() !== 'none') {
+            this._f({ label: t('rustdesk.rustdeskrelaypage.7ea31b', undefined, '地址簿 API 地址', this.i18nRevision), hint: 'http://hbbs.example.com:21114', value: this.formApiServer,
+              onChange: (v: string): void => { this.formApiServer = v; } })
+            Text(t('rustdesk.rustdeskrelaypage.030d6e', undefined, '保存后点击「登录地址簿」，用账号密码登录并同步设备列表。', this.i18nRevision))
+              .fontSize(AppType.caption.size).lineHeight(AppType.caption.lineHeight)
+              .fontColor(this.pal().text3).fontFamily(this.font())
+              .width('100%').margin({ top: -AppSpace.sm, bottom: AppSpace.md })
+          }
+
+          Row({ space: AppSpace.xs }) {
+            Text(this.showRelayAdvanced ? t('rustdesk.rustdeskrelaypage.3d70d5', undefined, '收起高级设置', this.i18nRevision) : t('rustdesk.rustdeskrelaypage.cbcacd', undefined, '高级设置（端口、中继、Key 类型）', this.i18nRevision))
+              .fontSize(AppType.footnote.size).fontWeight(AppWeight.medium)
+              .fontColor(appUiAccentInk(this.accentColor, this.pal().text)).fontFamily(this.font())
+            SymbolGlyph($r('sys.symbol.chevron_down')).fontSize(AppSize.iconXs)
+              .fontColor([appUiAccentInk(this.accentColor, this.pal().text)])
+              .rotate({ angle: this.showRelayAdvanced ? 180 : 0 })
+              .animation(AppMotion.spring(AppMotion.springSnappy()))
+          }.width('100%').constraintSize({ minHeight: AppSize.minTouchTarget })
+          .focusable(true).focusBox(this.focusRing())
+          .accessibilityGroup(true).accessibilityRole(AccessibilityRoleType.BUTTON)
+          .accessibilityText(this.showRelayAdvanced ? t('rustdesk.rustdeskrelaypage.3d70d5', undefined, '收起高级设置', this.i18nRevision) : t('rustdesk.rustdeskrelaypage.766376', undefined, '高级设置，端口、中继、Key 类型', this.i18nRevision))
+          .onClick((): void => {
+            this.getUIContext().animateTo(AppMotion.spring(AppMotion.springStandard()), (): void => {
+              this.showRelayAdvanced = !this.showRelayAdvanced;
+            });
+          })
 
           if (this.showRelayAdvanced) {
             Column() {
-              Text('连接端点').fontSize(11).fontWeight(FontWeight.Medium)
-                .fontColor(this.pal().text2).width('100%').margin({ bottom: 8 })
-              this._f({ label: 'ID 服务器端口', hint: '21116', value: this.formIdPortText, onChange: (v: string): void => { this.formIdPortText = v; } })
-              this._f({ label: 'Relay 覆盖地址（留空由 ID 服务器提供）', hint: 'hbbr.example.com', value: this.formRelayServer, onChange: (v: string): void => { this.formRelayServer = v; } })
-              this._f({ label: 'Relay 端口（无广播端口时作为回退）', hint: '21117', value: this.formRelayPortText, onChange: (v: string): void => { this.formRelayPortText = v; } })
-              Text('当前支持原始 TCP 中继；仅 WS/WSS 或 HTTPS 反向代理的入口需要服务商提供 TCP 端口。')
-                .fontSize(10).fontColor(this.pal().text3).width('100%').lineHeight(15).margin({ bottom: 10 })
-              this._f({ label: '地址簿 / Server Pro API 地址（可选）', hint: 'https://api.example.com', value: this.formApiServer, onChange: (v: string): void => { this.formApiServer = v; } })
+              this._f({ label: t('rustdesk.rustdeskrelaypage.026224', undefined, 'ID 服务器端口', this.i18nRevision), hint: '21116', value: this.formIdPortText, onChange: (v: string): void => { this.formIdPortText = v; } })
+              this._f({ label: t('rustdesk.rustdeskrelaypage.740bc4', undefined, '中继地址（留空由 ID 服务器自动分配）', this.i18nRevision), hint: 'hbbr.example.com', value: this.formRelayServer, onChange: (v: string): void => { this.formRelayServer = v; } })
+              this._f({ label: t('rustdesk.rustdeskrelaypage.bf97b1', undefined, '中继端口', this.i18nRevision), hint: '21117', value: this.formRelayPortText, onChange: (v: string): void => { this.formRelayPortText = v; } })
+              Text(t('rustdesk.rustdeskrelaypage.016622', undefined, '支持 TCP 和完整 ws://、wss:// 入口（保留路径，URL 端口优先）。WS/WSS 的 ID 与中继入口通常不同，请分别向服务商核对；HTTPS 网页/API 地址不能代替中继入口。WSS 需要有效可信证书。', this.i18nRevision))
+                .fontSize(AppType.caption.size).lineHeight(AppType.caption.lineHeight).fontColor(this.pal().text3)
+                .fontFamily(this.font()).width('100%').margin({ bottom: AppSpace.lg })
 
-              Text('密钥类型').fontSize(11).fontColor(this.pal().text2).margin({ bottom: 4 })
-              Row() {
-                Button('服务器公钥').layoutWeight(1).height(32).fontSize(12).borderRadius(8)
-                  .backgroundColor(this.formKeyMode === 'server_public_key' ? this.accentColor : this.pal().surface)
-                  .fontColor(this.formKeyMode === 'server_public_key' ? appUiOnAccentText(this.accentColor) : this.pal().text2)
-                  .onClick((): void => {
-                    this.formKeyMode = 'server_public_key';
-                    if (this.formControlPlaneProfile === 'oss_shared_access_key') {
-                      this.formControlPlaneProfile = 'oss_key_only';
-                    }
-                  })
-                Button('共享密钥（-k）').layoutWeight(1).height(32).fontSize(12).borderRadius(8).margin({ left: 6 })
-                  .backgroundColor(this.formKeyMode === 'shared_access_key' ? this.accentColor : this.pal().surface)
-                  .fontColor(this.formKeyMode === 'shared_access_key' ? appUiOnAccentText(this.accentColor) : this.pal().text2)
-                  .onClick((): void => {
-                    this.formKeyMode = 'shared_access_key';
-                    if (this.formControlPlaneProfile === 'oss_key_only') {
-                      this.formControlPlaneProfile = 'oss_shared_access_key';
-                    }
-                  })
-              }.width('100%').margin({ bottom: 4 })
-              Text('自动识别按钮位于基础流程；只有服务商明确要求特殊 Key 时才在此切换。')
-                .fontSize(10).fontColor(this.pal().text3).width('100%').lineHeight(15).margin({ bottom: 10 })
+              this._sectionTitle(t('rustdesk.rustdeskrelaypage.0cb003', undefined, 'Key 类型', this.i18nRevision))
+              Column() {
+                SlidingSegment({ labels: [t('rustdesk.rustdeskrelaypage.34f7dc', undefined, '自动识别', this.i18nRevision), t('rustdesk.rustdeskrelaypage.ce3490', undefined, '服务器公钥', this.i18nRevision), t('rustdesk.rustdeskrelaypage.972b55', undefined, '共享密钥 -k', this.i18nRevision)], selected: this.keyModeIndex(),
+                  tone: SlidingSegmentTone.ACCENT, a11yPrefix: t('rustdesk.rustdeskrelaypage.755925', undefined, 'Key 类型：', this.i18nRevision),
+                  onSelect: (index: number): void => { this.selectKeyMode(this.keyModeAt(index)); } })
+              }.width('100%').margin({ bottom: AppSpace.sm })
+              Text(t('rustdesk.rustdeskrelaypage.5c82ad', undefined, '一般保持「自动识别」。只有服务商明确说明 -k 是自定义文本时才选共享密钥。', this.i18nRevision))
+                .fontSize(AppType.caption.size).lineHeight(AppType.caption.lineHeight).fontColor(this.pal().text3)
+                .fontFamily(this.font()).width('100%').margin({ bottom: AppSpace.lg })
 
-              Text('服务器类型').fontSize(11).fontColor(this.pal().text2).margin({ bottom: 4 })
-              Row() {
-                Button('开源版').layoutWeight(1).height(32).fontSize(11).borderRadius(8)
-                  .backgroundColor(this.formControlPlaneProfile === 'oss_key_only' ||
-                    this.formControlPlaneProfile === 'oss_shared_access_key' ?
-                    this.accentColor : this.pal().surface)
-                  .fontColor(this.formControlPlaneProfile === 'oss_key_only' ||
-                    this.formControlPlaneProfile === 'oss_shared_access_key' ?
-                    appUiOnAccentText(this.accentColor) : this.pal().text2)
-                  .onClick((): void => { this.formControlPlaneProfile = 'oss_key_only'; this.relayKind = 'oss'; })
-                Button('仅地址簿').layoutWeight(1).height(32).fontSize(11).borderRadius(8).margin({ left: 6 })
-                  .backgroundColor(this.formControlPlaneProfile === 'third_party_api_only' ?
-                    this.accentColor : this.pal().surface)
-                  .fontColor(this.formControlPlaneProfile === 'third_party_api_only' ?
-                    appUiOnAccentText(this.accentColor) : this.pal().text2)
-                  .onClick((): void => {
-                    this.formControlPlaneProfile = 'third_party_api_only'; this.relayKind = 'advanced';
-                  })
-              }.width('100%').margin({ bottom: 5 })
-              Row() {
-                Button('官方 Server Pro').layoutWeight(1).height(32).fontSize(11).borderRadius(8)
-                  .backgroundColor(this.formControlPlaneProfile === 'official_server_pro_token' ?
-                    this.accentColor : this.pal().surface)
-                  .fontColor(this.formControlPlaneProfile === 'official_server_pro_token' ?
-                    appUiOnAccentText(this.accentColor) : this.pal().text2)
-                  .onClick((): void => {
-                    this.formControlPlaneProfile = 'official_server_pro_token'; this.relayKind = 'pro';
-                  })
-                Button('第三方服务').layoutWeight(1).height(32).fontSize(11)
-                  .borderRadius(8).margin({ left: 6 })
-                  .backgroundColor(this.formControlPlaneProfile === 'third_party_control_plane' ?
-                    this.accentColor : this.pal().surface)
-                  .fontColor(this.formControlPlaneProfile === 'third_party_control_plane' ?
-                    appUiOnAccentText(this.accentColor) : this.pal().text2)
-                  .onClick((): void => {
-                    this.formControlPlaneProfile = 'third_party_control_plane'; this.relayKind = 'advanced';
-                  })
-              }.width('100%').margin({ bottom: 4 })
-              Text('第三方服务：只有账号、地址簿地址、服务器地址和密钥都和登录时一致，才会在连接时使用登录凭证；有任何不一致就不发送。')
-                .fontSize(10).fontColor(this.pal().text3).width('100%').lineHeight(15)
-                .margin({ bottom: 5 })
-              Text(rustDeskControlPlaneProfileLabel(this.formControlPlaneProfile) + '：' +
-                rustDeskControlPlaneProfileDescription(this.formControlPlaneProfile))
-                .fontSize(10).fontColor(this.pal().text3).width('100%').lineHeight(15)
-            }.width('100%').padding({ top: 12 })
+              if (this.formAddressBookMode() === 'sync') {
+                Column() {
+                  AppSettingsSwitchRow({ title: t('rustdesk.rustdeskrelaypage.d78ee7', undefined, '连接时附带账号令牌', this.i18nRevision),
+                    detail: t('rustdesk.rustdeskrelaypage.bc3890', undefined, '仅当第三方服务要求「登录后才能连接」时开启；账号、地址或 Key 与登录时不一致就不会发送。', this.i18nRevision),
+                    isOn: this.formControlPlaneProfile === 'third_party_control_plane',
+                    onChange: (on: boolean): void => {
+                      this.formControlPlaneProfile = on ? 'third_party_control_plane' : 'third_party_api_only';
+                      this.relayKind = 'advanced';
+                    } })
+                }.width('100%').borderRadius(AppRadius.lg).backgroundColor(this.pal().surface)
+                .margin({ bottom: AppSpace.sm })
+              }
+            }.width('100%').padding({ top: AppSpace.xs })
+            .transition(this.expandTransition())
           }
 
           if (this.formTestResult !== '') {
-            Text(this.formTestResult).fontSize(12)
-              .fontColor(this.formTestOk ? this.pal().success : this.pal().danger)
-              .width('100%').margin({ top: 10 })
+            Column() {
+              AppBanner({ kind: this.formTestOk ? AppBannerKind.SUCCESS : AppBannerKind.ERROR,
+                message: this.formTestResult })
+            }.width('100%').margin({ top: AppSpace.md })
           }
           if (this.relaySaveError !== '') {
             Column() {
-              Text(this.relaySaveError).fontSize(12).fontColor(this.pal().danger)
-                .fontFamily(this.font()).width('100%')
-              if (this.relaySaveRecovery === 'unlock') {
-                Text('请先在“数据安全”中解锁；返回后草稿仍会保留。')
-                  .fontSize(11).fontColor(this.pal().text2).fontFamily(this.font())
-                  .width('100%').margin({ top: 4 })
-              } else if (this.relaySaveRecovery === 'wait_for_restore') {
-                Text('等待恢复完成后点击重试；无需重新填写。')
-                  .fontSize(11).fontColor(this.pal().text2).fontFamily(this.font())
-                  .width('100%').margin({ top: 4 })
-              } else if (this.relaySaveRecovery === 'review_account') {
-                Text('该记录属于另一账号；请切回原账号，或关闭后重新添加。')
-                  .fontSize(11).fontColor(this.pal().text2).fontFamily(this.font())
-                  .width('100%').margin({ top: 4 })
-              }
-              if (this.relaySaveDiagnostic !== '') {
-                Text('复制诊断信息').fontSize(12).fontColor(this.accentColor).margin({ top: 6 })
-                  .padding({ top: 4, bottom: 4 })
-                  .onClick((): void => { this.copyDiagnostic(this.relaySaveDiagnostic); })
-              }
-            }.width('100%').padding(10).borderRadius(8)
-              .backgroundColor(this.pal().danger + '12').margin({ top: 6 })
+              AppBanner({ kind: AppBannerKind.ERROR, title: this.relaySaveError,
+                message: this.relaySaveRecoveryHint(),
+                actionLabel: this.relaySaveDiagnostic !== '' ? t('rustdesk.rustdeskrelaypage.cd93d4', undefined, '复制诊断信息', this.i18nRevision) : '',
+                onAction: (): void => { this.copyDiagnostic(this.relaySaveDiagnostic); } })
+            }.width('100%').margin({ top: AppSpace.sm })
           }
           if (this.relaySaving) {
             Text(relaySaveStageLabel(this.relaySaveStage))
-              .fontSize(11).fontColor(this.accentColor)
+              .fontSize(AppType.caption.size).fontColor(appUiAccentInk(this.accentColor, this.pal().text))
               .fontFamily(this.font()).width('100%')
-              .margin({ top: 8 })
+              .margin({ top: AppSpace.md })
           }
-          Column().height(18)
+          Column().height(AppSpace.xl)
         }.width('100%')
       }.width('100%').constraintSize({ maxHeight: this.sheetScrollMaxHeight() })
         .scrollBar(BarState.Auto).edgeEffect(EdgeEffect.Spring).align(Alignment.Top)
 
-      Row() {
-        Button('取消').layoutWeight(1).height(44).fontSize(14).borderRadius(11)
-          .backgroundColor(this.pal().surface).fontColor(this.pal().text2)
-          .enabled(!this.relaySaving).onClick((): void => { this.closeSheetByUser(); })
-        Button(this.relaySaving ? '保存中…' :
-          (this.relaySaveError === '' ? '保存到本机' : '重试保存'))
-          .layoutWeight(1).height(44).fontSize(14).fontWeight(FontWeight.Medium)
-          .backgroundColor(this.relaySaving ? this.pal().text3 : this.accentColor)
-          .fontColor(this.relaySaving ? Color.White : appUiOnAccentText(this.accentColor)).borderRadius(11).margin({ left: 10 })
-          .enabled(!this.relaySaving).onClick((): void => { this.doSaveRelay(); })
-      }.width('100%').margin({ top: 10 })
+      Row({ space: AppSpace.md }) {
+        if (this.relayKeyVerdict === 'rejected' && this.relayFormSnapshot() === this.relayFormBaseline) {
+          // Already saved: the user may keep it (e.g. the server Key is about to change).
+          AppButton({ label: t('rustdesk.rustdeskrelaypage.dc6d10', undefined, '仍然完成', this.i18nRevision), kind: AppButtonKind.SECONDARY, stretch: true,
+            isEnabled: !this.relaySaving && !this.relayKeyChecking,
+            onTap: (): void => { this.finishRelaySaveFlow(); } })
+            .layoutWeight(1)
+        } else {
+          AppButton({ label: t('rustdesk.shared.4d0b46', undefined, '取消', this.i18nRevision), kind: AppButtonKind.SECONDARY, stretch: true,
+            isEnabled: !this.relaySaving,
+            onTap: (): void => { this.closeSheetByUser(); } })
+            .layoutWeight(1)
+        }
+        AppButton({ label: this.relaySaving ? t('rustdesk.rustdeskrelaypage.6644f0', undefined, '正在保存…', this.i18nRevision) : (this.relayKeyChecking ? t('rustdesk.rustdeskrelaypage.97c6a5', undefined, '正在验证…', this.i18nRevision) :
+          (this.relaySaveError === '' ? (this.relayKeyVerdict === 'rejected' ? t('rustdesk.rustdeskrelaypage.c59574', undefined, '重新保存并验证', this.i18nRevision) : t('rustdesk.rustdeskrelaypage.170704', undefined, '保存并验证', this.i18nRevision)) : t('rustdesk.rustdeskrelaypage.c47e26', undefined, '重试保存', this.i18nRevision))),
+          kind: AppButtonKind.PRIMARY, stretch: true,
+          loading: this.relaySaving || this.relayKeyChecking,
+          onTap: (): void => { this.doSaveRelay(); } })
+          .layoutWeight(1)
+      }.width('100%').margin({ top: AppSpace.md })
     }.width('100%')
-    .padding({ left: 24, right: 24, top: 24, bottom: this.breakpoint === 'sm' ? 24 : 30 })
-    .borderRadius(this.breakpoint === 'sm' ? 0 : 20)
+    .padding({ left: AppSpace.sheetPadding, right: AppSpace.sheetPadding, top: AppSpace.md,
+      bottom: this.breakpoint === 'sm' ? AppSpace.xxxl : AppSpace.huge })
     .backgroundColor(this.pal().sheetBg)
-    .backgroundBlurStyle(BlurStyle.Regular)
-    .shadow(this.breakpoint === 'sm'
-      ? { radius: 0, color: 'rgba(0,0,0,0)', offsetY: 0 } as ShadowOptions
-      : { radius: 24, color: 'rgba(0,0,0,0.12)', offsetY: 6 } as ShadowOptions)
-    .border(this.breakpoint === 'sm'
-      ? { width: 0, color: Color.Transparent, style: BorderStyle.Solid }
-      : { width: 0.5, color: this.pal().cardBorder, style: BorderStyle.Solid })
+  }
+
+  @Builder _sectionTitle(title: string) {
+    Text(title).fontSize(AppType.footnote.size).lineHeight(AppType.footnote.lineHeight)
+      .fontWeight(AppWeight.semibold).fontColor(this.pal().text2).fontFamily(this.font())
+      .width('100%').margin({ bottom: AppSpace.md })
+  }
+
+  private selectKeyMode(mode: RustDeskRelayKeyMode): void {
+    this.formKeyMode = mode;
+    this.clearRelayKeyVerdict();
+    // The open-source profile follows the key type; address-book profiles do not depend on it.
+    if (this.formControlPlaneProfile === 'oss_key_only' || this.formControlPlaneProfile === 'oss_shared_access_key') {
+      this.formControlPlaneProfile = mode === 'shared_access_key' ? 'oss_shared_access_key' : 'oss_key_only';
+    }
+  }
+
+  private relayKeyVerdictColor(verdict: string): string {
+    if (verdict === 'accepted') { return this.pal().success; }
+    if (verdict === 'rejected' || verdict === 'license_overuse') { return this.pal().danger; }
+    return this.pal().warning;
   }
 
   @Builder relaySavedSheet() {
@@ -2907,16 +3611,26 @@ export struct RustDeskRelayPage {
       Scroll() {
       Column() {
       SymbolGlyph($r('sys.symbol.checkmark_circle_fill')).fontSize(42).fontColor([this.pal().success])
-      Text('已保存到本机').fontSize(20).fontWeight(FontWeight.Bold).fontColor(this.pal().text)
-        .fontFamily(this.font()).margin({ top: 12 })
-      Text(this.savedRelayHasAddressBook() ? '现在可以测试连接，也可以继续登录 Server Pro 或兼容地址簿。' :
-        '现在可以测试连接，确认 ID 服务器和中继服务器都能连上。')
-        .fontSize(12).fontColor(this.pal().text3).fontFamily(this.font()).textAlign(TextAlign.Center)
-        .lineHeight(19).margin({ top: 8, bottom: 18 })
+        .accessibilityLevel('no')
+        .transition(AppMotion.fadeScaleTransition())
+      Text(t('rustdesk.rustdeskrelaypage.dec247', undefined, '中继已保存', this.i18nRevision)).fontSize(AppType.title3.size).lineHeight(AppType.title3.lineHeight)
+        .fontWeight(AppWeight.bold).fontColor(this.pal().text)
+        .fontFamily(this.font()).margin({ top: AppSpace.lg })
+      Text(this.savedRelayHasAddressBook() ? (this.savedRelayAddressBookTitle() === 'Server Pro' ?
+        t('rustdesk.rustdeskrelaypage.acd000', undefined, '下一步：登录面板账号，再添加或选择远端设备。能否连接还取决于服务器授权、网络和远端设备状态。', this.i18nRevision) :
+        t('rustdesk.rustdeskrelaypage.76d40f', undefined, '下一步：登录地址簿，同步设备列表；同步失败也可以手动添加远端 ID。', this.i18nRevision)) : t('rustdesk.rustdeskrelaypage.39cd74', undefined, '配置已保存。添加 RustDesk 主机时可选择这个中继；实际连接仍需验证服务器和远端设备。', this.i18nRevision))
+        .fontSize(AppType.footnote.size).lineHeight(AppType.footnote.lineHeight)
+        .fontColor(this.pal().text3).fontFamily(this.font()).textAlign(TextAlign.Center)
+        .margin({ top: AppSpace.md, bottom: AppSpace.xl })
+      if (this.relayKeyVerdict !== '') {
+        Column() {
+          AppBanner({ kind: this.relayKeyVerdictBanner(this.relayKeyVerdict), message: this.relayKeyVerdictMessage })
+        }.width('100%').margin({ bottom: AppSpace.md })
+      }
       Column() {
         Text(rustDeskRelayCloudSyncMessage(
           this.relayCloudSyncState))
-          .fontSize(12)
+          .fontSize(AppType.footnote.size).lineHeight(AppType.footnote.lineHeight)
           .fontColor(this.relayCloudSyncState === 'failed'
             ? this.pal().danger
             : (this.relayCloudSyncState === 'completed'
@@ -2924,127 +3638,232 @@ export struct RustDeskRelayPage {
           .fontFamily(this.font()).width('100%')
         if (this.relayCloudSyncState === 'failed' ||
           this.relayCloudSyncState === 'pending') {
-          Button(this.relayCloudRetrying ? '正在重试…' : (this.relayCloudSyncState === 'pending'
-            ? '再次请求云端上传' : '重试云端上传'))
-            .width('100%').height(38).fontSize(12)
-            .borderRadius(9).margin({ top: 10 })
-            .backgroundColor(this.pal().surface)
-            .fontColor(this.accentColor)
-            .enabled(!this.relayCloudRetrying)
-            .onClick((): void => {
-              void this.retryRelayCloudSync();
-            })
+          Column() {
+            AppButton({ label: this.relayCloudRetrying ? t('rustdesk.rustdeskrelaypage.46fbe1', undefined, '正在重试…', this.i18nRevision) : (this.relayCloudSyncState === 'pending'
+              ? t('rustdesk.rustdeskrelaypage.2895f0', undefined, '再次请求云端上传', this.i18nRevision) : t('rustdesk.rustdeskrelaypage.124f29', undefined, '重试云端上传', this.i18nRevision)), kind: AppButtonKind.TONAL, stretch: true,
+              loading: this.relayCloudRetrying,
+              onTap: (): void => {
+                void this.retryRelayCloudSync();
+              } })
+          }.width('100%').margin({ top: AppSpace.md })
         }
         if (this.relayCloudSyncState === 'failed' && this.relaySaveDiagnostic !== '') {
-          Text('复制诊断信息').fontSize(12).fontColor(this.accentColor).margin({ top: 6 })
-            .padding({ top: 4, bottom: 4 })
-            .onClick((): void => { this.copyDiagnostic(this.relaySaveDiagnostic); })
+          Column() {
+            AppButton({ label: t('rustdesk.rustdeskrelaypage.cd93d4', undefined, '复制诊断信息', this.i18nRevision), kind: AppButtonKind.TEXT, buttonSize: AppButtonSize.SM,
+              onTap: (): void => { this.copyDiagnostic(this.relaySaveDiagnostic); } })
+          }.margin({ top: AppSpace.sm })
         }
-      }.width('100%').padding(10).borderRadius(9)
+      }.width('100%').padding(AppSpace.md).borderRadius(AppRadius.md).alignItems(HorizontalAlign.Start)
         .backgroundColor(this.pal().surface)
-        .margin({ bottom: 14 })
+        .margin({ bottom: AppSpace.lg })
       }.width('100%')
       }.width('100%').constraintSize({ maxHeight: this.sheetScrollMaxHeight() })
         .scrollBar(BarState.Auto).edgeEffect(EdgeEffect.Spring).align(Alignment.Top)
-      Row() {
-        Button('完成').layoutWeight(1).height(42).borderRadius(11)
-          .backgroundColor(this.pal().surface).fontColor(this.pal().text2)
-          .onClick((): void => { this.closeSheet(); })
-        Button('测试连接').layoutWeight(1).height(42).borderRadius(11).margin({ left: 10 })
-          .backgroundColor(this.savedRelayHasAddressBook() ? this.pal().surface : this.accentColor)
-          .fontColor(this.savedRelayHasAddressBook() ? this.accentColor : appUiOnAccentText(this.accentColor))
-          .onClick((): void => {
+      if (this.savedRelayHasAddressBook()) {
+        Column() {
+          AppButton({ label: this.savedRelayAddressBookTitle() === 'Server Pro' ? t('rustdesk.rustdeskrelaypage.a728dd', undefined, '登录面板账号（连接需要）', this.i18nRevision) :
+            t('rustdesk.rustdeskrelaypage.21f1e8', undefined, '登录', this.i18nRevision) + this.savedRelayAddressBookTitle(), kind: AppButtonKind.PRIMARY, stretch: true,
+            onTap: (): void => {
+              const relay: RustDeskRelayConfig | undefined = this.srv.getAllRelays().find(
+                (item: RustDeskRelayConfig): boolean => item.id === this.savedRelayId);
+              if (relay !== undefined) { this.openProAccountSheet(relay); }
+            } })
+        }.width('100%').margin({ bottom: AppSpace.md })
+      }
+      Row({ space: AppSpace.md }) {
+        AppButton({ label: t('rustdesk.rustdeskrelaypage.10b7d8', undefined, '测试连接', this.i18nRevision), kind: AppButtonKind.TONAL, stretch: true,
+          onTap: (): void => {
             const relay: RustDeskRelayConfig | undefined = this.srv.getAllRelays().find(
               (item: RustDeskRelayConfig): boolean => item.id === this.savedRelayId);
             if (relay === undefined) { return; }
             // Starts once the sheet is gone; the card shows 检测中 and a toast gives the result.
             this.afterSheetDismiss = (): void => { void this.doTestRelay(relay); };
             this.closeSheet();
-          })
+          } })
+          .layoutWeight(1)
+        AppButton({ label: this.savedRelayHasAddressBook() ? t('rustdesk.rustdeskrelaypage.52b7c8', undefined, '稍后再说', this.i18nRevision) : t('rustdesk.rustdeskrelaypage.33246f', undefined, '完成', this.i18nRevision),
+          kind: this.savedRelayHasAddressBook() ? AppButtonKind.SECONDARY : AppButtonKind.PRIMARY, stretch: true,
+          onTap: (): void => { this.closeSheet(); } })
+          .layoutWeight(1)
       }.width('100%')
-      if (this.savedRelayHasAddressBook()) {
-        Button('登录并同步地址簿').width('100%').height(42).borderRadius(11).margin({ top: 10 })
-          .backgroundColor(this.accentColor).fontColor(appUiOnAccentText(this.accentColor)).onClick((): void => {
-            const relay: RustDeskRelayConfig | undefined = this.srv.getAllRelays().find(
-              (item: RustDeskRelayConfig): boolean => item.id === this.savedRelayId);
-            if (relay !== undefined) { this.openProAccountSheet(relay); }
-          })
-      }
-    }.width('100%').padding({ left: 24, right: 24, top: 30, bottom: 40 })
-      .borderRadius(this.breakpoint === 'sm' ? 0 : 20).backgroundColor(this.pal().sheetBg)
+    }.width('100%')
+    .padding({ left: AppSpace.sheetPadding, right: AppSpace.sheetPadding, top: AppSpace.huge, bottom: AppSpace.huge })
+    .backgroundColor(this.pal().sheetBg)
   }
 
-  /** Server Pro and third-party relays have an address book to sign in to; open-source ones do not. */
+  /** Relays with an address-book API (Server Pro or a compatible server) have an account to sign in to. */
   private savedRelayHasAddressBook(): boolean {
     const relay: RustDeskRelayConfig | undefined = this.relays.find(
       (item: RustDeskRelayConfig): boolean => item.id === this.savedRelayId);
     if (relay === undefined) { return false; }
-    return relay.apiServer.trim() !== '' || relay.controlPlaneProfile === 'official_server_pro_token' ||
-      relay.controlPlaneProfile === 'third_party_control_plane' || relay.controlPlaneProfile === 'third_party_api_only';
+    return rustDeskAddressBookModeFor(relay.controlPlaneProfile, relay.apiServer) !== 'none';
+  }
+
+  private savedRelayAddressBookTitle(): string {
+    const relay: RustDeskRelayConfig | undefined = this.relays.find(
+      (item: RustDeskRelayConfig): boolean => item.id === this.savedRelayId);
+    return relay === undefined ? t('rustdesk.rustdeskrelaypage.b53b0d', undefined, '地址簿', this.i18nRevision) : rustDeskAddressBookTitle(relay.controlPlaneProfile);
+  }
+
+  /** The signed-in account at a glance: who, which server, last sync and devices, with a one-tap sync. */
+  @Builder proAccountStatusCard(account: RustDeskProAccountState) {
+    Column() {
+      Row() {
+        Text((account.displayName || account.username || '?').substring(0, 1).toUpperCase())
+          .fontSize(AppType.callout.size).fontWeight(AppWeight.bold).fontColor(appUiOnAccentText(this.accentColor))
+          .width(AppSize.controlMd).height(AppSize.controlMd).borderRadius(AppRadius.full)
+          .textAlign(TextAlign.Center).backgroundColor(appUiButtonFill(this.accentColor))
+          .accessibilityLevel('no')
+        Column({ space: AppSpace.xxs }) {
+          Text(account.displayName || account.username)
+            .fontSize(AppType.callout.size).fontWeight(AppWeight.medium).fontColor(this.pal().text)
+            .fontFamily(this.font()).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+          Text(this.proAccountServerLabel(account))
+            .fontSize(AppType.caption.size).fontColor(this.pal().text3).fontFamily(this.font())
+            .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+        }.alignItems(HorizontalAlign.Start).layoutWeight(1).margin({ left: AppSpace.lg })
+        Row({ space: AppSpace.sm }) {
+          Circle().width(AppSpace.md).height(AppSpace.md).fill(this.proStatusColor(account))
+          Text(this.proStatusLabel(account)).fontSize(AppType.caption.size).fontColor(this.proStatusColor(account))
+            .fontFamily(this.font())
+        }.margin({ left: AppSpace.md })
+      }.width('100%')
+      Row() {
+        Text(this.proAccountSyncLabel(account))
+          .fontSize(AppType.caption.size).fontColor(this.pal().text2).fontFamily(this.font()).layoutWeight(1)
+        if (account.loginStatus === 'logged_in') {
+          AppButton({ label: this.proSyncingIds.indexOf(account.id) >= 0 ? t('rustdesk.rustdeskrelaypage.04816d', undefined, '正在同步…', this.i18nRevision) : t('rustdesk.rustdeskrelaypage.098d06', undefined, '立即同步', this.i18nRevision),
+            kind: AppButtonKind.PRIMARY, buttonSize: AppButtonSize.SM,
+            isEnabled: !this.proBusy,
+            loading: this.proSyncingIds.indexOf(account.id) >= 0,
+            onTap: (): void => { void this.doProSync(account.id); } })
+        }
+      }.width('100%').margin({ top: AppSpace.lg })
+      if (account.loginStatus === 'logged_in' && account.lastSyncError !== '') {
+        Text(rustDeskProSyncWarning(account.lastSyncError))
+          .fontSize(AppType.caption.size).lineHeight(AppType.caption.lineHeight)
+          .fontColor(this.pal().danger).fontFamily(this.font())
+          .width('100%').margin({ top: AppSpace.md })
+      }
+    }.width('100%').padding(AppSpace.lg).borderRadius(AppRadius.xl).backgroundColor(this.pal().surface)
+    .margin({ bottom: AppSpace.xl })
   }
 
   @Builder proAccountEditSheet() {
     Column() {
-      Row() {
-        Text(this.proCreateNewAccount ? '添加 RustDesk Server Pro 账户' :
-          (this.proAccountId === '' ? '登录 RustDesk Server Pro' : '管理 Pro 账号'))
-          .fontSize(19).fontWeight(FontWeight.Bold).fontColor(this.pal().text).fontFamily(this.font())
-          .layoutWeight(1)
-        Button() { SymbolGlyph($r('sys.symbol.xmark')).fontSize(18).fontColor([this.pal().text2]) }
-          .width(36).height(36).borderRadius(18).padding(0).backgroundColor(this.pal().surface)
-          .enabled(!this.proBusy).accessibilityText('关闭')
-          .onClick((): void => { this.closeSheetByUser(); })
-      }.width('100%').margin({ bottom: 8 })
+      AppSheetHeader({ title: this.proCreateNewAccount ? t('rustdesk.rustdeskrelaypage.94191c', undefined, '添加', this.i18nRevision) + this.proSheetTitle() + t('rustdesk.rustdeskrelaypage.c3d92b', undefined, '账号', this.i18nRevision) :
+        (this.proAccountId === '' ? t('rustdesk.rustdeskrelaypage.21f1e8', undefined, '登录', this.i18nRevision) + this.proSheetTitle() : t('rustdesk.rustdeskrelaypage.4989b5', undefined, '管理', this.i18nRevision) + this.proSheetTitle() + t('rustdesk.rustdeskrelaypage.c3d92b', undefined, '账号', this.i18nRevision)),
+        horizontalPadding: 0,
+        // ✕ is drawn disabled and does nothing while a sign-in or a sync is running, as before.
+        closeEnabled: !this.proBusy,
+        onClose: (): void => { if (!this.proBusy) { this.closeSheetByUser(); } } })
       Scroll() {
         Column() {
-          Text('地址簿地址独立于中继配置；修改地址后请重新登录并同步。登录凭证只保存在本机，不参与华为云同步。')
-            .fontSize(12).fontColor(this.pal().text3).fontFamily(this.font()).lineHeight(18)
-            .width('100%').margin({ bottom: 14 })
-          this._f({ label: 'Server Pro 地址簿地址', hint: 'http://pro.example.com:21114', value: this.formProServer, onChange: (v: string) => { this.formProServer = v; } })
-          this._f({ label: '用户名', hint: 'user@example.com', value: this.formProUser, onChange: (v: string) => { this.formProUser = v; } })
-          this._f({ label: '密码', hint: '不会保存密码', value: this.formProPwd, onChange: (v: string) => { this.formProPwd = v; }, password: true })
+          if (this.proSheetAccount() !== undefined && this.proChallenge === null) {
+            this.proAccountStatusCard(this.proSheetAccount() as RustDeskProAccountState)
+            Text((this.proSheetAccount() as RustDeskProAccountState).loginStatus === 'logged_in' ? t('rustdesk.rustdeskrelaypage.1c2037', undefined, '切换账号或重新登录', this.i18nRevision) : t('rustdesk.rustdeskrelaypage.3f9d01', undefined, '重新登录', this.i18nRevision))
+              .fontSize(AppType.callout.size).fontWeight(AppWeight.semibold).fontColor(this.pal().text)
+              .fontFamily(this.font()).width('100%').margin({ top: AppSpace.xs, bottom: AppSpace.lg })
+          } else {
+            Text(this.proSheetDescription())
+              .fontSize(AppType.footnote.size).lineHeight(AppType.footnote.lineHeight)
+              .fontColor(this.pal().text2).fontFamily(this.font())
+              .width('100%').margin({ bottom: AppSpace.lg })
+          }
+          if (this.proOidcWaiting) {
+            Column() {
+              AppBanner({ kind: AppBannerKind.INFO,
+                message: t('rustdesk.rustdeskrelaypage.e63efa', undefined, '请在系统浏览器中完成账号授权，然后返回本应用。最多等待 3 分钟，也可以取消等待。', this.i18nRevision) })
+            }.width('100%').margin({ bottom: AppSpace.lg })
+          }
+          if (this.proChallenge !== null) {
+            Text(this.proVerificationDescription(this.proChallenge))
+              .fontSize(AppType.footnote.size).lineHeight(AppType.footnote.lineHeight)
+              .fontColor(this.pal().text).fontFamily(this.font())
+              .width('100%').padding(AppSpace.md).borderRadius(AppRadius.sm).backgroundColor(this.pal().surface)
+              .margin({ bottom: AppSpace.lg })
+            this._f({ label: this.proChallenge.kind === 'tfa' ? t('rustdesk.rustdeskrelaypage.a3ed81', undefined, '身份验证器验证码', this.i18nRevision) : t('rustdesk.rustdeskrelaypage.0a2d3e', undefined, '邮箱验证码', this.i18nRevision),
+              hint: rustDeskProVerificationCodeHint(this.proChallenge.kind), value: this.formProCode, enabled: !this.proBusy,
+              onChange: (v: string) => { this.formProCode = v; }, numeric: this.proChallenge.kind === 'tfa' })
+          } else {
+            this._f({ label: t('rustdesk.rustdeskrelaypage.7ea31b', undefined, '地址簿 API 地址', this.i18nRevision), hint: 'http://hbbs.example.com:21114', value: this.formProServer, enabled: !this.proBusy, onChange: (v: string) => { this.formProServer = v; } })
+            this._f({ label: t('rustdesk.rustdeskrelaypage.a1aaf3', undefined, '用户名', this.i18nRevision), hint: t('rustdesk.rustdeskrelaypage.1118fd', undefined, '地址簿服务的登录账号', this.i18nRevision), value: this.formProUser, enabled: !this.proBusy, onChange: (v: string) => { this.formProUser = v; } })
+            this._f({ label: t('rustdesk.rustdesktunnelconfigsheet.c839a8', undefined, '密码', this.i18nRevision), hint: t('rustdesk.rustdeskrelaypage.a8a6b6', undefined, '仅用于本次登录，不保存', this.i18nRevision), value: this.formProPwd, enabled: !this.proBusy, onChange: (v: string) => { this.formProPwd = v; }, password: true })
+          }
           if (this.formProError !== '') {
-            Text(this.formProError).fontSize(12).fontColor(this.pal().danger).fontFamily(this.font())
-              .width('100%').margin({ top: 2, bottom: 4 })
+            Column() {
+              AppBanner({ kind: AppBannerKind.ERROR, message: this.formProError })
+            }.width('100%').margin({ bottom: AppSpace.md })
           }
           if (this.formProNotice !== '') {
-            Text(this.formProNotice).fontSize(12).fontColor(this.pal().text2).fontFamily(this.font())
-              .lineHeight(18).width('100%').padding(10).borderRadius(8).backgroundColor(this.pal().surface)
-              .margin({ top: 2, bottom: 8 })
+            Column() {
+              AppBanner({ kind: AppBannerKind.WARNING, message: this.formProNotice })
+            }.width('100%').margin({ bottom: AppSpace.md })
+          }
+          if (this.proChallenge === null && this.formProNotice === '') {
+            Column({ space: AppSpace.sm }) {
+              AppButton({ label: t('rustdesk.rustdeskrelaypage.a5e1b0', undefined, '使用 SSO 网页登录', this.i18nRevision), kind: AppButtonKind.SECONDARY, stretch: true,
+                isEnabled: !this.proBusy, onTap: (): void => { void this.loadProOidcProviders(); } })
+              if (this.proOidcApiServer === this.formProServer.trim()) {
+                ForEach(this.proOidcProviders, (provider: RustDeskProOidcProvider): void => {
+                  AppButton({ label: t('rustdesk.rustdeskrelaypage.d4921c', undefined, '使用 ', this.i18nRevision) + provider.name + t('rustdesk.rustdeskrelaypage.d2cd03', undefined, ' 网页登录', this.i18nRevision), kind: AppButtonKind.TONAL, stretch: true,
+                    isEnabled: !this.proBusy, onTap: (): void => { void this.doProLogin(provider.name); } })
+                }, (provider: RustDeskProOidcProvider): string => provider.name)
+              }
+            }.width('100%').margin({ top: AppSpace.xs })
           }
         }.width('100%')
       }.width('100%').constraintSize({ maxHeight: this.sheetScrollMaxHeight() })
         .scrollBar(BarState.Auto).edgeEffect(EdgeEffect.Spring).align(Alignment.Top)
-      if (this.formProNotice !== '') {
-        Button('完成').width('100%').height(40).fontSize(14).fontWeight(FontWeight.Medium)
-          .backgroundColor(this.accentColor).fontColor(appUiOnAccentText(this.accentColor)).borderRadius(10)
-          .onClick((): void => { this.closeSheet(); })
-      } else {
-        Button(this.proBusy ? '处理中…' : '登录并同步设备')
-          .width('100%').height(40).fontSize(14).fontWeight(FontWeight.Medium)
-          .backgroundColor(this.proBusy ? this.pal().text3 : this.accentColor)
-          .fontColor(this.proBusy ? '#FFFFFF' : appUiOnAccentText(this.accentColor)).borderRadius(10)
-          .enabled(!this.proBusy).onClick(() => { this.doProLogin(); })
-      }
-      if (this.proAccountId !== '') {
-          Button('删除此 Pro 账户').width('100%').height(40).fontSize(14)
-          .backgroundColor(Color.Transparent).fontColor(this.pal().danger).borderRadius(10).margin({ top: 8 })
-          .enabled(!this.proBusy)
-          .onClick(() => { this.doProLogout(this.proAccountId); })
-      }
-      Blank().height(24)
+      Column({ space: AppSpace.sm }) {
+        if (this.proOidcWaiting) {
+          AppButton({ label: t('rustdesk.rustdeskrelaypage.621b77', undefined, '取消网页授权', this.i18nRevision), kind: AppButtonKind.SECONDARY, stretch: true,
+            onTap: (): void => { this.cancelProOidc(); } })
+        }
+        if (this.formProNotice !== '') {
+          if (this.proAccountId !== '') {
+            AppButton({ label: t('rustdesk.rustdeskrelaypage.586f38', undefined, '重试同步设备', this.i18nRevision), kind: AppButtonKind.TONAL, stretch: true,
+              isEnabled: !(this.proSyncingIds.indexOf(this.proAccountId) >= 0),
+              onTap: (): void => { void this.doProSync(this.proAccountId); } })
+          }
+          AppButton({ label: t('rustdesk.rustdeskrelaypage.33246f', undefined, '完成', this.i18nRevision), kind: AppButtonKind.PRIMARY, stretch: true,
+            onTap: (): void => { this.closeSheet(); } })
+        } else {
+          AppButton({ label: this.proBusy ? t('rustdesk.rustdeskrelaypage.1cac8a', undefined, '正在处理…', this.i18nRevision) : (this.proChallenge !== null ? t('rustdesk.rustdeskrelaypage.ae0974', undefined, '验证并同步设备', this.i18nRevision) :
+            (this.proSheetAccount() !== undefined ? t('rustdesk.rustdeskrelaypage.256b48', undefined, '重新登录并同步', this.i18nRevision) : t('rustdesk.rustdeskrelaypage.b17fa0', undefined, '登录并同步设备', this.i18nRevision))),
+            kind: AppButtonKind.PRIMARY, buttonSize: AppButtonSize.LG, stretch: true,
+            loading: this.proBusy,
+            onTap: (): void => { this.doProLogin(); } })
+          if (this.proChallenge !== null) {
+            AppButton({ label: t('rustdesk.rustdeskrelaypage.285e78', undefined, '返回重新输入密码', this.i18nRevision), kind: AppButtonKind.TEXT, stretch: true,
+              isEnabled: !this.proBusy,
+              onTap: (): void => { this.cancelProVerification(); } })
+          }
+        }
+        if (this.proAccountId !== '') {
+          AppButton({ label: t('rustdesk.rustdeskrelaypage.13511c', undefined, '删除此账号', this.i18nRevision), kind: AppButtonKind.DANGER, stretch: true,
+            isEnabled: !this.proBusy,
+            onTap: (): void => { this.doProLogout(this.proAccountId); } })
+        }
+      }.width('100%').margin({ top: AppSpace.lg })
+      Row({ space: AppSpace.xs }) {
+        SymbolGlyph($r('sys.symbol.lock_fill')).fontSize(AppSize.iconXs).fontColor([this.pal().text3])
+          .accessibilityLevel('no')
+        Text(t('rustdesk.rustdeskrelaypage.2f9f83', undefined, '登录凭证只保存在本机，不参与华为云同步', this.i18nRevision)).fontSize(AppType.caption.size).fontColor(this.pal().text3)
+          .fontFamily(this.font())
+      }.justifyContent(FlexAlign.Center).width('100%').margin({ top: AppSpace.lg })
+      Blank().height(AppSpace.xxxl)
     }.width('100%')
-    .padding({ left: 24, right: 24, top: 24, bottom: 40 })
-    .borderRadius(this.breakpoint === 'sm' ? 0 : 20)
+    .padding({ left: AppSpace.sheetPadding, right: AppSpace.sheetPadding, top: AppSpace.md, bottom: AppSpace.huge })
     .backgroundColor(this.pal().sheetBg)
-    .backgroundBlurStyle(BlurStyle.Regular)
-    .shadow(this.breakpoint === 'sm'
-      ? { radius: 0, color: 'rgba(0,0,0,0)', offsetY: 0 } as ShadowOptions
-      : { radius: 24, color: 'rgba(0,0,0,0.12)', offsetY: 6 } as ShadowOptions)
-    .border(this.breakpoint === 'sm'
-      ? { width: 0, color: Color.Transparent, style: BorderStyle.Solid }
-      : { width: 0.5, color: this.pal().cardBorder, style: BorderStyle.Solid })
   }
+
+  @Builder relaySheetBuilderKeyboardStable() {
+
+    KeyboardStableBox() { this.relaySheetBuilder() }
+
+  }
+
 
   @Builder relaySheetBuilder() {
     if (this.sheetContent === 1) {
@@ -3083,7 +3902,7 @@ export struct RustDeskRelayPage {
         onConfirmed: (): void => {
           const gatewayId: string = this.pendingTrustGatewayId;
           this.clearPendingTrust();
-          if (gatewayId !== '') { this.setVncCheck(gatewayId, '', '证书已确认，可以重新做深度测试'); }
+          if (gatewayId !== '') { this.setVncCheck(gatewayId, '', t('rustdesk.rustdeskrelaypage.318573', undefined, '证书已确认，可以重新做深度检查', this.i18nRevision)); }
           this.closeSheet();
         },
         onRecheck: (trust: VncTrustView, _hostId: string): void => { this.recheckGatewayAfterTrust(trust); }
@@ -3098,17 +3917,33 @@ export struct RustDeskRelayPage {
     }
   }
 
-  /** One object argument: a @Builder refreshes it when the value changes in code (a pasted config fills the form). */
+  /**
+   * One object argument: a @Builder refreshes it when the value changes in code (a pasted config fills the form).
+   * Kept as its own input (not AppFormField) for the switches it turns off: no autofill or password-save offer, no
+   * preview text and no auto-capitalisation, which addresses, keys and the one-time Pro password must not get.
+   */
   @Builder _f(args: RelayFormFieldArgs) {
-    Column() {
-      Text(args.label).fontSize(11).fontColor(this.pal().text2).margin({ bottom: 4 }).fontFamily(this.font())
-        .width('100%').textAlign(TextAlign.Start)
-      TextInput({ placeholder: args.hint, text: args.value }).height(38).backgroundColor(this.pal().surface).borderRadius(8)
-        .fontColor(this.pal().text).placeholderColor(this.pal().text3).fontFamily(this.font()).fontSize(13)
-        .type(args.password === true ? InputType.Password : InputType.Normal)
+    Column({ space: AppSpace.sm }) {
+      Text(args.label).fontSize(AppType.footnote.size).lineHeight(AppType.footnote.lineHeight)
+        .fontWeight(AppWeight.medium).fontColor(this.pal().text2).fontFamily(this.font())
+        .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+        .width('100%').textAlign(TextAlign.Start).accessibilityLevel('no')
+      TextInput({ placeholder: args.hint, text: args.value })
+        .height(AppSize.minTouchTarget).width('100%')
+        .backgroundColor(this.pal().surface).borderRadius(AppRadius.md)
+        .border({ width: AppStroke.thin,
+          color: this.focusedRelayField === args.label ? appUiButtonFill(this.accentColor) : 'rgba(0,0,0,0)' })
+        .fontColor(this.pal().text).placeholderColor(this.pal().text3).fontFamily(this.font())
+        .fontSize(AppType.body.size).caretColor(appUiButtonFill(this.accentColor))
+        .type(args.password === true ? InputType.Password : (args.numeric === true ? InputType.Number : InputType.Normal))
         .enableAutoFill(false).enablePreviewText(false).autoCapitalizationMode(AutoCapitalizationMode.NONE)
-        .padding({ left: 10, right: 10 })
+        .padding({ left: AppSpace.lg, right: AppSpace.lg })
+        .enabled(args.enabled !== false).opacity(args.enabled !== false ? 1 : 0.5)
+        // A description, not accessibilityText: the reader still announces what is typed.
+        .accessibilityDescription(args.label)
+        .onFocus((): void => { this.focusedRelayField = args.label; })
+        .onBlur((): void => { if (this.focusedRelayField === args.label) { this.focusedRelayField = ''; } })
         .onChange(args.onChange)
-    }.width('100%').margin({ bottom: 10 })
+    }.width('100%').margin({ bottom: AppSpace.lg })
   }
 }

@@ -23,6 +23,8 @@ void clearOperationSecrets(ConnectionConfig& config) {
     secureClear(config.privateKeyPem);
     secureClear(config.privateKeyPassphrase);
     secureClear(config.sshProxyPassword);
+    secureClear(config.sshRustDeskServerKey);
+    secureClear(config.sshRustDeskToken);
     secureClear(config.sshProxyPrivateKeyPem);
     secureClear(config.sshProxyPrivateKeyPassphrase);
     for (std::string& response : config.sshKeyboardInteractiveResponses) {
@@ -88,6 +90,9 @@ std::string operationErrorMessage(int code) {
     }
     if (code == ERR_SSH_CONNECT_NO_ROUTE) {
         return "SSH network route unavailable";
+    }
+    if (code == ERR_SSH_ALGORITHM_MISMATCH) {
+        return "SSH server shares no algorithm with this host's settings [E-SSH-ALGORITHM]";
     }
     if (code == ERR_SSH_HOSTKEY_MISMATCH) {
         return "target host key trust is missing or no longer matches this route";
@@ -332,8 +337,139 @@ SshAuthTestResult testSshKeyAuthWithTransportForOperation(
         config, SshOperationTransportMode::Authenticated, networkSnapshot, snapshot,
         deadline);
     code = effectiveOperationError(control, code);
+    // The test carries no password, so this code means the server took the key and now wants a second factor.
+    if (code == ERR_SSH_AUTH_PARTIAL) {
+        return SshAuthTestResult {true, 0, "key accepted, second factor required"};
+    }
     if (code != 0) { return authFailure(code); }
     return SshAuthTestResult {true, 0, "key auth succeeded"};
+}
+
+namespace {
+
+bool isCanonicalMac(const std::string& mac) {
+    if (mac.size() != 17) { return false; }
+    for (size_t i = 0; i < mac.size(); ++i) {
+        const char c = mac[i];
+        if (i % 3 == 2) {
+            if (c != ':') { return false; }
+        } else if (!((c >= '0' && c <= '9') || (c >= 'A' && c <= 'F'))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool isSafeRelayTemplate(const std::string& text) {
+    if (text.empty() || text.size() > 200 || text.find("{mac}") == std::string::npos) { return false; }
+    for (char c : text) {
+        const bool ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+            c == ' ' || c == '_' || c == '.' || c == '/' || c == '{' || c == '}' || c == '=' || c == ':' || c == '-';
+        if (!ok) { return false; }
+    }
+    return true;
+}
+
+std::string replaceAll(std::string text, const std::string& from, const std::string& to) {
+    size_t pos = 0;
+    while ((pos = text.find(from, pos)) != std::string::npos) {
+        text.replace(pos, from.size(), to);
+        pos += to.size();
+    }
+    return text;
+}
+
+SshWakeRelayResult wakeRelayFailure(int code, const std::string& message) {
+    SshWakeRelayResult result;
+    result.ok = false;
+    result.code = code;
+    result.message = message;
+    return result;
+}
+
+} // namespace
+
+std::string buildSshWakeRelayCommand(const std::string& mac, const std::string& customTemplate) {
+    if (!isCanonicalMac(mac)) { return std::string(); }
+    const std::string hex = replaceAll(mac, ":", "");
+    if (!customTemplate.empty()) {
+        if (!isSafeRelayTemplate(customTemplate) || customTemplate.find("{iface}") != std::string::npos) {
+            return std::string();
+        }
+        return replaceAll(customTemplate, "{mac}", mac) +
+            " && printf 'REMOTEDESK_WOL_SENT custom\\n'";
+    }
+    // Order: tools that need neither root nor an interface name first.
+    // etherwake/ether-wake send raw frames and need the LAN interface; try the
+    // usual OpenWrt bridge, then every interface that holds a private IPv4.
+    return
+        "M=" + mac + "; H=" + hex + "; "
+        "sent() { printf 'REMOTEDESK_WOL_SENT %s\\n' \"$1\"; exit 0; }; "
+        "if command -v wakeonlan >/dev/null 2>&1; then wakeonlan \"$M\" >/dev/null 2>&1 && sent wakeonlan; fi; "
+        "if command -v wol >/dev/null 2>&1; then wol \"$M\" >/dev/null 2>&1 && sent wol; fi; "
+        "if command -v python3 >/dev/null 2>&1; then python3 -c \"import socket;s=socket.socket(2,2);"
+        "s.setsockopt(1,6,1);p=bytes.fromhex('ff'*6+'$H'*16);s.sendto(p,('255.255.255.255',9))\" "
+        ">/dev/null 2>&1 && sent python3; fi; "
+        "IFS_LIST=\"br-lan $(ip -o -4 addr show 2>/dev/null | awk '$4 ~ /^(10\\.|192\\.168\\.|172\\.(1[6-9]|2[0-9]|3[01])\\.)/ {print $2}')\"; "
+        "for T in etherwake ether-wake; do if command -v $T >/dev/null 2>&1; then "
+        "for I in $IFS_LIST; do $T -i \"$I\" \"$M\" >/dev/null 2>&1 && sent $T; done; "
+        "$T \"$M\" >/dev/null 2>&1 && sent $T; fi; done; "
+        "if command -v busybox >/dev/null 2>&1; then for I in $IFS_LIST; do "
+        "busybox ether-wake -i \"$I\" \"$M\" >/dev/null 2>&1 && sent busybox; done; fi; "
+        "printf 'REMOTEDESK_WOL_NOTOOL\\n'; exit 3";
+}
+
+SshWakeRelayResult sendWakeOnLanWithTransportForOperation(
+    const ConnectionConfig& source, const std::string& mac, const std::string& customTemplate,
+    const std::shared_ptr<SshOperationControl>& control,
+    remotedesk::net::NetworkGenerationSnapshot networkSnapshot,
+    const SshOperationTransportFactory& transportFactory,
+    std::chrono::steady_clock::time_point deadline) {
+    const std::string command = buildSshWakeRelayCommand(mac, customTemplate);
+    if (command.empty()) {
+        return wakeRelayFailure(-1, "wake relay input rejected");
+    }
+    if (!hasTargetHostKeyBinding(source)) {
+        return wakeRelayFailure(ERR_SSH_HOSTKEY_MISMATCH, "relay host key not confirmed");
+    }
+    if (!control || control->cancelled()) {
+        return wakeRelayFailure(effectiveOperationError(control, ERR_SSH_AUTH_CANCELLED), "cancelled");
+    }
+    ConnectionConfig config = source;
+    OperationSecretGuard secretGuard(config);
+    config.sshHostKeyPromptEnabled = false;
+    OperationTransportGuard operation(control, transportFactory);
+    if (!operation.ready()) {
+        return wakeRelayFailure(effectiveOperationError(control, ERR_SSH_SESSION_INIT), "session init failed");
+    }
+    SshOperationTransportHostKey snapshot;
+    int code = operation.transport().connectForOperation(
+        config, SshOperationTransportMode::Authenticated, networkSnapshot, snapshot, deadline);
+    code = effectiveOperationError(control, code);
+    if (code != 0) { return wakeRelayFailure(code, "relay connect failed"); }
+    if (control->cancelled()) {
+        return wakeRelayFailure(effectiveOperationError(control, ERR_SSH_AUTH_CANCELLED), "cancelled");
+    }
+    SshOperationTransportCommandResult commandResult;
+    code = operation.transport().executeCommand(command, networkSnapshot, commandResult, 20000);
+    code = effectiveOperationError(control, code);
+    const std::string output(commandResult.stdoutBytes.begin(), commandResult.stdoutBytes.end());
+    const std::string marker = "REMOTEDESK_WOL_SENT ";
+    const size_t at = output.find(marker);
+    if (code == 0 && commandResult.exitCode == 0 && at != std::string::npos) {
+        SshWakeRelayResult result;
+        result.ok = true;
+        const size_t start = at + marker.size();
+        const size_t end = output.find('\n', start);
+        result.tool = output.substr(start, end == std::string::npos ? std::string::npos : end - start);
+        if (result.tool.size() > 32) { result.tool.resize(32); }
+        result.message = "magic packet sent";
+        return result;
+    }
+    if (output.find("REMOTEDESK_WOL_NOTOOL") != std::string::npos) {
+        return wakeRelayFailure(ERR_SSH_SUBSYSTEM_FAILED, "no wake tool on relay");
+    }
+    return wakeRelayFailure(code != 0 ? code : ERR_SSH_SUBSYSTEM_FAILED, "relay command failed");
 }
 
 SshPublicKeyInstallResult installSshPublicKeyWithTransportForOperation(

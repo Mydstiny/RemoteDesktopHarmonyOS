@@ -1,15 +1,19 @@
-import { Palette, buildDark, buildLight } from '../../common/Theme';
+import { AppMotion, Palette, themePalette } from '../../common/Theme';
+import { AppSize, AppSpace, AppStroke, AppType, AppWeight } from '../../common/AppTokens';
+import { appUiAccentInk } from '../../common/AppUiColorPolicy';
+import { AppIconButton, AppIconTone } from '../ui/AppIconButton';
 import { protocolIcon } from '../../services/ProtocolIconPolicy';
-import { settingsVisualIsModern } from '../../services/SettingsVisualStylePolicy';
 import {
   resolveVncSheetLayout,
   VNC_SHEET_DENSITY_ACTION_ONLY,
   VNC_SHEET_DENSITY_REGULAR,
   VNC_SHEET_MAX_WIDTH
 } from '../../services/VncSheetLayoutPolicy';
+import { t, I18N_STORAGE_REVISION_KEY } from '../../services/i18n/I18nService';
 
 @Component
 export struct VncSheetScaffold {
+  @StorageProp(I18N_STORAGE_REVISION_KEY) i18nRevision: number = 0;
   @StorageProp('currentTheme') theme: string = 'light';
   @StorageProp('accentColor') accentColor: string = '#007DFF';
   @Prop title: string = '';
@@ -20,10 +24,8 @@ export struct VncSheetScaffold {
   @Prop trailingClose: boolean = false;
   @Prop showFooter: boolean = true;
   @Prop fitContent: boolean = false;
-  @Prop bottomSafePadding: number = 18;
+  @Prop bottomSafePadding: number = AppSpace.lg + AppSpace.sm;
   @State measuredHeight: number = 0;
-  /** 设置 → 个性化 → 全新视觉: 44vp header buttons and readable (12vp, text2) descriptions. */
-  @StorageProp('settingsVisualStyle') visualStyle: string = 'modern';
   onLeadingAction: () => void = (): void => {};
   onTrailingClose: () => void = (): void => {};
 
@@ -35,7 +37,7 @@ export struct VncSheetScaffold {
   @BuilderParam footerBuilder: () => void = this.defaultContent;
 
   private pal(): Palette {
-    return this.theme === 'light' ? buildLight(this.accentColor) : buildDark(this.accentColor);
+    return themePalette(this.theme, this.accentColor);
   }
 
   private density(): number {
@@ -43,13 +45,6 @@ export struct VncSheetScaffold {
       return VNC_SHEET_DENSITY_REGULAR;
     }
     return resolveVncSheetLayout(this.measuredHeight, 0, this.bottomSafePadding).density;
-  }
-
-  private modern(): boolean { return settingsVisualIsModern(this.visualStyle); }
-
-  /** Header button size: classic 32/36, 全新视觉 always the 44vp touch target. */
-  private headerButtonSize(): number {
-    return this.modern() ? 44 : (this.compactHeight() ? 32 : 36);
   }
 
   private compactHeight(): boolean {
@@ -64,88 +59,71 @@ export struct VncSheetScaffold {
   private header() {
     Row() {
       if (this.leadingBack) {
-        Button() {
-          SymbolGlyph($r('sys.symbol.chevron_left'))
-            .fontSize(this.compactHeight() ? 16 : 18).fontColor([this.pal().text2])
-        }
-        .width(this.headerButtonSize()).height(this.headerButtonSize())
-        .borderRadius(this.headerButtonSize() / 2).padding(0).backgroundColor(this.pal().surface)
-        .accessibilityText('返回')
-        .onClick((): void => { this.onLeadingAction(); })
+        AppIconButton({ symbol: $r('sys.symbol.chevron_left'), label: t('vnc.vncsheetscaffold.11d024', undefined, '返回', this.i18nRevision), tone: AppIconTone.SURFACE,
+          diameter: AppSize.minTouchTarget, onTap: (): void => { this.onLeadingAction(); } })
       } else {
         SymbolGlyph(protocolIcon('vnc'))
-          .fontSize(this.compactHeight() ? 21 : 24).fontColor([this.accentColor])
+          .fontSize(this.compactHeight() ? AppSize.iconMd : AppSize.iconLg).fontColor([appUiAccentInk(this.accentColor, this.pal().text)])
+          .accessibilityLevel('no')
       }
       Column() {
-        Text(this.title).fontSize(this.compactHeight() ? 17 : 19)
-          .fontWeight(FontWeight.Bold).fontColor(this.pal().text)
+        Text(this.title).fontSize(this.compactHeight() ? AppType.callout.size : AppType.headline.size)
+          .fontWeight(AppWeight.bold).fontColor(this.pal().text)
         if (this.stepText !== '') {
-          Text(this.stepText).fontSize(this.compactHeight() ? 11 : 12)
-            .fontColor(this.pal().text3).margin({ top: this.compactHeight() ? 2 : 3 })
+          Text(this.stepText).fontSize(AppType.caption.size).lineHeight(AppType.caption.lineHeight)
+            .fontColor(this.pal().text2).margin({ top: AppSpace.xxs })
         } else if (this.subtitle !== '' && !this.compactHeight()) {
-          Text(this.subtitle).fontSize(this.modern() ? 12 : 11)
-            .fontColor(this.modern() ? this.pal().text2 : this.pal().text3).margin({ top: 4 })
+          Text(this.subtitle).fontSize(AppType.caption.size).lineHeight(AppType.caption.lineHeight)
+            .fontColor(this.pal().text2).margin({ top: AppSpace.xs })
         }
       }.alignItems(HorizontalAlign.Start).layoutWeight(1)
-        .margin({ left: this.compactHeight() ? 9 : 12 })
+        .margin({ left: this.compactHeight() ? AppSpace.md : AppSpace.lg })
       if (!this.leadingBack) {
-        Button() {
-          SymbolGlyph($r('sys.symbol.xmark'))
-            .fontSize(this.compactHeight() ? 16 : 18).fontColor([this.pal().text2])
-        }
-        .width(this.headerButtonSize()).height(this.headerButtonSize())
-        .borderRadius(this.headerButtonSize() / 2).padding(0).backgroundColor(this.pal().surface)
-        .accessibilityText('关闭' + this.title)
-        .onClick((): void => { this.onLeadingAction(); })
+        AppIconButton({ symbol: $r('sys.symbol.xmark'), label: t('vnc.vncsheetscaffold.6c14bd', undefined, '关闭', this.i18nRevision) + ' ' + this.title, tone: AppIconTone.SURFACE,
+          diameter: AppSize.minTouchTarget, onTap: (): void => { this.onLeadingAction(); } })
       } else if (this.trailingClose) {
-        Button() {
-          SymbolGlyph($r('sys.symbol.xmark'))
-            .fontSize(this.compactHeight() ? 16 : 18).fontColor([this.pal().text2])
-        }
-        .width(this.headerButtonSize()).height(this.headerButtonSize())
-        .borderRadius(this.headerButtonSize() / 2).padding(0).backgroundColor(this.pal().surface)
-        .accessibilityText('关闭' + this.title)
-        .onClick((): void => { this.onTrailingClose(); })
+        AppIconButton({ symbol: $r('sys.symbol.xmark'), label: t('vnc.vncsheetscaffold.6c14bd', undefined, '关闭', this.i18nRevision) + ' ' + this.title, tone: AppIconTone.SURFACE,
+          diameter: AppSize.minTouchTarget, onTap: (): void => { this.onTrailingClose(); } })
       }
     }.width('100%').padding({
-      left: 20,
-      right: 20,
-      top: this.compactHeight() ? 8 : 18,
-      bottom: this.compactHeight() ? 6 : 14
+      left: AppSpace.sheetPadding,
+      right: AppSpace.sheetPadding,
+      top: this.compactHeight() ? AppSpace.md : AppSpace.xl,
+      bottom: this.compactHeight() ? AppSpace.sm : AppSpace.lg
     })
+    .transition(AppMotion.fadeTransition())
   }
 
   @Builder
   private body(inlineFooter: boolean) {
     Column() {
       if (this.subtitle !== '' && (this.stepText !== '' || this.compactHeight())) {
-        Text(this.subtitle).fontSize(this.modern() ? 12 : 11)
-          .fontColor(this.modern() ? this.pal().text2 : this.pal().text3)
-          .lineHeight(17).width('100%')
-          .margin({ bottom: this.compactHeight() ? 8 : 14 })
+        Text(this.subtitle).fontSize(AppType.caption.size).fontColor(this.pal().text2)
+          .lineHeight(AppType.caption.lineHeight).width('100%')
+          .margin({ bottom: this.compactHeight() ? AppSpace.md : AppSpace.lg })
       }
       this.contentBuilder()
       if (inlineFooter && this.showFooter) {
         this.footerBuilder()
       }
     }.width('100%').padding({
-      left: 20,
-      right: 20,
-      bottom: this.compactHeight() ? 8 : 18
+      left: AppSpace.sheetPadding,
+      right: AppSpace.sheetPadding,
+      bottom: this.compactHeight() ? AppSpace.md : AppSpace.xl
     })
   }
 
   @Builder
   private boundedFooter() {
     Column() {
-      Divider().strokeWidth(0.5).color(this.pal().divider)
+      Divider().strokeWidth(AppStroke.hairline).color(this.pal().divider)
       Row() {
         this.footerBuilder()
       }.width('100%').padding({
-        left: 20,
-        right: 20,
-        top: this.compactHeight() ? 6 : 12,
-        bottom: this.compactHeight() ? 4 : 10
+        left: AppSpace.sheetPadding,
+        right: AppSpace.sheetPadding,
+        top: this.compactHeight() ? AppSpace.sm : AppSpace.lg,
+        bottom: this.compactHeight() ? AppSpace.xs : AppSpace.md
       })
     }
     .width('100%')
@@ -168,6 +146,8 @@ export struct VncSheetScaffold {
         Scroll() {
           this.body(false)
         }
+        // A short body starts under the header instead of floating in the middle of the sheet.
+        .align(Alignment.Top)
         .layoutWeight(1)
         .width('100%')
         .scrollBar(BarState.Auto)

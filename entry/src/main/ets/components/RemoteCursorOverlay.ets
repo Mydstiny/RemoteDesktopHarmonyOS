@@ -48,16 +48,19 @@ export struct RemoteCursorOverlay {
                 .borderRadius(this.cursor.circleRingSize / 2)
                 .backgroundColor('rgba(0,0,0,0.08)')
                 .border({ width: this.cursor.circleDrag ? 2 : 1.5, color: this.cursor.circleColor })
+                .hitTestBehavior(HitTestMode.None)
               Column()
                 .width(this.cursor.circleDotSize)
                 .height(this.cursor.circleDotSize)
                 .borderRadius(2)
                 .backgroundColor(this.cursor.circleColor)
+                .hitTestBehavior(HitTestMode.None)
           }
             .width(this.cursor.circleOuterSize)
             .height(this.cursor.circleOuterSize)
             .position({ x: this.cursor.circleX - this.cursor.circleOuterSize / 2,
               y: this.cursor.circleY - this.cursor.circleOuterSize / 2 })
+            .hitTestBehavior(HitTestMode.None)
         }
         // The cursor state is published as several observed fields. Use an
         // exclusive branch here so a transition cannot draw a stale circle
@@ -68,25 +71,35 @@ export struct RemoteCursorOverlay {
               SymbolGlyph($r('sys.symbol.arrow_up_left'))
                 .fontSize(this.cursor.arrowWidth + 3)
                 .fontColor(['#111827'])
+                .hitTestBehavior(HitTestMode.None)
               SymbolGlyph($r('sys.symbol.arrow_up_left'))
                 .fontSize(this.cursor.arrowWidth)
                 .fontColor(['#FFFFFF'])
+                .hitTestBehavior(HitTestMode.None)
             }
               .width(this.cursor.arrowWidth + 4)
               .height(this.cursor.arrowHeight + 4)
               .position({ x: this.cursor.arrowX, y: this.cursor.arrowY })
+              .hitTestBehavior(HitTestMode.None)
           } else if (this.cursor.arrowPixelMap !== null) {
             Image(this.cursor.arrowPixelMap)
+              .draggable(false)
               .width(this.cursor.arrowWidth)
               .height(this.cursor.arrowHeight)
               .objectFit(ImageFit.Contain)
               .position({ x: this.cursor.arrowX, y: this.cursor.arrowY })
+              .hitTestBehavior(HitTestMode.None)
           }
         }
       }
     }
     .width('100%')
     .height('100%')
+    // Cursor children occupy the current pointer position, so every node of the decoration passes input through
+    // (each child above is None as well). Not BLOCK_DESCENDANTS: on the PC that mode passed mouse and touch but
+    // stopped axis events here, so no wheel or touchpad scroll reached the input layer below in any protocol
+    // (regression of 2026-11-29, found 2026-12-04).
     .hitTestBehavior(HitTestMode.None)
+    .accessibilityLevel('no-hide-descendants')
   }
 }

@@ -35,7 +35,43 @@ export default function cloudLifecycleSafetyPolicyTest(): void {
       };
       expect(cloudAccountBindingIsValid(incomplete)).assertFalse();
       expect(cloudDistributedRegistrationAllowed(incomplete, true)).assertFalse();
+
+      const unverifiedIdentity: CloudAccountBinding = {
+        state: 'bound',
+        ownerScopeId: 'owner-a',
+        storeIdentity: 'remotedesktop.db',
+        generation: 1,
+        platformIdentityFingerprint: '',
+        identityVerification: 'none'
+      };
+      expect(cloudAccountBindingIsValid(unverifiedIdentity)).assertFalse();
     });
+
+    it('accepts_a_verified_account_kit_binding_without_platform_proof', 0,
+      (): void => {
+        const accountKit: CloudAccountBinding = {
+          state: 'bound',
+          ownerScopeId: 'owner-a',
+          storeIdentity: 'remotedesktop.db',
+          generation: 3,
+          platformIdentityFingerprint: '',
+          identityVerification: 'account_kit'
+        };
+        expect(cloudAccountBindingIsValid(accountKit)).assertTrue();
+        expect(cloudDistributedRegistrationAllowed(accountKit, true)).assertTrue();
+        expect(cloudTransferAllowed(accountKit, true)).assertTrue();
+        // A rollout switch still gates the binding.
+        expect(cloudDistributedRegistrationAllowed(accountKit, false)).assertFalse();
+        // Account Kit without an owner/store pin is never valid.
+        expect(cloudAccountBindingIsValid({
+          state: 'bound',
+          ownerScopeId: '',
+          storeIdentity: 'remotedesktop.db',
+          generation: 3,
+          platformIdentityFingerprint: '',
+          identityVerification: 'account_kit'
+        })).assertFalse();
+      });
 
     it('requires_both_rollout_and_a_complete_binding', 0, (): void => {
       const bound: CloudAccountBinding = {

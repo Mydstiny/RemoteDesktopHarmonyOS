@@ -66,7 +66,7 @@ export default function rustDeskQualityConfirmationPolicyTest(): void {
         RUSTDESK_QUALITY_CONFIRM_WINDOW_MS);
       expect(result.verdict).assertEqual('not_reported');
       expect(rustDeskQualityResultCode(result.verdict)).assertEqual(RUSTDESK_QUALITY_RESULT_NOT_REPORTED);
-      // Codes are documented in the diagnostic glossary and must stay stable.
+      // Codes are documented in the AI glossary and must stay stable.
       expect(rustDeskQualityResultCode('superseded')).assertEqual(RUSTDESK_QUALITY_RESULT_SUPERSEDED);
       expect(RUSTDESK_QUALITY_RESULT_SUPERSEDED).assertEqual(6);
       expect(rustDeskQualityResultCode('pending')).assertEqual(0);

@@ -9,8 +9,8 @@ namespace remotedesk::moonlight {
 
 // Sole product projection from mapper-owned commands to official common-c.
 // It owns no queue or thread; common-c remains the transport owner.
-std::shared_ptr<MoonlightInputPort> createMoonlightCommonCInputPort() noexcept;
-bool moonlightCommonCDirectTouchAvailable() noexcept;
+std::shared_ptr<MoonlightInputPort> createMoonlightCommonCInputPort(MoonlightCoreSlot slot = MoonlightCoreSlot::Primary) noexcept;
+bool moonlightCommonCDirectTouchAvailable(MoonlightCoreSlot slot = MoonlightCoreSlot::Primary) noexcept;
 
 } // namespace remotedesk::moonlight
 

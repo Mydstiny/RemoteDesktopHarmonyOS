@@ -8,7 +8,8 @@
 
 namespace Render {
 
-bool ActivateSharedSessionSinks(const DecoderSessionIdentity& owner, bool exclusive) noexcept {
+bool ActivateSharedSessionSinks(const DecoderSessionIdentity& owner, bool exclusive,
+                                bool adoptPendingRenderer) noexcept {
     if (!owner.valid()) {
         return false;
     }
@@ -24,8 +25,8 @@ bool ActivateSharedSessionSinks(const DecoderSessionIdentity& owner, bool exclus
             }
         }
         DecoderNapi::SetActiveSessionId(owner);
-        RendererNapi::SetActiveSessionOwner(owner);
-        AudioPlayerNapi::SetActiveSessionOwner(owner);
+        RendererNapi::SetActiveSessionOwner(owner, adoptPendingRenderer);
+        AudioPlayerNapi::SetActiveSessionOwner(owner, !adoptPendingRenderer);
         bool committed = false;
         {
             auto transition = SharedSessionSinkOwnerLease().acquireExclusive();

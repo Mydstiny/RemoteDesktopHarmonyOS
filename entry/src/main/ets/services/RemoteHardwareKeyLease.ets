@@ -25,6 +25,11 @@ export class RemoteHardwareKeyLease {
 
   forget(): void { this.owner = ''; this.held = []; }
   heldCount(): number { return this.held.length; }
+  /** The held modifier keys, in press order. */
+  heldModifiers(owner: string): Array<number> {
+    return owner.length === 0 || owner !== this.owner ? [] : this.held.filter((code: number): boolean =>
+      (code >= 2045 && code <= 2048) || code === 2072 || code === 2073 || code === 2076 || code === 2077);
+  }
   holds(owner: string, code: number): boolean { return owner === this.owner && this.held.indexOf(code) >= 0; }
   owns(owner: string): boolean { return owner.length > 0 && owner === this.owner; }
 }

@@ -1,15 +1,20 @@
+import { t } from './i18n/I18nService';
 /** Device-local intent and bounded, content-free remote text-focus state. */
-export type RemoteKeyboardAutoOpenPolicy = 'off' | 'smart' | 'compatibilityClick';
+export type RemoteKeyboardAutoOpenPolicy = 'off' | 'smart';
 export type RemoteKeyboardInputIntent = 'automatic' | 'virtual' | 'physical';
 export type RemoteKeyboardPlacement = 'nearKeyboard' | 'keepVisible';
-export type RemoteTextSource = 'terminal' | 'rdpTextChannel' | 'hostHelper' | 'compatibilityClick';
+export type RemoteTextSource = 'terminal' | 'rdpTextChannel' | 'hostHelper' | 'pointerClick';
 
 export const REMOTE_KEYBOARD_BEHAVIOR_VERSION_KEY: string = 'remoteKeyboardBehaviorVersion';
 export const REMOTE_KEYBOARD_AUTO_OPEN_POLICY_KEY: string = 'remoteKeyboardAutoOpenPolicy';
 export const REMOTE_KEYBOARD_INPUT_INTENT_KEY: string = 'remoteKeyboardInputIntent';
 export const REMOTE_KEYBOARD_AVOIDANCE_ENABLED_KEY: string = 'remoteKeyboardAvoidanceEnabled';
 export const REMOTE_KEYBOARD_PLACEMENT_KEY: string = 'remoteKeyboardPlacement';
+/** The one-time question, on the first keyboard a remote desktop session opens, whether the picture should move. */
+export const REMOTE_KEYBOARD_SCREEN_AVOIDANCE_ASKED_KEY: string = 'remoteKeyboardScreenAvoidanceAsked';
 export const REMOTE_KEYBOARD_GAP_KEY: string = 'remoteKeyboardGapVp';
+/** 点击兼容模式, removed in 1.3.3: a device that still has it saved reads it as 智能弹起. */
+const RETIRED_CLICK_AUTO_OPEN_POLICY: string = 'compatibilityClick';
 export const REMOTE_TEXT_USER_INTENT_MS: number = 1500;
 
 export interface RemoteKeyboardBehavior {
@@ -64,10 +69,10 @@ export interface RemoteTextOpenContext {
 
 export function normalizeRemoteKeyboardAutoOpenPolicy(value: string | undefined,
   legacyClick: boolean = false): RemoteKeyboardAutoOpenPolicy {
-  if (value === 'off' || value === 'smart' || value === 'compatibilityClick') { return value; }
-  // A missing version migrates the old boolean; a corrupt saved enum fails closed.
-  return value === undefined || value.length === 0 ?
-    (legacyClick ? 'compatibilityClick' : 'off') : 'off';
+  if (value === 'off' || value === 'smart') { return value; }
+  if (value === RETIRED_CLICK_AUTO_OPEN_POLICY) { return 'smart'; }
+  // A missing version migrates the old boolean (it asked for an automatic keyboard); a corrupt saved enum fails closed.
+  return value === undefined || value.length === 0 ? (legacyClick ? 'smart' : 'off') : 'off';
 }
 
 export function normalizeRemoteKeyboardInputIntent(value: string | undefined): RemoteKeyboardInputIntent {
@@ -83,8 +88,20 @@ export function normalizeRemoteKeyboardGap(value: number | undefined): number {
 }
 
 export function defaultRemoteKeyboardBehavior(legacyClick: boolean = false): RemoteKeyboardBehavior {
-  return { version: 1, autoOpenPolicy: legacyClick ? 'compatibilityClick' : 'off',
+  return { version: 1, autoOpenPolicy: legacyClick ? 'smart' : 'off',
     inputIntent: 'automatic', avoidanceEnabled: true, placement: 'nearKeyboard', gapVp: 16 };
+}
+
+/** Nobody has chosen yet on this device: a fresh setup opens the keyboard for a text field the remote reports. */
+export function freshRemoteKeyboardBehavior(): RemoteKeyboardBehavior {
+  const behavior: RemoteKeyboardBehavior = defaultRemoteKeyboardBehavior(false);
+  behavior.autoOpenPolicy = 'smart';
+  return behavior;
+}
+
+export function remoteKeyboardAutoOpenSummary(policy: RemoteKeyboardAutoOpenPolicy): string {
+  if (policy === 'smart') { return t('common.remotetextinputpolicy.305c8e', undefined, '点中远端输入框时自动打开键盘'); }
+  return t('common.remotetextinputpolicy.256dd9', undefined, '手动打开键盘');
 }
 
 export function normalizeRemoteKeyboardBehavior(value: RemoteKeyboardBehavior | undefined,
@@ -97,10 +114,10 @@ export function normalizeRemoteKeyboardBehavior(value: RemoteKeyboardBehavior | 
 }
 
 export function remoteVirtualKeyboardIntent(intent: RemoteKeyboardInputIntent,
-  physicalKeyboardConnected: boolean, keyboardMouseMode: boolean): boolean {
+  physicalKeyboardConnected: boolean, _keyboardMouseMode: boolean = false): boolean {
   if (intent === 'virtual') { return true; }
   if (intent === 'physical') { return false; }
-  return !physicalKeyboardConnected || !keyboardMouseMode;
+  return !physicalKeyboardConnected;
 }
 
 export function sameRemoteTextOwner(a: RemoteTextOwner, b: RemoteTextOwner): boolean {
@@ -193,7 +210,7 @@ export class RemoteTextInputSession {
     this.owner.desktopBinding = binding;
     this.lastSequences[this.sourceIndex('hostHelper')] = -1;
     this.sourceAvailable = false;
-    if (this.target !== null && this.target.source === 'compatibilityClick') { this.target.owner.desktopBinding = binding; }
+    if (this.target !== null && this.target.source === 'pointerClick') { this.target.owner.desktopBinding = binding; }
     else { this.target = null; }
     this.inputGeneration++;
   }
@@ -209,7 +226,7 @@ export class RemoteTextInputSession {
       { x: x - 2, y: y - 12, width: 4, height: 24 }, this.owner.frameWidth, this.owner.frameHeight);
     if (rect === null) { return false; }
     this.recordUserIntent(now);
-    return this.acceptTarget({ owner: this.owner, source: 'compatibilityClick',
+    return this.acceptTarget({ owner: this.owner, source: 'pointerClick',
       focusToken: 'click:' + this.inputGeneration.toString(), sequence,
       editable: false, readOnly: false, enabled: true, visible: true, verified: false,
       inputKind: 'unknown', controlRect: rect, caretRect: null });
@@ -219,7 +236,7 @@ export class RemoteTextInputSession {
   recordUnlocatedClick(sequence: number, now: number): boolean {
     if (this.owner === null) { return false; }
     this.recordUserIntent(now);
-    return this.acceptTarget({ owner: this.owner, source: 'compatibilityClick',
+    return this.acceptTarget({ owner: this.owner, source: 'pointerClick',
       focusToken: 'click:' + this.inputGeneration.toString(), sequence, editable: false,
       readOnly: false, enabled: true, visible: true, verified: false, inputKind: 'unknown',
       controlRect: null, caretRect: null });
@@ -233,11 +250,11 @@ export class RemoteTextInputSession {
       event.focusToken.length === 0 || event.focusToken.length > 128 ||
       (event.source === 'rdpTextChannel' && this.owner.protocol !== 'rdp') ||
       (event.source === 'terminal' && this.owner.protocol !== 'ssh') ||
-      (event.source !== 'compatibilityClick' && !event.verified) ||
+      (event.source !== 'pointerClick' && !event.verified) ||
       (event.source === 'hostHelper' && this.owner.desktopBinding.length === 0)) { return false; }
     this.lastSequences[sourceIndex] = event.sequence;
     if (!event.enabled || !event.visible || event.readOnly ||
-      (!event.editable && event.source !== 'compatibilityClick' && event.source !== 'terminal')) {
+      (!event.editable && event.source !== 'pointerClick' && event.source !== 'terminal')) {
       this.target = null;
       return true;
     }
@@ -248,7 +265,7 @@ export class RemoteTextInputSession {
     this.target = copyTarget(event);
     this.target.controlRect = rect;
     this.target.caretRect = caret;
-    this.sourceAvailable = event.source !== 'compatibilityClick';
+    this.sourceAvailable = event.source !== 'pointerClick';
     return true;
   }
 
@@ -265,7 +282,7 @@ export class RemoteTextInputSession {
 
   sourceLost(): void {
     this.sourceAvailable = false;
-    if (this.target !== null && this.target.source !== 'compatibilityClick') {
+    if (this.target !== null && this.target.source !== 'pointerClick') {
       this.target = null;
       this.inputGeneration++;
     }
@@ -284,7 +301,6 @@ export class RemoteTextInputSession {
       this.suppressedToken === this.target.focusToken || !Number.isFinite(now) || now < this.intentAt || now > this.intentUntil) {
       return false;
     }
-    if (context.policy === 'compatibilityClick') { return true; }
     return this.sourceAvailable && this.target.verified &&
       (this.target.editable || this.target.source === 'terminal');
   }
@@ -295,7 +311,7 @@ export class RemoteTextInputSession {
     if (source === 'terminal') { return 0; }
     if (source === 'rdpTextChannel') { return 1; }
     if (source === 'hostHelper') { return 2; }
-    return source === 'compatibilityClick' ? 3 : -1;
+    return source === 'pointerClick' ? 3 : -1;
   }
   targetRect(): RemoteInputRect | null {
     return this.target === null ? null : copyRemoteInputRect(this.target.caretRect ?? this.target.controlRect);

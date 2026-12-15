@@ -88,34 +88,50 @@ export class SshBackgroundSignalTaskRegistry {
     return result;
   }
 
+  untrack(info: SshTerminalBackgroundInfo): void {
+    const key: string = this.key(info);
+    if (key.length > 0) { this.tasks.delete(key); }
+  }
+
   clear(): void { this.tasks.clear(); }
 
   size(): number { return this.tasks.size; }
 }
 
-export enum SshBackgroundSignalAction {
-  none = 0,
-  start = 1,
-  stop = 2
+function sshBackgroundSyncKey(info: SshTerminalBackgroundInfo): string {
+  const hostId: string = info.hostId.trim();
+  return hostId.length === 0 || info.sessionId <= 0 ? '' : hostId + '#' + info.sessionId.toString();
+}
+
+export class SshBackgroundTaskSyncPlan {
+  start: SshTerminalBackgroundInfo[] = [];
+  stop: SshTerminalBackgroundInfo[] = [];
 }
 
 /**
- * A normal Home/lock transition keeps the ArkUI page mounted, so
- * aboutToDisappear cannot be the only continuous-task trigger. Page teardown
- * remains the owner while terminalClosing is true; otherwise the live Ability
- * background signal starts the current sessions and the matching foreground
- * signal stops only tasks registered by that page.
+ * A live SSH session holds its task from connect until it ends, in front and behind alike: a task first
+ * asked for once the app is already in the background can be refused, and then the process is frozen
+ * with the session in it. Page teardown remains the owner while terminalClosing is true; otherwise every
+ * live session not yet tracked starts, and every tracked one that is no longer live stops.
  */
-export function decideSshBackgroundSignalAction(isBackground: boolean,
-  terminalClosing: boolean, activeSessionCount: number,
-  pageTrackedTaskCount: number): SshBackgroundSignalAction {
-  if (terminalClosing) { return SshBackgroundSignalAction.none; }
-  if (isBackground) {
-    return activeSessionCount > 0 ? SshBackgroundSignalAction.start :
-      SshBackgroundSignalAction.none;
+export function planSshBackgroundTaskSync(terminalClosing: boolean, live: SshTerminalBackgroundInfo[],
+  tracked: SshTerminalBackgroundInfo[]): SshBackgroundTaskSyncPlan {
+  const plan: SshBackgroundTaskSyncPlan = new SshBackgroundTaskSyncPlan();
+  if (terminalClosing) { return plan; }
+  const liveKeys: Set<string> = new Set<string>();
+  const trackedKeys: Set<string> = new Set<string>();
+  for (const info of tracked) { trackedKeys.add(sshBackgroundSyncKey(info)); }
+  for (const info of live) {
+    const key: string = sshBackgroundSyncKey(info);
+    if (key.length === 0 || liveKeys.has(key)) { continue; }
+    liveKeys.add(key);
+    if (!trackedKeys.has(key)) { plan.start.push(info); }
   }
-  return pageTrackedTaskCount > 0 ? SshBackgroundSignalAction.stop :
-    SshBackgroundSignalAction.none;
+  for (const info of tracked) {
+    const key: string = sshBackgroundSyncKey(info);
+    if (key.length > 0 && !liveKeys.has(key)) { plan.stop.push(info); }
+  }
+  return plan;
 }
 
 export class SshTerminalBackgroundTaskService {

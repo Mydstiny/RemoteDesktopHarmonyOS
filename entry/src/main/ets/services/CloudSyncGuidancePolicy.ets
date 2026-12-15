@@ -1,3 +1,4 @@
+import { t } from './i18n/I18nService';
 export interface CloudSyncDetailSpec {
   statusText: string;
   statusAvailable: boolean;
@@ -14,7 +15,7 @@ const PREREQUISITES: string[] = [
 export function cloudSyncDetailSpec(cloudReady: boolean): CloudSyncDetailSpec {
   return {
     statusAvailable: cloudReady,
-    statusText: cloudReady ? '应用端云数据库已就绪' : '应用暂未建立端云连接，请检查使用条件',
+    statusText: cloudReady ? t('cloud_backup.cloudsyncguidancepolicy.abeea6', undefined, '应用的云端连接已就绪') : t('cloud_backup.cloudsyncguidancepolicy.bb0eb2', undefined, '应用暂未连接到云端，请检查使用条件'),
     prerequisites: PREREQUISITES.slice()
   };
 }

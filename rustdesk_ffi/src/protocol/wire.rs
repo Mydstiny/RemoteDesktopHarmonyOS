@@ -56,12 +56,29 @@ impl TimedRead for TcpStream {
 pub fn read_frame_cancellable<S, F>(
     stream: &mut S,
     deadline: Instant,
+    cancelled: F,
+) -> io::Result<Vec<u8>>
+where
+    S: TimedRead,
+    F: FnMut() -> bool,
+{
+    read_frame_cancellable_limited(stream, deadline, MAX_FRAME_SIZE, cancelled)
+}
+
+/// Same as `read_frame_cancellable` with a caller-chosen payload ceiling. The
+/// header is checked before the payload buffer is allocated, so a peer that
+/// advertises a huge frame costs nothing.
+pub fn read_frame_cancellable_limited<S, F>(
+    stream: &mut S,
+    deadline: Instant,
+    max_frame: usize,
     mut cancelled: F,
 ) -> io::Result<Vec<u8>>
 where
     S: TimedRead,
     F: FnMut() -> bool,
 {
+    let max_frame = max_frame.min(MAX_FRAME_SIZE);
     let original_timeout = stream.read_timeout()?;
     let result = (|| {
         let mut first = [0u8; 1];
@@ -81,13 +98,13 @@ where
         }
 
         let len = decode_frame_length(&head, head_len);
-        if len > MAX_FRAME_SIZE {
+        if len > max_frame {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!(
                     "frame too large: {} bytes (max {}) header_len={} header_hex=[{}] header_ascii='{}'",
                     len,
-                    MAX_FRAME_SIZE,
+                    max_frame,
                     head_len,
                     header_hex(&head, head_len),
                     header_ascii(&head, head_len),

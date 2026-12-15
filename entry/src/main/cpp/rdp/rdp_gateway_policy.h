@@ -35,6 +35,39 @@ enum class RdpGatewayTransport {
     NoWebsockets
 };
 
+/**
+ * The account FreeRDP presents to the RD Gateway (RDP-20). sameAsTarget keeps the historical behaviour: the Gateway
+ * reuses the target account. Once a separate Gateway account was chosen it is the only one the Gateway sees, even
+ * when ArkTS could not resolve it (an empty login the Gateway refuses): the target account is never sent to a
+ * Gateway that was meant to get a different one. The copy is scrubbed when it goes out of scope.
+ */
+struct RdpGatewayCredentials {
+    bool sameAsTarget = true;
+    std::string username;
+    std::string password;
+    std::string domain;
+
+    RdpGatewayCredentials() = default;
+    RdpGatewayCredentials(const RdpGatewayCredentials&) = delete;
+    RdpGatewayCredentials& operator=(const RdpGatewayCredentials&) = delete;
+    RdpGatewayCredentials(RdpGatewayCredentials&& other) noexcept
+        : sameAsTarget(other.sameAsTarget), username(other.username), password(other.password),
+          domain(other.domain) {
+        other.scrub();
+    }
+    ~RdpGatewayCredentials() { scrub(); }
+
+    void scrub() noexcept {
+        for (std::string* value : {&username, &password, &domain}) {
+            volatile char* bytes = value->data();
+            for (std::size_t index = 0; index < value->size(); ++index) {
+                bytes[index] = '\0';
+            }
+            value->clear();
+        }
+    }
+};
+
 struct RdpGatewayTransportFlags {
     bool rpc = true;
     bool http = true;
@@ -78,7 +111,12 @@ struct RdpPreflightRequest {
           username(other.username),
           password(other.password),
           domain(other.domain),
+          gatewaySeparateCredentials(other.gatewaySeparateCredentials),
+          gatewayUsername(other.gatewayUsername),
+          gatewayPassword(other.gatewayPassword),
+          gatewayDomain(other.gatewayDomain),
           targetRestrictedAdmin(other.targetRestrictedAdmin),
+          allowLegacyTls(other.allowLegacyTls),
           expectedTargetFingerprintSha256(
               std::move(other.expectedTargetFingerprintSha256)),
           expectedGatewayFingerprintSha256(
@@ -107,6 +145,9 @@ struct RdpPreflightRequest {
         secureClear(username);
         secureClear(password);
         secureClear(domain);
+        secureClear(gatewayUsername);
+        secureClear(gatewayPassword);
+        secureClear(gatewayDomain);
         cancelled = nullptr;
     }
 
@@ -114,10 +155,17 @@ struct RdpPreflightRequest {
     std::string username;
     std::string password;
     std::string domain;
+    // RDP-20: the RD Gateway's own account. Off: the Gateway uses the target account above.
+    bool gatewaySeparateCredentials = false;
+    std::string gatewayUsername;
+    std::string gatewayPassword;
+    std::string gatewayDomain;
     // Restricted Admin material is a target-only NTLM hash. It cannot be
     // reused as the Gateway password, so this route is fail-closed until a
     // separate Gateway credential contract exists.
     bool targetRestrictedAdmin = false;
+    // An existing user decision for this host and route. Never inferred from TLS failure.
+    bool allowLegacyTls = false;
     std::string expectedTargetFingerprintSha256;
     std::string expectedGatewayFingerprintSha256;
     bool targetAllowUntrustedRoot = false;
@@ -418,6 +466,18 @@ inline bool preflightAllowsRealConnection(const std::string& status,
 namespace RdpGatewayPolicy {
 
 inline constexpr const char* kUnknownGatewayTransport = "unknown";
+
+inline RdpGatewayCredentials gatewayCredentials(
+    bool separate, const std::string& gatewayUsername, const std::string& gatewayPassword,
+    const std::string& gatewayDomain, const std::string& targetUsername, const std::string& targetPassword,
+    const std::string& targetDomain) {
+    RdpGatewayCredentials credentials;
+    credentials.sameAsTarget = !separate;
+    credentials.username = credentials.sameAsTarget ? targetUsername : gatewayUsername;
+    credentials.password = credentials.sameAsTarget ? targetPassword : gatewayPassword;
+    credentials.domain = credentials.sameAsTarget ? targetDomain : gatewayDomain;
+    return credentials;
+}
 
 inline bool isKnownNegotiatedGatewayTransport(const std::string& value) {
     return value == kUnknownGatewayTransport || value == "http" ||

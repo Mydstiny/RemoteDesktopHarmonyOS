@@ -1,0 +1,56 @@
+Subject: [PATCH] Drain AUDIN capture before publishing format changes
+
+An active capture callback reads the current format and packet frame
+count. Drain it before changing either. For an equivalent stream keep
+the active format reference and DSP while acknowledging the new index.
+
+diff --git a/channels/audin/client/audin_main.c b/channels/audin/client/audin_main.c
+index ed0a2a3ee..13c287a0f 100644
+--- a/channels/audin/client/audin_main.c
++++ b/channels/audin/client/audin_main.c
+@@ -555,13 +555,13 @@ static UINT audin_process_open(AUDIN_PLUGIN* audin, AUDIN_CHANNEL_CALLBACK* call
+ 		return ERROR_INVALID_DATA;
+ 	}
+ 
+-	audin->FramesPerPacket = FramesPerPacket;
+-	audin->format = &callback->formats[initialFormat];
+-
+ 	error = audin_close_device(audin);
+ 	if (error != CHANNEL_RC_OK)
+ 		return error;
+ 
++	/* Close drains capture callbacks that read the current stream format. */
++	audin->FramesPerPacket = FramesPerPacket;
++	audin->format = &callback->formats[initialFormat];
+ 	if (!audin_open_device(audin, callback))
+ 	{
+ 		audin->format = nullptr;
+@@ -625,16 +625,17 @@ static UINT audin_process_format_change(AUDIN_PLUGIN* audin, AUDIN_CHANNEL_CALLB
+ 		return ERROR_INVALID_DATA;
+ 	}
+ 
+-	const AUDIO_FORMAT* previous = audin->format;
+-	audin->format = &callback->formats[NewFormat];
++	AUDIO_FORMAT* const next = &callback->formats[NewFormat];
+ 
+ 	/* The server follows the line by changing the bit rate of the same codec (Windows offers eight
+ 	 * AAC formats that differ only there), several times a second on a busy session. Closing and
+ 	 * opening the device and resetting the encoder for each change dropped the audio queued in
+ 	 * both, and the microphone came through with gaps: within the same stream the capture and the
+ 	 * encoder go on. */
+-	if (audin->device && audin_same_stream(previous, audin->format))
++	if (audin->device && audin_same_stream(audin->format, next))
+ 	{
++		/* Acknowledge the new index without rewriting the format object
++		 * reference read by the active capture callback. */
+ 		WLog_Print(audin->log, WLOG_DEBUG, "only the bit rate changed, the capture goes on");
+ 	}
+ 	else
+@@ -643,6 +644,7 @@ static UINT audin_process_format_change(AUDIN_PLUGIN* audin, AUDIN_CHANNEL_CALLB
+ 		if (error != CHANNEL_RC_OK)
+ 			return error;
+ 
++		audin->format = next;
+ 		if (!audin_open_device(audin, callback))
+ 		{
+ 			audin->format = nullptr;

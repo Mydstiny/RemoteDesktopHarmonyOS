@@ -37,12 +37,20 @@ export type MoonlightIdentityStorageMode = 'localSecure' | 'cloudEncryptedPendin
 /** Official GameStream/Sunshine HTTPS Host Control default. */
 export const MOONLIGHT_DEFAULT_HTTPS_PORT: number = 47984;
 
+/** `wan`: the host's public address from serverinfo <ExternalIP>, tried after its LAN addresses. */
+export type MoonlightAddressSource = 'wan';
+
 export interface MoonlightAddress {
   host: string;
   family: MoonlightAddressFamily;
   port: number;
   /** Device-local IPv6 interface scope; never encoded into host itself. */
   scope?: string;
+  /**
+   * Additive, absent for every address the user typed or discovery found. Older app versions ignore it and keep
+   * the address as an ordinary candidate.
+   */
+  source?: MoonlightAddressSource;
 }
 
 export interface MoonlightWakeOnLan {
@@ -231,7 +239,7 @@ const ADDRESS_MAX_LENGTH: number = 255;
 const TITLE_MAX_LENGTH: number = 256;
 const ICON_REF_MAX_LENGTH: number = 512;
 const SECURE_REF_MAX_LENGTH: number = 256;
-const MAX_ADDRESSES: number = 16;
+export const MOONLIGHT_MAX_ADDRESSES: number = 16;
 
 function isFiniteInteger(value: number): boolean {
   return Number.isSafeInteger(value);
@@ -377,19 +385,24 @@ export function canonicalMoonlightAddress(address: MoonlightAddress): MoonlightA
   const scope: string = address.scope === undefined ? '' : address.scope.trim();
   const transportHost: string = address.host + (scope === '' ? '' : '%' + scope);
   const parsed: EndpointAddressResult = parseEndpointFields(transportHost, address.port);
+  const source: MoonlightAddressSource | undefined = address.source === 'wan' ? 'wan' : undefined;
   if (!parsed.ok || parsed.endpoint.family !== address.family ||
       parsed.endpoint.scopeKind === 'numeric') {
-    return {
+    const raw: MoonlightAddress = {
       host: address.host.trim(), family: address.family, port: address.port,
       scope: scope === '' ? undefined : scope
     };
+    if (source !== undefined) { raw.source = source; }
+    return raw;
   }
-  return {
+  const canonical: MoonlightAddress = {
     host: parsed.endpoint.canonicalHost,
     family: address.family,
     port: parsed.endpoint.port,
     scope: parsed.endpoint.scope === '' ? undefined : parsed.endpoint.scope
   };
+  if (source !== undefined) { canonical.source = source; }
+  return canonical;
 }
 
 export function moonlightAddressIsValid(address: MoonlightAddress): boolean {
@@ -400,6 +413,7 @@ export function moonlightAddressIsValid(address: MoonlightAddress): boolean {
     return false;
   }
   if (address.scope !== undefined && typeof address.scope !== 'string') { return false; }
+  if (address.source !== undefined && address.source !== 'wan') { return false; }
   const scope: string = address.scope === undefined ? '' : address.scope;
   // Durable Moonlight addresses keep the zone in the typed scope field. An
   // embedded "%zone" is ambiguous during cloud filtering and must never be
@@ -424,7 +438,7 @@ export function moonlightHostIsValid(host: MoonlightHost): boolean {
       !isOneOf(host.hostType, ['sunshine', 'gamestream']) ||
       (host.locked !== undefined && typeof host.locked !== 'boolean') ||
       !isIntegerInRange(host.userOrder, 0, 1000000) ||
-      host.addresses.length < 1 || host.addresses.length > MAX_ADDRESSES) {
+      host.addresses.length < 1 || host.addresses.length > MOONLIGHT_MAX_ADDRESSES) {
     return false;
   }
   const keys: string[] = [];

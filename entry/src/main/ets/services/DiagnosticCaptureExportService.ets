@@ -1,9 +1,16 @@
+import { RdpUdpStats } from '../types/rdpnapi';
+import { parseRdpUdpStats } from './RdpTransportPolicy';
 import { deviceInfo } from '@kit.BasicServicesKit';
 import { VideoDiagnosticEvidence, parseVideoDiagnosticEvidence } from './VideoDiagnosticEvidence';
 import {
   DiagnosticRdpGraphicsFacts,
   parseDiagnosticRdpGraphicsFacts
 } from './RdpGraphicsEvidencePolicy';
+import {
+  DiagnosticMoonlightPairFacts,
+  parseDiagnosticMoonlightPairFacts
+} from './MoonlightPairDiagnosticFacts';
+import { DiagnosticVncFlowFacts, parseDiagnosticVncFlowFacts } from './VncRuntimeDiagnosticFacts';
 import { fileIo, picker } from '@kit.CoreFileKit';
 import { util } from '@kit.ArkTS';
 import { common } from '@kit.AbilityKit';
@@ -319,6 +326,38 @@ export function validateFrozenDiagnosticCapture(capture: FrozenDiagnosticCapture
   return true;
 }
 
+/**
+ * A capture that fails validation only because some events fall outside its time range: the rest is what somebody needs
+ * to see, so those are dropped and counted instead of losing the capture. Anything else (a forged string, say) stays
+ * refused, since the repaired capture has to pass the same validation.
+ */
+function repairedDiagnosticCapture(capture: FrozenDiagnosticCapture | null): FrozenDiagnosticCapture | null {
+  if (capture === null) { return null; }
+  const encoder: util.TextEncoder = new util.TextEncoder();
+  const elapsedLimit: number = capture.endedWallTimeMs - capture.startedWallTimeMs;
+  const kept: DiagnosticCaptureEvent[] = [];
+  let bytes: number = 0;
+  for (let i: number = 0; i < capture.events.length; i++) {
+    const source: DiagnosticCaptureEvent = capture.events[i];
+    if (source.elapsedMs > elapsedLimit) { continue; }
+    const event: DiagnosticCaptureEvent = {
+      sequence: kept.length + 1, elapsedMs: source.elapsedMs, wallTimeMs: source.wallTimeMs, moduleId: source.moduleId,
+      eventCode: source.eventCode, level: source.level, outcome: source.outcome, sessionRef: source.sessionRef,
+      generation: source.generation, code: source.code, durationMs: source.durationMs, count: source.count,
+      bytes: source.bytes, runtime: source.runtime, network: source.network, window: source.window
+    };
+    kept.push(event);
+    bytes += encoder.encode(JSON.stringify(event)).length + 1;
+  }
+  const repaired: FrozenDiagnosticCapture = {
+    captureId: capture.captureId, durationMinutes: capture.durationMinutes, profile: capture.profile,
+    fullLog: capture.fullLog, selectedModules: capture.selectedModules, startedWallTimeMs: capture.startedWallTimeMs,
+    endedWallTimeMs: capture.endedWallTimeMs, stopReason: capture.stopReason, events: kept,
+    droppedEventCount: capture.droppedEventCount + capture.events.length - kept.length, approximateBytes: bytes
+  };
+  return validateFrozenDiagnosticCapture(repaired) ? repaired : null;
+}
+
 function jsonNumber(source: Record<string, Object>, key: string): number | null {
   const value: Object = source[key];
   if (typeof value !== 'number') { return null; }
@@ -578,13 +617,25 @@ function jsonRuntimeFacts(value: Object): DiagnosticRuntimeFacts | null {
   ];
   if (source['video'] !== undefined) { fields.push('video'); }
   if (source['rdpGraphics'] !== undefined) { fields.push('rdpGraphics'); }
+  if (source['rdpTransport'] !== undefined) { fields.push('rdpTransport'); }
+  if (source['moonlightPair'] !== undefined) { fields.push('moonlightPair'); }
+  if (source['vncFlow'] !== undefined) { fields.push('vncFlow'); }
   if (!objectHasExactKeys(source, fields)) { return null; }
   const video: VideoDiagnosticEvidence | null = source['video'] === undefined ? null :
     parseVideoDiagnosticEvidence(source['video']);
   if (source['video'] !== undefined && video === null) { return null; }
+  const rdpTransport: RdpUdpStats | null = source['rdpTransport'] === undefined ? null :
+    parseRdpUdpStats(source['rdpTransport']);
+  if (source['rdpTransport'] !== undefined && rdpTransport === null) { return null; }
   const rdpGraphics: DiagnosticRdpGraphicsFacts | null = source['rdpGraphics'] === undefined ?
     null : parseDiagnosticRdpGraphicsFacts(source['rdpGraphics']);
   if (source['rdpGraphics'] !== undefined && rdpGraphics === null) { return null; }
+  const moonlightPair: DiagnosticMoonlightPairFacts | null = source['moonlightPair'] === undefined ?
+    null : parseDiagnosticMoonlightPairFacts(source['moonlightPair']);
+  if (source['moonlightPair'] !== undefined && moonlightPair === null) { return null; }
+  const vncFlow: DiagnosticVncFlowFacts | null = source['vncFlow'] === undefined ?
+    null : parseDiagnosticVncFlowFacts(source['vncFlow']);
+  if (source['vncFlow'] !== undefined && vncFlow === null) { return null; }
   const protocol: DiagnosticProtocolFacts | null = jsonProtocolFacts(source['protocol']);
   const resources: DiagnosticResourceFacts | null = jsonResourceFacts(source['resources']);
   if (protocol === null || resources === null) { return null; }
@@ -645,7 +696,10 @@ function jsonRuntimeFacts(value: Object): DiagnosticRuntimeFacts | null {
     errors === null || queueDepth === null || latencyMs === null) { return null; }
   const facts: DiagnosticRuntimeFacts = {
     video: video === null ? undefined : video,
+    rdpTransport: rdpTransport === null ? undefined : rdpTransport,
     rdpGraphics: rdpGraphics === null ? undefined : rdpGraphics,
+    moonlightPair: moonlightPair === null ? undefined : moonlightPair,
+    vncFlow: vncFlow === null ? undefined : vncFlow,
     state: state as DiagnosticRuntimeState,
     backend: backend as DiagnosticRuntimeBackend,
     codec: codec as DiagnosticRuntimeCodec,
@@ -709,7 +763,7 @@ function diagnosticOsVersion(): string {
     return safeMetadataToken(value, 96) ? value : 'unknown';
   } catch (_err) { return 'unknown'; }
 }
-function currentDiagnosticBuildId(): string {
+export function currentDiagnosticBuildId(): string {
   try {
     const nativeRevision: string = rdpnapi.VERSION.gitShortSha;
     if (safeMetadataToken(nativeRevision, 32)) {
@@ -873,12 +927,14 @@ export function validateDiagnosticJsonl(text: string): boolean {
 
 export function serializeDiagnosticCapture(
   capture: FrozenDiagnosticCapture | null): DiagnosticSerializationResult {
-  if (!validateFrozenDiagnosticCapture(capture) ||
+  const usable: FrozenDiagnosticCapture | null = validateFrozenDiagnosticCapture(capture) ?
+    capture : repairedDiagnosticCapture(capture);
+  if (usable === null ||
     !safeMetadataToken(CURRENT_RELEASE_VERSION, 64) ||
     !safeMetadataToken(currentDiagnosticBuildId(), 96)) {
     return emptySerialization('invalid_capture');
   }
-  const validCapture: FrozenDiagnosticCapture = capture as FrozenDiagnosticCapture;
+  const validCapture: FrozenDiagnosticCapture = usable as FrozenDiagnosticCapture;
   try {
     const manifest: DiagnosticManifestLine = {
       deviceCategory: diagnosticDeviceCategory(), deviceModel: diagnosticDeviceModel(),

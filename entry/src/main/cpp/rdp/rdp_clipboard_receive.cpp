@@ -13,6 +13,13 @@
 #include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <unistd.h>
+#if defined(__OHOS__)
+#undef LOG_DOMAIN
+#undef LOG_TAG
+#define LOG_DOMAIN 0x0001
+#define LOG_TAG "RDP_FILE_RECEIVE"
+#include <hilog/log.h>
+#endif
 
 struct RdpClipboardReceive::State {
     mutable std::mutex mutex;
@@ -95,21 +102,34 @@ bool request(const std::shared_ptr<RdpClipboardReceive::State>& state,
     const uint64_t stream = nextStream.fetch_add(1, std::memory_order_relaxed);
     if (stream > UINT32_MAX) { error = "stream_ids_exhausted"; return false; }
     RdpClipboardFileRequest value {uint32_t(stream), index, offset, bytes, sizeQuery, state->clipDataId};
+    const auto requestActive = [&] {
+        if (state->cancelled) return false;
+        if (std::chrono::steady_clock::now() < state->deadline) return true;
+        error = "receive_overall_timeout";
+        return false;
+    };
     {
         std::lock_guard<std::mutex> lock(state->mutex);
-        if (state->cancelled) return false;
-        if (std::chrono::steady_clock::now() >= state->deadline) { error = "receive_overall_timeout"; return false; }
-        state->pending = value; state->responseReady = false; state->responseData.clear();
+        if (!requestActive()) return false;
     }
-    bool sent = false;
-    {
-        // Cancellation drains this short send admission before it returns.
-        // Never hold the state mutex while calling channel code: a test/peer
-        // may deliver an immediate response on the sending thread.
+    const auto admit = [&](const RdpClipboardReceive::WireSend& send) {
+        // Cancellation drains an admitted write. The sender obtains the
+        // owner and channel before entering this short receiver gate.
         std::lock_guard<std::mutex> sendLock(state->sendMutex);
-        if (!isCancelled(state)) sent = state->sender && state->sender(value);
+        {
+            std::lock_guard<std::mutex> lock(state->mutex);
+            if (!requestActive()) return false;
+            state->pending = value;
+            state->responseReady = false;
+            state->responseData.clear();
+        }
+        // A reply may be delivered immediately into the receiver state.
+        return send();
+    };
+    if (!state->sender(value, admit)) {
+        if (error.empty()) error = "file_request_send_failed";
+        return false;
     }
-    if (!sent) { error = "file_request_send_failed"; return false; }
     std::unique_lock<std::mutex> lock(state->mutex);
     const auto deadline = std::min(state->deadline, std::chrono::steady_clock::now() +
         std::chrono::milliseconds(state->options.requestTimeoutMs));
@@ -120,6 +140,48 @@ bool request(const std::shared_ptr<RdpClipboardReceive::State>& state,
     state->pending = {};
     if (!state->responseSuccess) { error = "remote_file_response_failed"; return false; }
     result = std::move(state->responseData); return true;
+}
+// Directory fsync only adds durability for the entry names. Some sandbox
+// filesystems refuse it on a read-only directory descriptor; that must not
+// turn a fully written and verified file into a failed receive.
+bool syncDirectory(int fd) {
+    if (fsync(fd) == 0) return true;
+    switch (errno) {
+        case EINVAL: case EBADF: case EROFS: case EPERM: case EACCES:
+#if defined(ENOTSUP)
+        case ENOTSUP:
+#endif
+#if defined(EOPNOTSUPP) && (!defined(ENOTSUP) || EOPNOTSUPP != ENOTSUP)
+        case EOPNOTSUPP:
+#endif
+            return true;
+        default:
+            return false;
+    }
+}
+// Publishes a verified partial file under its final name without replacing
+// anything already there. A hard link is the atomic no-replace publication,
+// but an app sandbox may refuse it; then the name is reserved with O_EXCL and
+// the partial file is renamed over that reservation, which belongs to this
+// receive alone (the stage directory is private to the app).
+bool publishNoReplace(int partialDir, const std::string& temporary, int parentDir, const std::string& leaf,
+                      int& linkErrno) {
+    if (linkat(partialDir, temporary.c_str(), parentDir, leaf.c_str(), 0) == 0) {
+        return unlinkat(partialDir, temporary.c_str(), 0) == 0;
+    }
+    const int refused = errno;
+    if (refused == EEXIST) return false;
+    linkErrno = refused;
+    const int reserved = openat(parentDir, leaf.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (reserved < 0) return false;
+    close(reserved);
+    if (renameat(partialDir, temporary.c_str(), parentDir, leaf.c_str()) != 0) {
+        const int saved = errno;
+        (void)unlinkat(parentDir, leaf.c_str(), 0);
+        errno = saved;
+        return false;
+    }
+    return true;
 }
 bool writeAll(int fd, const uint8_t* bytes, size_t count, uint64_t offset) {
     while (count) {
@@ -135,17 +197,21 @@ void run(const std::shared_ptr<RdpClipboardReceive::State>& state) {
     std::string error;
     std::vector<RemoteClipboardArtifact> artifacts;
     bool created = false, complete = false;
+    int failErrno = 0, linkErrno = 0;
     Fd root;
+    // Every local storage failure keeps the errno of the call that failed, so
+    // the log names the exact refusal instead of one generic sentence.
+    const auto fail = [&](const char* token) { failErrno = errno; error = token; return false; };
     // Keep all failures in one finish path so lock, descriptors and temporary
     // artifacts have one owner regardless of how far the transfer progressed.
     auto work = [&]() -> bool {
         if (isCancelled(state)) return false;
-        if (mkdirat(state->stageFd, rootName.c_str(), 0700) != 0) { error = "private_stage_create_failed"; return false; }
+        if (mkdirat(state->stageFd, rootName.c_str(), 0700) != 0) return fail("private_stage_create_failed");
         created = true;
         root.value = openat(state->stageFd, rootName.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-        if (root.value < 0) { error = "private_stage_open_failed"; return false; }
+        if (root.value < 0) return fail("private_stage_open_failed");
         Fd partial(directory(root.value, "partial", true)), files(directory(root.value, "files", true));
-        if (partial.value < 0 || files.value < 0) { error = "private_stage_open_failed"; return false; }
+        if (partial.value < 0 || files.value < 0) return fail("private_stage_open_failed");
         const uint64_t limit = std::min(state->options.maxTotalBytes, RdpRemoteFileOffer::kMaxTotalBytes);
         uint64_t total = 0;
         for (auto& entry : state->entries) {
@@ -161,7 +227,11 @@ void run(const std::shared_ptr<RdpClipboardReceive::State>& state) {
             total += entry.size;
         }
         struct statvfs space {};
-        if (fstatvfs(state->stageFd, &space) != 0 || space.f_frsize == 0) { error = "storage_probe_failed"; return false; }
+        errno = 0;
+        if (fstatvfs(state->stageFd, &space) != 0 || space.f_frsize == 0) {
+            if (errno == 0) errno = EIO;
+            return fail("storage_probe_failed");
+        }
         if (total / space.f_frsize + (total % space.f_frsize != 0) > space.f_bavail) { error = "insufficient_storage"; return false; }
         {
             std::lock_guard<std::mutex> lock(state->mutex);
@@ -173,16 +243,16 @@ void run(const std::shared_ptr<RdpClipboardReceive::State>& state) {
             { std::lock_guard<std::mutex> lock(state->mutex); state->status.currentIndex = entry.index; }
             if (entry.directory) {
                 Fd dir(directory(files.value, entry.relativeName, true));
-                if (dir.value < 0 || fsync(dir.value) != 0) { error = "directory_create_failed"; return false; }
+                if (dir.value < 0 || !syncDirectory(dir.value)) return fail("directory_create_failed");
             } else {
                 const auto slash = entry.relativeName.rfind('/');
                 const std::string parent = slash == std::string::npos ? "" : entry.relativeName.substr(0, slash);
                 const std::string leaf = slash == std::string::npos ? entry.relativeName : entry.relativeName.substr(slash + 1);
                 Fd parentFd(directory(files.value, parent, true));
-                if (parentFd.value < 0) { error = "directory_create_failed"; return false; }
+                if (parentFd.value < 0) return fail("directory_create_failed");
                 const std::string temporary = std::to_string(entry.index);
                 Fd file(openat(partial.value, temporary.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600));
-                if (file.value < 0) { error = "partial_create_failed"; return false; }
+                if (file.value < 0) return fail("partial_create_failed");
                 uint64_t offset = 0;
                 while (offset < entry.size) {
                     if (isCancelled(state)) return false;
@@ -196,30 +266,49 @@ void run(const std::shared_ptr<RdpClipboardReceive::State>& state) {
                             error = "file_size_budget_exceeded"; return false;
                         }
                     }
-                    if (!writeAll(file.value, bytes.data(), bytes.size(), offset)) { error = "partial_write_failed"; return false; }
+                    if (!writeAll(file.value, bytes.data(), bytes.size(), offset)) return fail("partial_write_failed");
                     offset += bytes.size();
                     { std::lock_guard<std::mutex> lock(state->mutex); state->status.transferredBytes += bytes.size(); }
                 }
                 if (isCancelled(state)) return false;
                 { std::lock_guard<std::mutex> lock(state->mutex); state->status.phase = "verifying"; }
                 struct stat info {};
+                errno = 0;
                 if (fstat(file.value, &info) != 0 || uint64_t(info.st_size) != entry.size || fsync(file.value) != 0) {
-                    error = "partial_verify_failed"; return false;
+                    if (errno == 0) errno = EIO;
+                    return fail("partial_verify_failed");
                 }
-                // linkat is an atomic no-replace publication on this same
-                // filesystem; unlike renameat it cannot overwrite an existing file.
-                if (linkat(partial.value, temporary.c_str(), parentFd.value, leaf.c_str(), 0) != 0 ||
-                    unlinkat(partial.value, temporary.c_str(), 0) != 0 || fsync(parentFd.value) != 0) {
-                    error = "artifact_commit_failed"; return false;
+                // Never overwrites: a name that already exists fails the receive.
+                if (!publishNoReplace(partial.value, temporary, parentFd.value, leaf, linkErrno) ||
+                    !syncDirectory(parentFd.value)) {
+                    return fail("artifact_commit_failed");
                 }
             }
             artifacts.push_back({entry.index, rootName + "/files/" + entry.relativeName, entry.directory, entry.size});
         }
         if (isCancelled(state)) return false;
-        if (fsync(files.value) != 0 || fsync(root.value) != 0 || fsync(state->stageFd) != 0) { error = "artifact_commit_failed"; return false; }
+        if (!syncDirectory(files.value) || !syncDirectory(root.value) || !syncDirectory(state->stageFd)) {
+            return fail("artifact_commit_failed");
+        }
         return true;
     };
     try { complete = work(); } catch (...) { error = "receive_worker_exception"; }
+    // The worker has left its last send admission. Release the remote pin
+    // outside sendMutex because its adapter path takes the channel mutex.
+    try { if (state->clipDataId && state->unlocker) state->unlocker(state->clipDataId); }
+    catch (...) { if (error.empty()) error = "clipboard_unlock_failed"; }
+
+#if defined(__OHOS__)
+    if (!complete && !isCancelled(state)) {
+        OH_LOG_WARN(LOG_APP, "[RDP] clipboard receive failed task=%{public}llu reason=%{public}s errno=%{public}d linkErrno=%{public}d",
+                    static_cast<unsigned long long>(state->status.taskId), error.c_str(), failErrno, linkErrno);
+    } else if (complete && linkErrno != 0) {
+        OH_LOG_INFO(LOG_APP, "[RDP] clipboard receive published by rename task=%{public}llu linkErrno=%{public}d",
+                    static_cast<unsigned long long>(state->status.taskId), linkErrno);
+    }
+#else
+    (void)failErrno; (void)linkErrno;
+#endif
     std::lock_guard<std::mutex> finishLock(state->sendMutex);
     bool cancelled = isCancelled(state);
     if (!complete || cancelled) {
@@ -228,8 +317,6 @@ void run(const std::shared_ptr<RdpClipboardReceive::State>& state) {
         artifacts.clear(); complete = false;
     }
     {
-        try { if (state->clipDataId && state->unlocker) state->unlocker(state->clipDataId); }
-        catch (...) { if (error.empty()) error = "clipboard_unlock_failed"; }
         std::lock_guard<std::mutex> lock(state->mutex);
         state->clipDataId = 0;
         state->pending = {};

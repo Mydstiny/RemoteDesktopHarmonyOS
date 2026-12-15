@@ -106,11 +106,11 @@ CONFEOF
         [ -f "$OPUS_SRC/silk/${f}.c" ] && SRC_FILES+=("$OPUS_SRC/silk/${f}.c")
     done
     # silk/fixed/
-    for f in LTP_analysis_filter_FIX LTP_scale_ctrl_FIX apply_sine_window_FIX autocorr_FIX burg_modified_FIX correlation_matrix_FIX encode_frame_FIX find_LPC_FIX find_LTP_FIX find_pitch_lags_FIX find_pred_coefs_FIX k2a_FIX noise_shape_analysis_FIX pitch_analysis_core_FIX prefilter_FIX process_gains_FIX regularize_correlations_FIX residual_energy_FIX schur_FIX schur64_FIX vector_ops_FIX warped_autocorrelation_FIX; do
+    for f in LTP_analysis_filter_FIX LTP_scale_ctrl_FIX apply_sine_window_FIX autocorr_FIX burg_modified_FIX corrMatrix_FIX correlation_matrix_FIX encode_frame_FIX find_LPC_FIX find_LTP_FIX find_pitch_lags_FIX find_pred_coefs_FIX k2a_FIX k2a_Q16_FIX noise_shape_analysis_FIX pitch_analysis_core_FIX prefilter_FIX process_gains_FIX regularize_correlations_FIX residual_energy_FIX schur_FIX schur64_FIX vector_ops_FIX warped_autocorrelation_FIX; do
         [ -f "$OPUS_SRC/silk/fixed/${f}.c" ] && SRC_FILES+=("$OPUS_SRC/silk/fixed/${f}.c")
     done
     # src/
-    for f in opus opus_decoder opus_encoder opus_multistream opus_multistream_decoder opus_multistream_encoder opus_projection_decoder opus_projection_encoder repacketizer analysis mlp; do
+    for f in opus opus_decoder opus_encoder opus_multistream opus_multistream_decoder opus_multistream_encoder opus_projection_decoder opus_projection_encoder repacketizer extensions analysis mlp mlp_data; do
         [ -f "$OPUS_SRC/src/${f}.c" ] && SRC_FILES+=("$OPUS_SRC/src/${f}.c")
     done
 

@@ -2,6 +2,7 @@ import { picker, fileIo } from '@kit.CoreFileKit';
 import { util } from '@kit.ArkTS';
 import { TotpEntry, TotpAlgorithm } from '../model/TotpEntry';
 import { TotpEngine } from './TotpEngine';
+import { BoundedDocumentIo } from './BoundedDocumentIo';
 import {
   AtsfTotpImportParser,
   AtsfTotpParseResult,
@@ -13,13 +14,25 @@ import {
   TotpMigrationAccount,
   TotpMigrationParseResult
 } from './TotpMigrationPayloadParser';
+import { t, tp } from './i18n/I18nService';
+
+export type TotpImportFormatCode = 'google_authenticator' | 'txt' | 'csv' | 'atsf' | 'json' | '';
 
 /** Google Authenticator "Transfer accounts" QR codes (otpauth-migration://), one batch per code. */
 export function totpImportFromMigrationUri(uri: string): TotpImportResult {
   const parsed: TotpMigrationParseResult = parseOtpAuthMigrationUri(uri);
   const name: string = parsed.batchSize > 1 ?
-    '迁移码 ' + (parsed.batchIndex + 1).toString() + '/' + parsed.batchSize.toString() : '迁移码';
-  if (!parsed.ok) { return { ok: false, fileName: name, format: 'Google 验证器', entries: [], error: parsed.error }; }
+    t('keyvault_crypto.totpimportservice.ba550a', undefined, '迁移码 ') + (parsed.batchIndex + 1).toString() + '/' + parsed.batchSize.toString() : t('keyvault_crypto.totpimportservice.706bd0', undefined, '迁移码');
+  if (!parsed.ok) {
+    return {
+      ok: false,
+      fileName: name,
+      format: t('keyvault_crypto.totpimportservice.ccbb63', undefined, 'Google 验证器'),
+      formatCode: 'google_authenticator',
+      entries: [],
+      error: parsed.error
+    };
+  }
   const now: number = Date.now();
   const entries: TotpEntry[] = parsed.accounts.map((account: TotpMigrationAccount): TotpEntry => {
     const entry: TotpEntry = new TotpEntry();
@@ -34,8 +47,15 @@ export function totpImportFromMigrationUri(uri: string): TotpImportResult {
     entry.createdAt = now;
     return entry;
   });
-  const skipped: string = parsed.skipped > 0 ? '（跳过 ' + parsed.skipped.toString() + ' 个计数器型账户）' : '';
-  return { ok: true, fileName: name + skipped, format: 'Google 验证器', entries, error: '' };
+  const skipped: string = parsed.skipped > 0 ? t('keyvault_crypto.totpimportservice.b9fc69', undefined, '（跳过 ') + tp('keyvault_crypto.totp_import_counter_skipped', parsed.skipped, undefined, '{count} 个计数器型账户）') : '';
+  return {
+    ok: true,
+    fileName: name + skipped,
+    format: t('keyvault_crypto.totpimportservice.ccbb63', undefined, 'Google 验证器'),
+    formatCode: 'google_authenticator',
+    entries,
+    error: ''
+  };
 }
 
 
@@ -43,6 +63,7 @@ export interface TotpImportResult {
   ok: boolean
   fileName: string
   format: string
+  formatCode?: TotpImportFormatCode
   entries: TotpEntry[]
   error: string
 }
@@ -56,6 +77,8 @@ export function totpImportFileName(uri: string): string {
   try { name = decodeURIComponent(name); } catch (_err) { /* keep URI tail */ }
   return name.length > 0 ? name : '2fa-import.atsf';
 }
+
+export const MAX_TOTP_IMPORT_ENTRIES: number = 2000;
 
 export class TotpImportService {
   static readonly MAX_FILE_SIZE: number = 4 * 1024 * 1024;
@@ -71,19 +94,22 @@ export class TotpImportService {
       const fileName = totpImportFileName(uri);
       file = fileIo.openSync(uri, fileIo.OpenMode.READ_ONLY);
       const size = fileIo.statSync(file.fd).size;
-      if (size <= 0 || size > TotpImportService.MAX_FILE_SIZE) {
-        fileIo.closeSync(file); file = null;
-        return this.failure(fileName, size <= 0 ? '文件为空' : '文件超过 4 MB 限制');
+      const read = BoundedDocumentIo.readFully(file.fd, size, TotpImportService.MAX_FILE_SIZE);
+      if (!read.ok) {
+        if (read.code === 'empty') {
+          return this.failure(fileName, t('keyvault_crypto.totpimportservice.dfdb42', undefined, '文件为空'));
+        }
+        if (read.code === 'too_large') {
+          return this.failure(fileName, t('keyvault_crypto.totpimportservice.bdbfd5', undefined, '文件超过 4 MB 限制'));
+        }
+        return this.failure(fileName, t('keyvault_crypto.totpimportservice.7e5ff3', undefined, '文件读取不完整'));
       }
-      const buffer = new ArrayBuffer(size);
-      const read = fileIo.readSync(file.fd, buffer);
-      fileIo.closeSync(file); file = null;
-      if (read !== size) { return this.failure(fileName, '文件读取不完整'); }
-      const text = new util.TextDecoder().decodeToString(new Uint8Array(buffer)).replace(/^\uFEFF/, '');
+      const text = new util.TextDecoder().decodeToString(read.bytes).replace(/^\uFEFF/, '');
       return this.parse(fileName, text);
     } catch (err) {
+      return this.failure('', t('keyvault_crypto.totpimportservice.ce85cc', undefined, '文件读取失败：') + JSON.stringify(err));
+    } finally {
       if (file !== null) { try { fileIo.closeSync(file); } catch (_closeErr) { /* ignore */ } }
-      return this.failure('', '文件读取失败: ' + JSON.stringify(err));
     }
   }
 
@@ -94,66 +120,108 @@ export class TotpImportService {
     if (lower.endsWith('.atsf')) { return this.parseAtsf(fileName, text); }
     if (lower.endsWith('.json')) { return this.parseJson(fileName, text); }
     const trimmed = text.trim();
+    const trimmedLower = trimmed.toLowerCase();
     if (trimmed.startsWith('{') || trimmed.startsWith('[')) { return this.parseJson(fileName, text); }
-    if (trimmed.indexOf('otpauth://') >= 0 || trimmed.toLowerCase().indexOf('otpauth-migration://') >= 0) {
+    if (trimmedLower.indexOf('otpauth://') >= 0 || trimmedLower.indexOf('otpauth-migration://') >= 0) {
       return this.parseText(fileName, text);
     }
-    return this.failure(fileName, '不支持的文件格式，请选择 ATSF、TXT、JSON 或 CSV');
+    return this.failure(fileName, t('keyvault_crypto.totpimportservice.60831c', undefined, '不支持的文件格式，请选择 ATSF、TXT、JSON 或 CSV'));
   }
 
   private parseText(fileName: string, text: string): TotpImportResult {
     const lines = text.split(/\r?\n/);
     const entries: TotpEntry[] = [];
-    for (let i = 0; i < lines.length; i++) {
-      const migrationStart = lines[i].toLowerCase().indexOf('otpauth-migration://');
+    for (let i = 0; i < lines.length && entries.length < MAX_TOTP_IMPORT_ENTRIES; i++) {
+      const lowerLine: string = lines[i].toLowerCase();
+      const migrationStart = lowerLine.indexOf('otpauth-migration://');
       if (migrationStart >= 0) {
         const migrated: TotpImportResult = totpImportFromMigrationUri(lines[i].substring(migrationStart).trim());
-        migrated.entries.forEach((entry: TotpEntry): void => { entries.push(entry); });
+        for (let j = 0; j < migrated.entries.length && entries.length < MAX_TOTP_IMPORT_ENTRIES; j++) {
+          entries.push(migrated.entries[j]);
+        }
         continue;
       }
-      const start = lines[i].indexOf('otpauth://');
+      // P1-24: Case-insensitive otpauth:// detection (supports OTPAUTH://TOTP/...).
+      const start = lowerLine.indexOf('otpauth://');
       if (start < 0) { continue; }
       const entry = TotpEngine.parseOtpAuthUri(lines[i].substring(start).trim());
       if (entry !== null) { entries.push(entry); }
     }
-    return entries.length > 0 ? this.success(fileName, 'TXT', entries) : this.failure(fileName, '没有识别到有效的 otpauth 配置');
+    return entries.length > 0 ? this.success(fileName, 'TXT', entries) : this.failure(fileName, t('keyvault_crypto.totpimportservice.44af1b', undefined, '没有识别到有效的 otpauth 配置'));
   }
 
   private parseCsv(fileName: string, text: string): TotpImportResult {
-    const lines = text.split(/\r?\n/).filter((line: string): boolean => line.trim().length > 0);
-    if (lines.length < 2) { return this.failure(fileName, 'CSV 没有账户数据'); }
-    const headers = this.csvColumns(lines[0]).map((value: string): string => value.trim().toLowerCase());
+    const rows: string[][] = this.parseCsvRecords(text);
+    if (rows.length < 2) { return this.failure(fileName, t('keyvault_crypto.totpimportservice.db1420', undefined, 'CSV 没有账户数据')); }
+    const headers = rows[0].map((value: string): string => value.trim().toLowerCase());
     const entries: TotpEntry[] = [];
-    for (let i = 1; i < lines.length; i++) {
-      const values = this.csvColumns(lines[i]);
+    for (let i = 1; i < rows.length && entries.length < MAX_TOTP_IMPORT_ENTRIES; i++) {
+      const values = rows[i];
       const issuer = this.csvValue(headers, values, 'issuer');
       const account = this.csvValue(headers, values, 'account');
       const secret = this.csvValue(headers, values, 'secret').replace(/\s+/g, '');
-      if (issuer.length === 0 || secret.length === 0) { continue; }
+      // P2-16: Allow empty issuer when account + secret are valid.
+      if ((issuer.length === 0 && account.length === 0) || secret.length === 0) { continue; }
       const entry = new TotpEntry();
-      entry.id = TotpEntry.generateId(); entry.issuer = issuer; entry.account = account; entry.secret = secret;
-      const digits = parseInt(this.csvValue(headers, values, 'digits'));
-      const period = parseInt(this.csvValue(headers, values, 'period'));
-      entry.digits = digits === 8 ? 8 : 6; entry.period = period === 60 ? 60 : 30;
+      entry.id = TotpEntry.generateId();
+      entry.issuer = issuer;
+      entry.account = account;
+      entry.secret = secret;
+      const digitsRaw: string = this.csvValue(headers, values, 'digits');
+      const periodRaw: string = this.csvValue(headers, values, 'period');
+      const parsedDigits: number = /^\d+$/.test(digitsRaw) ? Number(digitsRaw) : 6;
+      const parsedPeriod: number = /^\d+$/.test(periodRaw) ? Number(periodRaw) : 30;
+      entry.digits = parsedDigits >= 4 && parsedDigits <= 10 ? parsedDigits : 6;
+      entry.period = parsedPeriod >= 1 && parsedPeriod <= 3600 ? parsedPeriod : 30;
       entry.algorithm = this.algorithm(this.csvValue(headers, values, 'algorithm'));
       entries.push(entry);
     }
-    return entries.length > 0 ? this.success(fileName, 'CSV', entries) : this.failure(fileName, 'CSV 中没有有效账户');
+    return entries.length > 0 ? this.success(fileName, 'CSV', entries) : this.failure(fileName, t('keyvault_crypto.totpimportservice.c7b3ca', undefined, 'CSV 中没有有效账户'));
   }
 
-  private csvColumns(line: string): string[] {
-    const values: string[] = [];
-    let current = ''; let quoted = false;
-    for (let i = 0; i < line.length; i++) {
-      const ch = line[i];
-      if (ch === '"') {
-        if (quoted && i + 1 < line.length && line[i + 1] === '"') { current += '"'; i++; }
-        else { quoted = !quoted; }
-      } else if (ch === ',' && !quoted) { values.push(current); current = ''; }
-      else { current += ch; }
+  /** RFC 4180 CSV state machine supporting multi-line quoted fields (P2-16). */
+  private parseCsvRecords(text: string): string[][] {
+    const records: string[][] = [];
+    let row: string[] = [];
+    let field: string = '';
+    let quoted: boolean = false;
+    for (let i = 0; i < text.length; i++) {
+      const ch: string = text.charAt(i);
+      if (quoted) {
+        if (ch === '"') {
+          if (i + 1 < text.length && text.charAt(i + 1) === '"') {
+            field += '"';
+            i++;
+          } else {
+            quoted = false;
+          }
+        } else {
+          field += ch;
+        }
+      } else if (ch === '"') {
+        quoted = true;
+      } else if (ch === ',') {
+        row.push(field);
+        field = '';
+      } else if (ch === '\r' || ch === '\n') {
+        if (ch === '\r' && i + 1 < text.length && text.charAt(i + 1) === '\n') { i++; }
+        row.push(field);
+        field = '';
+        if (row.some((cell: string): boolean => cell.trim().length > 0)) {
+          records.push(row);
+        }
+        row = [];
+      } else {
+        field += ch;
+      }
     }
-    values.push(current);
-    return values;
+    if (field.length > 0 || row.length > 0) {
+      row.push(field);
+      if (row.some((cell: string): boolean => cell.trim().length > 0)) {
+        records.push(row);
+      }
+    }
+    return records;
   }
 
   private csvValue(headers: string[], values: string[], name: string): string {
@@ -177,13 +245,13 @@ export class TotpImportService {
         if (Array.isArray(value)) { rows = value as Object[]; }
       }
       const entries: TotpEntry[] = [];
-      for (let i = 0; i < rows.length; i++) {
+      for (let i = 0; i < rows.length && entries.length < MAX_TOTP_IMPORT_ENTRIES; i++) {
         const entry = totpEntryFromImportObject(rows[i]);
         if (entry !== null) { entries.push(entry); }
       }
-      return entries.length > 0 ? this.success(fileName, 'JSON', entries) : this.failure(fileName, 'JSON 中没有有效账户');
+      return entries.length > 0 ? this.success(fileName, 'JSON', entries) : this.failure(fileName, t('keyvault_crypto.totpimportservice.043732', undefined, 'JSON 中没有有效账户'));
     } catch (_err) {
-      return this.failure(fileName, 'JSON 文件损坏');
+      return this.failure(fileName, t('keyvault_crypto.totpimportservice.489817', undefined, 'JSON 文件损坏'));
     }
   }
 
@@ -195,10 +263,16 @@ export class TotpImportService {
   }
 
   private success(fileName: string, format: string, entries: TotpEntry[]): TotpImportResult {
-    return { ok: true, fileName, format, entries, error: '' };
+    const lower: string = format.toLowerCase();
+    const formatCode: TotpImportFormatCode =
+      lower === 'txt' ? 'txt' :
+      lower === 'csv' ? 'csv' :
+      lower === 'atsf' ? 'atsf' :
+      lower === 'json' ? 'json' : '';
+    return { ok: true, fileName, format, formatCode, entries, error: '' };
   }
 
   private failure(fileName: string, error: string): TotpImportResult {
-    return { ok: false, fileName, format: '', entries: [], error };
+    return { ok: false, fileName, format: '', formatCode: '', entries: [], error };
   }
 }

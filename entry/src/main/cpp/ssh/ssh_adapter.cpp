@@ -6,6 +6,7 @@
  * 所有 libssh2 调用使用非阻塞模式 + select() 轮询.
  */
 #include "ssh_adapter.h"
+#include "ssh/sftp_directory_scan_budget.h"
 #include "common/endpoint_address_policy.h"
 #include "common/happy_eyeballs_connector.h"
 #include "common/network_generation_fence.h"
@@ -17,11 +18,14 @@
 #include "ssh_proxy_target_policy.h"
 #include "ssh_route_policy.h"
 #include "ssh_route_teardown_policy.h"
+#include "ssh_rustdesk_tunnel_policy.h"
+#include "rustdesk/rustdesk_channel_ffi.h"
+#include "extensions/session_id_counter.h"
 #include "ssh_libssh2_session.h"
 #include "ssh_sensitive_buffer.h"
-#include "ssh_sftp_operation_policy.h"
 #include "extension_registry.h"
 #include "common/safe_log.h"
+#include "common/socks5_client.h"
 #include "ssh_algorithm_prefs.h"
 #if defined(RDP_TESTS_ONLY)
 #define LOG_APP 0
@@ -34,6 +38,7 @@
 #include <sys/socket.h>
 #include <poll.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <arpa/inet.h>
 #include <netdb.h>
 #include <unistd.h>
@@ -48,6 +53,8 @@
 #include <vector>
 #include <algorithm>
 #include <limits>
+#include <map>
+#include <openssl/crypto.h>
 
 #undef LOG_DOMAIN
 #undef LOG_TAG
@@ -177,6 +184,7 @@ namespace {
         std::string targetHost;
         std::string hopLabel;
         bool allowPasswordFallback = false;
+        bool allowInteractivePrompt = false;
     };
 
     void sshJumpKeyboardInteractiveCallback(
@@ -202,7 +210,7 @@ namespace {
             context->transportFd,
             context->explicitResponses, context->password,
             context->allowPasswordFallback, context->targetHost, context->hopLabel,
-            *context->presetIndex, *context->passwordFallbackUsed);
+            *context->presetIndex, *context->passwordFallbackUsed, context->allowInteractivePrompt);
         if (result != 0) {
             context->adapter->recordAuthPromptFailure(result);
         }
@@ -243,10 +251,25 @@ SshAdapter::SshAdapter()
     , sftp_(nullptr)
 {
     ensureLibssh2Init();
+    if (pipe2(reactorWakeFds_, O_NONBLOCK | O_CLOEXEC) != 0) {
+        reactorWakeFds_[0] = -1;
+        reactorWakeFds_[1] = -1;
+    }
 }
 
 SshAdapter::~SshAdapter() {
     disconnect();
+    for (int& fd : reactorWakeFds_) {
+        if (fd >= 0) { (void)close(fd); }
+        fd = -1;
+    }
+}
+
+void SshAdapter::wakeReactor() noexcept {
+    if (reactorWakeFds_[1] < 0) { return; }
+    const uint8_t mark = 1;
+    // A full pipe already guarantees a wake-up.
+    (void)!write(reactorWakeFds_[1], &mark, sizeof(mark));
 }
 
 // ============================================================
@@ -352,6 +375,7 @@ SshSessionSnapshot SshAdapter::sessionSnapshot() const {
     snapshot.host = savedCfg_.host;
     snapshot.port = savedCfg_.port > 0 ? savedCfg_.port : 22;
     snapshot.backgroundLimited = false;
+    snapshot.rustdeskChannelSecurity = rustdeskChannelSecurity_.load(std::memory_order_acquire);
     return snapshot;
 }
 
@@ -432,9 +456,11 @@ SshForwardingResult SshAdapter::removeForwarding(const std::string& id) {
     return runOnReactor(operation);
 }
 
-SshForwardingResult SshAdapter::startForwarding(const std::string& id,
-                                                uint64_t expectedGeneration) {
-    auto operation = [this, id, expectedGeneration]() {
+SshForwardingResult SshAdapter::startForwarding(const std::string& id, uint64_t expectedGeneration,
+                                                uint64_t transferredBeforeReconnect) {
+    const uint64_t operationTransport = transportGeneration();
+    auto operation = [this, id, expectedGeneration, operationTransport, transferredBeforeReconnect]() {
+        if (operationTransport != transportGeneration()) return SshForwardingResult::StaleSession;
         const uint64_t currentGeneration = diagnostics_.sessionGeneration();
         if (expectedGeneration == 0 || currentGeneration == 0 ||
             expectedGeneration != currentGeneration) {
@@ -454,7 +480,8 @@ SshForwardingResult SshAdapter::startForwarding(const std::string& id,
             std::unique_lock<std::mutex> sessionLock(sessionMutex_);
             closeLocalForwardRuntimeLocked(id);
         }
-        const SshForwardingResult started = forwardingManager_.start(id, currentGeneration);
+        const SshForwardingResult started =
+            forwardingManager_.start(id, currentGeneration, transferredBeforeReconnect);
         if (started != SshForwardingResult::Ok) {
             return started;
         }
@@ -1272,6 +1299,176 @@ bool SshAdapter::pumpLocalForwardConnectionLocked(LocalForwardConnection& connec
     return true;
 }
 
+namespace {
+// Sessions whose shell asked for agent forwarding, so the libssh2 callback (which only gets the session) finds its
+// adapter. Registered before the request, removed before the session is freed.
+std::mutex g_agentSessionsMutex;
+std::map<LIBSSH2_SESSION*, SshAdapter*> g_agentSessions;
+} // namespace
+
+void SshAdapter::onAgentChannelOpened(LIBSSH2_SESSION* session, LIBSSH2_CHANNEL* channel, void** /*abstract*/) {
+    SshAdapter* adapter = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(g_agentSessionsMutex);
+        auto found = g_agentSessions.find(session);
+        if (found != g_agentSessions.end()) { adapter = found->second; }
+    }
+    if (adapter == nullptr || channel == nullptr) {
+        // No agent for this session: libssh2 already linked the channel into the session, which frees it with
+        // the session; the server sees no reply and its agent client fails.
+        return;
+    }
+    // Runs inside a libssh2 call made by the session owner; the reactor merges it before iterating.
+    try {
+        adapter->agentPendingChannels_.push_back(channel);
+    } catch (...) {
+        (void)libssh2_channel_close(channel);
+    }
+}
+
+int SshAdapter::requestAgentForwarding() {
+    if (!savedCfg_.sshAgentForwarding || savedCfg_.authMethod != "publickey" ||
+        savedCfg_.privateKeyPem.empty() || !channel_ || !session_) {
+        return 0;
+    }
+    std::string error;
+    std::unique_ptr<remotedesk::ssh::SshAgentKey> key = remotedesk::ssh::SshAgentKey::load(
+        savedCfg_.privateKeyPem, savedCfg_.privateKeyPassphrase, savedCfg_.sshLegacyAlgorithms, error);
+    if (!key) {
+        OH_LOG_WARN(LOG_APP, "[SSH] agent forwarding off: %{public}s", error.c_str());
+        return LIBSSH2_ERROR_BAD_USE;
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_agentSessionsMutex);
+        if (agentRegisteredSession_ != nullptr) { g_agentSessions.erase(agentRegisteredSession_); }
+        g_agentSessions[session_] = this;
+        agentRegisteredSession_ = session_;
+    }
+    agentKey_ = std::move(key);
+    (void)libssh2_session_callback_set2(session_, LIBSSH2_CALLBACK_AUTHAGENT,
+        reinterpret_cast<libssh2_cb_generic*>(&SshAdapter::onAgentChannelOpened));
+    int rc = LIBSSH2_ERROR_EAGAIN;
+    while (true) {
+        if (connectRouteDeadlineExpired()) { rc = LIBSSH2_ERROR_TIMEOUT; break; }
+        if (!admitRouteWrite(connectNetworkSnapshot_, [&]() {
+                rc = libssh2_channel_request_auth_agent(channel_);
+            })) {
+            rc = LIBSSH2_ERROR_SOCKET_SEND;
+            break;
+        }
+        if (rc != LIBSSH2_ERROR_EAGAIN) { break; }
+        if (waitSocket(2, 15) != 0) { rc = LIBSSH2_ERROR_TIMEOUT; break; }
+    }
+    if (rc != 0) {
+        // The server refused (AllowAgentForwarding no) or the request failed: the shell still opens, unforwarded.
+        OH_LOG_WARN(LOG_APP, "[SSH] agent forwarding request refused rc=%{public}d", rc);
+        std::lock_guard<std::mutex> lock(g_agentSessionsMutex);
+        g_agentSessions.erase(session_);
+        agentRegisteredSession_ = nullptr;
+        agentKey_.reset();
+        return rc;
+    }
+    OH_LOG_INFO(LOG_APP, "[SSH] agent forwarding on (%{public}s)", agentKey_->keyType().c_str());
+    return 0;
+}
+
+void SshAdapter::serviceAgentForwardingOnReactor() {
+    if (!isReactorThread() || !readerRunning_.load(std::memory_order_acquire) ||
+        state_.load(std::memory_order_acquire) != ConnectionState::CONNECTED) {
+        return;
+    }
+    std::unique_lock<std::mutex> sessionLock(sessionMutex_);
+    if (session_ == nullptr || sockFd_ < 0 || agentRegisteredSession_ != session_) { return; }
+    for (LIBSSH2_CHANNEL* opened : agentPendingChannels_) {
+        AgentForwardChannel entry;
+        entry.channel = opened;
+        agentChannels_.push_back(std::move(entry));
+    }
+    agentPendingChannels_.clear();
+    std::array<uint8_t, 16 * 1024> buffer {};
+    for (size_t index = 0; index < agentChannels_.size(); ++index) {
+        AgentForwardChannel& entry = agentChannels_[index];
+        if (entry.channel == nullptr) { continue; }
+        bool failed = entry.closing;
+        for (int attempt = 0; !failed && attempt < 8; ++attempt) {
+            ssize_t received = LIBSSH2_ERROR_SOCKET_RECV;
+            if (!admitConnectedRouteRead([&]() {
+                    received = libssh2_channel_read(entry.channel, reinterpret_cast<char*>(buffer.data()),
+                                                    buffer.size());
+                })) {
+                failed = true;
+                break;
+            }
+            if (received == LIBSSH2_ERROR_EAGAIN || received == 0) { break; }
+            if (received < 0 || !entry.connection.consume(agentKey_.get(), buffer.data(),
+                                                          static_cast<size_t>(received), &agentCounters_)) {
+                failed = true;
+            }
+        }
+        OPENSSL_cleanse(buffer.data(), buffer.size());
+        std::vector<uint8_t>& output = entry.connection.pendingOutput();
+        while (!failed && !output.empty()) {
+            ssize_t written = LIBSSH2_ERROR_SOCKET_SEND;
+            if (!admitConnectedRouteWrite([&]() {
+                    written = libssh2_channel_write(entry.channel, reinterpret_cast<const char*>(output.data()),
+                                                    output.size());
+                })) {
+                failed = true;
+                break;
+            }
+            if (written == LIBSSH2_ERROR_EAGAIN) { break; }
+            if (written < 0) { failed = true; break; }
+            output.erase(output.begin(), output.begin() + written);
+        }
+        if (!failed && output.empty() && libssh2_channel_eof(entry.channel) == 1) { failed = true; }
+        if (failed) {
+            entry.closing = true;
+            if (tryFreeConnectedForwardChannelLocked(entry.channel)) {
+                entry.channel = nullptr;
+            }
+        }
+    }
+    agentChannels_.erase(std::remove_if(agentChannels_.begin(), agentChannels_.end(),
+        [](const AgentForwardChannel& entry) { return entry.channel == nullptr; }), agentChannels_.end());
+}
+
+void SshAdapter::teardownAgentForwardingLocked(TransportTeardownContext& context) {
+    {
+        std::lock_guard<std::mutex> lock(g_agentSessionsMutex);
+        if (agentRegisteredSession_ != nullptr) { g_agentSessions.erase(agentRegisteredSession_); }
+        agentRegisteredSession_ = nullptr;
+    }
+    for (AgentForwardChannel& entry : agentChannels_) {
+        if (entry.channel == nullptr) { continue; }
+        (void)runTransportTeardownPrimitiveLocked(context, [&]() { return libssh2_channel_free(entry.channel); });
+        entry.channel = nullptr;
+    }
+    agentChannels_.clear();
+    for (LIBSSH2_CHANNEL*& channel : agentPendingChannels_) {
+        (void)runTransportTeardownPrimitiveLocked(context, [&]() { return libssh2_channel_free(channel); });
+        channel = nullptr;
+    }
+    agentPendingChannels_.clear();
+    agentKey_.reset();
+}
+
+remotedesk::ssh::SshAgentCounters SshAdapter::agentForwardingCounters() const {
+    std::lock_guard<std::mutex> sessionLock(sessionMutex_);
+    return agentCounters_;
+}
+
+std::string SshAdapter::negotiatedSshMethod(int methodType) const {
+    std::lock_guard<std::mutex> sessionLock(sessionMutex_);
+    if (session_ == nullptr) { return ""; }
+    const char* method = libssh2_session_methods(session_, methodType);
+    return method != nullptr ? std::string(method) : std::string();
+}
+
+bool SshAdapter::agentForwardingActive() const {
+    std::lock_guard<std::mutex> sessionLock(sessionMutex_);
+    return agentKey_ != nullptr && agentRegisteredSession_ != nullptr;
+}
+
 bool SshAdapter::tryFreeConnectedForwardChannelLocked(
     LIBSSH2_CHANNEL*& channel) {
     if (channel == nullptr) { return true; }
@@ -1850,12 +2047,17 @@ void SshAdapter::teardownSessionHandlesLocked(const char* description) {
     }
 
     teardownAllForwardingRuntimeLocked(context);
+    closeRetiringSftpStreamsLocked(context);
     if (sftp_ != nullptr) {
         (void)runTransportTeardownPrimitiveLocked(context, [&]() {
             return libssh2_sftp_shutdown(sftp_);
         });
         sftp_ = nullptr;
     }
+    retireFileStreamsLocked();
+    fileChannel_.store(static_cast<int>(remotedesk::ssh::SshFileChannel::Unknown),
+                       std::memory_order_release);
+    teardownAgentForwardingLocked(context);
     if (channel_ != nullptr) {
         (void)runTransportTeardownPrimitiveLocked(context, [&]() {
             return libssh2_channel_free(channel_);
@@ -2006,6 +2208,8 @@ int SshAdapter::waitSocketOnFd(int fd, int direction, int timeoutSec) {
 // TCP 连接
 // ============================================================
 
+static void applySshTcpKeepalive(int fd);
+
 int SshAdapter::tcpConnect(const std::string& host, int port) {
     if (connectRouteDeadlineExpired()) {
         return ERR_SSH_CONNECT_TIMEOUT;
@@ -2036,9 +2240,9 @@ int SshAdapter::tcpConnect(const std::string& host, int port) {
         connectNetworkSnapshot_.generation == 0
             ? networkFence.snapshot() : connectNetworkSnapshot_;
     options.cancelled = [this, &networkFence, networkSnapshot]() {
+        const bool callerCancelled = connectCancelRequested_.load(std::memory_order_acquire);
         return SshNetworkGenerationPolicy::shouldCancel(
-            connectCancelRequested_.load(std::memory_order_acquire),
-            networkFence, networkSnapshot);
+            callerCancelled, networkFence, networkSnapshot);
     };
     options.restoreBlocking = false;
     remotedesk::net::ConnectResult connection;
@@ -2061,6 +2265,7 @@ int SshAdapter::tcpConnect(const std::string& host, int port) {
     if (connection.status == remotedesk::net::ConnectStatus::Connected &&
         connection.descriptor >= 0) {
         sockFd_ = connection.descriptor;
+        applySshTcpKeepalive(sockFd_);
         OH_LOG_INFO(LOG_APP, "[SSH] TCP 连接建立成功, family=%{public}d fd=%{public}d",
                     connection.family, sockFd_);
         return 0;
@@ -2132,6 +2337,34 @@ int SshAdapter::receiveSocketBytes(uint8_t* data, size_t len, int timeoutSec) {
     return 0;
 }
 
+/**
+ * libssh2's keepalive only proves that bytes reached the kernel's send buffer, so a path that died
+ * silently (NAT expiry, a radio that slept in the background) went unnoticed until the kernel's own
+ * retransmission timeout, many minutes later. Socket-level probes find it in about two minutes and turn
+ * it into a socket error the reconnect policy already handles; an idle but healthy session keeps going.
+ * Best effort: a descriptor that is not TCP (a jump-host socketpair) simply refuses the options.
+ */
+static void applySshTcpKeepalive(int fd) {
+    const int enabled = 1;
+    (void)setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &enabled, sizeof(enabled));
+#ifdef TCP_KEEPIDLE
+    const int idleSeconds = 30;
+    (void)setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &idleSeconds, sizeof(idleSeconds));
+#endif
+#ifdef TCP_KEEPINTVL
+    const int intervalSeconds = 10;
+    (void)setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &intervalSeconds, sizeof(intervalSeconds));
+#endif
+#ifdef TCP_KEEPCNT
+    const int probes = 6;
+    (void)setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &probes, sizeof(probes));
+#endif
+#ifdef TCP_USER_TIMEOUT
+    const unsigned int userTimeoutMs = 120000;
+    (void)setsockopt(fd, IPPROTO_TCP, TCP_USER_TIMEOUT, &userTimeoutMs, sizeof(userTimeoutMs));
+#endif
+}
+
 int SshAdapter::receiveProxyHeaders(std::string& headers, size_t maxLen, int timeoutSec) {
     headers.clear();
     // Read one byte at a time until the header terminator. A proxy may send
@@ -2171,6 +2404,10 @@ int SshAdapter::connectThroughProxy(ConnectionConfig& cfg) {
                      "[SSH] FRP %{public}s 需要 FRP 控制面，当前 native 仅支持已映射的 frp_tcp",
                      type.c_str());
         return ERR_SSH_PROXY_UNSUPPORTED;
+    }
+    if (type == "rustdesk_port_forward") {
+        // Never falls through to tcpConnect(): the tunnel is its own transport and its host is a placeholder.
+        return connectThroughRustDesk(cfg);
     }
     if (type == "direct") {
         return tcpConnect(cfg.host, cfg.port > 0 ? cfg.port : 22);
@@ -2280,85 +2517,60 @@ int SshAdapter::connectThroughProxy(ConnectionConfig& cfg) {
         return 0;
     }
 
-    std::vector<uint8_t> greeting {0x05, 0x01, 0x00};
     const bool hasProxyCredentials =
         !cfg.sshProxyUsername.empty() || !cfg.sshProxyPassword.empty();
-    if (hasProxyCredentials) {
-        greeting[1] = 0x02;
-        greeting.push_back(0x02);
-    }
+    const std::vector<uint8_t> greeting = remotedesk::socks5::BuildGreeting(hasProxyCredentials);
     ret = sendSocketBytes(greeting.data(), greeting.size(), 10);
     if (ret != 0) { return ret; }
 
     uint8_t methodReply[2] = {0};
     ret = receiveSocketBytes(methodReply, sizeof(methodReply), 10);
-    if (ret != 0 || methodReply[0] != 0x05) { return ERR_SSH_PROXY_FAILED; }
-    if (methodReply[1] == 0xFF) { return ERR_SSH_PROXY_AUTH; }
-    if (methodReply[1] == 0x02) {
-        if (!hasProxyCredentials || cfg.sshProxyUsername.size() > 255 ||
-            cfg.sshProxyPassword.size() > 255) {
-            return ERR_SSH_PROXY_AUTH;
-        }
+    if (ret != 0) { return ERR_SSH_PROXY_FAILED; }
+    const remotedesk::socks5::Method method =
+        remotedesk::socks5::ParseMethodReply(methodReply, hasProxyCredentials);
+    if (method == remotedesk::socks5::Method::NotSocks5) { return ERR_SSH_PROXY_FAILED; }
+    if (method == remotedesk::socks5::Method::Rejected) { return ERR_SSH_PROXY_AUTH; }
+    if (method == remotedesk::socks5::Method::UserPass) {
         {
             std::vector<uint8_t> auth;
             SshSensitiveBufferGuard<std::vector<uint8_t>> authGuard(auth);
-            auth.reserve(3 + cfg.sshProxyUsername.size() + cfg.sshProxyPassword.size());
-            auth.push_back(0x01);
-            auth.push_back(static_cast<uint8_t>(cfg.sshProxyUsername.size()));
-            auth.insert(auth.end(), cfg.sshProxyUsername.begin(), cfg.sshProxyUsername.end());
-            auth.push_back(static_cast<uint8_t>(cfg.sshProxyPassword.size()));
-            auth.insert(auth.end(), cfg.sshProxyPassword.begin(), cfg.sshProxyPassword.end());
+            if (!remotedesk::socks5::BuildUserPassAuth(
+                    cfg.sshProxyUsername, cfg.sshProxyPassword, auth)) {
+                return ERR_SSH_PROXY_AUTH;
+            }
             ret = sendSocketBytes(auth.data(), auth.size(), 10);
         }
         if (ret != 0) { return ret; }
         uint8_t authReply[2] = {0};
         ret = receiveSocketBytes(authReply, sizeof(authReply), 10);
-        if (ret != 0 || authReply[0] != 0x01 || authReply[1] != 0x00) {
+        if (ret != 0 || !remotedesk::socks5::UserPassAccepted(authReply)) {
             return ERR_SSH_PROXY_AUTH;
         }
-    } else if (methodReply[1] != 0x00) {
-        return ERR_SSH_PROXY_AUTH;
     }
 
-    std::vector<uint8_t> request {0x05, 0x01, 0x00};
-    in_addr ipv4 {};
-    in6_addr ipv6 {};
-    if (inet_pton(AF_INET, targetHost.c_str(), &ipv4) == 1) {
-        request.push_back(0x01);
-        const uint8_t* raw = reinterpret_cast<const uint8_t*>(&ipv4);
-        request.insert(request.end(), raw, raw + sizeof(ipv4));
-    } else if (inet_pton(AF_INET6, targetHost.c_str(), &ipv6) == 1) {
-        request.push_back(0x04);
-        const uint8_t* raw = reinterpret_cast<const uint8_t*>(&ipv6);
-        request.insert(request.end(), raw, raw + sizeof(ipv6));
-    } else {
-        request.push_back(0x03);
-        request.push_back(static_cast<uint8_t>(targetHost.size()));
-        request.insert(request.end(), targetHost.begin(), targetHost.end());
+    std::vector<uint8_t> request;
+    if (!remotedesk::socks5::BuildConnect(targetHost, static_cast<uint16_t>(targetPort), request)) {
+        return ERR_SSH_PROXY_INVALID;
     }
-    request.push_back(static_cast<uint8_t>((targetPort >> 8) & 0xFF));
-    request.push_back(static_cast<uint8_t>(targetPort & 0xFF));
     ret = sendSocketBytes(request.data(), request.size(), 10);
     if (ret != 0) { return ret; }
 
     uint8_t replyHead[4] = {0};
     ret = receiveSocketBytes(replyHead, sizeof(replyHead), 10);
-    if (ret != 0 || replyHead[0] != 0x05) { return ERR_SSH_PROXY_FAILED; }
-    if (replyHead[1] != 0x00) {
+    if (ret != 0) { return ERR_SSH_PROXY_FAILED; }
+    const remotedesk::socks5::ReplyHead head = remotedesk::socks5::ParseReplyHead(replyHead);
+    if (head == remotedesk::socks5::ReplyHead::Failed) {
         return replyHead[1] == 0x02 ? ERR_SSH_PROXY_AUTH : ERR_SSH_PROXY_FAILED;
     }
-    size_t addressLength = 0;
-    if (replyHead[3] == 0x01) { addressLength = 4; }
-    else if (replyHead[3] == 0x04) { addressLength = 16; }
-    else if (replyHead[3] == 0x03) {
+    if (head != remotedesk::socks5::ReplyHead::Succeeded) { return ERR_SSH_PROXY_FAILED; }
+    size_t tailSize = remotedesk::socks5::BoundAddressTailSize(replyHead[3]);
+    if (replyHead[3] == 0x03) {
         uint8_t domainLength = 0;
         ret = receiveSocketBytes(&domainLength, 1, 10);
         if (ret != 0) { return ret; }
-        addressLength = domainLength;
-    } else {
-        return ERR_SSH_PROXY_FAILED;
+        tailSize = remotedesk::socks5::DomainTailSize(domainLength);
     }
-    std::vector<uint8_t> discard(addressLength + 2);
+    std::vector<uint8_t> discard(tailSize);
     ret = receiveSocketBytes(discard.data(), discard.size(), 10);
     if (ret != 0) { return ret; }
     OH_LOG_INFO(LOG_APP, "[SSH] SOCKS5 代理握手成功 target=%{public}s:%{public}d",
@@ -2388,7 +2600,7 @@ int SshAdapter::connectThroughSshJump(ConnectionConfig& cfg) {
     }
     if (hops->empty() || hops->size() > kSshMaxJumpHops ||
         !sshRouteHopsValid(SshRoute {
-            1, SshRouteKind::SshJump, cfg.host, cfg.port, *hops, "", 10000})) {
+            1, SshRouteKind::SshJump, cfg.host, cfg.port, *hops, "", 10000, {}})) {
         return ERR_SSH_PROXY_INVALID;
     }
     const auto targetEndpoint = remotedesk::endpoint::ParseFields(
@@ -2513,6 +2725,10 @@ int SshAdapter::connectThroughSshJump(ConnectionConfig& cfg) {
             return fail(ERR_SSH_SESSION_INIT);
         }
         libssh2_session_set_blocking(runtime->session, 0);
+        // A hop is part of this host's route: it takes the host's 「兼容老旧设备」 choice, never compression.
+        SshAlgorithmOptions hopAlgorithms;
+        hopAlgorithms.legacySha1 = savedCfg_.sshLegacyAlgorithms;
+        applySshAlgorithmPreferences(runtime->session, hopAlgorithms);
 
         const int handshakeResult = handshakeSessionOnRoute(
             runtime->session, runtime->transportFd,
@@ -2537,33 +2753,32 @@ int SshAdapter::connectThroughSshJump(ConnectionConfig& cfg) {
             return fail(ERR_SSH_PROXY_INVALID);
         }
 
-        char* methods = nullptr;
-        while (true) {
-            if (connectRouteDeadlineExpired()) {
-                return fail(ERR_SSH_AUTH_TIMEOUT);
+        auto readMethods = [&](std::string& advertised) -> int {
+            char* methods = nullptr;
+            while (true) {
+                if (connectRouteDeadlineExpired()) { return ERR_SSH_AUTH_TIMEOUT; }
+                if (!admitRouteWrite(connectNetworkSnapshot_, [&]() {
+                        methods = libssh2_userauth_list(
+                            runtime->session, hop.username.c_str(), hop.username.size());
+                    })) {
+                    return routeWriteFailure(ERR_SSH_AUTH_TIMEOUT);
+                }
+                if (methods != nullptr || libssh2_session_last_errno(runtime->session) != LIBSSH2_ERROR_EAGAIN) {
+                    advertised = methods == nullptr ? std::string() : std::string(methods);
+                    return 0;
+                }
+                if (waitSocketOnFd(runtime->transportFd, 2, 30) != 0) { return ERR_SSH_AUTH_TIMEOUT; }
             }
-            if (!admitRouteWrite(connectNetworkSnapshot_, [&]() {
-                    methods = libssh2_userauth_list(
-                        runtime->session, hop.username.c_str(),
-                        hop.username.size());
-            })) {
-                return fail(routeWriteFailure(ERR_SSH_AUTH_TIMEOUT));
-            }
-            if (methods != nullptr ||
-                libssh2_session_last_errno(runtime->session) !=
-                    LIBSSH2_ERROR_EAGAIN) {
-                break;
-            }
-            if (waitSocketOnFd(runtime->transportFd, 2, 30) != 0) {
-                return fail(ERR_SSH_AUTH_TIMEOUT);
-            }
-        }
-        const std::string advertisedMethods = methods == nullptr ? std::string() : std::string(methods);
+        };
+        std::string advertisedMethods;
+        const int methodsResult = readMethods(advertisedMethods);
+        if (methodsResult != 0) { return fail(methodsResult); }
         const auto methodAdvertised = [&advertisedMethods](const char* wanted) {
             return advertisedMethods.empty() || sshAuthMethodAdvertised(advertisedMethods, wanted);
         };
         if ((authMethod == "publickey" && !methodAdvertised("publickey")) ||
-            (authMethod == "password" && !methodAdvertised("password")) ||
+            (authMethod == "password" && !methodAdvertised("password") &&
+             !methodAdvertised("keyboard-interactive")) ||
             ((authMethod == "kbd-interactive" || authMethod == "keyboard-interactive") &&
              !methodAdvertised("keyboard-interactive"))) {
             return fail(ERR_SSH_AUTH_METHODS);
@@ -2574,6 +2789,7 @@ int SshAdapter::connectThroughSshJump(ConnectionConfig& cfg) {
         const std::string& passphrase = hopPassphrase(index);
         std::vector<std::string>& responses = hopResponses(index);
         int rc = 0;
+        const bool allowInteractivePrompt = interactiveAttemptAllowed_.load(std::memory_order_acquire);
         auto authenticateInteractive = [&](bool allowPasswordFallback) -> int {
             authPromptHop_ = hopLabel;
             authPromptPresetIndex_ = 0;
@@ -2581,7 +2797,7 @@ int SshAdapter::connectThroughSshJump(ConnectionConfig& cfg) {
             bool passwordFallbackUsed = false;
             SshJumpKeyboardContext context {
                 this, runtime->transportFd, &password, &responses, &authPromptPresetIndex_,
-                &passwordFallbackUsed, hop.host, hopLabel, allowPasswordFallback
+                &passwordFallbackUsed, hop.host, hopLabel, allowPasswordFallback, allowInteractivePrompt
             };
             SshLibssh2ApplicationContextBinding applicationBinding(
                 runtime->session, &context);
@@ -2633,6 +2849,17 @@ int SshAdapter::connectThroughSshJump(ConnectionConfig& cfg) {
             return authResult;
         };
 
+        auto authenticatePassword = [&]() -> int {
+            if (password.empty()) return ERR_SSH_PROXY_AUTH;
+            while (true) {
+                if (connectRouteDeadlineExpired()) return ERR_SSH_AUTH_TIMEOUT;
+                if (!admitRouteWrite(connectNetworkSnapshot_, [&]() {
+                        rc = libssh2_userauth_password(runtime->session, hop.username.c_str(), password.c_str());
+                    })) return routeWriteFailure(ERR_SSH_AUTH_TIMEOUT);
+                if (rc != LIBSSH2_ERROR_EAGAIN) return rc;
+                if (waitSocketOnFd(runtime->transportFd, 2, 30) != 0) return ERR_SSH_AUTH_TIMEOUT;
+            }
+        };
         if (authMethod == "publickey") {
             if (privateKey.empty()) { return fail(ERR_SSH_PROXY_AUTH); }
             const char* keyPassphrase = passphrase.empty() ? nullptr : passphrase.c_str();
@@ -2654,30 +2881,45 @@ int SshAdapter::connectThroughSshJump(ConnectionConfig& cfg) {
                     return fail(ERR_SSH_AUTH_TIMEOUT);
                 }
             }
-        } else if (authMethod == "kbd-interactive" || authMethod == "keyboard-interactive") {
+            if (!libssh2_userauth_authenticated(runtime->session) &&
+                (rc == 0 || rc == LIBSSH2_ERROR_AUTHENTICATION_FAILED ||
+                 rc == LIBSSH2_ERROR_PUBLICKEY_UNVERIFIED)) {
+                std::string remainingMethods;
+                const int remainingResult = readMethods(remainingMethods);
+                if (remainingResult != 0) return fail(remainingResult);
+                // libssh2 can return PUBLICKEY_UNVERIFIED for an accepted key that
+                // still needs a second factor. Require the server's method list to move
+                // past publickey before choosing a configured method or a live prompt.
+                switch (sshJumpSecondFactor(advertisedMethods, remainingMethods,
+                                           !password.empty(), !responses.empty(), allowInteractivePrompt)) {
+                    case SshJumpSecondFactor::KeyboardInteractive:
+                        rc = authenticateInteractive(false);
+                        break;
+                    case SshJumpSecondFactor::Password:
+                        rc = authenticatePassword();
+                        break;
+                    case SshJumpSecondFactor::None:
+                        break;
+                }
+            }
+        } else if (authMethod == "kbd-interactive" || authMethod == "keyboard-interactive" ||
+                   !sshPasswordAuthShouldAttempt(advertisedMethods)) {
             rc = authenticateInteractive(true);
         } else {
-            if (password.empty()) { return fail(ERR_SSH_PROXY_AUTH); }
-            while (true) {
-                if (connectRouteDeadlineExpired()) {
-                    return fail(ERR_SSH_AUTH_TIMEOUT);
-                }
-                if (!admitRouteWrite(connectNetworkSnapshot_, [&]() {
-                        rc = libssh2_userauth_password(
-                            runtime->session, hop.username.c_str(),
-                            password.c_str());
-                    })) {
-                    return fail(routeWriteFailure(ERR_SSH_AUTH_TIMEOUT));
-                }
-                if (rc != LIBSSH2_ERROR_EAGAIN) { break; }
-                if (waitSocketOnFd(runtime->transportFd, 2, 30) != 0) {
-                    return fail(ERR_SSH_AUTH_TIMEOUT);
-                }
+            rc = authenticatePassword();
+            if (rc == LIBSSH2_ERROR_AUTHENTICATION_FAILED &&
+                !sshAuthMethodAdvertised(advertisedMethods, "keyboard-interactive")) {
+                // An accepted password may be only the first step: ask what the server still wants.
+                const int remainingResult = readMethods(advertisedMethods);
+                if (remainingResult != 0) return fail(remainingResult);
             }
-            if (rc != 0 && sshPasswordFallbackAllowsKeyboardInteractive(
-                    advertisedMethods, rc)) {
+            if (sshPasswordFallbackAllowsKeyboardInteractive(advertisedMethods, rc) &&
+                rc != ERR_SSH_AUTH_TIMEOUT && rc != ERR_SSH_SESSION_CLOSED && rc != ERR_SSH_AUTH_CANCELLED) {
                 rc = authenticateInteractive(true);
             }
+        }
+        if (rc == ERR_SSH_AUTH_TIMEOUT || rc == ERR_SSH_AUTH_CANCELLED || rc == ERR_SSH_SESSION_CLOSED) {
+            return fail(rc);
         }
         if (rc != 0 || !libssh2_userauth_authenticated(runtime->session)) {
             OH_LOG_ERROR(LOG_APP, "[SSH] ProxyJump hop=%{public}zu authentication failed rc=%{public}d",
@@ -2950,6 +3192,337 @@ void SshAdapter::stopSshJumpRelay() {
     jumpHopRuntimes_.clear();
 }
 
+
+// ============================================================
+// SSH over RustDesk (route "rustdesk_port_forward")
+// ============================================================
+
+#ifdef RUSTDESK_USE_REAL_CORE
+namespace {
+
+constexpr int kRustDeskCancelPollMs = 100;
+
+/** Cancels an in-flight open when the route is cancelled (user, disconnect, network generation change). */
+class RustDeskOpenWatcher final {
+public:
+    RustDeskOpenWatcher(std::function<bool()> shouldCancel, std::function<void()> cancel)
+        : shouldCancel_(std::move(shouldCancel)), cancel_(std::move(cancel)) {
+        try {
+            thread_ = std::thread([this]() {
+                while (!done_.load(std::memory_order_acquire)) {
+                    if (shouldCancel_()) {
+                        cancel_();
+                        return;
+                    }
+                    std::this_thread::sleep_for(std::chrono::milliseconds(kRustDeskCancelPollMs));
+                }
+            });
+            started_ = true;
+        } catch (...) {
+            started_ = false;
+        }
+    }
+    bool started() const { return started_; }
+    ~RustDeskOpenWatcher() {
+        done_.store(true, std::memory_order_release);
+        if (thread_.joinable()) { thread_.join(); }
+    }
+
+private:
+    std::function<bool()> shouldCancel_;
+    std::function<void()> cancel_;
+    std::atomic<bool> done_ {false};
+    std::thread thread_;
+    bool started_ = false;
+};
+
+}  // namespace
+
+void SshAdapter::rustdeskChallengeTrampoline(void* userData, uint64_t connectionId, uint64_t challengeId,
+                                             uint32_t kind, uint32_t attemptsRemaining, uint32_t expiresInMs) {
+    // This runs on the Rust thread inside the open: nothing may throw out of it.
+    auto* adapter = static_cast<SshAdapter*>(userData);
+    try {
+        if (adapter == nullptr) {
+            (void)rustdesk_channel_cancel_v1(connectionId);
+            return;
+        }
+        adapter->handleRustDeskChallenge(connectionId, challengeId, kind, attemptsRemaining, expiresInMs);
+    } catch (...) {
+        (void)rustdesk_channel_cancel_v1(connectionId);
+    }
+}
+
+void SshAdapter::rustdeskSecurityTrampoline(void* userData, uint64_t connectionId, uint32_t flags,
+                                            const uint8_t* identityPk, uint32_t len) {
+    (void)connectionId;
+    (void)identityPk;  // the SSH tunnel keeps no pin: the SSH host key is the identity check
+    (void)len;
+    auto* adapter = static_cast<SshAdapter*>(userData);
+    if (adapter == nullptr) { return; }
+    const bool encrypted = (flags & 1U) != 0;
+    const bool verified = (flags & 2U) != 0;
+    adapter->rustdeskChannelSecurity_.store(
+        verified ? 3 : (encrypted ? 2 : 1), std::memory_order_release);
+}
+
+void SshAdapter::rustdeskProgressTrampoline(void* userData, uint64_t connectionId, uint32_t stage) {
+    (void)connectionId;
+    auto* adapter = static_cast<SshAdapter*>(userData);
+    if (adapter == nullptr) { return; }
+    // Rust ChannelStage (channel.rs): 7 WaitingApproval, 8 LoggedIn. Runs on the Rust login thread; it must not block.
+    constexpr uint32_t kStageWaitingApproval = 7;
+    constexpr uint32_t kStageLoggedIn = 8;
+    if (stage == kStageWaitingApproval) {
+        // The approval request really went out, so the device's user was (or is being) asked: this connect has used
+        // its one chance, and a retry (PTY, network generation, recovery) must not pop another box (T3). A dial that
+        // failed before this point asked nobody and stays retryable.
+        adapter->explicitAuthResponseConsumed_.store(true, std::memory_order_release);
+    } else if (stage == kStageLoggedIn) {
+        // The login ended (accepted): a question still on screen is stale. Closing it here, not when the open returns,
+        // keeps a late tap from answering a challenge that no longer exists (R4).
+        adapter->authPromptBroker_.withdrawRustDeskPrompt();
+    }
+}
+
+void SshAdapter::handleRustDeskChallenge(uint64_t connectionId, uint64_t challengeId, uint32_t kind,
+                                         uint32_t attemptsRemaining, uint32_t expiresInMs) {
+    using namespace remotedesk::ssh::rustdesk_tunnel;
+    const char* kindName = PromptKindName(kind);
+    if (kindName[0] == '\0' || connectCancelRequested_.load(std::memory_order_acquire)) {
+        (void)rustdesk_channel_cancel_v1(connectionId);
+        return;
+    }
+    // This callback runs on the Rust login thread, which must keep answering the device's TestDelay while the person
+    // thinks. So it only publishes the question and returns at once; the answer arrives later on the thread that
+    // calls respond() (the UI side) and goes to the library from there. Blocking here for up to 120 seconds (the old
+    // waitForRustDeskAnswer) stopped those replies and the device dropped the connection (T2).
+    setSshLifecycleState(SshSessionLifecycleState::NeedsAuthentication);
+    const bool posted = authPromptBroker_.postRustDeskPrompt(
+        diagnostics_.snapshot().sessionId, diagnostics_.sessionGeneration(), savedCfg_.sshRoute.rustdesk.peerId,
+        kindName, attemptsRemaining,
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(expiresInMs),
+        [this, connectionId, challengeId, kind](SshAuthPromptWaitResult result, std::string&& answer) {
+            SshSensitiveBufferGuard<std::string> answerGuard(answer);
+            setSshLifecycleState(SshSessionLifecycleState::Authenticating);
+            if (result != SshAuthPromptWaitResult::Responded) {
+                (void)rustdesk_channel_cancel_v1(connectionId);
+                return;
+            }
+            // What the person typed (or confirmed) for this attempt is one-shot: if the route is retired before it
+            // was used, recovery must ask again instead of replaying it into a new login.
+            if (remotedesk::ssh::rustdesk_tunnel::PromptAnswerIsNonReplayable(kind)) {
+                explicitAuthResponseConsumed_.store(true, std::memory_order_release);
+            }
+            // A refused submit means the question is gone (the login moved on, was accepted, or expired): the tap is
+            // ignored. Only a cancellation (Cancelled/Closed above) ends the connection; cancelling here would kill
+            // a connection the device had just accepted (R4). The UI validates answers before it submits them.
+            (void)rustdesk_channel_submit_auth_v1(connectionId, challengeId, kind, answer.c_str());
+        });
+    if (!posted) {
+        setSshLifecycleState(SshSessionLifecycleState::Authenticating);
+        (void)rustdesk_channel_cancel_v1(connectionId);
+    }
+}
+
+void SshAdapter::cancelRustDeskOpenIfInFlight() {
+    std::lock_guard<std::mutex> lock(rustdeskTunnelMutex_);
+    if (rustdeskOpenInFlight_ && rustdeskOpenConnectionId_ != 0) {
+        (void)rustdesk_channel_cancel_v1(rustdeskOpenConnectionId_);
+    }
+}
+
+void SshAdapter::stopRustDeskTunnel() {
+    uint64_t handle = 0;
+    {
+        std::lock_guard<std::mutex> lock(rustdeskTunnelMutex_);
+        handle = rustdeskTunnelHandle_;
+        rustdeskTunnelHandle_ = 0;
+        // A connect still inside the open is cancelled; a finished tunnel needs no cancel, closing it frees the
+        // connection id.
+        if (rustdeskOpenInFlight_ && rustdeskOpenConnectionId_ != 0) {
+            (void)rustdesk_channel_cancel_v1(rustdeskOpenConnectionId_);
+        }
+    }
+    if (handle != 0) {
+        // Shuts the local end down at once, so the SSH side sees the loss immediately, and joins the pump.
+        (void)rustdesk_port_forward_close_v1(handle);
+    }
+    rustdeskChannelSecurity_.store(0, std::memory_order_release);
+}
+
+int SshAdapter::waitForRustDeskBanner() {
+    using namespace remotedesk::ssh::rustdesk_tunnel;
+    // The controlled device connected its target before it answered the login, so a real SSH server's
+    // identification line is already on its way. A port that never speaks first is not SSH.
+    const int wait = waitSocketOnFd(sockFd_, 0, kBannerWaitMs / 1000);
+    if (wait == -3) { return ERR_SSH_CONNECT_CANCELLED; }
+    if (wait == -2) { return connectRouteDeadlineExpired() ? ERR_SSH_CONNECT_TIMEOUT : ERR_SSH_RD_NO_BANNER; }
+    if (wait != 0) { return ERR_SSH_RD_FAILED; }
+    char head[4] = {0, 0, 0, 0};
+    const ssize_t peeked = ::recv(sockFd_, head, sizeof(head), MSG_PEEK);
+    if (peeked == 0) { return ERR_SSH_RD_NO_BANNER; }  // the target closed without a word
+    if (peeked < 0) {
+        if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) { return 0; }
+        return ERR_SSH_RD_FAILED;
+    }
+    static const char kIdent[] = {'S', 'S', 'H', '-'};
+    for (ssize_t index = 0; index < peeked && index < 4; ++index) {
+        if (head[index] != kIdent[index]) { return ERR_SSH_RD_NO_BANNER; }
+    }
+    return 0;
+}
+
+int SshAdapter::connectThroughRustDesk(ConnectionConfig& cfg) {
+    using namespace remotedesk::ssh::rustdesk_tunnel;
+    // 1. The route rules come first and fail closed: a placeholder host that is not exactly the placeholder, or a
+    //    route that is not exactly a tunnel route, never reaches the network.
+    if (cfg.sshProxyType != kRouteType ||
+        CheckRoute(cfg.sshRoute, cfg.host, cfg.port) != RouteCheck::Ok) {
+        OH_LOG_ERROR(LOG_APP, "[SSH] RustDesk tunnel route rejected");
+        return ERR_SSH_RD_ROUTE_INVALID;
+    }
+    // 2. Not offered by this build (Release), or no consumer in the library: nothing happens.
+    const RustDeskChannel::Capabilities caps = RustDeskChannel::QueryCapabilities();
+    if ((caps.effectiveMask & RustDeskChannel::kPurposePortForward) == 0) {
+        OH_LOG_WARN(LOG_APP, "[SSH] RustDesk tunnel is not available in this build");
+        return ERR_SSH_RD_UNAVAILABLE;
+    }
+    if (connectRouteCancelled()) { return ERR_SSH_CONNECT_CANCELLED; }
+    stopRustDeskTunnel();
+
+    const SshRustDeskRoute& rd = cfg.sshRoute.rustdesk;
+    const bool interactive = interactiveAttemptAllowed_.load(std::memory_order_acquire);
+    // "Ask the device's user to accept" pops a box on the controlled machine on every attempt. Only the person's own
+    // first connect may do that; recovery, a helper operation or any other automatic attempt ends here instead of
+    // asking again (T3).
+    if (RequestApprovalNeedsInteraction(rd, interactive)) {
+        OH_LOG_WARN(LOG_APP, "[SSH] RustDesk approval request refused for a non-interactive attempt");
+        return ERR_SSH_RD_NEEDS_INTERACTION;
+    }
+    const uint64_t connectionId = static_cast<uint64_t>(AllocateNativeSessionId());
+
+    RustDeskFfiChannelConfigV1 config = {};
+    config.structSize = sizeof(config);
+    config.flags = ChannelFlags(rd, interactive);
+    config.connectionId = connectionId;
+    config.routeKind = ChannelRouteKind(rd);
+    config.port = rd.serverPort;
+    config.relayFallbackPort = rd.direct ? 0 : rd.relayPort;
+    config.host = rd.serverHost.c_str();
+    // A direct listener has no rendezvous parameters at all; the Rust side rejects stray ones.
+    config.key = rd.direct ? nullptr : cfg.sshRustDeskServerKey.c_str();
+    config.token = rd.direct ? nullptr : cfg.sshRustDeskToken.c_str();
+    config.relayOverrideHost = (rd.direct || rd.relayHost.empty()) ? nullptr : rd.relayHost.c_str();
+    config.peerId = rd.direct ? nullptr : rd.peerId.c_str();
+    config.password = cfg.sshProxyPassword.c_str();
+
+    RustDeskFfiChannelCallbacksV1 callbacks = {};
+    callbacks.structSize = sizeof(callbacks);
+    callbacks.onProgress = &SshAdapter::rustdeskProgressTrampoline;
+    callbacks.onAuthChallenge = &SshAdapter::rustdeskChallengeTrampoline;
+    callbacks.onChannelSecurity = &SshAdapter::rustdeskSecurityTrampoline;
+
+    // The Rust layer bounds the dial (30 s per peer response) and every wait for a person (120 s); the SSH
+    // route deadline must not cut them short. It restarts when the tunnel is up.
+    const auto previousDeadline = connectRouteDeadline();
+    setConnectRouteDeadline(std::chrono::steady_clock::time_point::max());
+    rustdeskChannelSecurity_.store(0, std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> lock(rustdeskTunnelMutex_);
+        rustdeskOpenConnectionId_ = connectionId;
+        rustdeskOpenInFlight_ = true;
+    }
+
+    uint64_t handle = 0;
+    int32_t fd = -1;
+    char errorBuffer[256] = {0};
+    int rc = ERR_SSH_RD_FAILED;
+    {
+        RustDeskOpenWatcher watcher(
+            [this]() { return connectRouteCancelled(); },
+            [connectionId]() { (void)rustdesk_channel_cancel_v1(connectionId); });
+        if (!watcher.started()) {
+            rc = ERR_SSH_RD_FAILED;
+        } else {
+            rc = static_cast<int>(rustdesk_port_forward_open_v1(
+                &config, rd.targetHost.c_str(), static_cast<uint32_t>(rd.targetPort), &callbacks, this,
+                &handle, &fd, errorBuffer, sizeof(errorBuffer)));
+        }
+    }
+    // A question nobody answered before the open ended must not outlive it (its completion captures this adapter).
+    authPromptBroker_.withdrawRustDeskPrompt();
+    {
+        std::lock_guard<std::mutex> lock(rustdeskTunnelMutex_);
+        rustdeskOpenInFlight_ = false;
+        rustdeskOpenConnectionId_ = 0;
+        if (rc != 0 || handle == 0) {
+            // The open failed or was never started: a cancellation that raced ahead of it must not outlive it.
+            (void)rustdesk_forget_cancelled_connect_session(connectionId);
+        } else {
+            rustdeskTunnelHandle_ = handle;
+        }
+    }
+    if (rc != 0 || handle == 0 || fd < 0) {
+        if (rc == 0) {
+            // Cannot happen with a well-behaved library; refuse rather than guess.
+            if (handle != 0) {
+                (void)rustdesk_port_forward_close_v1(handle);
+                std::lock_guard<std::mutex> lock(rustdeskTunnelMutex_);
+                rustdeskTunnelHandle_ = 0;
+            }
+            if (fd >= 0) { close(fd); }
+            rc = ERR_SSH_RD_FAILED;
+        } else {
+            rc = MapChannelError(rc);
+        }
+        setConnectRouteDeadline(previousDeadline);
+        rustdeskChannelSecurity_.store(0, std::memory_order_release);
+        OH_LOG_WARN(LOG_APP, "[SSH] RustDesk tunnel open failed rc=%{public}d", rc);
+        return rc;
+    }
+
+    // The local end of the pipe is what libssh2 runs on, like the last jump hop's socketpair end.
+    const int flags = fcntl(fd, F_GETFL, 0);
+    if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) {
+        close(fd);
+        stopRustDeskTunnel();
+        setConnectRouteDeadline(previousDeadline);
+        return ERR_SSH_SOCKET_CREATE;
+    }
+    sockFd_ = fd;
+    // The caller's own deadline still applies to what follows: the tunnel's grace period never extends it (T4).
+    setConnectRouteDeadline(PostTunnelRouteDeadline(
+        previousDeadline, std::chrono::steady_clock::now(), kPostTunnelRouteDeadlineMs, interactive));
+    const int bannerResult = waitForRustDeskBanner();
+    if (bannerResult != 0) {
+        stopRustDeskTunnel();
+        if (sockFd_ >= 0) {
+            shutdown(sockFd_, SHUT_RDWR);
+            close(sockFd_);
+            sockFd_ = -1;
+        }
+        setConnectRouteDeadline(previousDeadline);
+        OH_LOG_WARN(LOG_APP, "[SSH] RustDesk tunnel target did not speak SSH rc=%{public}d", bannerResult);
+        return bannerResult;
+    }
+    OH_LOG_INFO(LOG_APP, "[SSH] RustDesk tunnel ready security=%{public}d",
+                rustdeskChannelSecurity_.load(std::memory_order_acquire));
+    return 0;
+}
+
+#else  // !RUSTDESK_USE_REAL_CORE
+// The host/unit-test build links no Rust library: the tunnel route simply is not available.
+void SshAdapter::rustdeskChallengeTrampoline(void*, uint64_t, uint64_t, uint32_t, uint32_t, uint32_t) {}
+void SshAdapter::rustdeskSecurityTrampoline(void*, uint64_t, uint32_t, const uint8_t*, uint32_t) {}
+void SshAdapter::rustdeskProgressTrampoline(void*, uint64_t, uint32_t) {}
+void SshAdapter::handleRustDeskChallenge(uint64_t, uint64_t, uint32_t, uint32_t, uint32_t) {}
+void SshAdapter::cancelRustDeskOpenIfInFlight() {}
+void SshAdapter::stopRustDeskTunnel() {}
+int SshAdapter::waitForRustDeskBanner() { return ERR_SSH_RD_UNAVAILABLE; }
+int SshAdapter::connectThroughRustDesk(ConnectionConfig&) { return ERR_SSH_RD_UNAVAILABLE; }
+#endif  // RUSTDESK_USE_REAL_CORE
+
 // exchangeBanner() 已移除 — libssh2_session_handshake 内部处理 banner 交换
 
 // ============================================================
@@ -2970,7 +3543,8 @@ int SshAdapter::verifyHostKey(LIBSSH2_SESSION* session,
     }
     const bool hasExpectedKey = !expectedRawBase64.empty() ||
         !expectedFingerprintSha256.empty();
-    if (!hasExpectedKey && !required && !savedCfg_.sshHostKeyPromptEnabled) { return 0; }
+    const bool effectiveRequired = required;
+    if (!hasExpectedKey && !effectiveRequired && !savedCfg_.sshHostKeyPromptEnabled) { return 0; }
     const char* fingerprint = libssh2_hostkey_hash(session, LIBSSH2_HOSTKEY_HASH_SHA256);
     size_t keyLen = 0;
     int keyType = LIBSSH2_HOSTKEY_TYPE_UNKNOWN;
@@ -2994,7 +3568,7 @@ int SshAdapter::verifyHostKey(LIBSSH2_SESSION* session,
                     endpointLabel ? endpointLabel : "SSH endpoint");
         return 0;
     }
-    if (!savedCfg_.sshHostKeyPromptEnabled) {
+    if (!sshHostKeyMayPrompt(savedCfg_.sshHostKeyPromptEnabled, savedCfg_.sshTargetHostKeyStrict, hopIndex)) {
         OH_LOG_ERROR(LOG_APP,
             "[SSH] %{public}s host key %{public}s expected=%{public}s current=%{public}s",
             endpointLabel ? endpointLabel : "SSH endpoint",
@@ -3070,6 +3644,10 @@ int SshAdapter::handshakeSessionOnRoute(
                                     : ERR_SSH_KEX_TIMEOUT;
         }
     }
+    if (rc == LIBSSH2_ERROR_KEX_FAILURE) {
+        // No common algorithm (kex_agree_methods); a failed exchange itself is LIBSSH2_ERROR_KEY_EXCHANGE_FAILURE.
+        return ERR_SSH_ALGORITHM_MISMATCH;
+    }
     return rc == 0 ? 0 : ERR_SSH_KEX_FAILED;
 }
 
@@ -3096,8 +3674,12 @@ int SshAdapter::sshHandshake() {
         std::chrono::seconds(SshReconnectPolicy::kKeepaliveSeconds);
     keepaliveConsecutiveFailures_ = 0;
 
-    applySshAlgorithmPreferences(session_);
-    OH_LOG_INFO(LOG_APP, "[SSH] 算法偏好已设置");
+    SshAlgorithmOptions algorithms;
+    algorithms.legacySha1 = savedCfg_.sshLegacyAlgorithms;
+    algorithms.compression = savedCfg_.sshCompression;
+    applySshAlgorithmPreferences(session_, algorithms);
+    OH_LOG_INFO(LOG_APP, "[SSH] 算法偏好已设置 legacy=%{public}d compression=%{public}d",
+                algorithms.legacySha1 ? 1 : 0, algorithms.compression ? 1 : 0);
 
     // KEX 握手 (非阻塞 + select 轮询)
     const int handshakeResult = handshakeSessionOnRoute(session_, sockFd_, 30);
@@ -3141,7 +3723,9 @@ int SshAdapter::authenticatePassword() {
 
     // 查询服务器支持的认证方法
     char* userList = nullptr;
-    while (true) {
+    const bool listKnown = advertisedAuthMethodsFresh_;
+    advertisedAuthMethodsFresh_ = false;
+    while (!listKnown) {
         if (connectRouteDeadlineExpired()) {
             return ERR_SSH_AUTH_TIMEOUT;
         }
@@ -3163,7 +3747,7 @@ int SshAdapter::authenticatePassword() {
     }
     OH_LOG_INFO(LOG_APP, "[SSH] 服务器认证方法: %{public}s",
                 userList ? userList : "(none)");
-    advertisedAuthMethods_ = userList == nullptr ? std::string() : std::string(userList);
+    if (!listKnown) { advertisedAuthMethods_ = userList == nullptr ? std::string() : std::string(userList); }
 
     if (!sshPasswordAuthShouldAttempt(advertisedAuthMethods_)) {
         OH_LOG_INFO(LOG_APP,
@@ -3241,7 +3825,7 @@ int SshAdapter::fillKeyboardInteractiveResponses(
     std::vector<std::string>* explicitResponses,
     const std::string* password, bool allowPasswordFallback,
     const std::string& targetHost, const std::string& hop,
-    size_t& presetIndex, bool& passwordFallbackUsed) {
+    size_t& presetIndex, bool& passwordFallbackUsed, bool allowInteractivePrompt) {
     if (numPrompts <= 0) {
         return 0;
     }
@@ -3293,19 +3877,38 @@ int SshAdapter::fillKeyboardInteractiveResponses(
         presetIndex += promptCount;
         explicitAuthResponseConsumed_.store(true, std::memory_order_release);
     } else {
+        std::string challengeText;
+        if (name != nullptr && nameLen > 0) { challengeText.assign(name, static_cast<size_t>(nameLen)); }
+        challengeText.push_back('\n');
+        if (instruction != nullptr && instructionLen > 0) {
+            challengeText.append(instruction, static_cast<size_t>(instructionLen));
+        }
         const bool canUsePassword = allowPasswordFallback && password != nullptr &&
             !password->empty() &&
             sshKeyboardInteractivePasswordFallbackCanAutofill(
-                promptCount, promptList.front().echo, passwordFallbackUsed);
+                promptCount, promptList.front().echo, passwordFallbackUsed, promptList.front().text,
+                challengeText);
         if (canUsePassword) {
             values.push_back(*password);
             passwordFallbackUsed = true;
         } else {
+            if (!allowInteractivePrompt) return ERR_SSH_AUTH_PARTIAL;
             setSshLifecycleState(SshSessionLifecycleState::NeedsAuthentication);
+            // The route deadline bounds the network, not a person reading a code: it stops while the question is
+            // open (the broker has its own limit) and goes on afterwards with the time that was left.
+            const auto pausedDeadline = connectRouteDeadline();
+            const auto pausedAt = std::chrono::steady_clock::now();
+            setConnectRouteDeadline(std::chrono::steady_clock::time_point::max());
+            SshScopeExit deadlineResume([this, pausedDeadline, pausedAt]() {
+                setConnectRouteDeadline(
+                    pausedDeadline == std::chrono::steady_clock::time_point::max()
+                        ? pausedDeadline
+                        : pausedDeadline + (std::chrono::steady_clock::now() - pausedAt));
+            });
             const SshAuthPromptWaitResult waitResult = authPromptBroker_.waitForResponse(
                 diagnostics_.snapshot().sessionId, diagnostics_.sessionGeneration(),
                 targetHost, hop, name, nameLen, instruction, instructionLen,
-                promptList, values, connectRouteDeadline());
+                promptList, values);
             setSshLifecycleState(SshSessionLifecycleState::Authenticating);
             switch (waitResult) {
                 case SshAuthPromptWaitResult::Responded:
@@ -3401,7 +4004,8 @@ int SshAdapter::keyboardInteractiveResponseRound(
         sockFd_,
         &savedCfg_.sshKeyboardInteractiveResponses, &savedCfg_.password,
         authPromptAllowPasswordFallback_, savedCfg_.host, authPromptHop_,
-        authPromptPresetIndex_, authPromptPasswordFallbackUsed_);
+        authPromptPresetIndex_, authPromptPasswordFallbackUsed_,
+        !helperOperation_.load(std::memory_order_acquire));
 }
 
 int SshAdapter::authenticateKeyboardInteractive(bool allowPasswordFallback) {
@@ -3411,7 +4015,9 @@ int SshAdapter::authenticateKeyboardInteractive(bool allowPasswordFallback) {
     if (!session_) { return ERR_SSH_AUTH_FAILED; }
 
     char* userList = nullptr;
-    while (true) {
+    const bool listKnown = advertisedAuthMethodsFresh_;
+    advertisedAuthMethodsFresh_ = false;
+    while (!listKnown) {
         if (connectRouteDeadlineExpired()) {
             return ERR_SSH_AUTH_TIMEOUT;
         }
@@ -3431,7 +4037,7 @@ int SshAdapter::authenticateKeyboardInteractive(bool allowPasswordFallback) {
             return ERR_SSH_AUTH_TIMEOUT;
         }
     }
-    advertisedAuthMethods_ = userList == nullptr ? std::string() : std::string(userList);
+    if (!listKnown) { advertisedAuthMethods_ = userList == nullptr ? std::string() : std::string(userList); }
     if (!sshAuthMethodAdvertised(advertisedAuthMethods_, "keyboard-interactive")) {
         OH_LOG_ERROR(LOG_APP, "[SSH] 服务器不支持 keyboard-interactive 认证");
         return ERR_SSH_AUTH_METHODS;
@@ -3542,11 +4148,41 @@ int SshAdapter::authenticatePublicKey(const std::string& username,
     return 0;
 }
 
+int SshAdapter::refreshAdvertisedAuthMethods() {
+    advertisedAuthMethods_.clear();
+    if (!session_) { return ERR_SSH_AUTH_FAILED; }
+    char* userList = nullptr;
+    while (true) {
+        if (connectRouteDeadlineExpired()) { return ERR_SSH_AUTH_TIMEOUT; }
+        if (!admitRouteWrite(connectNetworkSnapshot_, [&]() {
+                userList = libssh2_userauth_list(
+                    session_, savedCfg_.username.c_str(),
+                    static_cast<unsigned int>(savedCfg_.username.size()));
+            })) {
+            return routeWriteFailure(ERR_SSH_AUTH_TIMEOUT);
+        }
+        if (userList != nullptr ||
+            libssh2_session_last_errno(session_) != LIBSSH2_ERROR_EAGAIN) {
+            break;
+        }
+        if (waitSocket(2, 30) != 0) { return ERR_SSH_AUTH_TIMEOUT; }
+    }
+    if (userList != nullptr) { advertisedAuthMethods_ = userList; }
+    advertisedAuthMethodsFresh_ = true;
+    return 0;
+}
+
 int SshAdapter::authenticateConfiguredUser(const ConnectionConfig& cfg) {
     setState(ConnectionState::AUTHENTICATING, "SSH authenticating");
     OH_LOG_INFO(LOG_APP, "[SSH] \u8ba4\u8bc1\u65b9\u5f0f=%{public}s", cfg.authMethod.c_str());
     auto authenticatePasswordWithFallback = [this]() {
         const int passwordResult = authenticatePassword();
+        if (passwordResult == ERR_SSH_AUTH_FAILED &&
+            !sshAuthMethodAdvertised(advertisedAuthMethods_, "keyboard-interactive")) {
+            // The server reports an accepted password as a failure while it waits for the second step.
+            const int refreshResult = refreshAdvertisedAuthMethods();
+            if (refreshResult != 0) { return refreshResult; }
+        }
         if (!sshPasswordFallbackAllowsKeyboardInteractive(
                 advertisedAuthMethods_, passwordResult)) {
             return passwordResult;
@@ -3557,12 +4193,39 @@ int SshAdapter::authenticateConfiguredUser(const ConnectionConfig& cfg) {
         return sshPasswordFallbackFinalResult(passwordResult, interactiveResult);
     };
 
+    advertisedAuthMethodsFresh_ = false;
     int result = ERR_SSH_AUTH_FAILED;
     if (cfg.authMethod == "kbd-interactive" || cfg.authMethod == "keyboard-interactive") {
         result = authenticateKeyboardInteractive(true);
     } else if (cfg.authMethod == "publickey" && !cfg.privateKeyPem.empty()) {
+        result = refreshAdvertisedAuthMethods();
+        if (result != 0) { return result; }
+        if (libssh2_userauth_authenticated(session_)) {
+            authenticated_ = true;
+            return 0;
+        }
+        const std::string initialMethods = advertisedAuthMethods_;
+        advertisedAuthMethodsFresh_ = false;
         result = authenticatePublicKey(
             cfg.username, cfg.privateKeyPem, cfg.privateKeyPassphrase);
+        if (result == ERR_SSH_AUTH_FAILED) {
+            const int refreshResult = refreshAdvertisedAuthMethods();
+            if (refreshResult != 0) { return refreshResult; }
+            if (sshPublicKeyPartiallyAccepted(initialMethods, advertisedAuthMethods_)) {
+                OH_LOG_INFO(LOG_APP, "[SSH] key accepted, the server wants a second factor");
+                switch (sshJumpSecondFactor(
+                    initialMethods, advertisedAuthMethods_, !cfg.password.empty(),
+                    !savedCfg_.sshKeyboardInteractiveResponses.empty(),
+                    !helperOperation_.load(std::memory_order_acquire))) {
+                    case SshJumpSecondFactor::KeyboardInteractive:
+                        return authenticateKeyboardInteractive(true);
+                    case SshJumpSecondFactor::Password:
+                        return authenticatePasswordWithFallback();
+                    case SshJumpSecondFactor::None:
+                        return ERR_SSH_AUTH_PARTIAL;
+                }
+            }
+        }
         if (result < 0 && !cfg.password.empty()) {
             OH_LOG_WARN(LOG_APP, "[SSH] \u516c\u94a5\u8ba4\u8bc1\u5931\u8d25, \u56de\u9000\u5230\u5bc6\u7801\u8ba4\u8bc1");
             result = authenticatePasswordWithFallback();
@@ -3828,6 +4491,9 @@ int SshAdapter::connectForOperationInternal(
         setConnectRouteDeadline(previousDeadline);
     });
     hostKey = SshOperationHostKeySnapshot {};
+    // Helper operations never ask for a jump or RustDesk device authentication prompt.
+    interactiveAttemptAllowed_.store(false, std::memory_order_release);
+    helperOperation_.store(true, std::memory_order_release);
     authPromptBroker_.resetForNewConnection();
     authPromptFailure_.store(0, std::memory_order_release);
     authPromptHop_ = "target";
@@ -3936,6 +4602,10 @@ int SshAdapter::connectInternal(const ConnectionConfig& cfg, bool preserveOwner)
     SshScopeExit deadlineRestore([this, previousDeadline]() {
         setConnectRouteDeadline(previousDeadline);
     });
+    // A user-started connection can ask for jump or RustDesk device authentication.
+    // Automatic recovery can only use credentials that are already available.
+    interactiveAttemptAllowed_.store(!preserveOwner, std::memory_order_release);
+    helperOperation_.store(false, std::memory_order_release);
     if (!preserveOwner) {
         explicitAuthResponseConsumed_.store(false, std::memory_order_release);
         setSshLifecycleState(SshSessionLifecycleState::Created);
@@ -3992,7 +4662,7 @@ int SshAdapter::connectInternal(const ConnectionConfig& cfg, bool preserveOwner)
 
     // 保存配置 (用于后续认证和重连)
     savedCfg_ = cfg;
-    auto attemptConnect = [this]() -> std::pair<int, std::string> {
+    auto attemptConnect = [this, preserveOwner]() -> std::pair<int, std::string> {
         if (connectRouteDeadlineExpired()) {
             return {ERR_SSH_CONNECT_TIMEOUT, "SSH connection deadline exceeded"};
         }
@@ -4029,6 +4699,8 @@ int SshAdapter::connectInternal(const ConnectionConfig& cfg, bool preserveOwner)
         // Refusal is non-fatal because many servers deliberately omit LANG
         // from AcceptEnv while still providing a fully usable shell.
         (void)requestSessionLocale(savedCfg_.sshLocale);
+        // Agent forwarding is best effort: a refusal leaves the shell usable without it.
+        (void)requestAgentForwarding();
 
         // Step 7: 请求 PTY (SSH 调用方将 width/height 传为终端 cols/rows)
         int ptyCols = savedCfg_.width > 0 ? savedCfg_.width : 80;
@@ -4051,8 +4723,10 @@ int SshAdapter::connectInternal(const ConnectionConfig& cfg, bool preserveOwner)
                     "SSH network changed before route activation"};
         }
 
-        startTerminalInput();
-        setState(ConnectionState::CONNECTED, "SSH connected");
+        if (!preserveOwner) {
+            startTerminalInput();
+            setState(ConnectionState::CONNECTED, "SSH connected");
+        }
         // Start the per-session owner before the page publishes its push
         // callback. The reactor can accept early terminal input without
         // creating a second writer; it simply waits for the callback before
@@ -4219,6 +4893,7 @@ void SshAdapter::disconnect() {
     stopTerminalInput();
     stopReader();
     stopSshJumpRelay();
+    stopRustDeskTunnel();
 
     std::lock_guard<std::recursive_mutex> lifecycleLock(lifecycleMutex_);
 
@@ -4244,6 +4919,8 @@ void SshAdapter::disconnect() {
         secureClearString(savedCfg_.privateKeyPem);
         secureClearString(savedCfg_.privateKeyPassphrase);
         secureClearString(savedCfg_.sshProxyPassword);
+        secureClearString(savedCfg_.sshRustDeskServerKey);
+        secureClearString(savedCfg_.sshRustDeskToken);
         secureClearString(savedCfg_.sshProxyPrivateKeyPem);
         secureClearString(savedCfg_.sshProxyPrivateKeyPassphrase);
         for (std::string& response : savedCfg_.sshKeyboardInteractiveResponses) {
@@ -4283,6 +4960,7 @@ void SshAdapter::resetTransportForRecovery() {
     // next handshake must use the same explicit host-key policy and consumer.
     stopTerminalInput();
     stopSshJumpRelay();
+    stopRustDeskTunnel();
     authPromptBroker_.cancelAll();
 
     std::lock_guard<std::recursive_mutex> lifecycleLock(lifecycleMutex_);
@@ -4324,6 +5002,14 @@ bool SshAdapter::reconnectAfterTransportFailure() {
         return stopForFreshAuthentication();
     }
 
+    // The NAPI session owner stays stable. Its new transport gets new
+    // listeners only for rules that were active before losing the old socket.
+    auto activeRules = forwardingManager_.snapshots();
+    const uint64_t ownerGeneration = diagnostics_.sessionGeneration();
+    activeRules.erase(std::remove_if(activeRules.begin(), activeRules.end(), [&](const SshForwardingSnapshot& rule) {
+        return !rule.config.enabled || rule.sessionGeneration != ownerGeneration ||
+            rule.state != SshForwardingState::Listening;
+    }), activeRules.end());
     const auto recoveryStartedAt = std::chrono::steady_clock::now();
     uint32_t attemptsStarted = 0;
     setSshLifecycleState(SshSessionLifecycleState::NetworkLost);
@@ -4392,6 +5078,13 @@ bool SshAdapter::reconnectAfterTransportFailure() {
         recoveryAttemptInProgress_.store(false, std::memory_order_release);
         if (ret == 0) {
             transportRecoveryRequested_.store(false, std::memory_order_release);
+            // Allow this reactor turn to attach to the rebuilt transport.
+            // Publish Ready only once the forwarding runtimes are settled.
+            state_.store(ConnectionState::CONNECTED, std::memory_order_release);
+            for (const auto& rule : activeRules) {
+                (void)startForwarding(rule.config.id, ownerGeneration, rule.transferredBytes);
+            }
+            startTerminalInput();
             setState(ConnectionState::CONNECTED,
                      "连接已恢复，新 shell 已启动");
             OH_LOG_INFO(LOG_APP, "[SSH] transport recovery succeeded attempt=%{public}u",
@@ -4402,6 +5095,12 @@ bool SshAdapter::reconnectAfterTransportFailure() {
         if (!SshAuthReplayPolicy::allowsAutomaticNewSession(
                 explicitAuthResponseConsumed_.load(
                     std::memory_order_acquire))) {
+            return stopForFreshAuthentication();
+        }
+        // A RustDesk device that now wants a person (a typed code, an approval, a new password, a lock-out, a
+        // permission change) is not retried on a timer: that would repeat a credential or prompt its user again.
+        if (remotedesk::ssh::rustdesk_tunnel::IsRustDeskTunnelError(ret) &&
+            !remotedesk::ssh::rustdesk_tunnel::RecoveryMayRetry(ret)) {
             return stopForFreshAuthentication();
         }
 
@@ -4426,6 +5125,7 @@ ConnectionState SshAdapter::getState() {
 void SshAdapter::requestConnectCancel() {
     connectCancelRequested_.store(true, std::memory_order_release);
     authPromptBroker_.cancelAll();
+    cancelRustDeskOpenIfInFlight();
     reactorCommandCondition_.notify_all();
 }
 
@@ -4469,6 +5169,7 @@ std::vector<CodecType> SshAdapter::supportedCodecs() {
 // ============================================================
 
 int SshAdapter::ensureSftpLocked(std::unique_lock<std::mutex>& sessionLock) {
+    if (sftpWriteRetry_.blocks()) return ERR_SSH_REACTOR_QUEUE_FULL;
     if (!assertSessionOwner("sftp")) {
         return ERR_SSH_SESSION_CLOSED;
     }
@@ -4476,6 +5177,7 @@ int SshAdapter::ensureSftpLocked(std::unique_lock<std::mutex>& sessionLock) {
         return ERR_SSH_SESSION_CLOSED;
     }
     if (sftp_) { return 0; }
+    sftpSubsystemRefused_ = false;
 
     while (sftp_ == nullptr) {
         if (!admitConnectedRouteWrite([&]() {
@@ -4496,8 +5198,20 @@ int SshAdapter::ensureSftpLocked(std::unique_lock<std::mutex>& sessionLock) {
         }
         char* errMsg = nullptr;
         libssh2_session_last_error(session_, &errMsg, nullptr, 0);
-        OH_LOG_ERROR(LOG_APP, "[SFTP] 初始化失败: err=%{public}d msg=%{public}s",
-                     err, errMsg ? errMsg : "");
+        // libssh2 reports a refused subsystem request ("Unable to request SFTP
+        // subsystem") and a refused channel open ("Unable to startup channel",
+        // e.g. MaxSessions) with the same CHANNEL_FAILURE code. Only the
+        // channel-open, timeout and socket cases are transient; everything
+        // else (refused subsystem, missing sftp-server closing the channel,
+        // a bad version reply) means this host has no usable SFTP.
+        const std::string initMessage = errMsg ? errMsg : "";
+        const bool transient = initMessage.find("startup channel") != std::string::npos ||
+            err == LIBSSH2_ERROR_TIMEOUT || err == LIBSSH2_ERROR_SOCKET_TIMEOUT ||
+            err == LIBSSH2_ERROR_SOCKET_SEND || err == LIBSSH2_ERROR_SOCKET_RECV ||
+            err == LIBSSH2_ERROR_SOCKET_DISCONNECT || err == LIBSSH2_ERROR_ALLOC;
+        sftpSubsystemRefused_ = !transient;
+        OH_LOG_ERROR(LOG_APP, "[SFTP] 初始化失败: err=%{public}d refused=%{public}d msg=%{public}s",
+                     err, sftpSubsystemRefused_ ? 1 : 0, errMsg ? errMsg : "");
         return ERR_SSH_CHANNEL_OPEN;
     }
 
@@ -4519,14 +5233,14 @@ bool SshAdapter::yieldSftpSlice(std::unique_lock<std::mutex>& sessionLock,
         // item between polls; no other thread enters libssh2.
         if (onReactor) {
             waitResult = waitSocketMilliseconds(direction, kReactorWaitSliceMs);
-            drainInputQueueOnReactor();
+            drainInputQueueOnReactor(true);
             drainShellOutputOnReactor();
         } else {
             waitResult = waitSocket(direction, std::min(timeoutSec, 1));
         }
     } else {
         if (onReactor) {
-            drainInputQueueOnReactor();
+            drainInputQueueOnReactor(true);
             drainShellOutputOnReactor();
         } else {
             std::this_thread::yield();
@@ -4571,6 +5285,566 @@ int SshAdapter::closeSftpHandleLocked(
     }
 }
 
+namespace {
+
+constexpr size_t kMaxPersistentSftpStreams = 16;
+constexpr uint32_t kPersistentSftpChunkBytes = 256 * 1024;
+constexpr auto kPersistentSftpStall = std::chrono::seconds(30);
+
+void SftpApplyAttributes(const LIBSSH2_SFTP_ATTRIBUTES& attrs, SftpFileEntry& entry) {
+    entry.isDirectory = (attrs.flags & LIBSSH2_SFTP_ATTR_PERMISSIONS) &&
+        LIBSSH2_SFTP_S_ISDIR(attrs.permissions);
+    if (attrs.flags & LIBSSH2_SFTP_ATTR_PERMISSIONS) {
+        entry.isSymbolicLink = LIBSSH2_SFTP_S_ISLNK(attrs.permissions);
+        entry.isSpecialFile = !entry.isDirectory && !entry.isSymbolicLink &&
+            !LIBSSH2_SFTP_S_ISREG(attrs.permissions);
+        entry.mode = static_cast<int64_t>(attrs.permissions);
+    }
+    entry.size = (attrs.flags & LIBSSH2_SFTP_ATTR_SIZE) &&
+            attrs.filesize <= static_cast<uint64_t>(std::numeric_limits<int64_t>::max())
+        ? static_cast<int64_t>(attrs.filesize) : -1;
+    if (attrs.flags & LIBSSH2_SFTP_ATTR_UIDGID) {
+        entry.uid = attrs.uid <= static_cast<unsigned long>(std::numeric_limits<int64_t>::max())
+            ? static_cast<int64_t>(attrs.uid) : -1;
+        entry.gid = attrs.gid <= static_cast<unsigned long>(std::numeric_limits<int64_t>::max())
+            ? static_cast<int64_t>(attrs.gid) : -1;
+    }
+    // A missing mtime is not an epoch timestamp. Preserve the unknown
+    // state so resume identity checks can fail closed instead of treating
+    // an unavailable server attribute as a valid identity.
+    if (attrs.flags & LIBSSH2_SFTP_ATTR_ACMODTIME) {
+        entry.atime = attrs.atime <= static_cast<unsigned long>(std::numeric_limits<int64_t>::max())
+            ? static_cast<int64_t>(attrs.atime) : -1;
+        entry.mtime = attrs.mtime <= static_cast<unsigned long>(std::numeric_limits<int64_t>::max())
+            ? static_cast<int64_t>(attrs.mtime) : -1;
+    }
+}
+
+}  // namespace
+
+int SshAdapter::statSftpPathLocked(const std::string& remotePath, LIBSSH2_SFTP_ATTRIBUTES& attrs, bool& found,
+                                    std::unique_lock<std::mutex>& sessionLock) {
+    found = false;
+    const auto deadline = std::chrono::steady_clock::now() + kPersistentSftpStall;
+    for (;;) {
+        int rc = LIBSSH2_ERROR_SOCKET_SEND;
+        if (!admitConnectedRouteWrite([&]() {
+                rc = libssh2_sftp_lstat(sftp_, remotePath.c_str(), &attrs);
+            })) return ERR_SSH_SESSION_CLOSED;
+        if (rc == 0) {
+            found = true;
+            return 0;
+        }
+        if (rc == LIBSSH2_ERROR_SFTP_PROTOCOL) {
+            const auto status = libssh2_sftp_last_error(sftp_);
+            if (status == LIBSSH2_FX_NO_SUCH_FILE || status == LIBSSH2_FX_NO_SUCH_PATH) return 0;
+        }
+        if (rc != LIBSSH2_ERROR_EAGAIN || std::chrono::steady_clock::now() >= deadline ||
+            !yieldSftpSlice(sessionLock, 2, 1)) return ERR_SSH_READ_FAILED;
+    }
+}
+
+int SshAdapter::statRemotePath(const std::string& remotePath, SftpFileEntry& entry, bool& found) {
+    found = false;
+    entry = SftpFileEntry{};
+    if (remotePath.empty() || remotePath.find('\0') != std::string::npos) return ERR_SSH_READ_FAILED;
+    if (!isReactorThread() && readerRunning_.load(std::memory_order_acquire)) {
+        return runOnReactor([this, &remotePath, &entry, &found]() { return statRemotePath(remotePath, entry, found); });
+    }
+    remotedesk::ssh::SshFileChannel channel = remotedesk::ssh::SshFileChannel::Unknown;
+    const int resolved = resolveFileChannelOnOwner(channel);
+    if (resolved != 0) return resolved;
+    if (channel != remotedesk::ssh::SshFileChannel::Sftp) {
+        // Shell/SCP metadata is provided by the existing directory adapter.
+        const size_t slash = remotePath.rfind('/');
+        const std::string parent = slash == std::string::npos ? "." :
+            (slash == 0 ? "/" : remotePath.substr(0, slash));
+        const std::string name = slash == std::string::npos ? remotePath : remotePath.substr(slash + 1);
+        std::vector<SftpFileEntry> entries;
+        const int rc = fallbackListRemoteDir(parent, entries);
+        if (rc < 0) return rc;
+        const auto match = std::find_if(entries.begin(), entries.end(), [&](const SftpFileEntry& candidate) {
+            return candidate.name == name;
+        });
+        if (match == entries.end()) return 0;
+        entry = std::move(*match);
+        found = true;
+        return 0;
+    }
+
+    std::lock_guard<std::recursive_mutex> lifecycleLock(lifecycleMutex_);
+    std::lock_guard<std::mutex> sftpLock(sftpOperationMutex_);
+    std::unique_lock<std::mutex> sessionLock(sessionMutex_);
+    const int init = ensureSftpLocked(sessionLock);
+    if (init != 0) return init;
+    LIBSSH2_SFTP_ATTRIBUTES attrs{};
+    const int rc = statSftpPathLocked(remotePath, attrs, found, sessionLock);
+    if (rc == 0 && found) {
+        entry.path = remotePath;
+        const size_t slash = remotePath.rfind('/');
+        entry.name = slash == std::string::npos ? remotePath : remotePath.substr(slash + 1);
+        SftpApplyAttributes(attrs, entry);
+    }
+    return rc;
+}
+
+int SshAdapter::runSftpMetadataOperation(
+        const std::function<int(LIBSSH2_SFTP*)>& operation, int failureCode) {
+    if (!isReactorThread() && readerRunning_.load(std::memory_order_acquire)) {
+        return runOnReactor([this, operation, failureCode]() {
+            return runSftpMetadataOperation(operation, failureCode);
+        });
+    }
+    remotedesk::ssh::SshFileChannel channel = remotedesk::ssh::SshFileChannel::Unknown;
+    const int resolved = resolveFileChannelOnOwner(channel);
+    if (resolved != 0) { return resolved; }
+    if (channel != remotedesk::ssh::SshFileChannel::Sftp) { return ERR_SSH_SFTP_UNAVAILABLE; }
+
+    const std::lock_guard<std::recursive_mutex> lifecycleLock(lifecycleMutex_);
+    const std::lock_guard<std::mutex> sftpLock(sftpOperationMutex_);
+    std::unique_lock<std::mutex> sessionLock(sessionMutex_);
+    const int init = ensureSftpLocked(sessionLock);
+    if (init != 0) { return init; }
+    if (hasDeferredSftpRequestLocked()) { return ERR_SSH_REACTOR_QUEUE_FULL; }
+
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (true) {
+        int result = LIBSSH2_ERROR_SOCKET_SEND;
+        if (!admitConnectedRouteWrite([&]() { result = operation(sftp_); })) {
+            return ERR_SSH_SESSION_CLOSED;
+        }
+        if (result >= 0) { return result; }
+        if (result != LIBSSH2_ERROR_EAGAIN) { return failureCode; }
+        // A pending libssh2 metadata exchange cannot serve a later request on this transport.
+        if (std::chrono::steady_clock::now() >= deadline || !yieldSftpSlice(sessionLock, 2, 1)) {
+            return ERR_SSH_SESSION_CLOSED;
+        }
+    }
+}
+
+int SshAdapter::setRemotePermissions(const std::string& remotePath, uint32_t mode) {
+    if (remotePath.empty() || remotePath.find('\0') != std::string::npos ||
+        remotePath.size() > std::numeric_limits<unsigned int>::max() || mode > 07777U) {
+        return ERR_SSH_WRITE_FAILED;
+    }
+    LIBSSH2_SFTP_ATTRIBUTES attributes {};
+    attributes.flags = LIBSSH2_SFTP_ATTR_PERMISSIONS;
+    attributes.permissions = mode;
+    return runSftpMetadataOperation([&](LIBSSH2_SFTP* sftp) {
+        return libssh2_sftp_stat_ex(sftp, remotePath.data(), static_cast<unsigned int>(remotePath.size()),
+                                   LIBSSH2_SFTP_SETSTAT, &attributes);
+    }, ERR_SSH_WRITE_FAILED);
+}
+
+int SshAdapter::readRemoteSymlink(const std::string& remotePath, std::string& target) {
+    target.clear();
+    if (remotePath.empty() || remotePath.find('\0') != std::string::npos ||
+        remotePath.size() > std::numeric_limits<unsigned int>::max()) {
+        return ERR_SSH_READ_FAILED;
+    }
+    std::array<char, 8192> buffer;
+    const int count = runSftpMetadataOperation([&](LIBSSH2_SFTP* sftp) {
+        return libssh2_sftp_symlink_ex(sftp, remotePath.data(), static_cast<unsigned int>(remotePath.size()),
+                                       buffer.data(), static_cast<unsigned int>(buffer.size()),
+                                       LIBSSH2_SFTP_READLINK);
+    }, ERR_SSH_READ_FAILED);
+    if (count < 0) { return count; }
+    if (count == 0 || static_cast<std::size_t>(count) > buffer.size()) { return ERR_SSH_READ_FAILED; }
+    target.assign(buffer.data(), static_cast<std::size_t>(count));
+    return 0;
+}
+
+int SshAdapter::openSftpTransferStream(const std::string& remotePath, bool upload, int64_t size,
+                                       uint64_t offset, uint32_t& streamId, int64_t& remoteSize,
+                                       uint64_t verifiedTransport, int64_t verifiedPartialMtime) {
+    streamId = 0;
+    remoteSize = -1;
+    const int failure = upload ? ERR_SSH_WRITE_FAILED : ERR_SSH_READ_FAILED;
+    if (remotePath.empty() || remotePath.find('\0') != std::string::npos ||
+        size < 0 || offset > static_cast<uint64_t>(size)) return failure;
+    if (!isReactorThread() && readerRunning_.load(std::memory_order_acquire)) {
+        return runOnReactor([this, &remotePath, upload, size, offset, &streamId, &remoteSize,
+                             verifiedTransport, verifiedPartialMtime]() {
+            return openSftpTransferStream(remotePath, upload, size, offset, streamId, remoteSize,
+                                          verifiedTransport, verifiedPartialMtime);
+        });
+    }
+    if (verifiedTransport != 0 && verifiedTransport != transportGeneration()) return ERR_SSH_SESSION_STALE;
+    remotedesk::ssh::SshFileChannel channel = remotedesk::ssh::SshFileChannel::Unknown;
+    const int resolved = resolveFileChannelOnOwner(channel);
+    if (resolved != 0) return resolved;
+    if (channel != remotedesk::ssh::SshFileChannel::Sftp) return ERR_SSH_SUBSYSTEM_FAILED;
+
+    std::lock_guard<std::recursive_mutex> lifecycleLock(lifecycleMutex_);
+    std::lock_guard<std::mutex> sftpLock(sftpOperationMutex_);
+    std::unique_lock<std::mutex> sessionLock(sessionMutex_);
+    const int init = ensureSftpLocked(sessionLock);
+    if (init != 0) return init;
+    {
+        std::lock_guard<std::mutex> lock(fileStreamsMutex_);
+        if (fileStreams_.size() >= kMaxPersistentSftpStreams || nextFileStreamId_ == 0) {
+            return ERR_SSH_REACTOR_QUEUE_FULL;
+        }
+    }
+    if (hasDeferredSftpRequestLocked()) return ERR_SSH_REACTOR_QUEUE_FULL;
+    LIBSSH2_SFTP_ATTRIBUTES attrs{};
+    bool found = false;
+    const int stat = statSftpPathLocked(remotePath, attrs, found, sessionLock);
+    if (stat != 0) return stat;
+    // Never pick up links, devices, another-sized partial or a changed download.
+    if (found && (!(attrs.flags & LIBSSH2_SFTP_ATTR_PERMISSIONS) ||
+                  !LIBSSH2_SFTP_S_ISREG(attrs.permissions))) return failure;
+    if ((!upload || offset != 0) && (!found || !(attrs.flags & LIBSSH2_SFTP_ATTR_SIZE) ||
+        attrs.filesize != (upload ? offset : static_cast<uint64_t>(size)))) return failure;
+    if (upload && found) {
+        if (verifiedPartialMtime >= 0) {
+            if (!(attrs.flags & LIBSSH2_SFTP_ATTR_ACMODTIME) ||
+                static_cast<uint64_t>(attrs.mtime) != static_cast<uint64_t>(verifiedPartialMtime) ||
+                !(attrs.flags & LIBSSH2_SFTP_ATTR_SIZE) || attrs.filesize != offset) return failure;
+        } else if (verifiedTransport != 0 || offset == 0) {
+            return failure;
+        }
+    } else if (upload && verifiedPartialMtime >= 0) {
+        return failure;
+    }
+
+    auto stream = std::make_shared<FileStream>();
+    stream->sftpStream = true;
+    stream->upload = upload;
+    stream->transportGeneration = ioGeneration_.load(std::memory_order_acquire);
+    stream->remotePath = remotePath;
+    stream->size = size;
+    stream->transferred = static_cast<int64_t>(offset);
+    // Publish the owner before submitting OPEN so every acquired handle remains tracked.
+    {
+        std::lock_guard<std::mutex> lock(fileStreamsMutex_);
+        stream->id = nextFileStreamId_++;
+        fileStreams_.emplace(stream->id, stream);
+    }
+    unsigned long flags = upload ? LIBSSH2_FXF_WRITE : LIBSSH2_FXF_READ;
+    if (upload && !found) flags |= LIBSSH2_FXF_CREAT | LIBSSH2_FXF_EXCL;
+    const auto deadline = std::chrono::steady_clock::now() + kPersistentSftpStall;
+    while (true) {
+        if (!admitConnectedRouteWrite([&]() {
+                stream->sftpHandle = libssh2_sftp_open(sftp_, remotePath.c_str(), flags, 0644);
+            })) break;
+        if (stream->sftpHandle != nullptr) break;
+        if (libssh2_session_last_errno(session_) != LIBSSH2_ERROR_EAGAIN ||
+            std::chrono::steady_clock::now() >= deadline || !yieldSftpSlice(sessionLock, 2, 1)) break;
+    }
+    if (stream->sftpHandle == nullptr) {
+        std::lock_guard<std::mutex> lock(fileStreamsMutex_);
+        fileStreams_.erase(stream->id);
+        return failure;
+    }
+    if (found) {
+        LIBSSH2_SFTP_ATTRIBUTES opened{};
+        int rc = LIBSSH2_ERROR_EAGAIN;
+        do {
+            if (!admitConnectedRouteWrite([&]() { rc = libssh2_sftp_fstat(stream->sftpHandle, &opened); })) break;
+            noteSftpRetryDirectionLocked(*stream, rc);
+            stream->fstatPending = rc == LIBSSH2_ERROR_EAGAIN;
+            if (!stream->fstatPending) break;
+        } while (std::chrono::steady_clock::now() < deadline && yieldSftpSlice(sessionLock, 2, 1));
+        const uint64_t expectedSize = upload ? offset : static_cast<uint64_t>(size);
+        const bool sameTime = !(attrs.flags & LIBSSH2_SFTP_ATTR_ACMODTIME) ||
+            ((opened.flags & LIBSSH2_SFTP_ATTR_ACMODTIME) && opened.mtime == attrs.mtime);
+        if (rc != 0 || !(opened.flags & LIBSSH2_SFTP_ATTR_PERMISSIONS) ||
+            !LIBSSH2_SFTP_S_ISREG(opened.permissions) || !(opened.flags & LIBSSH2_SFTP_ATTR_SIZE) ||
+            opened.filesize != expectedSize || !sameTime) {
+            // Keep ownership even if FSTAT or CLOSE still needs its original handle.
+            stream->dead = true;
+            if (!stream->fstatPending) (void)advanceClosingSftpStreamLocked(*stream);
+            if (!stream->sftpHandle) {
+                std::lock_guard<std::mutex> lock(fileStreamsMutex_);
+                fileStreams_.erase(stream->id);
+            }
+            return failure;
+        }
+    }
+    if (offset != 0) libssh2_sftp_seek64(stream->sftpHandle, offset);
+    streamId = stream->id;
+    remoteSize = size;
+    return 0;
+}
+
+void SshAdapter::cancelRemoteStream(uint32_t streamId) {
+    const auto stream = findFileStream(streamId);
+    if (stream && stream->sftpStream) stream->cancelled.store(true, std::memory_order_release);
+}
+
+int SshAdapter::writeSftpStreamLocked(FileStream& stream, const uint8_t* data, uint32_t len,
+                                       std::unique_lock<std::mutex>& sessionLock) {
+    if (sftpWriteRetry_.blocks()) return ERR_SSH_REACTOR_QUEUE_FULL;
+    if (stream.dead || stream.sftpHandle == nullptr ||
+        stream.transportGeneration != ioGeneration_.load(std::memory_order_acquire)) return ERR_SSH_SESSION_STALE;
+    if (!stream.upload || len > kPersistentSftpChunkBytes || len > stream.size - stream.transferred) {
+        return ERR_SSH_WRITE_FAILED;
+    }
+
+    uint32_t sent = 0;
+    auto lastProgress = std::chrono::steady_clock::now();
+    while (sent < len) {
+        if (stream.cancelled.load(std::memory_order_acquire)) return ERR_SSH_SFTP_CANCELLED;
+        const size_t slice = std::min<size_t>(len - sent, kSftpSliceBytes);
+        ssize_t written = LIBSSH2_ERROR_SOCKET_SEND;
+        if (!admitConnectedRouteWrite([&]() {
+                written = libssh2_sftp_write(stream.sftpHandle, reinterpret_cast<const char*>(data + sent), slice);
+            })) return ERR_SSH_SESSION_CLOSED;
+        if (written == LIBSSH2_ERROR_EAGAIN) {
+            if (std::chrono::steady_clock::now() - lastProgress >= kPersistentSftpStall ||
+                !yieldSftpSlice(sessionLock, 2, 1)) return ERR_SSH_WRITE_FAILED;
+            continue;
+        }
+        if (written <= 0 || static_cast<size_t>(written) > slice) return ERR_SSH_WRITE_FAILED;
+        sent += static_cast<uint32_t>(written);
+        stream.transferred += written;
+        lastProgress = std::chrono::steady_clock::now();
+        if (sent < len && !yieldSftpSlice(sessionLock, -1, 0)) return ERR_SSH_WRITE_FAILED;
+    }
+    return static_cast<int>(sent);
+}
+
+int SshAdapter::readSftpStreamLocked(FileStream& stream, uint32_t maxLen, std::vector<uint8_t>& out,
+                                      std::unique_lock<std::mutex>& sessionLock) {
+    if (sftpWriteRetry_.blocks()) return ERR_SSH_REACTOR_QUEUE_FULL;
+    if (stream.dead || stream.sftpHandle == nullptr ||
+        stream.transportGeneration != ioGeneration_.load(std::memory_order_acquire)) return ERR_SSH_SESSION_STALE;
+    if (stream.upload || maxLen > kPersistentSftpChunkBytes) return ERR_SSH_READ_FAILED;
+    const size_t want = static_cast<size_t>(std::min<int64_t>(maxLen, stream.size - stream.transferred));
+    out.clear();
+    out.resize(want);
+    auto lastProgress = std::chrono::steady_clock::now();
+    size_t received = 0;
+    while (received < want) {
+        if (stream.cancelled.load(std::memory_order_acquire)) {
+            out.clear();
+            return ERR_SSH_SFTP_CANCELLED;
+        }
+        const size_t slice = std::min(want - received, kSftpSliceBytes);
+        ssize_t got = LIBSSH2_ERROR_SOCKET_RECV;
+        if (!admitConnectedRouteWrite([&]() {
+                got = libssh2_sftp_read(stream.sftpHandle, reinterpret_cast<char*>(out.data() + received), slice);
+            })) {
+            out.clear();
+            return ERR_SSH_SESSION_CLOSED;
+        }
+        if (got == LIBSSH2_ERROR_EAGAIN) {
+            if (std::chrono::steady_clock::now() - lastProgress >= kPersistentSftpStall ||
+                !yieldSftpSlice(sessionLock, 2, 1)) {
+                out.clear();
+                return ERR_SSH_READ_FAILED;
+            }
+            continue;
+        }
+        if (got <= 0 || static_cast<size_t>(got) > slice) {
+            out.clear();
+            return ERR_SSH_READ_FAILED;
+        }
+        received += static_cast<size_t>(got);
+        stream.transferred += got;
+        lastProgress = std::chrono::steady_clock::now();
+        if (received < want && !yieldSftpSlice(sessionLock, -1, 0)) {
+            out.clear();
+            return ERR_SSH_READ_FAILED;
+        }
+    }
+    return static_cast<int>(received);
+}
+
+int SshAdapter::closeSftpStreamLocked(FileStream& stream, bool commit, bool* fsyncDegraded,
+                                       std::unique_lock<std::mutex>& sessionLock) {
+    if (stream.dead || stream.sftpHandle == nullptr ||
+        stream.transportGeneration != ioGeneration_.load(std::memory_order_acquire)) {
+        return commit ? ERR_SSH_SESSION_STALE : 0;
+    }
+    const int failure = stream.upload ? ERR_SSH_WRITE_FAILED : ERR_SSH_READ_FAILED;
+    if (sftpWriteRetry_.blocks(&stream)) {
+        // The caller relinquished this handle. Its close can run once the active write drains.
+        stream.dead = true;
+        return commit ? ERR_SSH_REACTOR_QUEUE_FULL : 0;
+    }
+    int state = commit && stream.transferred != stream.size ? failure : 0;
+    if (commit && stream.cancelled.load(std::memory_order_acquire)) state = ERR_SSH_SFTP_CANCELLED;
+    stream.dead = true;
+    const auto deadline = std::chrono::steady_clock::now() + kPersistentSftpStall;
+    bool unsupported = false;
+    if (commit && stream.upload && state == 0) {
+        state = hasDeferredSftpRequestLocked() ? failure : syncSftpStreamLocked(stream, sessionLock, deadline);
+        if (stream.fsyncPending) return state;
+        if (state == ERR_SSH_SFTP_DURABILITY_UNSUPPORTED) {
+            unsupported = true;
+            state = 0;
+        }
+    }
+    for (;;) {
+        const int rc = advanceClosingSftpStreamLocked(stream);
+        if (rc != LIBSSH2_ERROR_EAGAIN) {
+            if (rc != 0) return rc == ERR_SSH_SESSION_CLOSED ? rc : failure;
+            break;
+        }
+        if (std::chrono::steady_clock::now() >= deadline || !yieldSftpSlice(sessionLock, 2, 1)) return failure;
+    }
+    if (!commit || state != 0) return state;
+    if (stream.cancelled.load(std::memory_order_acquire)) return ERR_SSH_SFTP_CANCELLED;
+    LIBSSH2_SFTP_ATTRIBUTES attrs{};
+    bool found = false;
+    const int stat = statSftpPathLocked(stream.remotePath, attrs, found, sessionLock);
+    if (stat != 0) return stat;
+    if (!found || !(attrs.flags & LIBSSH2_SFTP_ATTR_SIZE) ||
+        attrs.filesize != static_cast<uint64_t>(stream.size)) return failure;
+    if (fsyncDegraded != nullptr) *fsyncDegraded = unsupported;
+    return 0;
+}
+
+void SshAdapter::noteSftpRetryDirectionLocked(FileStream& stream, int result) {
+    // Sample the initial wait immediately. Later session-wide directions cannot
+    // release an existing writer while its original primitive still returns EAGAIN.
+    const bool retry = result == LIBSSH2_ERROR_EAGAIN;
+    sftpWriteRetry_.observe(stream, retry,
+        retry && libssh2_session_block_directions(session_) == LIBSSH2_SESSION_BLOCK_INBOUND);
+}
+
+bool SshAdapter::hasDeferredSftpRequestLocked() {
+    // libssh2 1.11.1 keeps the FSTAT and FSYNC request IDs on the SFTP
+    // subsystem, not the file handle. Only the original handle may retry one.
+    if (shortSftpWrite_.fsyncPending) return true;
+    std::lock_guard<std::mutex> lock(fileStreamsMutex_);
+    return std::any_of(fileStreams_.begin(), fileStreams_.end(), [](const auto& item) {
+        return item.second->fsyncPending || item.second->fstatPending;
+    });
+}
+
+int SshAdapter::syncSftpStreamLocked(FileStream& stream, std::unique_lock<std::mutex>& sessionLock,
+                                     std::chrono::steady_clock::time_point deadline) {
+    for (;;) {
+        int rc = LIBSSH2_ERROR_SOCKET_SEND;
+        if (!admitConnectedRouteWrite([&]() { rc = libssh2_sftp_fsync(stream.sftpHandle); })) {
+            return ERR_SSH_SESSION_CLOSED;
+        }
+        noteSftpRetryDirectionLocked(stream, rc);
+        stream.fsyncPending = rc == LIBSSH2_ERROR_EAGAIN;
+        if (rc == 0) return 0;
+        if (rc == LIBSSH2_ERROR_SFTP_PROTOCOL && libssh2_sftp_last_error(sftp_) == LIBSSH2_FX_OP_UNSUPPORTED) {
+            return ERR_SSH_SFTP_DURABILITY_UNSUPPORTED;
+        }
+        if (!stream.fsyncPending || std::chrono::steady_clock::now() >= deadline ||
+            !yieldSftpSlice(sessionLock, 2, 1)) return ERR_SSH_WRITE_FAILED;
+        if (stream.cancelled.load(std::memory_order_acquire)) return ERR_SSH_SFTP_CANCELLED;
+    }
+}
+
+int SshAdapter::finishShortSftpWriteLocked(LIBSSH2_SFTP_HANDLE* handle,
+                                           std::unique_lock<std::mutex>& sessionLock) {
+    const auto deadline = std::chrono::steady_clock::now() + kPersistentSftpStall;
+    shortSftpWrite_.sftpHandle = handle;
+    shortSftpWrite_.nextCloseAttempt = {};
+    const int synced = syncSftpStreamLocked(shortSftpWrite_, sessionLock, deadline);
+    if (shortSftpWrite_.fsyncPending) return synced;
+    for (;;) {
+        const int rc = advanceClosingSftpStreamLocked(shortSftpWrite_);
+        if (rc == 0) return synced;
+        if (rc != LIBSSH2_ERROR_EAGAIN) {
+            return rc == ERR_SSH_SESSION_CLOSED ? rc : ERR_SSH_WRITE_FAILED;
+        }
+        if (std::chrono::steady_clock::now() >= deadline || !yieldSftpSlice(sessionLock, 2, 1)) {
+            return ERR_SSH_WRITE_FAILED;
+        }
+    }
+}
+
+int SshAdapter::advanceClosingSftpStreamLocked(FileStream& stream) {
+    if (sftpWriteRetry_.blocks(&stream)) return LIBSSH2_ERROR_EAGAIN;
+    int rc = 0;
+    if (stream.fstatPending) {
+        LIBSSH2_SFTP_ATTRIBUTES ignored{};
+        if (!admitConnectedRouteWrite([&]() { rc = libssh2_sftp_fstat(stream.sftpHandle, &ignored); })) {
+            return ERR_SSH_SESSION_CLOSED;
+        }
+        noteSftpRetryDirectionLocked(stream, rc);
+        if (rc == LIBSSH2_ERROR_EAGAIN) return rc;
+        stream.fstatPending = false;
+    }
+    if (stream.fsyncPending) {
+        if (!admitConnectedRouteWrite([&]() { rc = libssh2_sftp_fsync(stream.sftpHandle); })) {
+            return ERR_SSH_SESSION_CLOSED;
+        }
+        noteSftpRetryDirectionLocked(stream, rc);
+        if (rc == LIBSSH2_ERROR_EAGAIN) return rc;
+        stream.fsyncPending = false;
+    }
+    if (!admitConnectedRouteWrite([&]() { rc = libssh2_sftp_close(stream.sftpHandle); })) {
+        return ERR_SSH_SESSION_CLOSED;
+    }
+    noteSftpRetryDirectionLocked(stream, rc);
+    if (rc != LIBSSH2_ERROR_EAGAIN) stream.sftpHandle = nullptr;
+    return rc;
+}
+
+void SshAdapter::serviceClosingSftpStreamOnReactor() {
+    std::lock_guard<std::recursive_mutex> lifecycleLock(lifecycleMutex_);
+    std::lock_guard<std::mutex> sftpLock(sftpOperationMutex_);
+    std::lock_guard<std::mutex> sessionLock(sessionMutex_);
+    std::lock_guard<std::mutex> streamsLock(fileStreamsMutex_);
+    const auto now = std::chrono::steady_clock::now();
+    if (sftpWriteRetry_.owner()) {
+        FileStream& owner = *sftpWriteRetry_.owner();
+        if (owner.nextCloseAttempt <= now) {
+            owner.nextCloseAttempt = now + std::chrono::milliseconds(50);
+            (void)advanceClosingSftpStreamLocked(owner);
+            if (owner.sftpHandle == nullptr && &owner != &shortSftpWrite_) fileStreams_.erase(owner.id);
+        }
+        return;
+    }
+    if (shortSftpWrite_.sftpHandle && shortSftpWrite_.nextCloseAttempt <= now) {
+        shortSftpWrite_.nextCloseAttempt = now + std::chrono::milliseconds(50);
+        (void)advanceClosingSftpStreamLocked(shortSftpWrite_);
+    }
+    const uint64_t generation = ioGeneration_.load(std::memory_order_acquire);
+    const auto pending = std::find_if(fileStreams_.begin(), fileStreams_.end(), [&](const auto& item) {
+        const FileStream& stream = *item.second;
+        return stream.sftpStream && stream.dead && stream.sftpHandle != nullptr &&
+            stream.transportGeneration == generation && stream.nextCloseAttempt <= now;
+    });
+    if (pending == fileStreams_.end()) return;
+    FileStream& stream = *pending->second;
+    stream.nextCloseAttempt = now + std::chrono::milliseconds(50);
+    (void)advanceClosingSftpStreamLocked(stream);
+    if (stream.sftpHandle == nullptr) fileStreams_.erase(pending);
+}
+
+void SshAdapter::closeRetiringSftpStreamsLocked(TransportTeardownContext& context) {
+    std::lock_guard<std::mutex> lock(fileStreamsMutex_);
+    auto closeRetiring = [&](FileStream& stream) {
+        if (!stream.sftpHandle) return;
+        if (stream.fstatPending) {
+            LIBSSH2_SFTP_ATTRIBUTES ignored{};
+            (void)runTransportTeardownPrimitiveLocked(context, [&]() {
+                return libssh2_sftp_fstat(stream.sftpHandle, &ignored);
+            });
+            stream.fstatPending = false;
+        }
+        if (stream.fsyncPending) {
+            (void)runTransportTeardownPrimitiveLocked(context, [&]() {
+                return libssh2_sftp_fsync(stream.sftpHandle);
+            });
+            stream.fsyncPending = false;
+        }
+        (void)runTransportTeardownPrimitiveLocked(context, [&]() {
+            return libssh2_sftp_close(stream.sftpHandle);
+        });
+        stream.sftpHandle = nullptr;
+    };
+    if (sftpWriteRetry_.owner()) {
+        closeRetiring(*sftpWriteRetry_.owner());
+        sftpWriteRetry_.reset();
+    }
+    closeRetiring(shortSftpWrite_);
+    for (auto& item : fileStreams_) {
+        if (item.second->sftpStream) closeRetiring(*item.second);
+    }
+}
+
 int SshAdapter::sendFileData(const std::string& remotePath, const uint8_t* data, uint32_t len) {
     if (remotePath.empty() || (data == nullptr && len > 0)) {
         return -1;
@@ -4580,12 +5854,21 @@ int SshAdapter::sendFileData(const std::string& remotePath, const uint8_t* data,
             return sendFileData(remotePath, data, len);
         });
     }
+    {
+        remotedesk::ssh::SshFileChannel fileChannel = remotedesk::ssh::SshFileChannel::Unknown;
+        const int channelRc = resolveFileChannel(fileChannel);
+        if (channelRc != 0) { return channelRc; }
+        if (fileChannel != remotedesk::ssh::SshFileChannel::Sftp) {
+            return fallbackWriteRemoteFileChunk(remotePath, data, len, 0, true);
+        }
+    }
     const std::string pathId = SafeLog::HashForLog(remotePath);
     std::lock_guard<std::recursive_mutex> lifecycleLock(lifecycleMutex_);
     std::lock_guard<std::mutex> sftpLock(sftpOperationMutex_);
     std::unique_lock<std::mutex> sessionLock(sessionMutex_);
     int rc = ensureSftpLocked(sessionLock);
     if (rc != 0) { return rc; }
+    if (shortSftpWrite_.sftpHandle || hasDeferredSftpRequestLocked()) return ERR_SSH_REACTOR_QUEUE_FULL;
 
     LIBSSH2_SFTP_HANDLE* handle = nullptr;
     while (handle == nullptr) {
@@ -4647,33 +5930,8 @@ int SshAdapter::sendFileData(const std::string& remotePath, const uint8_t* data,
     // A partial is eligible for atomic commit only after the server has
     // flushed its file handle. Treat an unsupported fsync extension as an
     // explicit capability failure instead of silently claiming durability.
-    int syncRc = LIBSSH2_ERROR_EAGAIN;
-    while (true) {
-        if (!admitConnectedRouteWrite([&]() {
-                syncRc = libssh2_sftp_fsync(handle);
-            })) {
-            return ERR_SSH_SESSION_CLOSED;
-        }
-        if (syncRc != LIBSSH2_ERROR_EAGAIN) {
-            break;
-        }
-        if (!yieldSftpSlice(sessionLock, 2, 1)) {
-            (void)closeSftpHandleLocked(handle, sessionLock);
-            return ERR_SSH_WRITE_FAILED;
-        }
-    }
-    if (syncRc != 0) {
-        const unsigned long sftpError = libssh2_sftp_last_error(sftp_);
-        (void)closeSftpHandleLocked(handle, sessionLock);
-        return sftpError == LIBSSH2_FX_OP_UNSUPPORTED
-            ? ERR_SSH_SFTP_DURABILITY_UNSUPPORTED : ERR_SSH_WRITE_FAILED;
-    }
-
-    rc = closeSftpHandleLocked(handle, sessionLock);
-    OH_LOG_INFO(LOG_APP, "[SFTP] 上传完成: pathId=%{public}s bytes=%{public}u rc=%{public}d",
-                pathId.c_str(), len, rc);
-    if (rc == ERR_SSH_SESSION_CLOSED) { return rc; }
-    return rc == 0 ? static_cast<int>(len) : ERR_SSH_WRITE_FAILED;
+    rc = finishShortSftpWriteLocked(handle, sessionLock);
+    return rc == 0 ? static_cast<int>(len) : rc;
 }
 
 int SshAdapter::writeRemoteFileChunk(const std::string& remotePath, const uint8_t* data,
@@ -4686,12 +5944,21 @@ int SshAdapter::writeRemoteFileChunk(const std::string& remotePath, const uint8_
             return writeRemoteFileChunk(remotePath, data, len, offset, truncate);
         });
     }
+    {
+        remotedesk::ssh::SshFileChannel fileChannel = remotedesk::ssh::SshFileChannel::Unknown;
+        const int channelRc = resolveFileChannel(fileChannel);
+        if (channelRc != 0) { return channelRc; }
+        if (fileChannel != remotedesk::ssh::SshFileChannel::Sftp) {
+            return fallbackWriteRemoteFileChunk(remotePath, data, len, offset, truncate);
+        }
+    }
     const std::string pathId = SafeLog::HashForLog(remotePath);
     std::lock_guard<std::recursive_mutex> lifecycleLock(lifecycleMutex_);
     std::lock_guard<std::mutex> sftpLock(sftpOperationMutex_);
     std::unique_lock<std::mutex> sessionLock(sessionMutex_);
     int rc = ensureSftpLocked(sessionLock);
     if (rc != 0) { return rc; }
+    if (shortSftpWrite_.sftpHandle || hasDeferredSftpRequestLocked()) return ERR_SSH_REACTOR_QUEUE_FULL;
 
     unsigned long flags = LIBSSH2_FXF_WRITE | LIBSSH2_FXF_CREAT;
     if (truncate) { flags |= LIBSSH2_FXF_TRUNC; }
@@ -4753,39 +6020,40 @@ int SshAdapter::writeRemoteFileChunk(const std::string& remotePath, const uint8_
         }
     }
 
-    int syncRc = LIBSSH2_ERROR_EAGAIN;
-    while (true) {
-        if (!admitConnectedRouteWrite([&]() {
-                syncRc = libssh2_sftp_fsync(handle);
-            })) {
-            return ERR_SSH_SESSION_CLOSED;
-        }
-        if (syncRc != LIBSSH2_ERROR_EAGAIN) {
-            break;
-        }
-        if (!yieldSftpSlice(sessionLock, 2, 1)) {
-            (void)closeSftpHandleLocked(handle, sessionLock);
-            return ERR_SSH_WRITE_FAILED;
-        }
-    }
-    if (syncRc != 0) {
-        const unsigned long sftpError = libssh2_sftp_last_error(sftp_);
-        (void)closeSftpHandleLocked(handle, sessionLock);
-        return sftpError == LIBSSH2_FX_OP_UNSUPPORTED
-            ? ERR_SSH_SFTP_DURABILITY_UNSUPPORTED : ERR_SSH_WRITE_FAILED;
-    }
-
-    rc = closeSftpHandleLocked(handle, sessionLock);
-    if (rc == ERR_SSH_SESSION_CLOSED) { return rc; }
-    return rc == 0 ? static_cast<int>(total) : ERR_SSH_WRITE_FAILED;
+    rc = finishShortSftpWriteLocked(handle, sessionLock);
+    return rc == 0 ? static_cast<int>(total) : rc;
 }
 
 int SshAdapter::listRemoteDir(const std::string& remotePath, std::vector<SftpFileEntry>& entries) {
+    return listRemoteDirBounded(remotePath, entries, 0);
+}
+
+int SshAdapter::listRemoteDirBounded(const std::string& remotePath, std::vector<SftpFileEntry>& entries,
+                                     std::size_t maxEntries) {
     entries.clear();
     if (!isReactorThread() && readerRunning_.load(std::memory_order_acquire)) {
-        return runOnReactor([this, remotePath, &entries]() {
-            return listRemoteDir(remotePath, entries);
+        return runOnReactor([this, remotePath, &entries, maxEntries]() {
+            return listRemoteDirBounded(remotePath, entries, maxEntries);
         });
+    }
+    {
+        remotedesk::ssh::SshFileChannel fileChannel = remotedesk::ssh::SshFileChannel::Unknown;
+        const int channelRc = resolveFileChannel(fileChannel);
+        if (channelRc != 0) { return channelRc; }
+        if (fileChannel != remotedesk::ssh::SshFileChannel::Sftp) {
+            const int rc = fallbackListRemoteDir(remotePath, entries);
+            if (rc < 0 || maxEntries == 0) { return rc; }
+            remotedesk::ssh::SftpDirectoryScanBudget budget(maxEntries);
+            std::size_t count = 0;
+            for (const auto& entry : entries) {
+                if (!budget.add(entry.name.size() + entry.path.size())) {
+                    entries.resize(count);
+                    return ERR_SSH_SFTP_DIRECTORY_LIMIT;
+                }
+                ++count;
+            }
+            return rc;
+        }
     }
     std::lock_guard<std::recursive_mutex> lifecycleLock(lifecycleMutex_);
     std::lock_guard<std::mutex> sftpLock(sftpOperationMutex_);
@@ -4818,16 +6086,15 @@ int SshAdapter::listRemoteDir(const std::string& remotePath, std::vector<SftpFil
     }
 
     bool readFailed = false;
+    bool truncated = false;
+    char nameBuf[4096];
+    remotedesk::ssh::SftpDirectoryScanBudget budget(maxEntries);
     while (true) {
-        char nameBuf[4096] = {0};
-        char longEntryBuf[4096] = {0};
-        LIBSSH2_SFTP_ATTRIBUTES attrs;
-        memset(&attrs, 0, sizeof(attrs));
+        LIBSSH2_SFTP_ATTRIBUTES attrs {};
         int n = LIBSSH2_ERROR_SOCKET_SEND;
         if (!admitConnectedRouteWrite([&]() {
                 n = libssh2_sftp_readdir_ex(
-                    handle, nameBuf, sizeof(nameBuf) - 1,
-                    longEntryBuf, sizeof(longEntryBuf) - 1, &attrs);
+                    handle, nameBuf, sizeof(nameBuf) - 1U, nullptr, 0, &attrs);
             })) {
             (void)closeSftpHandleLocked(handle, sessionLock, true);
             return ERR_SSH_SESSION_CLOSED;
@@ -4839,7 +6106,7 @@ int SshAdapter::listRemoteDir(const std::string& remotePath, std::vector<SftpFil
             }
             continue;
         }
-        if (n < 0) {
+        if (n < 0 || static_cast<std::size_t>(n) > sizeof(nameBuf)) {
             OH_LOG_WARN(LOG_APP, "[SFTP] 读取目录中断: pathId=%{public}s ret=%{public}d",
                         pathId.c_str(), n);
             readFailed = true;
@@ -4849,6 +6116,11 @@ int SshAdapter::listRemoteDir(const std::string& remotePath, std::vector<SftpFil
         std::string name(nameBuf, static_cast<size_t>(n));
         if (name == "." || name == "..") { continue; }
 
+        const std::size_t bytes = name.size() * 2U + dirPath.size() + 1U;
+        if (!budget.add(bytes)) {
+            truncated = true;
+            break;
+        }
         SftpFileEntry entry;
         entry.name = name;
         if (dirPath == "/" || dirPath.empty()) {
@@ -4856,34 +6128,9 @@ int SshAdapter::listRemoteDir(const std::string& remotePath, std::vector<SftpFil
         } else {
             entry.path = dirPath + "/" + name;
         }
-        entry.isDirectory = (attrs.flags & LIBSSH2_SFTP_ATTR_PERMISSIONS) &&
-            LIBSSH2_SFTP_S_ISDIR(attrs.permissions);
-        if (attrs.flags & LIBSSH2_SFTP_ATTR_PERMISSIONS) {
-            entry.isSymbolicLink = LIBSSH2_SFTP_S_ISLNK(attrs.permissions);
-            entry.isSpecialFile = !entry.isDirectory && !entry.isSymbolicLink &&
-                !LIBSSH2_SFTP_S_ISREG(attrs.permissions);
-            entry.mode = static_cast<int64_t>(attrs.permissions);
-        }
-        entry.size = (attrs.flags & LIBSSH2_SFTP_ATTR_SIZE) &&
-                attrs.filesize <= static_cast<uint64_t>(std::numeric_limits<int64_t>::max())
-            ? static_cast<int64_t>(attrs.filesize) : -1;
-        if (attrs.flags & LIBSSH2_SFTP_ATTR_UIDGID) {
-            entry.uid = attrs.uid <= static_cast<unsigned long>(std::numeric_limits<int64_t>::max())
-                ? static_cast<int64_t>(attrs.uid) : -1;
-            entry.gid = attrs.gid <= static_cast<unsigned long>(std::numeric_limits<int64_t>::max())
-                ? static_cast<int64_t>(attrs.gid) : -1;
-        }
-        // A missing mtime is not an epoch timestamp. Preserve the unknown
-        // state so resume identity checks can fail closed instead of treating
-        // an unavailable server attribute as a valid identity.
-        if (attrs.flags & LIBSSH2_SFTP_ATTR_ACMODTIME) {
-            entry.atime = attrs.atime <= static_cast<unsigned long>(std::numeric_limits<int64_t>::max())
-                ? static_cast<int64_t>(attrs.atime) : -1;
-            entry.mtime = attrs.mtime <= static_cast<unsigned long>(std::numeric_limits<int64_t>::max())
-                ? static_cast<int64_t>(attrs.mtime) : -1;
-        }
-        entries.push_back(entry);
-        if (!yieldSftpSlice(sessionLock, -1, 0)) {
+        SftpApplyAttributes(attrs, entry);
+        entries.push_back(std::move(entry));
+        if (budget.shouldYield() && !yieldSftpSlice(sessionLock, -1, 0)) {
             (void)closeSftpHandleLocked(handle, sessionLock, true);
             return ERR_SSH_READ_FAILED;
         }
@@ -4892,6 +6139,7 @@ int SshAdapter::listRemoteDir(const std::string& remotePath, std::vector<SftpFil
     rc = closeSftpHandleLocked(handle, sessionLock, true);
     if (rc == ERR_SSH_SESSION_CLOSED) { return rc; }
     if (rc != 0 || readFailed) { return ERR_SSH_READ_FAILED; }
+    if (truncated) { return ERR_SSH_SFTP_DIRECTORY_LIMIT; }
     OH_LOG_INFO(LOG_APP, "[SFTP] 目录读取完成: pathId=%{public}s count=%{public}zu",
                 pathId.c_str(), entries.size());
     return static_cast<int>(entries.size());
@@ -4904,6 +6152,21 @@ int SshAdapter::readRemoteFile(const std::string& remotePath, std::vector<uint8_
         return runOnReactor([this, remotePath, &out]() {
             return readRemoteFile(remotePath, out);
         });
+    }
+    {
+        remotedesk::ssh::SshFileChannel fileChannel = remotedesk::ssh::SshFileChannel::Unknown;
+        const int channelRc = resolveFileChannel(fileChannel);
+        if (channelRc != 0) { return channelRc; }
+        if (fileChannel != remotedesk::ssh::SshFileChannel::Sftp) {
+            SshCommandResult commandResult;
+            const int rc = runFileFallbackCommand(
+                remotedesk::ssh::BuildSshFallbackStreamDownloadCommand(remotePath),
+                commandResult, 120000);
+            if (rc != 0) { return rc; }
+            if (commandResult.exitCode != 0 || commandResult.signaled) { return ERR_SSH_READ_FAILED; }
+            out = std::move(commandResult.stdoutBytes);
+            return static_cast<int>(out.size());
+        }
     }
     const std::string pathId = SafeLog::HashForLog(remotePath);
     std::lock_guard<std::recursive_mutex> lifecycleLock(lifecycleMutex_);
@@ -4989,6 +6252,14 @@ int SshAdapter::readRemoteFileChunk(const std::string& remotePath, uint64_t offs
             return readRemoteFileChunk(remotePath, offset, maxLen, out);
         });
     }
+    {
+        remotedesk::ssh::SshFileChannel fileChannel = remotedesk::ssh::SshFileChannel::Unknown;
+        const int channelRc = resolveFileChannel(fileChannel);
+        if (channelRc != 0) { return channelRc; }
+        if (fileChannel != remotedesk::ssh::SshFileChannel::Sftp) {
+            return fallbackReadRemoteFileChunk(remotePath, offset, maxLen, out);
+        }
+    }
     const std::string pathId = SafeLog::HashForLog(remotePath);
     std::lock_guard<std::recursive_mutex> lifecycleLock(lifecycleMutex_);
     std::lock_guard<std::mutex> sftpLock(sftpOperationMutex_);
@@ -5068,6 +6339,14 @@ int SshAdapter::removeRemoteFile(const std::string& remotePath) {
             return removeRemoteFile(remotePath);
         });
     }
+    {
+        remotedesk::ssh::SshFileChannel fileChannel = remotedesk::ssh::SshFileChannel::Unknown;
+        const int channelRc = resolveFileChannel(fileChannel);
+        if (channelRc != 0) { return channelRc; }
+        if (fileChannel != remotedesk::ssh::SshFileChannel::Sftp) {
+            return fallbackMutation(remotedesk::ssh::BuildSshFallbackRemoveFileCommand(remotePath), "rm");
+        }
+    }
     const std::string pathId = SafeLog::HashForLog(remotePath);
     std::lock_guard<std::recursive_mutex> lifecycleLock(lifecycleMutex_);
     std::lock_guard<std::mutex> sftpLock(sftpOperationMutex_);
@@ -5098,6 +6377,14 @@ int SshAdapter::removeRemoteDir(const std::string& remotePath) {
             return removeRemoteDir(remotePath);
         });
     }
+    {
+        remotedesk::ssh::SshFileChannel fileChannel = remotedesk::ssh::SshFileChannel::Unknown;
+        const int channelRc = resolveFileChannel(fileChannel);
+        if (channelRc != 0) { return channelRc; }
+        if (fileChannel != remotedesk::ssh::SshFileChannel::Sftp) {
+            return fallbackMutation(remotedesk::ssh::BuildSshFallbackRemoveDirCommand(remotePath), "rmdir");
+        }
+    }
     const std::string pathId = SafeLog::HashForLog(remotePath);
     std::lock_guard<std::recursive_mutex> lifecycleLock(lifecycleMutex_);
     std::lock_guard<std::mutex> sftpLock(sftpOperationMutex_);
@@ -5127,6 +6414,14 @@ int SshAdapter::makeRemoteDir(const std::string& remotePath) {
         return runOnReactor([this, remotePath]() {
             return makeRemoteDir(remotePath);
         });
+    }
+    {
+        remotedesk::ssh::SshFileChannel fileChannel = remotedesk::ssh::SshFileChannel::Unknown;
+        const int channelRc = resolveFileChannel(fileChannel);
+        if (channelRc != 0) { return channelRc; }
+        if (fileChannel != remotedesk::ssh::SshFileChannel::Sftp) {
+            return fallbackMutation(remotedesk::ssh::BuildSshFallbackMakeDirCommand(remotePath), "mkdir");
+        }
     }
     const std::string pathId = SafeLog::HashForLog(remotePath);
     std::lock_guard<std::recursive_mutex> lifecycleLock(lifecycleMutex_);
@@ -5162,6 +6457,14 @@ int SshAdapter::renameRemotePath(const std::string& oldPath, const std::string& 
             return renameRemotePath(oldPath, newPath);
         });
     }
+    {
+        remotedesk::ssh::SshFileChannel fileChannel = remotedesk::ssh::SshFileChannel::Unknown;
+        const int channelRc = resolveFileChannel(fileChannel);
+        if (channelRc != 0) { return channelRc; }
+        if (fileChannel != remotedesk::ssh::SshFileChannel::Sftp) {
+            return fallbackMutation(remotedesk::ssh::BuildSshFallbackRenameCommand(oldPath, newPath, false), "mv");
+        }
+    }
     const std::string oldPathId = SafeLog::HashForLog(oldPath);
     const std::string newPathId = SafeLog::HashForLog(newPath);
     std::lock_guard<std::recursive_mutex> lifecycleLock(lifecycleMutex_);
@@ -5195,6 +6498,14 @@ int SshAdapter::renameRemotePathAtomic(const std::string& oldPath,
         return runOnReactor([this, oldPath, newPath]() {
             return renameRemotePathAtomic(oldPath, newPath);
         });
+    }
+    {
+        remotedesk::ssh::SshFileChannel fileChannel = remotedesk::ssh::SshFileChannel::Unknown;
+        const int channelRc = resolveFileChannel(fileChannel);
+        if (channelRc != 0) { return channelRc; }
+        if (fileChannel != remotedesk::ssh::SshFileChannel::Sftp) {
+            return fallbackMutation(remotedesk::ssh::BuildSshFallbackRenameCommand(oldPath, newPath, true), "mv-f");
+        }
     }
     const std::string oldPathId = SafeLog::HashForLog(oldPath);
     const std::string newPathId = SafeLog::HashForLog(newPath);
@@ -5249,6 +6560,9 @@ SftpOperationResult SshAdapter::executeSftpOperation(
 
 bool SshAdapter::classifySftpTransportFailure(int operationError) {
     if (operationError >= 0 || operationError == ERR_SSH_SFTP_DURABILITY_UNSUPPORTED ||
+        operationError == ERR_SSH_SFTP_DIRECTORY_LIMIT ||
+        operationError == ERR_SSH_SFTP_UNAVAILABLE ||
+        operationError == ERR_SSH_SFTP_CANCELLED ||
         operationError == ERR_SSH_SESSION_STALE ||
         operationError == ERR_SSH_REACTOR_QUEUE_FULL) {
         return false;
@@ -5397,6 +6711,7 @@ SshTerminalInputResult SshAdapter::enqueueTerminalInput(
         inputQueueCondition_.notify_one();
     }
     reactorCommandCondition_.notify_one();
+    wakeReactor();
     return result;
 }
 
@@ -5472,11 +6787,10 @@ int SshAdapter::writeTerminalData(const uint8_t* data, size_t len, uint64_t sequ
             sessionLock.unlock();
             int waitResult = 0;
             if (isReactorThread()) {
+                // This write must finish before any other: libssh2 resumes the
+                // half-sent packet with the same buffer, and a key written in
+                // between would land in the middle of this item.
                 waitResult = waitSocketMilliseconds(1, kReactorWaitSliceMs);
-                // The write loop is the only place where the owner can be
-                // waiting for channel writability. Give a control key one
-                // chance between each short socket slice.
-                drainInputQueueOnReactor();
             } else {
                 waitResult = waitSocket(1, 1);
             }
@@ -5561,7 +6875,6 @@ void SshAdapter::clearInputQueueLocked(bool recordLoss) {
     inputQueueControlBytes_ = 0;
     inputQueueDataItems_ = 0;
     inputQueueDataBytes_ = 0;
-    orderedInputActive_.store(false, std::memory_order_release);
     diagnostics_.recordInputQueue(0, 0);
 }
 
@@ -5581,44 +6894,31 @@ bool SshAdapter::assertSessionOwner(const char* operation) const noexcept {
     return false;
 }
 
-void SshAdapter::drainInputQueueOnReactor() {
-    if (!terminalInputRunning_.load(std::memory_order_acquire)) { return; }
+void SshAdapter::drainInputQueueOnReactor(bool nested) {
+    for (size_t count = 0; count < kInputDrainMaxItems; ++count) {
+        if (nested) {
+            std::lock_guard<std::mutex> sessionLock(sessionMutex_);
+            if (session_ != nullptr &&
+                (libssh2_session_block_directions(session_) &
+                 LIBSSH2_SESSION_BLOCK_OUTBOUND) != 0) {
+                return;
+            }
+        }
+        if (!drainOneInputItemOnReactor()) { return; }
+    }
+}
+
+bool SshAdapter::drainOneInputItemOnReactor() {
+    if (!terminalInputRunning_.load(std::memory_order_acquire)) { return false; }
     TerminalInputItem item;
     size_t queueDepthAfterDequeue = 0;
     {
         std::lock_guard<std::mutex> lock(inputQueueMutex_);
-        if (inputQueue_.empty()) { return; }
-        // A bracketed paste is one ordered transaction. Controls/data that
-        // were already queued before its first item may still run first, but
-        // once the transaction starts select the next ordered item explicitly.
-        // The ordered item may be temporarily absent while ArkTS is retrying
-        // a queue-full closing marker; never let a later control split it.
+        if (inputQueue_.empty()) { return false; }
+        // Strictly in the order the keys were pressed. Enter, Backspace and the
+        // arrows used to overtake text that was still queued ("ls", Enter sent
+        // as Enter, "ls"); only the admission quota treats them separately now.
         auto selected = inputQueue_.begin();
-        if (orderedInputActive_.load(std::memory_order_acquire)) {
-            selected = std::find_if(inputQueue_.begin(), inputQueue_.end(),
-                [](const TerminalInputItem& queued) { return queued.ordered; });
-            if (selected == inputQueue_.end()) {
-                return;
-            }
-        } else {
-            const auto firstOrdered = std::find_if(inputQueue_.begin(), inputQueue_.end(),
-                [](const TerminalInputItem& queued) { return queued.ordered; });
-            if (firstOrdered != inputQueue_.end()) {
-                // Preserve FIFO for all input admitted before the paste.
-                selected = std::min_element(inputQueue_.begin(), firstOrdered,
-                    [](const TerminalInputItem& left, const TerminalInputItem& right) {
-                        return left.sequence < right.sequence;
-                    });
-            } else {
-                // Outside a paste transaction controls retain the low-latency
-                // reserved lane and may preempt ordinary data.
-                selected = std::find_if(inputQueue_.begin(), inputQueue_.end(),
-                    [](const TerminalInputItem& queued) { return queued.control; });
-                if (selected == inputQueue_.end()) {
-                    selected = inputQueue_.begin();
-                }
-            }
-        }
         item = std::move(*selected);
         inputQueue_.erase(selected);
         inputQueueBytes_ -= item.bytes.size();
@@ -5640,9 +6940,6 @@ void SshAdapter::drainInputQueueOnReactor() {
         static_cast<unsigned long long>(item.sequence), item.bytes.size(),
         item.control ? 1 : 0, item.ordered ? 1 : 0, item.orderedEnd ? 1 : 0,
         static_cast<unsigned long long>(item.generation), queueDepthAfterDequeue);
-    if (item.ordered) {
-        orderedInputActive_.store(!item.orderedEnd, std::memory_order_release);
-    }
     if (!terminalInputAccepting_.load(std::memory_order_acquire) ||
         !terminalInputRunning_.load(std::memory_order_acquire) ||
         item.generation != diagnostics_.sessionGeneration() ||
@@ -5657,18 +6954,24 @@ void SshAdapter::drainInputQueueOnReactor() {
             terminalInputAccepting_.load(std::memory_order_acquire) ? 1 : 0,
             terminalInputRunning_.load(std::memory_order_acquire) ? 1 : 0,
             static_cast<int>(state_.load(std::memory_order_acquire)));
-        return;
+        return true;
     }
     const int result = writeTerminalData(item.bytes.data(), item.bytes.size(), item.sequence, true);
     OH_LOG_INFO(LOG_APP, "[SSH] terminal input write seq=%{public}llu bytes=%{public}zu result=%{public}d",
         static_cast<unsigned long long>(item.sequence), item.bytes.size(), result);
+    shellReadPending_ = true;
     if (result < 0) {
         diagnostics_.recordLoss();
     }
+    return true;
 }
 
 void SshAdapter::drainShellOutputOnReactor() {
     if (!isReactorThread() || !readerRunning_.load(std::memory_order_acquire)) {
+        return;
+    }
+    if (terminalOutputHeld()) {
+        shellHeld_ = true;
         return;
     }
 
@@ -5762,6 +7065,7 @@ void SshAdapter::drainReactorCommands() {
     }
     if (command) {
         try { command(); } catch (...) { /* packaged_task stores exceptions */ }
+        shellReadPending_ = true;
     }
 }
 
@@ -5804,7 +7108,8 @@ int SshAdapter::executeChannelRequest(
     const std::string& request, bool subsystem,
     SshCommandResult& result, int timeoutMs,
     const remotedesk::net::NetworkGenerationSnapshot*
-        requiredNetworkSnapshot) {
+        requiredNetworkSnapshot,
+    const std::vector<uint8_t>* stdinBytes) {
     result = SshCommandResult {};
     if (request.empty()) { return ERR_SSH_SUBSYSTEM_FAILED; }
     if (timeoutMs <= 0) { timeoutMs = 30000; }
@@ -5813,13 +7118,14 @@ int SshAdapter::executeChannelRequest(
             const remotedesk::net::NetworkGenerationSnapshot captured =
                 *requiredNetworkSnapshot;
             return runOnReactor(
-                [this, request, subsystem, &result, timeoutMs, captured]() {
+                [this, request, subsystem, &result, timeoutMs, captured, stdinBytes]() {
                     return executeChannelRequest(
-                        request, subsystem, result, timeoutMs, &captured);
+                        request, subsystem, result, timeoutMs, &captured, stdinBytes);
                 });
         }
-        return runOnReactor([this, request, subsystem, &result, timeoutMs]() {
-            return executeChannelRequest(request, subsystem, result, timeoutMs);
+        return runOnReactor([this, request, subsystem, &result, timeoutMs, stdinBytes]() {
+            return executeChannelRequest(request, subsystem, result, timeoutMs, nullptr,
+                                         stdinBytes);
         });
     }
     const auto deadline = boundedConnectStageDeadline(
@@ -5864,7 +7170,7 @@ int SshAdapter::executeChannelRequest(
             // A short timeout is expected. Keep retrying until the command
             // deadline, servicing terminal input between packet polls.
             ready = waitResult != -1 && waitResult != -3;
-            drainInputQueueOnReactor();
+            drainInputQueueOnReactor(true);
         } else {
             const int waitSeconds = static_cast<int>((remainingMs + 999) / 1000);
             ready = waitSocket(2, std::min(waitSeconds, 15)) == 0;
@@ -5954,6 +7260,59 @@ int SshAdapter::executeChannelRequest(
         return ERR_SSH_SUBSYSTEM_FAILED;
     }
 
+    // Optional stdin payload (file fallback `cat > path`). The generated
+    // commands print almost nothing, so writing before reading cannot fill
+    // the remote stdout window; libssh2 services window adjusts itself.
+    if (stdinBytes != nullptr) {
+        size_t sent = 0;
+        constexpr size_t kStdinSlice = 32 * 1024;
+        while (sent < stdinBytes->size()) {
+            if (std::chrono::steady_clock::now() >= deadline) {
+                closeChannel();
+                return ERR_SSH_COMMAND_TIMEOUT;
+            }
+            ssize_t written = LIBSSH2_ERROR_SOCKET_SEND;
+            const size_t slice = std::min(kStdinSlice, stdinBytes->size() - sent);
+            if (!admitRouteWrite(routeSnapshot, [&]() {
+                    written = libssh2_channel_write(
+                        commandChannel,
+                        reinterpret_cast<const char*>(stdinBytes->data() + sent), slice);
+                })) {
+                closeChannel();
+                return ERR_SSH_SESSION_CLOSED;
+            }
+            if (written == LIBSSH2_ERROR_EAGAIN) {
+                if (!waitForRequest()) {
+                    closeChannel();
+                    return ERR_SSH_COMMAND_TIMEOUT;
+                }
+                continue;
+            }
+            if (written < 0) {
+                closeChannel();
+                return ERR_SSH_WRITE_FAILED;
+            }
+            sent += static_cast<size_t>(written);
+        }
+        int eofResult = LIBSSH2_ERROR_EAGAIN;
+        while (eofResult == LIBSSH2_ERROR_EAGAIN) {
+            if (!admitRouteWrite(routeSnapshot, [&]() {
+                    eofResult = libssh2_channel_send_eof(commandChannel);
+                })) {
+                closeChannel();
+                return ERR_SSH_SESSION_CLOSED;
+            }
+            if (eofResult == LIBSSH2_ERROR_EAGAIN && !waitForRequest()) {
+                closeChannel();
+                return ERR_SSH_COMMAND_TIMEOUT;
+            }
+        }
+        if (eofResult < 0) {
+            closeChannel();
+            return ERR_SSH_WRITE_FAILED;
+        }
+    }
+
     // A generation change after libssh2 accepts a request is an unknown
     // server-side outcome. The optional required snapshot is used by the
     // exact authorized_keys command, whose grep-before-append form is
@@ -5966,7 +7325,7 @@ int SshAdapter::executeChannelRequest(
     auto serviceTerminalInput = [&]() {
         if (!isReactorThread()) { return; }
         sessionLock.unlock();
-        drainInputQueueOnReactor();
+        drainInputQueueOnReactor(true);
         sessionLock.lock();
     };
     auto appendOutput = [&](std::vector<uint8_t>& destination,
@@ -6104,7 +7463,7 @@ int SshAdapter::sendChannelSignal(const std::string& signal) {
         sessionLock.unlock();
         const int waitResult = isReactorThread()
             ? waitSocketMilliseconds(2, kReactorWaitSliceMs) : waitSocket(2, 5);
-        if (isReactorThread()) { drainInputQueueOnReactor(); }
+        if (isReactorThread()) { drainInputQueueOnReactor(true); }
         sessionLock.lock();
         if (isReactorThread() && !readerRunning_.load(std::memory_order_acquire)) {
             return ERR_SSH_SESSION_CLOSED;
@@ -6141,7 +7500,7 @@ int SshAdapter::sendChannelEof() {
         sessionLock.unlock();
         const int waitResult = isReactorThread()
             ? waitSocketMilliseconds(2, kReactorWaitSliceMs) : waitSocket(2, 5);
-        if (isReactorThread()) { drainInputQueueOnReactor(); }
+        if (isReactorThread()) { drainInputQueueOnReactor(true); }
         sessionLock.lock();
         if (isReactorThread() && !readerRunning_.load(std::memory_order_acquire)) {
             return ERR_SSH_SESSION_CLOSED;
@@ -6252,7 +7611,7 @@ void SshAdapter::resizePty(int cols, int rows) {
                 sessionLock.unlock();
                 const int waitResult = isReactorThread()
                     ? waitSocketMilliseconds(2, kReactorWaitSliceMs) : waitSocket(2, 5);
-                if (isReactorThread()) { drainInputQueueOnReactor(); }
+                if (isReactorThread()) { drainInputQueueOnReactor(true); }
                 sessionLock.lock();
                 if (isReactorThread() && !readerRunning_.load(std::memory_order_acquire)) {
                     break;
@@ -6264,6 +7623,8 @@ void SshAdapter::resizePty(int cols, int rows) {
             }
         }
         if (rc == 0) {
+            savedCfg_.width = cols;
+            savedCfg_.height = rows;
             OH_LOG_INFO(LOG_APP, "[SSH] PTY 尺寸已调整: %{public}dx%{public}d", cols, rows);
         } else {
             OH_LOG_WARN(LOG_APP, "[SSH] PTY 尺寸调整失败: rc=%{public}d", rc);
@@ -6329,7 +7690,7 @@ int SshAdapter::measureLatencyMs() {
         const int waitResult = isReactorThread()
             ? waitSocketMilliseconds(2, kReactorWaitSliceMs) : waitSocket(2, 3);
         if (isReactorThread()) {
-            drainInputQueueOnReactor();
+            drainInputQueueOnReactor(true);
             drainShellOutputOnReactor();
         }
         sessionLock.lock();
@@ -6356,6 +7717,57 @@ int SshAdapter::measureLatencyMs() {
     auto end = std::chrono::steady_clock::now();
     return static_cast<int>(
         std::chrono::duration_cast<std::chrono::milliseconds>(end - start).count());
+}
+
+int SshAdapter::duplicateLivenessSocket() {
+    std::lock_guard<std::mutex> sessionLock(sessionMutex_);
+    if (!session_ || sockFd_ < 0 ||
+        state_.load(std::memory_order_acquire) != ConnectionState::CONNECTED) {
+        return -1;
+    }
+    // The duplicate shares the connection, not the descriptor number: a concurrent close cannot redirect it.
+    return ::fcntl(sockFd_, F_DUPFD_CLOEXEC, 0);
+}
+
+bool SshAdapter::sendLivenessNudge() {
+    if (!isReactorThread() && readerRunning_.load(std::memory_order_acquire)) {
+        return runOnReactor([this]() {
+            return sendLivenessNudge();
+        });
+    }
+    std::lock_guard<std::recursive_mutex> lifecycleLock(lifecycleMutex_);
+    std::unique_lock<std::mutex> sessionLock(sessionMutex_);
+    if (!session_ || sockFd_ < 0 ||
+        state_.load(std::memory_order_acquire) != ConnectionState::CONNECTED) {
+        return false;
+    }
+    // libssh2 only sends when its interval has elapsed. A two-second interval sends now unless a keepalive left in
+    // the last two seconds, in which case that one is already outstanding and serves the probe.
+    libssh2_keepalive_config(session_, 1, 2);
+    int secondsToNext = 0;
+    int rc = LIBSSH2_ERROR_EAGAIN;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(50);
+    while (true) {
+        if (!admitConnectedRouteWrite([&]() {
+                rc = libssh2_keepalive_send(session_, &secondsToNext);
+            })) {
+            rc = LIBSSH2_ERROR_SOCKET_SEND;
+            break;
+        }
+        if (rc != LIBSSH2_ERROR_EAGAIN || std::chrono::steady_clock::now() >= deadline) {
+            break;
+        }
+        sessionLock.unlock();
+        (void)(isReactorThread() ? waitSocketMilliseconds(2, kReactorWaitSliceMs) : waitSocket(2, 1));
+        sessionLock.lock();
+        if (!session_) {
+            return false;
+        }
+    }
+    if (session_) {
+        libssh2_keepalive_config(session_, 1, SshReconnectPolicy::kKeepaliveSeconds);
+    }
+    return rc == 0;
 }
 
 void SshAdapter::serviceKeepaliveOnReactor() {
@@ -6445,6 +7857,45 @@ void SshAdapter::serviceKeepaliveOnReactor() {
 // 推送式数据回调 (后台 reader 线程)
 // ============================================================
 
+void SshAdapter::setTerminalOutputPaused(bool paused) noexcept {
+    if (terminalOutputPaused_.exchange(paused, std::memory_order_acq_rel) && !paused) { wakeReactor(); }
+}
+
+void SshAdapter::setTerminalCallbackBacklog(std::shared_ptr<std::atomic<int64_t>> backlog) {
+    std::lock_guard<std::mutex> lock(callbackMutex_);
+    terminalCallbackBacklog_ = std::move(backlog);
+    terminalOutputPaused_.store(false, std::memory_order_release);
+}
+
+void SshAdapter::terminalCallbackBacklogDrained() noexcept { wakeReactor(); }
+
+bool SshAdapter::terminalOutputHeld() {
+    if (terminalOutputPaused_.load(std::memory_order_acquire)) { return true; }
+    {
+        std::lock_guard<std::mutex> lock(callbackMutex_);
+        if (onDataCallback_) {
+            return terminalCallbackBacklog_ != nullptr &&
+                terminalCallbackBacklog_->load(std::memory_order_acquire) > kTerminalBacklogHoldBytes;
+        }
+    }
+    std::lock_guard<std::mutex> outputLock(detachedTerminalMutex_);
+    return detachedTerminalOutputBytes_ > kDetachedTerminalHoldBytes ||
+        detachedTerminalOutput_.size() > kDetachedTerminalMaxChunks / 2;
+}
+
+ssize_t SshAdapter::pumpHeldTransportLocked() {
+    // A PTY has no stderr, so this reads the transport and leaves the shell's own data queued inside libssh2, where
+    // the channel window bounds it and the server stops sending.
+    char unused[64];
+    ssize_t n = LIBSSH2_ERROR_SOCKET_SEND;
+    if (!admitConnectedRouteRead([&]() {
+            n = libssh2_channel_read_stderr(channel_, unused, sizeof(unused));
+        })) {
+        return ERR_SSH_SESSION_CLOSED;
+    }
+    return n;
+}
+
 void SshAdapter::setOnDataCallback(DataCallback cb) {
     bool hasCallback = false;
     if (!cb) {
@@ -6526,7 +7977,14 @@ void SshAdapter::deliverTerminalOutput(const std::vector<uint8_t>& data) {
             detachedTerminalOutputBytes_ + data.size() > kDetachedTerminalMaxBytes) {
             overflowed = true;
         } else {
-            detachedTerminalOutput_.push_back(data);
+            // Many tiny chunks (a running top) must not use up the chunk count.
+            if (!detachedTerminalOutput_.empty() &&
+                detachedTerminalOutput_.back().size() + data.size() <= kDetachedTerminalMergeBytes) {
+                detachedTerminalOutput_.back().insert(
+                    detachedTerminalOutput_.back().end(), data.begin(), data.end());
+            } else {
+                detachedTerminalOutput_.push_back(data);
+            }
             detachedTerminalOutputBytes_ += data.size();
         }
     }
@@ -6544,6 +8002,12 @@ void SshAdapter::clearDetachedTerminalOutput() {
 }
 
 void SshAdapter::startReader() {
+    // Called by the owner itself at the end of its own connect command, the
+    // thread is there already: either it runs, or it was just told to stop and
+    // must not be started again. It must not touch the lifecycle lock either:
+    // stopReader() holds that lock while it joins this very thread, and the
+    // page's thread would wait for it forever.
+    if (isReactorThread()) { return; }
     std::lock_guard<std::mutex> lifecycleLock(readerLifecycleMutex_);
     bool expected = false;
     if (!readerRunning_.compare_exchange_strong(expected, true)) { return; }
@@ -6551,10 +8015,6 @@ void SshAdapter::startReader() {
     // thread remains joinable until the async completion/next caller reclaims
     // it; never overwrite that std::thread object while it is still joinable.
     if (readerThread_.joinable()) {
-        if (isReactorThread()) {
-            readerRunning_.store(false, std::memory_order_release);
-            return;
-        }
         readerThread_.join();
     }
     readerThread_ = std::thread(&SshAdapter::readerLoop, this);
@@ -6562,12 +8022,13 @@ void SshAdapter::startReader() {
 }
 
 void SshAdapter::stopReader() {
-    std::lock_guard<std::mutex> lifecycleLock(readerLifecycleMutex_);
+    // Without the lifecycle lock, for the same reason as in startReader().
     if (isReactorThread()) {
         readerRunning_.store(false, std::memory_order_release);
         reactorCommandCondition_.notify_all();
         return;
     }
+    std::lock_guard<std::mutex> lifecycleLock(readerLifecycleMutex_);
     if (!readerRunning_.load()) {
         if (readerThread_.joinable()) { readerThread_.join(); }
         return;
@@ -6591,11 +8052,13 @@ void SshAdapter::readerLoop() {
             if (!reconnectAfterTransportFailure()) { break; }
             continue;
         }
-        // Control/data admission is already bounded. One item per turn keeps
-        // a paste from monopolizing the owner while the channel is readable.
+        // Admission is already bounded; a bounded batch per turn keeps a paste
+        // from monopolizing the owner while the channel is readable.
         drainInputQueueOnReactor();
         serviceForwardingOnReactor();
+        serviceAgentForwardingOnReactor();
         serviceKeepaliveOnReactor();
+        serviceClosingSftpStreamOnReactor();
         if (!readerRunning_.load(std::memory_order_acquire)) {
             break;
         }
@@ -6646,11 +8109,32 @@ void SshAdapter::readerLoop() {
 
         // A short poll bounds command/input latency while retaining a single
         // libssh2 owner. The old 100ms poll was visible as keyboard lag.
+        // W27: also include active forwarding localFd sockets so reverse-forwarded
+        // loopback reads wake select() immediately without 10ms polling latency.
         fd_set rfds;
         FD_ZERO(&rfds);
         FD_SET(fd, &rfds);
-        struct timeval tv = {0, 10 * 1000};
-        int sret = select(fd + 1, &rfds, nullptr, nullptr, &tv);
+        int maxFd = fd;
+        for (const auto& conn : localForwardConnections_) {
+            if (conn.localFd >= 0 && conn.localFd < FD_SETSIZE) {
+                FD_SET(conn.localFd, &rfds);
+                if (conn.localFd > maxFd) {
+                    maxFd = conn.localFd;
+                }
+            }
+        }
+        const int wakeFd = reactorWakeFds_[0];
+        if (wakeFd >= 0 && wakeFd < FD_SETSIZE) {
+            FD_SET(wakeFd, &rfds);
+            if (wakeFd > maxFd) { maxFd = wakeFd; }
+        }
+        const bool held = terminalOutputHeld();
+        if (shellHeld_ && !held) {
+            shellHeld_ = false;
+            shellReadPending_ = true;
+        }
+        struct timeval tv = {0, shellReadPending_ && !held ? 0 : 10 * 1000};
+        int sret = select(maxFd + 1, &rfds, nullptr, nullptr, &tv);
         if (sret < 0) {
             if (errno == EINTR) { continue; }
             if (!readerRunning_.load(std::memory_order_acquire)) { break; }
@@ -6663,9 +8147,20 @@ void SshAdapter::readerLoop() {
                         errno);
             continue;
         }
-        if (sret == 0) {
+        // Forwarding shares this transport, so its reads can park shell bytes
+        // inside libssh2 while the socket itself looks quiet.
+        bool readable = (sret > 0 && FD_ISSET(fd, &rfds)) || !localForwardConnections_.empty();
+        if (sret > 0 && wakeFd >= 0 && wakeFd < FD_SETSIZE && FD_ISSET(wakeFd, &rfds)) {
+            uint8_t marks[64];
+            while (read(wakeFd, marks, sizeof(marks)) > 0) {}
+        }
+        if (shellReadPending_) {
+            shellReadPending_ = false;
+            readable = true;
+        }
+        if (!readable || ch == nullptr) {
             continue;
-        }  // 超时, 继续循环
+        }  // 超时或新输入：回到循环顶部处理
 
         // Reacquire only for the actual libssh2 read and validate the whole
         // snapshot. disconnect/reconnect increments ioGeneration_ while
@@ -6682,6 +8177,16 @@ void SshAdapter::readerLoop() {
         bool eofDetected = false;
         bool readError = false;
         ssize_t readErrorCode = 0;
+        if (held) {
+            shellHeld_ = true;
+            const ssize_t pumped = pumpHeldTransportLocked();
+            sessionLock.unlock();
+            if (pumped < 0 && pumped != LIBSSH2_ERROR_EAGAIN &&
+                pumped != LIBSSH2_ERROR_SOCKET_RECV) {
+                transportRecoveryRequested_.store(true, std::memory_order_release);
+            }
+            continue;
+        }
         std::vector<uint8_t> accumulated;
         accumulated.reserve(kBufSize * 2);
         while (readerRunning_.load()) {
@@ -6734,7 +8239,10 @@ void SshAdapter::readerLoop() {
             accumulated.insert(accumulated.end(), buf.begin(), buf.begin() + n);
             gotData = true;
             // 单批最多 256KB, 防止极端场景占用过多内存
-            if (accumulated.size() >= kBufSize * 4) { break; }
+            if (accumulated.size() >= kBufSize * 4) {
+                shellReadPending_ = true;
+                break;
+            }
         }
         sessionLock.unlock();
 

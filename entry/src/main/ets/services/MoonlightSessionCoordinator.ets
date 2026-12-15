@@ -1,3 +1,4 @@
+import { RemoteSessionRecordRegistry } from './RemoteSessionWindowCoordinator';
 /**
  * MoonlightSessionCoordinator.ets — the single Moonlight product-session seam.
  *
@@ -185,6 +186,7 @@ export function moonlightRuntimeNativeError(code: string): string {
   if (code === 'codec_unsupported') { return 'CODEC_UNSUPPORTED'; }
   if (code === 'decoder_failed') { return 'DECODER_FAILED'; }
   if (code === 'audio_failed') { return 'AUDIO_FAILED'; }
+  if (code === 'encryption_required_unavailable') { return 'ENCRYPTION_REQUIRED'; }
   if (code === 'input_failed') { return 'INPUT_FAILED'; }
   if (code === 'stale_owner') { return 'STALE_OWNER'; }
   if (code === 'connection_terminated' || code === 'connection_failed' ||
@@ -201,7 +203,8 @@ export function moonlightRuntimeNativeError(code: string): string {
  */
 export function moonlightRuntimeReadinessEvents(
   state: MoonlightSessionStateSnapshot,
-  source: MoonlightNativeStreamSnapshot
+  source: MoonlightNativeStreamSnapshot,
+  presented: boolean = source.firstFrameReady
 ): MoonlightSessionEventType[] {
   const events: MoonlightSessionEventType[] = [];
   if (!source.matched || source.terminal || state.phase === 'stopping' ||
@@ -212,7 +215,7 @@ export function moonlightRuntimeReadinessEvents(
   // renderer presentation ownership fences. It is therefore also positive
   // video readiness evidence, even if an API 23 media-lane flag was sampled
   // false in the same snapshot.
-  const nativeVideoReady: boolean = source.videoReady || source.firstFrameReady;
+  const nativeVideoReady: boolean = source.videoReady || presented;
   const videoReady: boolean = state.videoReady || nativeVideoReady;
   const audioReady: boolean = state.audioReady || source.audioReady;
   const inputReady: boolean = state.inputReady || source.inputReady;
@@ -220,8 +223,8 @@ export function moonlightRuntimeReadinessEvents(
   if (source.audioReady && !state.audioReady) { events.push('audioReady'); }
   if (source.inputReady && !state.inputReady) { events.push('inputReady'); }
   const firstFrameReady: boolean = state.firstFrameSeen ||
-    (source.firstFrameReady && videoReady);
-  if (source.firstFrameReady && videoReady && !state.firstFrameSeen) {
+    (presented && videoReady);
+  if (presented && videoReady && !state.firstFrameSeen) {
     events.push('firstFrameRendered');
   }
   if (videoReady && audioReady && inputReady && firstFrameReady &&
@@ -447,7 +450,7 @@ export type MoonlightCoordinatorResultCode =
   'not_active' | 'stop_requested' | 'already_stopping' | 'stopped' |
   'lifecycle_unsupported' | 'surface_detached' | 'surface_rebound' |
   'surface_frame_pending' | 'audio_paused' | 'audio_resumed' | 'reconnect_reserved' |
-  'terminal_not_observed' | 'lifecycle_closed';
+  'terminal_not_observed' | 'lifecycle_closed' | 'restart_requested';
 
 export interface MoonlightCoordinatorResult {
   accepted: boolean;
@@ -507,7 +510,8 @@ function sessionEvent(value: MoonlightCoordinatorEvent): MoonlightSessionEvent {
 
 export class MoonlightSessionCoordinator {
   private static instance: MoonlightSessionCoordinator | null = null;
-  private readonly registry: ActiveRemoteSessionRegistry;
+  private registry: RemoteSessionRecordRegistry;
+  private readonly initialRegistry: RemoteSessionRecordRegistry;
   private readonly runtime: MoonlightRuntimePort | null;
   private readonly admission: MoonlightRuntimeOwnerRegistry | null;
   private readonly recoveryRuntime: MoonlightSessionRecoveryRuntimePort | null;
@@ -532,19 +536,27 @@ export class MoonlightSessionCoordinator {
   private stopTimer: number = -1;
   private runtimePollTimer: number = -1;
   private runtimePollMisses: number = 0;
+  // Set while a user-requested stream restart (quality change) is stopping the
+  // native session; the terminal snapshot is then admitted as a reconnect.
+  private qualityRestartPending: boolean = false;
+  // One automatic codec step down per session: armed by the page when a lower codec exists, used once when the
+  // decoder fails before the first frame, then reported to the page through takeCodecFallbackForRoute().
+  private codecFallbackArmed: boolean = false;
+  private codecFallbackTriggered: boolean = false;
   private runtimePollLocked: boolean = false;
   private diagnosticRuntimeSnapshots: DiagnosticRuntimeSnapshotGate =
     new DiagnosticRuntimeSnapshotGate();
   private readonly snapshotSubscriptions: MoonlightSessionSnapshotSubscription[] = [];
 
   constructor(runtime: MoonlightRuntimePort | null = null,
-    registry: ActiveRemoteSessionRegistry = ActiveRemoteSessionRegistry.getInstance(),
+    registry: RemoteSessionRecordRegistry = ActiveRemoteSessionRegistry.getInstance(),
     admission: MoonlightRuntimeOwnerRegistry | null = null,
     recoveryRuntime: MoonlightSessionRecoveryRuntimePort | null = null,
     runtimePollScheduler: MoonlightRuntimePollScheduler =
       new MoonlightSystemRuntimePollScheduler()) {
     this.runtime = runtime;
     this.registry = registry;
+    this.initialRegistry = registry;
     this.admission = admission;
     this.recoveryRuntime = recoveryRuntime;
     this.runtimePollScheduler = runtimePollScheduler;
@@ -655,6 +667,8 @@ export class MoonlightSessionCoordinator {
     this.reservationIdentity = this.createReservationIdentity(request);
     this.runtimeStartIssued = false;
     this.reconnectEnabled = false;
+    this.codecFallbackArmed = false;
+    this.codecFallbackTriggered = false;
     this.pendingTeardownNativeError = '';
     this.pendingTeardownDetailCode = '';
     this.state = firstTransition.state;
@@ -902,6 +916,29 @@ export class MoonlightSessionCoordinator {
     return this.result(true, event.type === 'stopped' ? 'stopped' : 'applied');
   }
 
+  /**
+   * Moonlight negotiates bitrate, resolution and frame rate once, in the RTSP
+   * ANNOUNCE, so a live change is a local stream stop followed by the existing
+   * resume/reconnect path (the host application keeps running).
+   */
+  restartForQualityChangeForRoute(hostId: string, appId: string): MoonlightCoordinatorResult {
+    this.expireStopIfNeeded(Date.now());
+    if (!this.activeRouteMatches(hostId, appId) || this.state === null ||
+        this.state.phase !== 'streaming' || this.nativeSessionId <= 0 ||
+        this.runtime === null || this.qualityRestartPending) {
+      return this.result(false, 'not_active');
+    }
+    const previousReconnectEnabled: boolean = this.reconnectEnabled;
+    this.qualityRestartPending = true;
+    this.reconnectEnabled = true;
+    if (!this.runtime.stop(this.nativeSessionId, 'quality-change')) {
+      this.qualityRestartPending = false;
+      this.reconnectEnabled = previousReconnectEnabled;
+      return this.result(false, 'stop_failed');
+    }
+    return this.result(true, 'restart_requested');
+  }
+
   setReconnectEnabledForRoute(hostId: string, appId: string, enabled: boolean): boolean {
     if (!this.activeRouteMatches(hostId, appId)) { return false; }
     this.reconnectEnabled = enabled;
@@ -1127,6 +1164,13 @@ export class MoonlightSessionCoordinator {
     return !this.nativeRuntimeMayBeActive;
   }
 
+  /** A different host's ordinary owner does not block an exact recovery. */
+  ownsRecoveryHost(hostId: string): boolean {
+    if (this.state === null || this.state.hostId !== hostId) { return false; }
+    if (this.nativeRuntimeMayBeActive) { return !this.reconcileNativeTerminalReceipt(); }
+    return this.reservationSessionId > 0 && this.state.phase !== 'failed' && this.state.phase !== 'disconnected';
+  }
+
   cancel(reason: string = 'user-cancel'): MoonlightCoordinatorResult {
     this.expireStopIfNeeded(Date.now());
     if (this.state === null || this.state.phase === 'disconnected' || this.state.phase === 'failed') {
@@ -1136,6 +1180,7 @@ export class MoonlightSessionCoordinator {
       return this.result(false, 'already_stopping');
     }
     this.reconnectEnabled = false;
+    this.qualityRestartPending = false;
     const event: MoonlightCoordinatorEvent = {
       type: 'cancelled', generation: this.state.generation,
       sequence: this.state.lastEventSequence + 1, nativeError: 'CANCELLED', detailCode: reason,
@@ -1277,9 +1322,9 @@ export class MoonlightSessionCoordinator {
     if (!this.validReservationRequest(request) || request.hostControlAlreadyLaunched !== true) {
       return this.validReservationRequest(request);
     }
-    return request.rendererHandle !== undefined && validSessionId(request.rendererHandle) &&
-      request.surfaceWidth !== undefined && validSessionId(request.surfaceWidth) &&
-      request.surfaceHeight !== undefined && validSessionId(request.surfaceHeight) &&
+    const dimensions: boolean = request.surfaceWidth !== undefined && validSessionId(request.surfaceWidth) &&
+      request.surfaceHeight !== undefined && validSessionId(request.surfaceHeight);
+    return dimensions && request.rendererHandle !== undefined && validSessionId(request.rendererHandle) &&
       request.surfaceId !== undefined && boundedText(request.surfaceId, 256);
   }
 
@@ -1398,17 +1443,26 @@ export class MoonlightSessionCoordinator {
         this.state.hostId, this.state.appId, source, nowMs);
     }
     if (source.terminal) {
+      const codecFallback: boolean = this.codecFallbackApplies(source.code);
+      if (codecFallback) {
+        this.codecFallbackArmed = false;
+        this.codecFallbackTriggered = true;
+      }
       if (this.pendingTeardownNativeError.length === 0 &&
-          this.state.phase !== 'stopping' && this.reconnectEnabled &&
+          this.state.phase !== 'stopping' && (this.reconnectEnabled || codecFallback) &&
           this.runtimeCodeAllowsReconnect(source.code) &&
           this.enterReconnectReservation(source)) {
         return;
       }
+      this.codecFallbackTriggered = false;
+      this.qualityRestartPending = false;
       this.acceptNativeTerminalReceipt(source);
       return;
     }
+    const currentSurface: string = surfaceId;
+    const presented: boolean = source.firstFrameReady;
     const planned: MoonlightSessionEventType[] =
-      moonlightRuntimeReadinessEvents(this.state, source);
+      moonlightRuntimeReadinessEvents(this.state, source, presented);
     if (source.firstFrameReady && !this.state.firstFrameSeen) {
       hilog.info(0x0014, 'MoonlightCoordinator',
         'native first-frame snapshot session=' + source.sessionId.toString() +
@@ -1421,7 +1475,7 @@ export class MoonlightSessionCoordinator {
     }
     for (let index: number = 0; index < planned.length; index++) {
       const type: MoonlightSessionEventType = planned[index];
-      const eventSurfaceId: string = type === 'firstFrameRendered' ? surfaceId : '';
+      const eventSurfaceId: string = type === 'firstFrameRendered' ? currentSurface : '';
       const emitted: MoonlightCoordinatorResult =
         this.emitRuntimeEvent(type, generation, '', '', eventSurfaceId);
       if (!emitted.accepted) {
@@ -1498,8 +1552,29 @@ export class MoonlightSessionCoordinator {
   }
 
   private runtimeCodeAllowsReconnect(code: string): boolean {
-    return code === 'connection_terminated' || code === 'connection_failed' ||
-      code === 'deadline_exceeded' || code === 'network_changed';
+    return this.qualityRestartPending || this.codecFallbackTriggered || code === 'connection_terminated' ||
+      code === 'connection_failed' || code === 'deadline_exceeded' || code === 'network_changed';
+  }
+
+  private codecFallbackApplies(code: string): boolean {
+    return this.codecFallbackArmed && this.state !== null && !this.state.firstFrameSeen &&
+      (code === 'decoder_failed' || code === 'codec_unsupported');
+  }
+
+  /** The page found a lower codec to fall back to; one decoder failure before the first frame may use it. */
+  armCodecFallbackForRoute(hostId: string, appId: string): boolean {
+    if (!this.activeRouteMatches(hostId, appId) || this.codecFallbackTriggered) { return false; }
+    this.codecFallbackArmed = true;
+    return true;
+  }
+
+  /** True exactly once after a reconnect was entered for the codec fallback. */
+  takeCodecFallbackForRoute(hostId: string, appId: string): boolean {
+    // The reconnect reservation has no native session yet, so match the route by state.
+    if (this.state === null || this.state.hostId !== hostId || this.state.appId !== appId ||
+        this.state.phase !== 'reconnecting' || !this.codecFallbackTriggered) { return false; }
+    this.codecFallbackTriggered = false;
+    return true;
   }
 
   private nativeTerminalSnapshotMatchesActive(
@@ -1561,6 +1636,7 @@ export class MoonlightSessionCoordinator {
       reservationSessionId, current.hostId)) {
       return false;
     }
+    this.qualityRestartPending = false;
     this.clearRuntimePoll();
     this.forgetDiagnosticRuntimeSnapshot(oldNativeSessionId);
     this.resetRuntimePollBackoff();
@@ -1639,6 +1715,7 @@ export class MoonlightSessionCoordinator {
       this.registry.clearIfMatches(this.state.ownerScopeId, this.boundAccountGeneration,
         this.reservationSessionId, RemoteProtocol.moonlight);
     }
+    this.registry = this.initialRegistry;
   }
 
   private notifySnapshotSubscription(subscription: MoonlightSessionSnapshotSubscription): void {
@@ -1742,6 +1819,7 @@ export class MoonlightSessionCoordinator {
     this.stopDeadlineAtMs = 0;
     this.firstFrameDeadlineAtMs = 0;
     this.reconnectEnabled = false;
+    this.qualityRestartPending = false;
     this.clearStopTimer();
 
     if (this.nativeRuntimeMayBeActive) {

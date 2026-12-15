@@ -72,7 +72,8 @@ export interface MoonlightRepositoryPort {
   ): boolean;
   commitMoonlightLocalRecords(
     lease: AccountSessionLease,
-    commits: MoonlightRepositoryCommit[]
+    commits: MoonlightRepositoryCommit[],
+    cleanupHostId?: string
   ): boolean;
   recordMoonlightQuarantine(
     lease: AccountSessionLease,
@@ -257,7 +258,7 @@ export class MoonlightRepository {
    * compensating a first committed row cannot cover process death.
    */
   upsertBatch(lease: AccountSessionLease,
-    mutations: MoonlightRepositoryBatchMutation[]): MoonlightRepositoryBatchResult {
+    mutations: MoonlightRepositoryBatchMutation[], cleanupHostId: string = ''): MoonlightRepositoryBatchResult {
     const captured: AccountSessionLease = cloneAccountSessionLease(lease);
     if (!this.leaseIsCurrent(captured)) {
       return batchResult(false, 'stale_lease', [], false);
@@ -334,7 +335,7 @@ export class MoonlightRepository {
     if (!this.leaseIsCurrent(captured)) {
       return batchResult(false, 'stale_lease', [], false);
     }
-    if (!this.port.commitMoonlightLocalRecords(captured, writes)) {
+    if (!this.port.commitMoonlightLocalRecords(captured, writes, cleanupHostId)) {
       return batchResult(false, this.leaseIsCurrent(captured) ?
         'local_write_failed' : 'stale_lease', [], false);
     }

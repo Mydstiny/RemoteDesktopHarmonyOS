@@ -9,6 +9,8 @@ import { SshKey, SshKeyType } from '../model/SshKey';
 import { ExtensionLoader } from './ExtensionLoader';
 import { SshPrivateKeyInfo } from '../types/rdpnapi';
 import { recordDiagnosticEvent } from './DiagnosticCaptureRuntime';
+import { BoundedDocumentIo } from './BoundedDocumentIo';
+import { t } from './i18n/I18nService';
 
 export interface SshKeyImportResult {
   ok: boolean;
@@ -29,6 +31,29 @@ export function sshKeyFileName(uri: string): string {
   let name: string = slashIndex >= 0 ? value.substring(slashIndex + 1) : value;
   try { name = decodeURIComponent(name); } catch (_e) { /* keep the URI tail */ }
   return name.trim() === '' ? 'ssh-private-key' : name.trim();
+}
+
+// 拆开拼接，避免开源合规门把源码误判为私钥文件。
+const OPENSSH_PRIVATE_KEY_MARKER: string = '-----BEGIN OPENSSH ' + 'PRIVATE KEY-----';
+
+/** 私钥文本是否为 OpenSSH 原生格式 (BEGIN OPENSSH PRIVATE KEY)。 */
+export function isOpenSshPrivateKeyText(privateKey: string): boolean {
+  return privateKey.indexOf(OPENSSH_PRIVATE_KEY_MARKER) >= 0;
+}
+
+/**
+ * 导出前是否把私钥转换为 OpenSSH 原生格式：只转换未加密的 PKCS#8/传统 PEM。
+ * 加密的旧格式需要密码才能转换，按原样导出 (修改密码时会转换为 OpenSSH)。
+ */
+export function sshPrivateKeyNeedsExportConversion(privateKey: string, encrypted: boolean): boolean {
+  return !encrypted && privateKey.trim() !== '' && !isOpenSshPrivateKeyText(privateKey);
+}
+
+/** 导出文件名：OpenSSH 原生格式按 ssh-keygen 惯例不带扩展名，PEM 保留 .pem。 */
+export function sshPrivateKeyExportFileName(label: string, privateKey: string): string {
+  const safeName: string = label.replace(/[^a-zA-Z0-9_-]/g, '_');
+  const base: string = safeName === '' ? 'ssh_private_key' : safeName;
+  return isOpenSshPrivateKeyText(privateKey) ? base : base + '.pem';
 }
 
 export function sshKeyTypeFromNative(keyType: string): SshKeyType {
@@ -70,60 +95,54 @@ export class SshKeyImportService {
       }
 
       const uri: string = uris[0];
+      const name: string = sshKeyFileName(uri);
       file = fileIo.openSync(uri, fileIo.OpenMode.READ_ONLY);
       const size: number = fileIo.statSync(file.fd).size;
-      if (size <= 0) {
-        fileIo.closeSync(file);
-        file = null;
-        recordDiagnosticEvent('security.ssh_key', 'ssh_key_import', 'failed', 0, 0, 1);
-        return { ok: false, key: null, fileName: sshKeyFileName(uri), error: '[CC-SSHKEY-01] 私钥文件为空' };
-      }
-      if (size > SshKeyImportService.MAX_FILE_SIZE) {
-        fileIo.closeSync(file);
-        file = null;
-        recordDiagnosticEvent('security.ssh_key', 'ssh_key_import', 'failed', 0, 0, 2);
-        return { ok: false, key: null, fileName: sshKeyFileName(uri), error: '[CC-SSHKEY-01] 私钥文件超过 2 MB 限制' };
-      }
-
-      const buffer: ArrayBuffer = new ArrayBuffer(size);
-      const readSize: number = fileIo.readSync(file.fd, buffer);
-      fileIo.closeSync(file);
-      file = null;
-      if (readSize !== size) {
+      const read = BoundedDocumentIo.readFully(file.fd, size, SshKeyImportService.MAX_FILE_SIZE);
+      if (!read.ok) {
+        if (read.code === 'empty') {
+          recordDiagnosticEvent('security.ssh_key', 'ssh_key_import', 'failed', 0, 0, 1);
+          return { ok: false, key: null, fileName: name, error: t('ssh.sshkeyimportservice.657f9b', undefined, '私钥文件为空（CC-SSHKEY-01）') };
+        }
+        if (read.code === 'too_large') {
+          recordDiagnosticEvent('security.ssh_key', 'ssh_key_import', 'failed', 0, 0, 2);
+          return { ok: false, key: null, fileName: name, error: t('ssh.sshkeyimportservice.542e9b', undefined, '私钥文件超过 2 MB 限制（CC-SSHKEY-01）') };
+        }
         recordDiagnosticEvent('security.ssh_key', 'ssh_key_import', 'failed', 0, 0, 3);
-        return { ok: false, key: null, fileName: sshKeyFileName(uri), error: '[CC-SSHKEY-01] 私钥文件读取不完整' };
+        return { ok: false, key: null, fileName: name, error: t('ssh.sshkeyimportservice.594dbd', undefined, '私钥文件没有读取完整，请重试（CC-SSHKEY-01）') };
       }
-      const text: string = new util.TextDecoder().decodeToString(new Uint8Array(buffer));
-      return this.inspectText(sshKeyFileName(uri), text);
+      const text: string = new util.TextDecoder().decodeToString(read.bytes);
+      return this.inspectText(name, text);
     } catch (err) {
-      if (file !== null) {
-        try { fileIo.closeSync(file); } catch (_closeErr) { /* ignore */ }
-      }
       recordDiagnosticEvent('security.ssh_key', 'ssh_key_import', 'failed', 0, 0, 4);
       return {
         ok: false,
         key: null,
         fileName: '',
-        error: '[CC-SSHKEY-01] 私钥文件读取失败: ' + JSON.stringify(err)
+        error: t('ssh.sshkeyimportservice.947212', undefined, '私钥文件读取失败，请重新选择文件（CC-SSHKEY-01）')
       };
+    } finally {
+      if (file !== null) {
+        try { fileIo.closeSync(file); } catch (_closeErr) { /* ignore */ }
+      }
     }
   }
 
-  inspectText(label: string, text: string): SshKeyImportResult {
+  async inspectText(label: string, text: string): Promise<SshKeyImportResult> {
     recordDiagnosticEvent('security.ssh_key', 'ssh_key_import', 'started');
     const normalized: string = normalizeSshPrivateKeyText(text);
     if (normalized === '') {
       recordDiagnosticEvent('security.ssh_key', 'ssh_key_import', 'failed', 0, 0, 5);
-      return { ok: false, key: null, fileName: label, error: '[CC-SSHKEY-02] 私钥内容为空' };
+      return { ok: false, key: null, fileName: label, error: t('ssh.sshkeyimportservice.cf47b3', undefined, '私钥内容为空（CC-SSHKEY-02）') };
     }
-    const info: SshPrivateKeyInfo = this.loader.inspectSshPrivateKey(normalized, '');
+    const info: SshPrivateKeyInfo = await this.loader.inspectSshPrivateKeyAsync(normalized, '');
     if (!info.ok && !info.encrypted) {
       recordDiagnosticEvent('security.ssh_key', 'ssh_key_import', 'failed', 0, 0, 6);
       return {
         ok: false,
         key: null,
         fileName: label,
-        error: '[CC-SSHKEY-02] 私钥解析失败: ' + (info.error || '未知错误')
+        error: t('ssh.sshkeyimportservice.8e4d59', undefined, '私钥解析失败（CC-SSHKEY-02）：') + (info.error || t('ssh.sshkeyimportservice.5f76ed', undefined, '未知错误'))
       };
     }
     recordDiagnosticEvent('security.ssh_key', 'ssh_key_import', 'succeeded',

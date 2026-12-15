@@ -10,7 +10,7 @@
 
 [![HarmonyOS NEXT](https://img.shields.io/badge/HarmonyOS-NEXT-147DFF?style=flat-square)](#连接你的工作空间) [![ArkTS + Rust + C++](https://img.shields.io/badge/ArkTS%20%2B%20Rust%20%2B%20C%2B%2B-Native-334155?style=flat-square)](docs/DEVELOPMENT.md) [![License: AGPL v3+](https://img.shields.io/badge/License-AGPL--3.0--or--later-2563EB?style=flat-square)](LICENSE) [![Open source compliance](https://github.com/Mydstiny/RemoteDesktopHarmonyOS/actions/workflows/open-source-compliance.yml/badge.svg?branch=main)](https://github.com/Mydstiny/RemoteDesktopHarmonyOS/actions/workflows/open-source-compliance.yml)
 
-[详细功能](#详细功能) · [使用指南](docs/app-store/USER_GUIDE.md) · [从源码构建](docs/DEVELOPMENT.md) · [反馈问题](https://github.com/Mydstiny/RemoteDesktopHarmonyOS/issues)
+[详细功能](#详细功能) · [使用指南](docs/app-store/USER_GUIDE.md) · [从源码构建](docs/DEVELOPMENT.md) · [版本与发布](https://github.com/Mydstiny/RemoteDesktopHarmonyOS/releases) · [反馈问题](https://github.com/Mydstiny/RemoteDesktopHarmonyOS/issues)
 
 </div>
 
@@ -82,13 +82,16 @@ cd RemoteDesktopHarmonyOS
 ```
 
 > [!NOTE]
-> 本仓库是 RemoteDesktop 的**开源免费版**源码（当前对应 **1.2.1**），包含全部远程连接协议与基础功能。仓库不提供预编译安装包；自行构建的 HAP 仅用于开发测试，不是 AppGallery 或生产分发安装包。
+> 本仓库是 RemoteDesktop 的**开源免费版**源码（当前对应 **1.3.4（1001019）**），包含全部远程连接协议与基础功能，不含付费功能、AI 功能和应用内购买。仓库不提供预编译安装包；自行构建的 HAP 仅用于开发测试，不是 AppGallery 或生产分发安装包。
 
 <details>
-<summary><strong>1.2.1 开源免费版</strong></summary>
+<summary><strong>1.3.4 开源免费版</strong></summary>
 
 - 包含 RDP、RustDesk、SSH/SFTP、VNC 与 Moonlight 全部连接协议和基础功能。
-- 1.2.0：全新视觉默认开启，SSH 与 PC 体验全面打磨。
+- 精简设置：只保留你常用的连接方式，首页随之调整，随时可以改回。
+- 连接中的设置跟随主机：在会话里修改的设置只影响当前主机，也可以应用到所有主机。
+- 网络唤醒（Wake-on-LAN）、RDP 多个共享文件夹、SSH 两步验证登录与跳板机选择已有主机。
+- Moonlight 自动识别手柄品牌、支持震动，串流中可调整分辨率。
 
 详细变更及历史版本说明见[使用指南](docs/app-store/USER_GUIDE.md)。
 
@@ -112,7 +115,7 @@ cd RemoteDesktopHarmonyOS
 - **文本与文件**：支持双向纯文本剪贴板，通过共享目录访问文件；显示、音频、输入和共享目录的可用性以当前会话为准。
 - **问题定位**：区分连接失败、客户端或网络中断与服务端返回的断线原因，便于反馈时说明问题发生在哪个阶段。
 
-画面大小、远端界面缩放与本地查看比例是不同设置。更详细的适配说明见 [RDP 状态文档](docs/RDP_STATUS.md)。
+画面大小、远端界面缩放与本地查看比例是不同设置。具体操作见[使用指南](docs/app-store/USER_GUIDE.md)。
 
 ### RustDesk
 
@@ -121,7 +124,7 @@ cd RemoteDesktopHarmonyOS
 - **主机配置**：管理远程设备 ID、认证信息与连接配置；使用自建服务时，按服务端要求配置 ID / Relay 和密钥信息。
 - **质量选择**：提供低延迟、均衡和最佳质量选项；编解码与后端监控按当前会话实际生效情况展示。
 - **远程操作**：接入视频、音频、键鼠输入与文本剪贴板；手机控制场景包含横竖屏、触控坐标和缩放适配。
-- **显示控制**：HarmonyOS PC 可按主机选择画面翻转方式。实验多画布模式可同时查看最多两块远端显示器，异常时回退到单画布。
+- **显示控制**：HarmonyOS PC 可按主机选择画面翻转方式；连接中可切换远端显示器与画质。
 - **文件能力**：按已确认的远端会话能力提供文件传输，具体入口与可用状态在连接后展示。
 
 地址簿登录、远程设备在线与中继授权是不同环节；地址簿登录成功并不等于远程会话已经可用。
@@ -135,7 +138,7 @@ cd RemoteDesktopHarmonyOS
 | 多标签与多窗格，宽屏下并行处理多个终端 | SFTP 双栏浏览，在本机与远端之间管理文件 |
 | 终端搜索、常用命令与配置档案 | 上传、下载、新建目录、重命名与删除 |
 | 广播输入、快捷键与独立焦点控制 | 传输中心集中查看进度，进行中的任务可取消 |
-| 端口转发与跳板连接配置 | 对保留的部分上传文件，按已确认位置安全续传 |
+| 端口转发、跳板机与按主机配置的 SOCKS5 / HTTP 代理 | 对保留的部分上传文件，按已确认位置安全续传 |
 
 在手机上，终端保持单任务操作路径；在平板和 PC 上，可利用宽屏布局同时查看多个终端。进入 SSH 会话后，通过顶部文件入口打开 SFTP，终端维护与文件管理可以在同一工作流程中完成。
 
@@ -146,6 +149,7 @@ cd RemoteDesktopHarmonyOS
 **连接已有的 VNC 桌面环境。** 添加主机时配置目标地址、端口、安全策略和可选网关。
 
 - **连接预检**：识别 TLS / 明文连接条件，在进入会话前确认服务器身份、证书和凭据。
+- **Mac 与常见服务端**：连接 macOS「屏幕共享」时可直接使用 Mac 账户登录；兼容 RealVNC、TigerVNC 的 RSA-AES 加密与多显示器切换。
 - **远程桌面**：提供画面、指针与键盘输入，按当前协议能力使用文本剪贴板。
 - **操控设置**：接入远程键盘及按协议保存的缩放、滚轮方向等偏好。
 - **信任管理**：首次连接或跨设备恢复后，重新核对服务器身份与本机信任提示。
@@ -181,6 +185,8 @@ RemoteDesktop 使用原生 ArkTS / ArkUI 界面，按窗口与设备形态组织
 **后台与画中画**：远程会话接入后台连接、系统媒体播控和返回应用后的画面恢复。有真实视频且设备支持时可使用画中画；后台持续运行仍受系统电量策略、窗口状态、用户开关与权限影响。
 
 **引导与退出**：首次使用教程按设备形态介绍操作方式，之后可从“设置 → 教程”重新查看。会话提供退出保护设置，可关闭快捷退出并保留明确的退出按钮。
+
+**精简设置与网络唤醒**：精简设置只保留你常用的连接方式，首页随之简化；支持为主机配置网络唤醒（Wake-on-LAN），连接前先唤醒远端电脑。
 
 ## 文件与剪贴板
 
@@ -218,7 +224,7 @@ SFTP 上传或下载开始后，可在传输状态区域取消任务；保留在
 
 备份提供导出、导入前预检、完整性检查与事务恢复，无效备份不会覆盖现有数据，恢复失败时会回滚。当前备份默认不导出登录令牌、密码、私钥、TOTP 密钥与设备信任，因此恢复主机记录后，部分认证信息仍需重新配置。
 
-备份仍可能包含敏感信息，请存放在可信位置。安全问题报告方式见[安全政策](SECURITY.md)。
+备份仍可能包含敏感信息，请存放在可信位置。数据处理说明见[隐私政策](docs/app-store/PRIVACY_POLICY.md)，安全问题报告方式见[安全政策](SECURITY.md)。
 
 ## 连接准备与常见问题
 
@@ -254,9 +260,9 @@ SFTP 上传或下载开始后，可在传输状态区域取消任务；保留在
 <details>
 <summary><strong>如何反馈连接失败或画面问题？</strong></summary>
 
-在 [Issues](https://github.com/Mydstiny/RemoteDesktopHarmonyOS/issues) 中说明应用版本、协议、设备类型、远端软件、操作步骤与错误阶段。应用支持在“设置 → 诊断日志”中抓取脱敏日志；分享前仍应检查并移除凭据、主机地址、证书、令牌和用户数据。
+在 [Issues](https://github.com/Mydstiny/RemoteDesktopHarmonyOS/issues) 或应用“设置 → 反馈”中说明应用版本、协议、设备类型、远端软件、操作步骤与错误阶段。应用支持脱敏诊断导出；分享前仍应检查并移除凭据、主机地址、证书、令牌和用户数据。
 
-安全漏洞请使用[私密报告渠道](SECURITY.md)。
+应用反馈页也提供畅联群聊二维码入口，可获取当前二维码并保存到相册。安全漏洞请使用[私密报告渠道](SECURITY.md)。
 
 </details>
 
@@ -277,7 +283,7 @@ SFTP 上传或下载开始后，可在传输状态区域取消任务；保留在
                   渲染 · 音频 · 输入桥接
 ```
 
-原生库覆盖 **ARM64 / x86_64**。开发基准为 **API 26**，应用兼容目标与 native ABI 工具链分别核对；具体环境与构建步骤见[开发指南](docs/DEVELOPMENT.md)。
+原生库面向 **ARM64（arm64-v8a）**。开发基准为 **API 26**，应用兼容目标与 native ABI 工具链分别核对；具体环境与构建步骤见[开发指南](docs/DEVELOPMENT.md)。
 
 ## 文档与参与
 
@@ -288,6 +294,7 @@ SFTP 上传或下载开始后，可在传输状态区域取消任务；保留在
 | 贡献代码或改进文档 | [贡献指南](CONTRIBUTING.md) |
 | 提交问题或功能建议 | [GitHub Issues](https://github.com/Mydstiny/RemoteDesktopHarmonyOS/issues) |
 | 私密报告安全问题 | [安全政策](SECURITY.md) |
+| 了解隐私与数据处理 | [隐私政策](docs/app-store/PRIVACY_POLICY.md) |
 
 欢迎贡献文档、问题复现和改进建议。反馈时请说明协议、设备类型、版本与复现步骤，并移除凭据、主机地址、证书和用户数据。
 

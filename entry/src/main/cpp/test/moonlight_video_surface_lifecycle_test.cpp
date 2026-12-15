@@ -458,6 +458,33 @@ RDP_TEST_CASE(moonlight_video_surface_lifecycle_rejects_stale_and_non_exact_rebi
                   MoonlightVideoSurfaceTransitionStatus::Stale);
 }
 
+RDP_TEST_CASE(moonlight_video_surface_lifecycle_accepts_only_a_newer_decoder_for_the_same_owner) {
+    auto port = std::make_shared<SurfaceFakeDecoderPort>();
+    const auto decoder = surfaceDecoderBinding({77U, 38U, 509U});
+    auto lifecycle = beginLifecycle(port, decoder.key);
+    const auto page = surfaceBinding(decoder, 2U, 7U);
+    RDP_ASSERT_EQ(lifecycle->bind(page).status, MoonlightVideoSurfaceTransitionStatus::Applied);
+    RDP_ASSERT_EQ(lifecycle->suspend(decoder.key, 3U,
+        MoonlightVideoSurfaceSuspendReason::Background, 1s).status, MoonlightVideoSurfaceTransitionStatus::Applied);
+    auto wrong = nextSurfaceBinding(page, 4U, MoonlightVideoSurfaceTarget::Pip);
+    wrong.decoder.decoderHandle += 100;
+    RDP_ASSERT_EQ(lifecycle->bind(wrong).status, MoonlightVideoSurfaceTransitionStatus::InvalidRequest);
+    wrong.decoder.decoderHandle = page.decoder.decoderHandle;
+    wrong.decoder.decoderGeneration--;
+    RDP_ASSERT_EQ(lifecycle->bind(wrong).status, MoonlightVideoSurfaceTransitionStatus::InvalidRequest);
+
+    auto replacement = nextSurfaceBinding(page, 4U, MoonlightVideoSurfaceTarget::Pip);
+    replacement.decoder.decoderHandle += 100;
+    replacement.decoder.decoderGeneration += 1U;
+    replacement.decoder.displayGeneration += 1U;
+    auto otherOwner = replacement;
+    ++otherOwner.decoder.key.ownerToken;
+    RDP_ASSERT_EQ(lifecycle->bind(otherOwner).status, MoonlightVideoSurfaceTransitionStatus::Stale);
+    RDP_ASSERT_EQ(lifecycle->bind(replacement).status, MoonlightVideoSurfaceTransitionStatus::Applied);
+    RDP_ASSERT_EQ(port->rebinds(), static_cast<std::size_t>(1U));
+    RDP_ASSERT_EQ(lifecycle->bind(replacement).status, MoonlightVideoSurfaceTransitionStatus::AlreadyApplied);
+}
+
 RDP_TEST_CASE(moonlight_video_surface_lifecycle_resize_preserves_binding_and_first_frame) {
     auto port = std::make_shared<SurfaceFakeDecoderPort>();
     const auto decoder = surfaceDecoderBinding({75U, 35U, 505U});

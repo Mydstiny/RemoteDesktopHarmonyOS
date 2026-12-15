@@ -46,6 +46,9 @@ constexpr std::size_t IDENTITY_PKCS8_MAX = 16 * 1024;
 constexpr std::size_t IDENTITY_SIGN_INPUT_MAX = 64 * 1024;
 constexpr std::size_t IDENTITY_INVENTORY_MAX = 256;
 constexpr std::uint64_t TWENTY_YEARS_SECONDS = 7305ULL * 24ULL * 60ULL * 60ULL;
+// Hosts judge this certificate by their own clock, and some reject one that is
+// not yet valid. A fresh identity must survive a host clock set behind ours.
+constexpr std::uint64_t CERTIFICATE_BACKDATE_SECONDS = 365ULL * 24ULL * 60ULL * 60ULL;
 
 std::atomic<std::uint64_t> g_secureCleanseCount {0};
 
@@ -327,9 +330,12 @@ bool generateRecord(const MoonlightIdentityMetadata& metadata,
                 nowSeconds) {
         return false;
     }
-    const std::time_t notBefore = static_cast<std::time_t>(nowSeconds);
+    const std::uint64_t notBeforeSeconds = nowSeconds > CERTIFICATE_BACKDATE_SECONDS
+        ? nowSeconds - CERTIFICATE_BACKDATE_SECONDS
+        : nowSeconds;
+    const std::time_t notBefore = static_cast<std::time_t>(notBeforeSeconds);
     const std::time_t notAfter =
-        static_cast<std::time_t>(nowSeconds + TWENTY_YEARS_SECONDS);
+        static_cast<std::time_t>(notBeforeSeconds + TWENTY_YEARS_SECONDS);
     ASN1_TIME* notBeforeTime = ASN1_TIME_set(nullptr, notBefore);
     ASN1_TIME* notAfterTime = ASN1_TIME_set(nullptr, notAfter);
     if (notBeforeTime == nullptr || notAfterTime == nullptr) {

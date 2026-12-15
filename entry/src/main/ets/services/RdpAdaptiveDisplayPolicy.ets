@@ -1,3 +1,4 @@
+import { t } from './i18n/I18nService';
 export type RdpRemoteUiScalePreference = 'auto' | '100' | '140' | '180';
 
 export type RdpDisplayFallbackReason =
@@ -27,6 +28,16 @@ export interface RdpAdaptiveDisplayResult {
   requestedUiScale: number;
   usesDpiScale: boolean;
   fallbackReason: RdpDisplayFallbackReason;
+}
+
+export interface RdpScaleOnlyLayout {
+  width: number;
+  height: number;
+  physicalWidthMm: number;
+  physicalHeightMm: number;
+  orientation: number;
+  desktopScaleFactor: number;
+  deviceScaleFactor: number;
 }
 
 export interface RdpConfirmedDesktopGeometry {
@@ -73,6 +84,28 @@ export const RDP_INPUT_STABILITY_DELAY_MS: number = 2000;
 export function shouldUseRdpPcAdaptiveDisplay(isDesktopDevice: boolean,
   resolutionId: string): boolean {
   return isDesktopDevice && resolutionId === 'auto';
+}
+
+/** Only a PC session follows its window, so only a PC recomputes the desktop when the Windows scale changes. */
+export function shouldUseRdpWindowLayoutForScaleChange(isDesktopDevice: boolean): boolean {
+  return isDesktopDevice;
+}
+
+/**
+ * A live Windows scale change on a phone or tablet: the desktop keeps its size. Physical millimetres stay unknown and
+ * the orientation follows the desktop's own shape, as on the request that created it.
+ */
+export function resolveRdpScaleOnlyLayout(desktopWidth: number, desktopHeight: number,
+  desktopScaleFactor: number, deviceScaleFactor: number): RdpScaleOnlyLayout {
+  return {
+    width: desktopWidth,
+    height: desktopHeight,
+    physicalWidthMm: 0,
+    physicalHeightMm: 0,
+    orientation: desktopWidth >= desktopHeight ? 0 : 90,
+    desktopScaleFactor,
+    deviceScaleFactor
+  };
 }
 
 /** PC auto starts conservatively then upgrades through Display Control. Fixed
@@ -269,12 +302,61 @@ export function resolveRdpRemoteUiScale(value: string, densityPixels: number): n
   return 180;
 }
 
+/** 标准 / 大 / 特大 are the free steps, stored as preset 100 / 140 / 180. */
+export function isRdpRemoteUiTierPercent(percent: number): boolean {
+  return percent === 100 || percent === 140 || percent === 180;
+}
+
+/**
+ * The Windows scale a free step asks for. Steps count up from what 自动 gives this screen, so on a high-density
+ * panel (自动 180%) 大 and 特大 are larger than 自动 instead of smaller or equal; they never go below the old
+ * fixed 140 / 180. A fixed desktop size has a 自动 of 100%, so its steps stay 100 / 140 / 180.
+ */
+export function rdpRemoteUiTierPercent(tierPercent: number, autoPercent: number): number {
+  const base: number = Math.max(100, Math.min(500, Number.isFinite(autoPercent) ? Math.round(autoPercent) : 100));
+  if (tierPercent === 140) { return Math.min(500, Math.max(140, Math.round(base * 1.25 / 5) * 5)); }
+  if (tierPercent === 180) { return Math.min(500, Math.max(180, Math.round(base * 1.5 / 5) * 5)); }
+  return base;
+}
+
+/** RDPEDISP allows only 100, 140 and 180 as the device scale; take the largest that does not exceed the desktop. */
+export function rdpDeviceScaleForDesktop(desktopPercent: number): number {
+  if (desktopPercent >= 180) { return 180; }
+  return desktopPercent >= 140 ? 140 : 100;
+}
+
+/** What 自动 resolves to: density-aware with 自适应 size, standard Windows DPI with a fixed size. */
+export function rdpRemoteUiAutoPercent(resolutionId: string, densityPixels: number): number {
+  return resolutionId === 'auto' ? resolveRdpRemoteUiScale('auto', densityPixels) : 100;
+}
+
+/** One line under the free steps: what the selection asks Windows for, and what 自动 is on this screen. */
+export function rdpRemoteUiScaleSummary(selection: string, desktopMode: string, desktopPercent: number,
+  autoPercent: number, tierBasePercent: number = autoPercent): string {
+  let current: number = autoPercent;
+  if (desktopMode === 'custom') {
+    current = desktopPercent;
+  } else if (selection !== 'auto') {
+    current = rdpRemoteUiTierPercent(Number(selection), tierBasePercent);
+  }
+  return t('rdp.rdpadaptivedisplaypolicy.9f4647', undefined, '当前 Windows ') + current.toString() + t('rdp.rdpadaptivedisplaypolicy.a934cd', undefined, '%（自动为 ') + autoPercent.toString() +
+    t('rdp.rdpadaptivedisplaypolicy.916d4c', undefined, '%）；大、特大在自动基础上放大，与本地画面缩放相互独立');
+}
+
+/** Short hint after the step's name in 设置 (one line). */
+export function rdpRemoteUiScaleHint(value: string): string {
+  const preference: RdpRemoteUiScalePreference = normalizeRdpRemoteUiScalePreference(value);
+  if (preference === 'auto') { return t('rdp.rdpadaptivedisplaypolicy.844b9f', undefined, '，按本机屏幕调整 Windows 字体与控件'); }
+  if (preference === '100') { return t('rdp.rdpadaptivedisplaypolicy.708c8c', undefined, '，与自动大小相同'); }
+  return t('rdp.rdpadaptivedisplaypolicy.8f5776', undefined, '，在自动的基础上放大 Windows 字体与控件');
+}
+
 export function rdpRemoteUiScaleLabel(value: string): string {
   const preference: RdpRemoteUiScalePreference = normalizeRdpRemoteUiScalePreference(value);
-  if (preference === '100') { return '标准'; }
-  if (preference === '140') { return '大'; }
-  if (preference === '180') { return '特大'; }
-  return '自动';
+  if (preference === '100') { return t('rdp.rdpcontrolcenter.8beedd', undefined, '标准'); }
+  if (preference === '140') { return t('rdp.rdpcontrolcenter.0889c3', undefined, '大'); }
+  if (preference === '180') { return t('rdp.rdpcontrolcenter.7a5c60', undefined, '特大'); }
+  return t('rdp.rdpcontrolcenter.4afad8', undefined, '自动');
 }
 
 function physicalMillimetres(pixels: number, densityDpi: number): number {

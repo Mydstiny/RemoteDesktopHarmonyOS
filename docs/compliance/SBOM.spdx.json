@@ -2,10 +2,10 @@
   "spdxVersion": "SPDX-2.3",
   "dataLicense": "CC0-1.0",
   "SPDXID": "SPDXRef-DOCUMENT",
-  "name": "RemoteDeskHarmonyOS-a0d4f18d2565412e0bebf28819b85411da3b15ed",
-  "documentNamespace": "https://github.com/Mydstiny/RemoteDesktopHarmonyOS/spdx/a0d4f18d2565412e0bebf28819b85411da3b15ed",
+  "name": "RemoteDesktopHarmonyOS-1.3.4-free",
+  "documentNamespace": "https://github.com/Mydstiny/RemoteDesktopHarmonyOS/spdx/1.3.4-free-20261215",
   "creationInfo": {
-    "created": "2026-09-04T03:13:36Z",
+    "created": "2026-12-15T04:30:00Z",
     "creators": [
       "Tool: scripts/generate_sbom.ps1",
       "Organization: RemoteDeskHarmonyOS"
@@ -15,7 +15,7 @@
     {
       "name": "RemoteDeskHarmonyOS",
       "SPDXID": "SPDXRef-Package-RemoteDeskHarmonyOS",
-      "versionInfo": "1.2.0",
+      "versionInfo": "1.3.4",
       "downloadLocation": "https://github.com/Mydstiny/RemoteDesktopHarmonyOS",
       "filesAnalyzed": false,
       "licenseConcluded": "AGPL-3.0-or-later",
@@ -133,6 +133,16 @@
       "copyrightText": "NOASSERTION"
     },
     {
+      "name": "block-buffer",
+      "SPDXID": "SPDXRef-Cargo-block-buffer-0.12.1",
+      "versionInfo": "0.12.1",
+      "downloadLocation": "registry+https://github.com/rust-lang/crates.io-index",
+      "filesAnalyzed": false,
+      "licenseConcluded": "MIT OR Apache-2.0",
+      "licenseDeclared": "MIT OR Apache-2.0",
+      "copyrightText": "NOASSERTION"
+    },
+    {
       "name": "byteorder",
       "SPDXID": "SPDXRef-Cargo-byteorder-1.5.0",
       "versionInfo": "1.5.0",
@@ -183,6 +193,16 @@
       "copyrightText": "NOASSERTION"
     },
     {
+      "name": "chacha20",
+      "SPDXID": "SPDXRef-Cargo-chacha20-0.10.2",
+      "versionInfo": "0.10.2",
+      "downloadLocation": "registry+https://github.com/rust-lang/crates.io-index",
+      "filesAnalyzed": false,
+      "licenseConcluded": "MIT OR Apache-2.0",
+      "licenseDeclared": "MIT OR Apache-2.0",
+      "copyrightText": "NOASSERTION"
+    },
+    {
       "name": "cipher",
       "SPDXID": "SPDXRef-Cargo-cipher-0.4.4",
       "versionInfo": "0.4.4",
@@ -200,6 +220,16 @@
       "filesAnalyzed": false,
       "licenseConcluded": "Apache-2.0",
       "licenseDeclared": "Apache-2.0",
+      "copyrightText": "NOASSERTION"
+    },
+    {
+      "name": "const-oid",
+      "SPDXID": "SPDXRef-Cargo-const-oid-0.10.2",
+      "versionInfo": "0.10.2",
+      "downloadLocation": "registry+https://github.com/rust-lang/crates.io-index",
+      "filesAnalyzed": false,
+      "licenseConcluded": "Apache-2.0 OR MIT",
+      "licenseDeclared": "Apache-2.0 OR MIT",
       "copyrightText": "NOASSERTION"
     },
     {
@@ -223,6 +253,16 @@
       "copyrightText": "NOASSERTION"
     },
     {
+      "name": "cpufeatures",
+      "SPDXID": "SPDXRef-Cargo-cpufeatures-0.3.1",
+      "versionInfo": "0.3.1",
+      "downloadLocation": "registry+https://github.com/rust-lang/crates.io-index",
+      "filesAnalyzed": false,
+      "licenseConcluded": "MIT OR Apache-2.0",
+      "licenseDeclared": "MIT OR Apache-2.0",
+      "copyrightText": "NOASSERTION"
+    },
+    {
       "name": "crossbeam-utils",
       "SPDXID": "SPDXRef-Cargo-crossbeam-utils-0.8.22",
       "versionInfo": "0.8.22",
@@ -236,6 +276,16 @@
       "name": "crypto-common",
       "SPDXID": "SPDXRef-Cargo-crypto-common-0.1.7",
       "versionInfo": "0.1.7",
+      "downloadLocation": "registry+https://github.com/rust-lang/crates.io-index",
+      "filesAnalyzed": false,
+      "licenseConcluded": "MIT OR Apache-2.0",
+      "licenseDeclared": "MIT OR Apache-2.0",
+      "copyrightText": "NOASSERTION"
+    },
+    {
+      "name": "crypto-common",
+      "SPDXID": "SPDXRef-Cargo-crypto-common-0.2.2",
+      "versionInfo": "0.2.2",
       "downloadLocation": "registry+https://github.com/rust-lang/crates.io-index",
       "filesAnalyzed": false,
       "licenseConcluded": "MIT OR Apache-2.0",
@@ -273,6 +323,16 @@
       "copyrightText": "NOASSERTION"
     },
     {
+      "name": "data-encoding",
+      "SPDXID": "SPDXRef-Cargo-data-encoding-2.11.1",
+      "versionInfo": "2.11.1",
+      "downloadLocation": "registry+https://github.com/rust-lang/crates.io-index",
+      "filesAnalyzed": false,
+      "licenseConcluded": "MIT",
+      "licenseDeclared": "MIT",
+      "copyrightText": "NOASSERTION"
+    },
+    {
       "name": "der",
       "SPDXID": "SPDXRef-Cargo-der-0.7.10",
       "versionInfo": "0.7.10",
@@ -286,6 +346,16 @@
       "name": "digest",
       "SPDXID": "SPDXRef-Cargo-digest-0.10.7",
       "versionInfo": "0.10.7",
+      "downloadLocation": "registry+https://github.com/rust-lang/crates.io-index",
+      "filesAnalyzed": false,
+      "licenseConcluded": "MIT OR Apache-2.0",
+      "licenseDeclared": "MIT OR Apache-2.0",
+      "copyrightText": "NOASSERTION"
+    },
+    {
+      "name": "digest",
+      "SPDXID": "SPDXRef-Cargo-digest-0.11.3",
+      "versionInfo": "0.11.3",
       "downloadLocation": "registry+https://github.com/rust-lang/crates.io-index",
       "filesAnalyzed": false,
       "licenseConcluded": "MIT OR Apache-2.0",
@@ -363,6 +433,26 @@
       "copyrightText": "NOASSERTION"
     },
     {
+      "name": "futures-task",
+      "SPDXID": "SPDXRef-Cargo-futures-task-0.3.34",
+      "versionInfo": "0.3.34",
+      "downloadLocation": "registry+https://github.com/rust-lang/crates.io-index",
+      "filesAnalyzed": false,
+      "licenseConcluded": "MIT OR Apache-2.0",
+      "licenseDeclared": "MIT OR Apache-2.0",
+      "copyrightText": "NOASSERTION"
+    },
+    {
+      "name": "futures-util",
+      "SPDXID": "SPDXRef-Cargo-futures-util-0.3.34",
+      "versionInfo": "0.3.34",
+      "downloadLocation": "registry+https://github.com/rust-lang/crates.io-index",
+      "filesAnalyzed": false,
+      "licenseConcluded": "MIT OR Apache-2.0",
+      "licenseDeclared": "MIT OR Apache-2.0",
+      "copyrightText": "NOASSERTION"
+    },
+    {
       "name": "generic-array",
       "SPDXID": "SPDXRef-Cargo-generic-array-0.14.7",
       "versionInfo": "0.14.7",
@@ -376,6 +466,16 @@
       "name": "getrandom",
       "SPDXID": "SPDXRef-Cargo-getrandom-0.2.17",
       "versionInfo": "0.2.17",
+      "downloadLocation": "registry+https://github.com/rust-lang/crates.io-index",
+      "filesAnalyzed": false,
+      "licenseConcluded": "MIT OR Apache-2.0",
+      "licenseDeclared": "MIT OR Apache-2.0",
+      "copyrightText": "NOASSERTION"
+    },
+    {
+      "name": "getrandom",
+      "SPDXID": "SPDXRef-Cargo-getrandom-0.4.3",
+      "versionInfo": "0.4.3",
       "downloadLocation": "registry+https://github.com/rust-lang/crates.io-index",
       "filesAnalyzed": false,
       "licenseConcluded": "MIT OR Apache-2.0",
@@ -413,6 +513,36 @@
       "copyrightText": "NOASSERTION"
     },
     {
+      "name": "http",
+      "SPDXID": "SPDXRef-Cargo-http-1.5.0",
+      "versionInfo": "1.5.0",
+      "downloadLocation": "registry+https://github.com/rust-lang/crates.io-index",
+      "filesAnalyzed": false,
+      "licenseConcluded": "MIT OR Apache-2.0",
+      "licenseDeclared": "MIT OR Apache-2.0",
+      "copyrightText": "NOASSERTION"
+    },
+    {
+      "name": "httparse",
+      "SPDXID": "SPDXRef-Cargo-httparse-1.10.1",
+      "versionInfo": "1.10.1",
+      "downloadLocation": "registry+https://github.com/rust-lang/crates.io-index",
+      "filesAnalyzed": false,
+      "licenseConcluded": "MIT OR Apache-2.0",
+      "licenseDeclared": "MIT OR Apache-2.0",
+      "copyrightText": "NOASSERTION"
+    },
+    {
+      "name": "hybrid-array",
+      "SPDXID": "SPDXRef-Cargo-hybrid-array-0.4.15",
+      "versionInfo": "0.4.15",
+      "downloadLocation": "registry+https://github.com/rust-lang/crates.io-index",
+      "filesAnalyzed": false,
+      "licenseConcluded": "MIT OR Apache-2.0",
+      "licenseDeclared": "MIT OR Apache-2.0",
+      "copyrightText": "NOASSERTION"
+    },
+    {
       "name": "inout",
       "SPDXID": "SPDXRef-Cargo-inout-0.1.4",
       "versionInfo": "0.1.4",
@@ -426,6 +556,16 @@
       "name": "itertools",
       "SPDXID": "SPDXRef-Cargo-itertools-0.13.0",
       "versionInfo": "0.13.0",
+      "downloadLocation": "registry+https://github.com/rust-lang/crates.io-index",
+      "filesAnalyzed": false,
+      "licenseConcluded": "MIT OR Apache-2.0",
+      "licenseDeclared": "MIT OR Apache-2.0",
+      "copyrightText": "NOASSERTION"
+    },
+    {
+      "name": "itoa",
+      "SPDXID": "SPDXRef-Cargo-itoa-1.0.18",
+      "versionInfo": "1.0.18",
       "downloadLocation": "registry+https://github.com/rust-lang/crates.io-index",
       "filesAnalyzed": false,
       "licenseConcluded": "MIT OR Apache-2.0",
@@ -714,6 +854,16 @@
     },
     {
       "name": "rand",
+      "SPDXID": "SPDXRef-Cargo-rand-0.10.3",
+      "versionInfo": "0.10.3",
+      "downloadLocation": "registry+https://github.com/rust-lang/crates.io-index",
+      "filesAnalyzed": false,
+      "licenseConcluded": "MIT OR Apache-2.0",
+      "licenseDeclared": "MIT OR Apache-2.0",
+      "copyrightText": "NOASSERTION"
+    },
+    {
+      "name": "rand",
       "SPDXID": "SPDXRef-Cargo-rand-0.8.6",
       "versionInfo": "0.8.6",
       "downloadLocation": "registry+https://github.com/rust-lang/crates.io-index",
@@ -726,6 +876,16 @@
       "name": "rand_chacha",
       "SPDXID": "SPDXRef-Cargo-rand-chacha-0.3.1",
       "versionInfo": "0.3.1",
+      "downloadLocation": "registry+https://github.com/rust-lang/crates.io-index",
+      "filesAnalyzed": false,
+      "licenseConcluded": "MIT OR Apache-2.0",
+      "licenseDeclared": "MIT OR Apache-2.0",
+      "copyrightText": "NOASSERTION"
+    },
+    {
+      "name": "rand_core",
+      "SPDXID": "SPDXRef-Cargo-rand-core-0.10.1",
+      "versionInfo": "0.10.1",
       "downloadLocation": "registry+https://github.com/rust-lang/crates.io-index",
       "filesAnalyzed": false,
       "licenseConcluded": "MIT OR Apache-2.0",
@@ -770,6 +930,16 @@
       "filesAnalyzed": false,
       "licenseConcluded": "MIT OR Apache-2.0",
       "licenseDeclared": "MIT OR Apache-2.0",
+      "copyrightText": "NOASSERTION"
+    },
+    {
+      "name": "ring",
+      "SPDXID": "SPDXRef-Cargo-ring-0.17.14",
+      "versionInfo": "0.17.14",
+      "downloadLocation": "registry+https://github.com/rust-lang/crates.io-index",
+      "filesAnalyzed": false,
+      "licenseConcluded": "Apache-2.0 AND ISC",
+      "licenseDeclared": "Apache-2.0 AND ISC",
       "copyrightText": "NOASSERTION"
     },
     {
@@ -820,6 +990,36 @@
       "filesAnalyzed": false,
       "licenseConcluded": "Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT",
       "licenseDeclared": "Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT",
+      "copyrightText": "NOASSERTION"
+    },
+    {
+      "name": "rustls",
+      "SPDXID": "SPDXRef-Cargo-rustls-0.23.46",
+      "versionInfo": "0.23.46",
+      "downloadLocation": "registry+https://github.com/rust-lang/crates.io-index",
+      "filesAnalyzed": false,
+      "licenseConcluded": "Apache-2.0 OR ISC OR MIT",
+      "licenseDeclared": "Apache-2.0 OR ISC OR MIT",
+      "copyrightText": "NOASSERTION"
+    },
+    {
+      "name": "rustls-pki-types",
+      "SPDXID": "SPDXRef-Cargo-rustls-pki-types-1.15.1",
+      "versionInfo": "1.15.1",
+      "downloadLocation": "registry+https://github.com/rust-lang/crates.io-index",
+      "filesAnalyzed": false,
+      "licenseConcluded": "MIT OR Apache-2.0",
+      "licenseDeclared": "MIT OR Apache-2.0",
+      "copyrightText": "NOASSERTION"
+    },
+    {
+      "name": "rustls-webpki",
+      "SPDXID": "SPDXRef-Cargo-rustls-webpki-0.103.15",
+      "versionInfo": "0.103.15",
+      "downloadLocation": "registry+https://github.com/rust-lang/crates.io-index",
+      "filesAnalyzed": false,
+      "licenseConcluded": "ISC",
+      "licenseDeclared": "ISC",
       "copyrightText": "NOASSERTION"
     },
     {
@@ -876,6 +1076,16 @@
       "name": "serde_derive",
       "SPDXID": "SPDXRef-Cargo-serde-derive-1.0.228",
       "versionInfo": "1.0.228",
+      "downloadLocation": "registry+https://github.com/rust-lang/crates.io-index",
+      "filesAnalyzed": false,
+      "licenseConcluded": "MIT OR Apache-2.0",
+      "licenseDeclared": "MIT OR Apache-2.0",
+      "copyrightText": "NOASSERTION"
+    },
+    {
+      "name": "sha1",
+      "SPDXID": "SPDXRef-Cargo-sha1-0.11.0",
+      "versionInfo": "0.11.0",
       "downloadLocation": "registry+https://github.com/rust-lang/crates.io-index",
       "filesAnalyzed": false,
       "licenseConcluded": "MIT OR Apache-2.0",
@@ -950,6 +1160,16 @@
       "filesAnalyzed": false,
       "licenseConcluded": "Apache-2.0 OR MIT",
       "licenseDeclared": "Apache-2.0 OR MIT",
+      "copyrightText": "NOASSERTION"
+    },
+    {
+      "name": "slab",
+      "SPDXID": "SPDXRef-Cargo-slab-0.4.12",
+      "versionInfo": "0.4.12",
+      "downloadLocation": "registry+https://github.com/rust-lang/crates.io-index",
+      "filesAnalyzed": false,
+      "licenseConcluded": "MIT",
+      "licenseDeclared": "MIT",
       "copyrightText": "NOASSERTION"
     },
     {
@@ -1063,6 +1283,26 @@
       "copyrightText": "NOASSERTION"
     },
     {
+      "name": "tokio-rustls",
+      "SPDXID": "SPDXRef-Cargo-tokio-rustls-0.26.6",
+      "versionInfo": "0.26.6",
+      "downloadLocation": "registry+https://github.com/rust-lang/crates.io-index",
+      "filesAnalyzed": false,
+      "licenseConcluded": "MIT OR Apache-2.0",
+      "licenseDeclared": "MIT OR Apache-2.0",
+      "copyrightText": "NOASSERTION"
+    },
+    {
+      "name": "tokio-tungstenite",
+      "SPDXID": "SPDXRef-Cargo-tokio-tungstenite-0.30.0",
+      "versionInfo": "0.30.0",
+      "downloadLocation": "registry+https://github.com/rust-lang/crates.io-index",
+      "filesAnalyzed": false,
+      "licenseConcluded": "MIT",
+      "licenseDeclared": "MIT",
+      "copyrightText": "NOASSERTION"
+    },
+    {
       "name": "tokio-util",
       "SPDXID": "SPDXRef-Cargo-tokio-util-0.7.19",
       "versionInfo": "0.7.19",
@@ -1123,6 +1363,16 @@
       "copyrightText": "NOASSERTION"
     },
     {
+      "name": "tungstenite",
+      "SPDXID": "SPDXRef-Cargo-tungstenite-0.30.0",
+      "versionInfo": "0.30.0",
+      "downloadLocation": "registry+https://github.com/rust-lang/crates.io-index",
+      "filesAnalyzed": false,
+      "licenseConcluded": "MIT OR Apache-2.0",
+      "licenseDeclared": "MIT OR Apache-2.0",
+      "copyrightText": "NOASSERTION"
+    },
+    {
       "name": "typenum",
       "SPDXID": "SPDXRef-Cargo-typenum-1.20.1",
       "versionInfo": "1.20.1",
@@ -1173,6 +1423,16 @@
       "copyrightText": "NOASSERTION"
     },
     {
+      "name": "untrusted",
+      "SPDXID": "SPDXRef-Cargo-untrusted-0.9.0",
+      "versionInfo": "0.9.0",
+      "downloadLocation": "registry+https://github.com/rust-lang/crates.io-index",
+      "filesAnalyzed": false,
+      "licenseConcluded": "ISC",
+      "licenseDeclared": "ISC",
+      "copyrightText": "NOASSERTION"
+    },
+    {
       "name": "version_check",
       "SPDXID": "SPDXRef-Cargo-version-check-0.9.5",
       "versionInfo": "0.9.5",
@@ -1190,6 +1450,26 @@
       "filesAnalyzed": false,
       "licenseConcluded": "Apache-2.0 OR MIT",
       "licenseDeclared": "Apache-2.0 OR MIT",
+      "copyrightText": "NOASSERTION"
+    },
+    {
+      "name": "webpki-roots",
+      "SPDXID": "SPDXRef-Cargo-webpki-roots-0.26.11",
+      "versionInfo": "0.26.11",
+      "downloadLocation": "registry+https://github.com/rust-lang/crates.io-index",
+      "filesAnalyzed": false,
+      "licenseConcluded": "CDLA-Permissive-2.0",
+      "licenseDeclared": "CDLA-Permissive-2.0",
+      "copyrightText": "NOASSERTION"
+    },
+    {
+      "name": "webpki-roots",
+      "SPDXID": "SPDXRef-Cargo-webpki-roots-1.0.9",
+      "versionInfo": "1.0.9",
+      "downloadLocation": "registry+https://github.com/rust-lang/crates.io-index",
+      "filesAnalyzed": false,
+      "licenseConcluded": "CDLA-Permissive-2.0",
+      "licenseDeclared": "CDLA-Permissive-2.0",
       "copyrightText": "NOASSERTION"
     },
     {
@@ -1293,6 +1573,26 @@
       "copyrightText": "NOASSERTION"
     },
     {
+      "name": "atomic-waker",
+      "SPDXID": "SPDXRef-Cargo-atomic-waker-1.1.2",
+      "versionInfo": "1.1.2",
+      "downloadLocation": "registry+https://github.com/rust-lang/crates.io-index",
+      "filesAnalyzed": false,
+      "licenseConcluded": "Apache-2.0 OR MIT",
+      "licenseDeclared": "Apache-2.0 OR MIT",
+      "copyrightText": "NOASSERTION"
+    },
+    {
+      "name": "concurrent-queue",
+      "SPDXID": "SPDXRef-Cargo-concurrent-queue-2.5.0",
+      "versionInfo": "2.5.0",
+      "downloadLocation": "registry+https://github.com/rust-lang/crates.io-index",
+      "filesAnalyzed": false,
+      "licenseConcluded": "Apache-2.0 OR MIT",
+      "licenseDeclared": "Apache-2.0 OR MIT",
+      "copyrightText": "NOASSERTION"
+    },
+    {
       "name": "RustDesk-protocol",
       "SPDXID": "SPDXRef-Native-RustDesk-protocol",
       "versionInfo": "93d064a9b0eb58ab94db88ff727a877ef773c0d8",
@@ -1305,7 +1605,7 @@
     {
       "name": "FreeRDP-WinPR",
       "SPDXID": "SPDXRef-Native-FreeRDP-WinPR",
-      "versionInfo": "dae8276ac7361b8d14f7b87d41163fe03dbb944e+tree.24a880d801892e3d6f1b8c78534e51eaeca8b0d8",
+      "versionInfo": "5a10d7b6b79a2fbc62e8eba77085cd356dc303a6+tree.35b8832f69e7a3d7a24ffcc8520a178bc9b9985c",
       "downloadLocation": "https://github.com/Mydstiny/RemoteDesktopHarmonyOS",
       "filesAnalyzed": false,
       "licenseConcluded": "Apache-2.0",
@@ -1325,22 +1625,30 @@
     {
       "name": "FFmpeg",
       "SPDXID": "SPDXRef-Native-FFmpeg",
-      "versionInfo": "bundled-ohos",
-      "downloadLocation": "https://ffmpeg.org/",
+      "versionInfo": "8.1.2",
+      "downloadLocation": "https://github.com/FFmpeg/FFmpeg",
       "filesAnalyzed": false,
       "licenseConcluded": "LGPL-2.1-or-later",
       "licenseDeclared": "LGPL-2.1-or-later",
-      "copyrightText": "See THIRD_PARTY_NOTICES.md"
+      "copyrightText": "See THIRD_PARTY_NOTICES.md",
+      "comment": "ARM64 source commit 38b88335f99e76ed89ff3c93f877fdefce736c13 and archive SHA-256 2ae7e42343cfffb811d15cfe98b6d005f082595fcdf034d30a4ff90cfed9f9c6; retained x86_64 profile uses the original 8.1.2 release archive. Per-ABI profiles and identities: docs/compliance/FFMPEG_OHOS_PROVENANCE.md and BUILD_METADATA.json. Codec runtime/production acceptance is separate."
     },
     {
       "name": "libssh2",
       "SPDXID": "SPDXRef-Native-libssh2",
       "versionInfo": "1.11.1",
-      "downloadLocation": "https://www.libssh2.org/",
+      "downloadLocation": "https://libssh2.org/download/libssh2-1.11.1.tar.gz",
       "filesAnalyzed": false,
+      "checksums": [
+        {
+          "algorithm": "SHA256",
+          "checksumValue": "d9ec76cbe34db98eec3539fe2c899d26b0c837cb3eb466a56b0f109cabf658f7"
+        }
+      ],
       "licenseConcluded": "BSD-3-Clause",
       "licenseDeclared": "BSD-3-Clause",
-      "copyrightText": "See THIRD_PARTY_NOTICES.md"
+      "copyrightText": "See libs/libssh2/install/share/doc/libssh2/COPYING",
+      "comment": "ARM64 OpenSSL ECDSA backport uses upstream commit 3186a1a7ce972cf6f457ee45d0e1351c3c88d74c and the local EC public-key buffer correction. See docs/compliance/LIBSSH2_OHOS_PROVENANCE.md and the ARM64 BUILD_METADATA.json."
     },
     {
       "name": "Mbed-TLS",
@@ -1355,7 +1663,7 @@
     {
       "name": "Opus",
       "SPDXID": "SPDXRef-Native-Opus",
-      "versionInfo": "bundled-ohos-fixed-point",
+      "versionInfo": "1.5.2-ohos-fixed-point",
       "downloadLocation": "https://opus-codec.org/",
       "filesAnalyzed": false,
       "licenseConcluded": "BSD-3-Clause",
@@ -1438,7 +1746,7 @@
           "referenceLocator": "pkg:github/moonlight-stream/moonlight-common-c@e41355ea01670fd4c830b384009d31dd0339a705"
         }
       ],
-      "comment": "Exact unmodified source snapshot; repository=https://github.com/moonlight-stream/moonlight-common-c; revision=e41355ea01670fd4c830b384009d31dd0339a705; tree=405b39fdc543dceb7644bdcda65e1bb4c7a28ab2; contentManifestSha256=63074450596d46d1dc48e80f23f44d6ee909cee8b2a650a6c00fb8fdfefa3cc2"
+      "comment": "Exact unmodified source snapshot; repository=https://github.com/moonlight-stream/moonlight-common-c; revision=e41355ea01670fd4c830b384009d31dd0339a705; tree=405b39fdc543dceb7644bdcda65e1bb4c7a28ab2; contentManifestSha256=63074450596d46d1dc48e80f23f44d6ee909cee8b2a650a6c00fb8fdfefa3cc2; packaged in librdpnapi.so and libremotedesk_moonlight_secondary.so on ARM64"
     },
     {
       "name": "Moonlight ENet fork",
@@ -1498,34 +1806,43 @@
       "comment": "Official app/res/moonlight.svg originalSha256=6fd0ee4fe5b4aad5abaa5d5c9acb9f7d1bda0abadfe9d1582115de9b4ba16aa2; packaged deterministic monochrome tintable transform; geometry and trademark boundary documented in docs/compliance/MOONLIGHT_ICON_PROVENANCE.md"
     },
     {
-      "name": "libfido2-ohos-custom-io",
-      "SPDXID": "SPDXRef-Package-ProFido-libfido2",
-      "versionInfo": "1.17.0",
-      "downloadLocation": "https://developers.yubico.com/libfido2/Releases/libfido2-1.17.0.tar.gz",
+      "name": "libjpeg-turbo-ohos",
+      "SPDXID": "SPDXRef-Package-VncJpeg-libjpeg-turbo",
+      "versionInfo": "3.2.1",
+      "downloadLocation": "https://github.com/libjpeg-turbo/libjpeg-turbo/releases/download/3.2.1/libjpeg-turbo-3.2.1.tar.gz",
       "filesAnalyzed": true,
       "packageVerificationCode": {
-        "packageVerificationCodeValue": "8280f4d392a5933b8f4b35fd00ee165e4a8656b7"
+        "packageVerificationCodeValue": "fecd2c4fa51ed2791843e7e9799d5b0cc58408cb"
       },
-      "licenseConcluded": "BSD-2-Clause AND ISC AND LicenseRef-Public-Domain",
-      "licenseDeclared": "BSD-2-Clause AND ISC AND LicenseRef-Public-Domain",
-      "copyrightText": "See libs/fido2-ohos/*/licenses/",
-      "sourceInfo": "Pinned source archive SHA256=c1012c8871d71b65872fd5ff1a9d6b0838a55683a03e85ba97479ce57129c736; complete patch identities in docs/compliance/FIDO2_DEPENDENCIES.lock.json",
-      "comment": "Analyzed files are the shipped OHOS headers, static archives and notices for both ABIs. Debug capability probe only; excluded from Release linking. Per-ABI build/input hashes in libs/fido2-ohos/*/manifest.json."
+      "licenseConcluded": "BSD-3-Clause AND IJG AND Zlib AND BSD-2-Clause AND libpng-2.0 AND MIT AND LicenseRef-ICC-Profile-2015",
+      "licenseDeclared": "BSD-3-Clause AND IJG AND Zlib AND BSD-2-Clause AND libpng-2.0 AND MIT AND LicenseRef-ICC-Profile-2015",
+      "copyrightText": "See libs/jpeg-turbo-ohos/*/licenses/ and the unmodified signed source archive",
+      "sourceInfo": "Signed release archive SHA256=c27ad72a68da151177929aa969ae773a2da5ac2af9ce946079314fdac8cece7f; revision=7b4993786d856cbccabfc0ed2f923ba000e326cc; signing primary key=0338C8D8D9FDA62CF9C421BD7EC2DBB6F4DBF434",
+      "comment": "Shipped static archives include the pinned libspng/private prefixed zlib code. Source-only test ICC profiles retain their separate MIT/ICC notices; they are not linked into the HAP."
     },
     {
-      "name": "libcbor-ohos-custom-io",
-      "SPDXID": "SPDXRef-Package-ProFido-libcbor",
-      "versionInfo": "0.14.0",
-      "downloadLocation": "https://github.com/PJK/libcbor/archive/refs/tags/v0.14.0.tar.gz",
-      "filesAnalyzed": true,
-      "packageVerificationCode": {
-        "packageVerificationCodeValue": "613a4bb6c1ba900289a265624c91a0856c768b78"
-      },
-      "licenseConcluded": "MIT",
-      "licenseDeclared": "MIT",
-      "copyrightText": "See libs/fido2-ohos/*/licenses/",
-      "sourceInfo": "Pinned source archive SHA256=a8c1516e741562cf95aa4479c64916c3d4d2623e24fdc35e414e2320e7300aae; complete patch identities in docs/compliance/FIDO2_DEPENDENCIES.lock.json",
-      "comment": "Analyzed files are the shipped OHOS headers, static archives and notices for both ABIs. Debug capability probe only; excluded from Release linking. Per-ABI build/input hashes in libs/fido2-ohos/*/manifest.json."
+      "name": "libspng-bundled-in-libjpeg-turbo",
+      "SPDXID": "SPDXRef-Package-VncJpeg-libspng",
+      "versionInfo": "0.7.4",
+      "downloadLocation": "https://github.com/libjpeg-turbo/libjpeg-turbo/releases/download/3.2.1/libjpeg-turbo-3.2.1.tar.gz",
+      "filesAnalyzed": false,
+      "licenseConcluded": "BSD-2-Clause AND libpng-2.0",
+      "licenseDeclared": "BSD-2-Clause AND libpng-2.0",
+      "copyrightText": "See retained original src/spng notices",
+      "sourceInfo": "Contained in parent signed source archive SHA256=c27ad72a68da151177929aa969ae773a2da5ac2af9ce946079314fdac8cece7f; path=src/spng",
+      "comment": "Not a separately downloaded or independently patched library. Byte-level outputs are analyzed by the containing JPEG package."
+    },
+    {
+      "name": "zlib-bundled-in-libjpeg-turbo",
+      "SPDXID": "SPDXRef-Package-VncJpeg-zlib",
+      "versionInfo": "1.3.2",
+      "downloadLocation": "https://github.com/libjpeg-turbo/libjpeg-turbo/releases/download/3.2.1/libjpeg-turbo-3.2.1.tar.gz",
+      "filesAnalyzed": false,
+      "licenseConcluded": "Zlib",
+      "licenseDeclared": "Zlib",
+      "copyrightText": "See retained original src/spng/zlib notices",
+      "sourceInfo": "Contained in parent signed source archive SHA256=c27ad72a68da151177929aa969ae773a2da5ac2af9ce946079314fdac8cece7f; path=src/spng/zlib",
+      "comment": "Not a separately downloaded or independently patched library. Byte-level outputs are analyzed by the containing JPEG package."
     }
   ],
   "files": [
@@ -7898,1679 +8215,532 @@
       "comment": "repository=https://github.com/moonlight-stream/moonlight-common-c; revision=e41355ea01670fd4c830b384009d31dd0339a705; tree=405b39fdc543dceb7644bdcda65e1bb4c7a28ab2"
     },
     {
-      "fileName": "./libs/fido2-ohos/arm64-v8a/include/fido/bio.h",
-      "SPDXID": "SPDXRef-File-ProFido-cd75c840c265ad10bdf2893c",
-      "fileTypes": [
-        "SOURCE"
-      ],
-      "checksums": [
-        {
-          "algorithm": "SHA1",
-          "checksumValue": "4ab6c815e2919dd836e0cc42d2a8d50475cf7631"
-        },
-        {
-          "algorithm": "SHA256",
-          "checksumValue": "20ec9369248f978f9274b07bde446e8b1bcbeb552de038dfe2a68d01fdaabf53"
-        }
-      ],
-      "licenseConcluded": "BSD-2-Clause AND ISC AND LicenseRef-Public-Domain",
-      "licenseInfoInFiles": [
-        "BSD-2-Clause AND ISC AND LicenseRef-Public-Domain"
-      ],
-      "copyrightText": "See adjacent full upstream licenses and libfido2 source notices"
-    },
-    {
-      "fileName": "./libs/fido2-ohos/arm64-v8a/include/fido/config.h",
-      "SPDXID": "SPDXRef-File-ProFido-a39ef2c76a69a8327ad94f82",
-      "fileTypes": [
-        "SOURCE"
-      ],
-      "checksums": [
-        {
-          "algorithm": "SHA1",
-          "checksumValue": "e1400ec7b2d4b106a33cc8dc9910ca4f597135ec"
-        },
-        {
-          "algorithm": "SHA256",
-          "checksumValue": "0511e06d95bc53d72f3b6d75b4e84e93a0d0e02571c77b3d184972625ad038b3"
-        }
-      ],
-      "licenseConcluded": "BSD-2-Clause AND ISC AND LicenseRef-Public-Domain",
-      "licenseInfoInFiles": [
-        "BSD-2-Clause AND ISC AND LicenseRef-Public-Domain"
-      ],
-      "copyrightText": "See adjacent full upstream licenses and libfido2 source notices"
-    },
-    {
-      "fileName": "./libs/fido2-ohos/arm64-v8a/include/fido/credman.h",
-      "SPDXID": "SPDXRef-File-ProFido-ab132d1d342edee803442ded",
-      "fileTypes": [
-        "SOURCE"
-      ],
-      "checksums": [
-        {
-          "algorithm": "SHA1",
-          "checksumValue": "caf6bd7a3115b39d44ad1c6557d48cbd294bb489"
-        },
-        {
-          "algorithm": "SHA256",
-          "checksumValue": "77914744f7ecc67dd3cebe55b833526cc5ca3cd33d2edde3950508ab3bf0823b"
-        }
-      ],
-      "licenseConcluded": "BSD-2-Clause AND ISC AND LicenseRef-Public-Domain",
-      "licenseInfoInFiles": [
-        "BSD-2-Clause AND ISC AND LicenseRef-Public-Domain"
-      ],
-      "copyrightText": "See adjacent full upstream licenses and libfido2 source notices"
-    },
-    {
-      "fileName": "./libs/fido2-ohos/arm64-v8a/include/fido/eddsa.h",
-      "SPDXID": "SPDXRef-File-ProFido-a7ae84710386b8df6d2f61f9",
-      "fileTypes": [
-        "SOURCE"
-      ],
-      "checksums": [
-        {
-          "algorithm": "SHA1",
-          "checksumValue": "fe721c08569f1e9826acd6a72fa987522dcb2f54"
-        },
-        {
-          "algorithm": "SHA256",
-          "checksumValue": "010a3105ee147fdb85525875f3c6e2aa4b4f8bd9b91fa8728df691ef38f4cbd2"
-        }
-      ],
-      "licenseConcluded": "BSD-2-Clause AND ISC AND LicenseRef-Public-Domain",
-      "licenseInfoInFiles": [
-        "BSD-2-Clause AND ISC AND LicenseRef-Public-Domain"
-      ],
-      "copyrightText": "See adjacent full upstream licenses and libfido2 source notices"
-    },
-    {
-      "fileName": "./libs/fido2-ohos/arm64-v8a/include/fido/err.h",
-      "SPDXID": "SPDXRef-File-ProFido-fd3a1bd4813d8d8d12937873",
-      "fileTypes": [
-        "SOURCE"
-      ],
-      "checksums": [
-        {
-          "algorithm": "SHA1",
-          "checksumValue": "6d16258f01094f2725fe0275c3a3f9d2fd568802"
-        },
-        {
-          "algorithm": "SHA256",
-          "checksumValue": "a9c2353fe8b8d17105b4964eea4bc163d60847ca71508850aa049c5220d6152d"
-        }
-      ],
-      "licenseConcluded": "BSD-2-Clause AND ISC AND LicenseRef-Public-Domain",
-      "licenseInfoInFiles": [
-        "BSD-2-Clause AND ISC AND LicenseRef-Public-Domain"
-      ],
-      "copyrightText": "See adjacent full upstream licenses and libfido2 source notices"
-    },
-    {
-      "fileName": "./libs/fido2-ohos/arm64-v8a/include/fido/es256.h",
-      "SPDXID": "SPDXRef-File-ProFido-6e1eea213db22fc9549e0bcb",
-      "fileTypes": [
-        "SOURCE"
-      ],
-      "checksums": [
-        {
-          "algorithm": "SHA1",
-          "checksumValue": "7e531072312b1c1a1c4329397f02cc8d9d0a4163"
-        },
-        {
-          "algorithm": "SHA256",
-          "checksumValue": "6b4f54c37206fc7361f5431f05bad36434d89e62687129095a791805898ea15c"
-        }
-      ],
-      "licenseConcluded": "BSD-2-Clause AND ISC AND LicenseRef-Public-Domain",
-      "licenseInfoInFiles": [
-        "BSD-2-Clause AND ISC AND LicenseRef-Public-Domain"
-      ],
-      "copyrightText": "See adjacent full upstream licenses and libfido2 source notices"
-    },
-    {
-      "fileName": "./libs/fido2-ohos/arm64-v8a/include/fido/es384.h",
-      "SPDXID": "SPDXRef-File-ProFido-842fb7ef44d3db2b482172c2",
-      "fileTypes": [
-        "SOURCE"
-      ],
-      "checksums": [
-        {
-          "algorithm": "SHA1",
-          "checksumValue": "af7a3e334b43395f9e7691c805525b33d37b72e9"
-        },
-        {
-          "algorithm": "SHA256",
-          "checksumValue": "0f8680029819af12f22626c927fc611e46cf9534dc883df8945e631d71d9d7b4"
-        }
-      ],
-      "licenseConcluded": "BSD-2-Clause AND ISC AND LicenseRef-Public-Domain",
-      "licenseInfoInFiles": [
-        "BSD-2-Clause AND ISC AND LicenseRef-Public-Domain"
-      ],
-      "copyrightText": "See adjacent full upstream licenses and libfido2 source notices"
-    },
-    {
-      "fileName": "./libs/fido2-ohos/arm64-v8a/include/fido/param.h",
-      "SPDXID": "SPDXRef-File-ProFido-0d62c2d5eefe37ec98515cb8",
-      "fileTypes": [
-        "SOURCE"
-      ],
-      "checksums": [
-        {
-          "algorithm": "SHA1",
-          "checksumValue": "c1ac720f9b3cb686df9b41301042915ffafcaf09"
-        },
-        {
-          "algorithm": "SHA256",
-          "checksumValue": "54ac262627c8524877eeee6b4c99230a6bb30a548d3a4aa16e3cb08f94c05085"
-        }
-      ],
-      "licenseConcluded": "BSD-2-Clause AND ISC AND LicenseRef-Public-Domain",
-      "licenseInfoInFiles": [
-        "BSD-2-Clause AND ISC AND LicenseRef-Public-Domain"
-      ],
-      "copyrightText": "See adjacent full upstream licenses and libfido2 source notices"
-    },
-    {
-      "fileName": "./libs/fido2-ohos/arm64-v8a/include/fido/rs256.h",
-      "SPDXID": "SPDXRef-File-ProFido-8969373aadbfb0ac86a1645e",
-      "fileTypes": [
-        "SOURCE"
-      ],
-      "checksums": [
-        {
-          "algorithm": "SHA1",
-          "checksumValue": "70d124ab01c4ff9a6dcf34fb5b8ce8424081cec5"
-        },
-        {
-          "algorithm": "SHA256",
-          "checksumValue": "a18c5a715548f3d0d7374d8dcc87b95c5f2d1b9a92a55bbfe53e729da0219256"
-        }
-      ],
-      "licenseConcluded": "BSD-2-Clause AND ISC AND LicenseRef-Public-Domain",
-      "licenseInfoInFiles": [
-        "BSD-2-Clause AND ISC AND LicenseRef-Public-Domain"
-      ],
-      "copyrightText": "See adjacent full upstream licenses and libfido2 source notices"
-    },
-    {
-      "fileName": "./libs/fido2-ohos/arm64-v8a/include/fido/types.h",
-      "SPDXID": "SPDXRef-File-ProFido-d0f19f9a957da931e58388c9",
-      "fileTypes": [
-        "SOURCE"
-      ],
-      "checksums": [
-        {
-          "algorithm": "SHA1",
-          "checksumValue": "5b096f11693c3086a7545ef59957b169bd8c1472"
-        },
-        {
-          "algorithm": "SHA256",
-          "checksumValue": "698e43bcd39bd22cbb3b11bf112256183f0575ebf36871ec403f461bba72cc6a"
-        }
-      ],
-      "licenseConcluded": "BSD-2-Clause AND ISC AND LicenseRef-Public-Domain",
-      "licenseInfoInFiles": [
-        "BSD-2-Clause AND ISC AND LicenseRef-Public-Domain"
-      ],
-      "copyrightText": "See adjacent full upstream licenses and libfido2 source notices"
-    },
-    {
-      "fileName": "./libs/fido2-ohos/arm64-v8a/include/fido.h",
-      "SPDXID": "SPDXRef-File-ProFido-58f589c3d6b3b768edbcad19",
-      "fileTypes": [
-        "SOURCE"
-      ],
-      "checksums": [
-        {
-          "algorithm": "SHA1",
-          "checksumValue": "31315319f6f2242c3a75e7444b2c465e9fd3fb22"
-        },
-        {
-          "algorithm": "SHA256",
-          "checksumValue": "38b3b53dae4b0c0dc612b2490e0de86100037e4b84ec4da8eb23ea0d10469936"
-        }
-      ],
-      "licenseConcluded": "BSD-2-Clause AND ISC AND LicenseRef-Public-Domain",
-      "licenseInfoInFiles": [
-        "BSD-2-Clause AND ISC AND LicenseRef-Public-Domain"
-      ],
-      "copyrightText": "See adjacent full upstream licenses and libfido2 source notices"
-    },
-    {
-      "fileName": "./libs/fido2-ohos/arm64-v8a/lib/libfido2.a",
-      "SPDXID": "SPDXRef-File-ProFido-33578ef610b81a21e28724f7",
-      "fileTypes": [
-        "BINARY"
-      ],
-      "checksums": [
-        {
-          "algorithm": "SHA1",
-          "checksumValue": "2d147abd1a4eed6e17cfe0aa77b289f83f4a1da4"
-        },
-        {
-          "algorithm": "SHA256",
-          "checksumValue": "97e4a07f8b4bec26aca25290df654dadc2c9b4ec7520e80f7bd893003a8db194"
-        }
-      ],
-      "licenseConcluded": "BSD-2-Clause AND ISC AND LicenseRef-Public-Domain",
-      "licenseInfoInFiles": [
-        "BSD-2-Clause AND ISC AND LicenseRef-Public-Domain"
-      ],
-      "copyrightText": "See adjacent full upstream licenses and libfido2 source notices"
-    },
-    {
-      "fileName": "./libs/fido2-ohos/arm64-v8a/licenses/libfido2-LICENSE.txt",
-      "SPDXID": "SPDXRef-File-ProFido-519476fde3745ea49a3d5144",
+      "fileName": "./entry/src/main/resources/rawfile/vnc-jpeg-notices.txt",
+      "SPDXID": "SPDXRef-File-VncJpeg-b91c5c6be60357d6adda3bc5",
       "fileTypes": [
         "TEXT"
       ],
       "checksums": [
         {
           "algorithm": "SHA1",
-          "checksumValue": "e2821b088dcbb0ce611ab64b540620474f658d1d"
+          "checksumValue": "fc16b73fcb3d02891576b52f1676e8babc8ad29b"
         },
         {
           "algorithm": "SHA256",
-          "checksumValue": "4aad6cad5e570c10cccd1a6124bf2690eedb548b709fede991ed41326122ee2a"
+          "checksumValue": "f7f1ab85e76d7e50da07906aa5a65b6f0b0b9e0dd4aa9c6d96a2fdc71c35d01b"
         }
       ],
-      "licenseConcluded": "BSD-2-Clause AND ISC AND LicenseRef-Public-Domain",
+      "licenseConcluded": "BSD-3-Clause AND IJG AND Zlib AND BSD-2-Clause AND libpng-2.0 AND MIT AND LicenseRef-ICC-Profile-2015",
       "licenseInfoInFiles": [
-        "BSD-2-Clause AND ISC AND LicenseRef-Public-Domain"
+        "BSD-3-Clause",
+        "IJG",
+        "Zlib",
+        "BSD-2-Clause",
+        "libpng-2.0",
+        "MIT",
+        "LicenseRef-ICC-Profile-2015"
       ],
-      "copyrightText": "See adjacent full upstream licenses and libfido2 source notices"
+      "copyrightText": "Upstream authors; exact full notices in the source archive and packaged notice text"
     },
     {
-      "fileName": "./libs/fido2-ohos/arm64-v8a/licenses/libfido2-source-notices.txt",
-      "SPDXID": "SPDXRef-File-ProFido-e82d3d97a1de99cb7cc45fb9",
+      "fileName": "./libs/jpeg-turbo-ohos/arm64-v8a/include/turbojpeg.h",
+      "SPDXID": "SPDXRef-File-VncJpeg-1478d000503aff10d5807c2b",
       "fileTypes": [
         "TEXT"
       ],
       "checksums": [
         {
           "algorithm": "SHA1",
-          "checksumValue": "593b8b00d89cccf4cf69ad863d0e2ca413648661"
+          "checksumValue": "e1864b05ce6fc69ac379fca44e7f242e4b452b4e"
         },
         {
           "algorithm": "SHA256",
-          "checksumValue": "457ee470e92f24085725c2ab1553a102c8413e311e61ec84171e76661964d416"
+          "checksumValue": "ee8e591463a70bdd35ec66edf5fee562adfa9c95a3d537571fb954086940226d"
         }
       ],
-      "licenseConcluded": "BSD-2-Clause AND ISC AND LicenseRef-Public-Domain",
+      "licenseConcluded": "BSD-3-Clause AND IJG",
       "licenseInfoInFiles": [
-        "BSD-2-Clause AND ISC AND LicenseRef-Public-Domain"
+        "BSD-3-Clause",
+        "IJG"
       ],
-      "copyrightText": "See adjacent full upstream licenses and libfido2 source notices"
+      "copyrightText": "Upstream authors; exact full notices in the source archive and packaged notice text"
     },
     {
-      "fileName": "./libs/fido2-ohos/x86_64/include/fido/bio.h",
-      "SPDXID": "SPDXRef-File-ProFido-691ef8af093c0a4d6f820cb6",
+      "fileName": "./libs/jpeg-turbo-ohos/arm64-v8a/lib/libturbojpeg.a",
+      "SPDXID": "SPDXRef-File-VncJpeg-0e3b3317584f92ecf764ae5f",
       "fileTypes": [
-        "SOURCE"
+        "ARCHIVE"
       ],
       "checksums": [
         {
           "algorithm": "SHA1",
-          "checksumValue": "4ab6c815e2919dd836e0cc42d2a8d50475cf7631"
+          "checksumValue": "9ddf73c30df907b0a404c146a62b53e6e0397379"
         },
         {
           "algorithm": "SHA256",
-          "checksumValue": "20ec9369248f978f9274b07bde446e8b1bcbeb552de038dfe2a68d01fdaabf53"
+          "checksumValue": "f0b20279d6b7934d03983ef9d1ed84b8f2b034591b9db4a9759fae447c4684dd"
         }
       ],
-      "licenseConcluded": "BSD-2-Clause AND ISC AND LicenseRef-Public-Domain",
+      "licenseConcluded": "BSD-3-Clause AND IJG AND Zlib AND BSD-2-Clause AND libpng-2.0",
       "licenseInfoInFiles": [
-        "BSD-2-Clause AND ISC AND LicenseRef-Public-Domain"
+        "BSD-3-Clause",
+        "IJG",
+        "Zlib",
+        "BSD-2-Clause",
+        "libpng-2.0"
       ],
-      "copyrightText": "See adjacent full upstream licenses and libfido2 source notices"
+      "copyrightText": "Upstream authors; exact full notices in the source archive and packaged notice text"
     },
     {
-      "fileName": "./libs/fido2-ohos/x86_64/include/fido/config.h",
-      "SPDXID": "SPDXRef-File-ProFido-25172ffa23009d6a6a1b81c7",
-      "fileTypes": [
-        "SOURCE"
-      ],
-      "checksums": [
-        {
-          "algorithm": "SHA1",
-          "checksumValue": "e1400ec7b2d4b106a33cc8dc9910ca4f597135ec"
-        },
-        {
-          "algorithm": "SHA256",
-          "checksumValue": "0511e06d95bc53d72f3b6d75b4e84e93a0d0e02571c77b3d184972625ad038b3"
-        }
-      ],
-      "licenseConcluded": "BSD-2-Clause AND ISC AND LicenseRef-Public-Domain",
-      "licenseInfoInFiles": [
-        "BSD-2-Clause AND ISC AND LicenseRef-Public-Domain"
-      ],
-      "copyrightText": "See adjacent full upstream licenses and libfido2 source notices"
-    },
-    {
-      "fileName": "./libs/fido2-ohos/x86_64/include/fido/credman.h",
-      "SPDXID": "SPDXRef-File-ProFido-65e23f50b6c5ca9d56d406ff",
-      "fileTypes": [
-        "SOURCE"
-      ],
-      "checksums": [
-        {
-          "algorithm": "SHA1",
-          "checksumValue": "caf6bd7a3115b39d44ad1c6557d48cbd294bb489"
-        },
-        {
-          "algorithm": "SHA256",
-          "checksumValue": "77914744f7ecc67dd3cebe55b833526cc5ca3cd33d2edde3950508ab3bf0823b"
-        }
-      ],
-      "licenseConcluded": "BSD-2-Clause AND ISC AND LicenseRef-Public-Domain",
-      "licenseInfoInFiles": [
-        "BSD-2-Clause AND ISC AND LicenseRef-Public-Domain"
-      ],
-      "copyrightText": "See adjacent full upstream licenses and libfido2 source notices"
-    },
-    {
-      "fileName": "./libs/fido2-ohos/x86_64/include/fido/eddsa.h",
-      "SPDXID": "SPDXRef-File-ProFido-7a509a5f41e380097d41ec6e",
-      "fileTypes": [
-        "SOURCE"
-      ],
-      "checksums": [
-        {
-          "algorithm": "SHA1",
-          "checksumValue": "fe721c08569f1e9826acd6a72fa987522dcb2f54"
-        },
-        {
-          "algorithm": "SHA256",
-          "checksumValue": "010a3105ee147fdb85525875f3c6e2aa4b4f8bd9b91fa8728df691ef38f4cbd2"
-        }
-      ],
-      "licenseConcluded": "BSD-2-Clause AND ISC AND LicenseRef-Public-Domain",
-      "licenseInfoInFiles": [
-        "BSD-2-Clause AND ISC AND LicenseRef-Public-Domain"
-      ],
-      "copyrightText": "See adjacent full upstream licenses and libfido2 source notices"
-    },
-    {
-      "fileName": "./libs/fido2-ohos/x86_64/include/fido/err.h",
-      "SPDXID": "SPDXRef-File-ProFido-ea3dcc59adcbaf4e95d078f4",
-      "fileTypes": [
-        "SOURCE"
-      ],
-      "checksums": [
-        {
-          "algorithm": "SHA1",
-          "checksumValue": "6d16258f01094f2725fe0275c3a3f9d2fd568802"
-        },
-        {
-          "algorithm": "SHA256",
-          "checksumValue": "a9c2353fe8b8d17105b4964eea4bc163d60847ca71508850aa049c5220d6152d"
-        }
-      ],
-      "licenseConcluded": "BSD-2-Clause AND ISC AND LicenseRef-Public-Domain",
-      "licenseInfoInFiles": [
-        "BSD-2-Clause AND ISC AND LicenseRef-Public-Domain"
-      ],
-      "copyrightText": "See adjacent full upstream licenses and libfido2 source notices"
-    },
-    {
-      "fileName": "./libs/fido2-ohos/x86_64/include/fido/es256.h",
-      "SPDXID": "SPDXRef-File-ProFido-b3e09094c25274ac3fa2b399",
-      "fileTypes": [
-        "SOURCE"
-      ],
-      "checksums": [
-        {
-          "algorithm": "SHA1",
-          "checksumValue": "7e531072312b1c1a1c4329397f02cc8d9d0a4163"
-        },
-        {
-          "algorithm": "SHA256",
-          "checksumValue": "6b4f54c37206fc7361f5431f05bad36434d89e62687129095a791805898ea15c"
-        }
-      ],
-      "licenseConcluded": "BSD-2-Clause AND ISC AND LicenseRef-Public-Domain",
-      "licenseInfoInFiles": [
-        "BSD-2-Clause AND ISC AND LicenseRef-Public-Domain"
-      ],
-      "copyrightText": "See adjacent full upstream licenses and libfido2 source notices"
-    },
-    {
-      "fileName": "./libs/fido2-ohos/x86_64/include/fido/es384.h",
-      "SPDXID": "SPDXRef-File-ProFido-90d8fe7634dc31a7169700cf",
-      "fileTypes": [
-        "SOURCE"
-      ],
-      "checksums": [
-        {
-          "algorithm": "SHA1",
-          "checksumValue": "af7a3e334b43395f9e7691c805525b33d37b72e9"
-        },
-        {
-          "algorithm": "SHA256",
-          "checksumValue": "0f8680029819af12f22626c927fc611e46cf9534dc883df8945e631d71d9d7b4"
-        }
-      ],
-      "licenseConcluded": "BSD-2-Clause AND ISC AND LicenseRef-Public-Domain",
-      "licenseInfoInFiles": [
-        "BSD-2-Clause AND ISC AND LicenseRef-Public-Domain"
-      ],
-      "copyrightText": "See adjacent full upstream licenses and libfido2 source notices"
-    },
-    {
-      "fileName": "./libs/fido2-ohos/x86_64/include/fido/param.h",
-      "SPDXID": "SPDXRef-File-ProFido-1000d5079bf8fea62e44dedf",
-      "fileTypes": [
-        "SOURCE"
-      ],
-      "checksums": [
-        {
-          "algorithm": "SHA1",
-          "checksumValue": "c1ac720f9b3cb686df9b41301042915ffafcaf09"
-        },
-        {
-          "algorithm": "SHA256",
-          "checksumValue": "54ac262627c8524877eeee6b4c99230a6bb30a548d3a4aa16e3cb08f94c05085"
-        }
-      ],
-      "licenseConcluded": "BSD-2-Clause AND ISC AND LicenseRef-Public-Domain",
-      "licenseInfoInFiles": [
-        "BSD-2-Clause AND ISC AND LicenseRef-Public-Domain"
-      ],
-      "copyrightText": "See adjacent full upstream licenses and libfido2 source notices"
-    },
-    {
-      "fileName": "./libs/fido2-ohos/x86_64/include/fido/rs256.h",
-      "SPDXID": "SPDXRef-File-ProFido-4f5d83b5ef9d1769c01cda17",
-      "fileTypes": [
-        "SOURCE"
-      ],
-      "checksums": [
-        {
-          "algorithm": "SHA1",
-          "checksumValue": "70d124ab01c4ff9a6dcf34fb5b8ce8424081cec5"
-        },
-        {
-          "algorithm": "SHA256",
-          "checksumValue": "a18c5a715548f3d0d7374d8dcc87b95c5f2d1b9a92a55bbfe53e729da0219256"
-        }
-      ],
-      "licenseConcluded": "BSD-2-Clause AND ISC AND LicenseRef-Public-Domain",
-      "licenseInfoInFiles": [
-        "BSD-2-Clause AND ISC AND LicenseRef-Public-Domain"
-      ],
-      "copyrightText": "See adjacent full upstream licenses and libfido2 source notices"
-    },
-    {
-      "fileName": "./libs/fido2-ohos/x86_64/include/fido/types.h",
-      "SPDXID": "SPDXRef-File-ProFido-a6b038abde685199d58ddb82",
-      "fileTypes": [
-        "SOURCE"
-      ],
-      "checksums": [
-        {
-          "algorithm": "SHA1",
-          "checksumValue": "5b096f11693c3086a7545ef59957b169bd8c1472"
-        },
-        {
-          "algorithm": "SHA256",
-          "checksumValue": "698e43bcd39bd22cbb3b11bf112256183f0575ebf36871ec403f461bba72cc6a"
-        }
-      ],
-      "licenseConcluded": "BSD-2-Clause AND ISC AND LicenseRef-Public-Domain",
-      "licenseInfoInFiles": [
-        "BSD-2-Clause AND ISC AND LicenseRef-Public-Domain"
-      ],
-      "copyrightText": "See adjacent full upstream licenses and libfido2 source notices"
-    },
-    {
-      "fileName": "./libs/fido2-ohos/x86_64/include/fido.h",
-      "SPDXID": "SPDXRef-File-ProFido-0dcca7d314502bb92233fee5",
-      "fileTypes": [
-        "SOURCE"
-      ],
-      "checksums": [
-        {
-          "algorithm": "SHA1",
-          "checksumValue": "31315319f6f2242c3a75e7444b2c465e9fd3fb22"
-        },
-        {
-          "algorithm": "SHA256",
-          "checksumValue": "38b3b53dae4b0c0dc612b2490e0de86100037e4b84ec4da8eb23ea0d10469936"
-        }
-      ],
-      "licenseConcluded": "BSD-2-Clause AND ISC AND LicenseRef-Public-Domain",
-      "licenseInfoInFiles": [
-        "BSD-2-Clause AND ISC AND LicenseRef-Public-Domain"
-      ],
-      "copyrightText": "See adjacent full upstream licenses and libfido2 source notices"
-    },
-    {
-      "fileName": "./libs/fido2-ohos/x86_64/lib/libfido2.a",
-      "SPDXID": "SPDXRef-File-ProFido-5ae86d033ecbdff87afc0557",
-      "fileTypes": [
-        "BINARY"
-      ],
-      "checksums": [
-        {
-          "algorithm": "SHA1",
-          "checksumValue": "c8944b8d3700c9c566d799d03ddbf8ee56173aef"
-        },
-        {
-          "algorithm": "SHA256",
-          "checksumValue": "3d6631f8bcf28917c675d589b04f745b98115e6b04a6b13472de24b82bcc4303"
-        }
-      ],
-      "licenseConcluded": "BSD-2-Clause AND ISC AND LicenseRef-Public-Domain",
-      "licenseInfoInFiles": [
-        "BSD-2-Clause AND ISC AND LicenseRef-Public-Domain"
-      ],
-      "copyrightText": "See adjacent full upstream licenses and libfido2 source notices"
-    },
-    {
-      "fileName": "./libs/fido2-ohos/x86_64/licenses/libfido2-LICENSE.txt",
-      "SPDXID": "SPDXRef-File-ProFido-7c46fb7b18bfbeb260e904c7",
+      "fileName": "./libs/jpeg-turbo-ohos/arm64-v8a/licenses/LICENSE.md",
+      "SPDXID": "SPDXRef-File-VncJpeg-dab997be33c919fb59c4ec8f",
       "fileTypes": [
         "TEXT"
       ],
       "checksums": [
         {
           "algorithm": "SHA1",
-          "checksumValue": "e2821b088dcbb0ce611ab64b540620474f658d1d"
+          "checksumValue": "ec52b5ef63257b991b03c1733d2c1af4c91cadbc"
         },
         {
           "algorithm": "SHA256",
-          "checksumValue": "4aad6cad5e570c10cccd1a6124bf2690eedb548b709fede991ed41326122ee2a"
+          "checksumValue": "ba6bceebcba0fdd35488477c2cca8c4632ce82c74dbfbc87d886ce6fc4433579"
         }
       ],
-      "licenseConcluded": "BSD-2-Clause AND ISC AND LicenseRef-Public-Domain",
+      "licenseConcluded": "BSD-3-Clause AND IJG",
       "licenseInfoInFiles": [
-        "BSD-2-Clause AND ISC AND LicenseRef-Public-Domain"
+        "BSD-3-Clause",
+        "IJG"
       ],
-      "copyrightText": "See adjacent full upstream licenses and libfido2 source notices"
+      "copyrightText": "Upstream authors; exact full notices in the source archive and packaged notice text"
     },
     {
-      "fileName": "./libs/fido2-ohos/x86_64/licenses/libfido2-source-notices.txt",
-      "SPDXID": "SPDXRef-File-ProFido-3a43a3b4abe5aed7767eb9db",
+      "fileName": "./libs/jpeg-turbo-ohos/arm64-v8a/licenses/README.ijg",
+      "SPDXID": "SPDXRef-File-VncJpeg-bc6e3d40f4868ffc7ed84237",
       "fileTypes": [
         "TEXT"
       ],
       "checksums": [
         {
           "algorithm": "SHA1",
-          "checksumValue": "593b8b00d89cccf4cf69ad863d0e2ca413648661"
+          "checksumValue": "f2b087f0055f4c168e26c9e05fd2bd7b983f4662"
         },
         {
           "algorithm": "SHA256",
-          "checksumValue": "457ee470e92f24085725c2ab1553a102c8413e311e61ec84171e76661964d416"
+          "checksumValue": "75815e3bf6484201a3c3d17a1bbf10f2e8e3237f84df10a2357ea896db2a81d6"
         }
       ],
-      "licenseConcluded": "BSD-2-Clause AND ISC AND LicenseRef-Public-Domain",
+      "licenseConcluded": "IJG",
       "licenseInfoInFiles": [
-        "BSD-2-Clause AND ISC AND LicenseRef-Public-Domain"
+        "IJG"
       ],
-      "copyrightText": "See adjacent full upstream licenses and libfido2 source notices"
+      "copyrightText": "Upstream authors; exact full notices in the source archive and packaged notice text"
     },
     {
-      "fileName": "./libs/fido2-ohos/arm64-v8a/include/cbor/arrays.h",
-      "SPDXID": "SPDXRef-File-ProFido-e296e7467ae474c0da56b72d",
-      "fileTypes": [
-        "SOURCE"
-      ],
-      "checksums": [
-        {
-          "algorithm": "SHA1",
-          "checksumValue": "8a2006d90966db6f43d55564850681e7b03eb775"
-        },
-        {
-          "algorithm": "SHA256",
-          "checksumValue": "c0231518656735d1f80b8509c06bd581b02c0b022c1586b8024a1924b13a41e3"
-        }
-      ],
-      "licenseConcluded": "MIT",
-      "licenseInfoInFiles": [
-        "MIT"
-      ],
-      "copyrightText": "See adjacent full upstream licenses and libfido2 source notices"
-    },
-    {
-      "fileName": "./libs/fido2-ohos/arm64-v8a/include/cbor/bytestrings.h",
-      "SPDXID": "SPDXRef-File-ProFido-b93b9e23743062041f64206b",
-      "fileTypes": [
-        "SOURCE"
-      ],
-      "checksums": [
-        {
-          "algorithm": "SHA1",
-          "checksumValue": "af6255f48c88f397f10177f6163afb0a5877e2d0"
-        },
-        {
-          "algorithm": "SHA256",
-          "checksumValue": "70f5b6eecbea6645b5218c566cd8fe524a89e6ec46e9dc0d73928d2b2620736a"
-        }
-      ],
-      "licenseConcluded": "MIT",
-      "licenseInfoInFiles": [
-        "MIT"
-      ],
-      "copyrightText": "See adjacent full upstream licenses and libfido2 source notices"
-    },
-    {
-      "fileName": "./libs/fido2-ohos/arm64-v8a/include/cbor/callbacks.h",
-      "SPDXID": "SPDXRef-File-ProFido-45724118da4316bd96874598",
-      "fileTypes": [
-        "SOURCE"
-      ],
-      "checksums": [
-        {
-          "algorithm": "SHA1",
-          "checksumValue": "fa0d030b52e7e56182fd197a29dc01489cb531e8"
-        },
-        {
-          "algorithm": "SHA256",
-          "checksumValue": "c11f87194bc96852934cb50b198bebe987d29b6faa7bf8e587c4ca1e0cb12cf1"
-        }
-      ],
-      "licenseConcluded": "MIT",
-      "licenseInfoInFiles": [
-        "MIT"
-      ],
-      "copyrightText": "See adjacent full upstream licenses and libfido2 source notices"
-    },
-    {
-      "fileName": "./libs/fido2-ohos/arm64-v8a/include/cbor/cbor_export.h",
-      "SPDXID": "SPDXRef-File-ProFido-54d103b55b55d31e99008ce7",
-      "fileTypes": [
-        "SOURCE"
-      ],
-      "checksums": [
-        {
-          "algorithm": "SHA1",
-          "checksumValue": "a3f6e169e1a7d7a4c15c86147fc761eb1ea1dc10"
-        },
-        {
-          "algorithm": "SHA256",
-          "checksumValue": "2b0eec9b198f887beb5c3ed9a8f7447c3c232f064ddecbc614616dfe945a2bc5"
-        }
-      ],
-      "licenseConcluded": "MIT",
-      "licenseInfoInFiles": [
-        "MIT"
-      ],
-      "copyrightText": "See adjacent full upstream licenses and libfido2 source notices"
-    },
-    {
-      "fileName": "./libs/fido2-ohos/arm64-v8a/include/cbor/common.h",
-      "SPDXID": "SPDXRef-File-ProFido-206491cbf9d08782928bd5de",
-      "fileTypes": [
-        "SOURCE"
-      ],
-      "checksums": [
-        {
-          "algorithm": "SHA1",
-          "checksumValue": "ed410be8cadd8e464fdfaabe7736b0ff6b3ca814"
-        },
-        {
-          "algorithm": "SHA256",
-          "checksumValue": "db50d5bf0a03f91587a5f784e932bac739563f90383c7831d642e6106c363a09"
-        }
-      ],
-      "licenseConcluded": "MIT",
-      "licenseInfoInFiles": [
-        "MIT"
-      ],
-      "copyrightText": "See adjacent full upstream licenses and libfido2 source notices"
-    },
-    {
-      "fileName": "./libs/fido2-ohos/arm64-v8a/include/cbor/configuration.h",
-      "SPDXID": "SPDXRef-File-ProFido-b8ce8409cf3acc4216d10e03",
-      "fileTypes": [
-        "SOURCE"
-      ],
-      "checksums": [
-        {
-          "algorithm": "SHA1",
-          "checksumValue": "5852e493cb1807c5c2f2cfafe5a9ad35a027268f"
-        },
-        {
-          "algorithm": "SHA256",
-          "checksumValue": "72bcf905423fcf752932b99261dfab857c533813785838c07c0c08fcd47a8b5a"
-        }
-      ],
-      "licenseConcluded": "MIT",
-      "licenseInfoInFiles": [
-        "MIT"
-      ],
-      "copyrightText": "See adjacent full upstream licenses and libfido2 source notices"
-    },
-    {
-      "fileName": "./libs/fido2-ohos/arm64-v8a/include/cbor/data.h",
-      "SPDXID": "SPDXRef-File-ProFido-f97d108fc9620178bc4779ec",
-      "fileTypes": [
-        "SOURCE"
-      ],
-      "checksums": [
-        {
-          "algorithm": "SHA1",
-          "checksumValue": "ff1703b0da55b783e07caa65490f1633da4503bb"
-        },
-        {
-          "algorithm": "SHA256",
-          "checksumValue": "9d5bd7ae00acc18e7860bb299853461733e0961520d9e6cbcf386ac88bc75056"
-        }
-      ],
-      "licenseConcluded": "MIT",
-      "licenseInfoInFiles": [
-        "MIT"
-      ],
-      "copyrightText": "See adjacent full upstream licenses and libfido2 source notices"
-    },
-    {
-      "fileName": "./libs/fido2-ohos/arm64-v8a/include/cbor/encoding.h",
-      "SPDXID": "SPDXRef-File-ProFido-8625da929023e415e2498ad7",
-      "fileTypes": [
-        "SOURCE"
-      ],
-      "checksums": [
-        {
-          "algorithm": "SHA1",
-          "checksumValue": "9c9c70208650ba3c49cd380516bfaa0a8556a57b"
-        },
-        {
-          "algorithm": "SHA256",
-          "checksumValue": "4295721a09491018f8dd770a5af636c47dedc1103e4f0caf9c293dfb1bdbb693"
-        }
-      ],
-      "licenseConcluded": "MIT",
-      "licenseInfoInFiles": [
-        "MIT"
-      ],
-      "copyrightText": "See adjacent full upstream licenses and libfido2 source notices"
-    },
-    {
-      "fileName": "./libs/fido2-ohos/arm64-v8a/include/cbor/floats_ctrls.h",
-      "SPDXID": "SPDXRef-File-ProFido-b52e10324d44161ce239a64d",
-      "fileTypes": [
-        "SOURCE"
-      ],
-      "checksums": [
-        {
-          "algorithm": "SHA1",
-          "checksumValue": "b687cae20c16dcfc2e084fd762ffce5f44234bdd"
-        },
-        {
-          "algorithm": "SHA256",
-          "checksumValue": "c73a8f4e1981596a86565879107fbd2b553c65efcdd6bda72bf9c016af8e35b9"
-        }
-      ],
-      "licenseConcluded": "MIT",
-      "licenseInfoInFiles": [
-        "MIT"
-      ],
-      "copyrightText": "See adjacent full upstream licenses and libfido2 source notices"
-    },
-    {
-      "fileName": "./libs/fido2-ohos/arm64-v8a/include/cbor/internal/builder_callbacks.h",
-      "SPDXID": "SPDXRef-File-ProFido-b391c60fbdf23905e0834116",
-      "fileTypes": [
-        "SOURCE"
-      ],
-      "checksums": [
-        {
-          "algorithm": "SHA1",
-          "checksumValue": "583272dfec340d045ab5ed86da56a0b5198c9920"
-        },
-        {
-          "algorithm": "SHA256",
-          "checksumValue": "08e43aab2577bfb3a31694b78f6e9dfc6802b17749c37e8f234b2b0ad6cdb406"
-        }
-      ],
-      "licenseConcluded": "MIT",
-      "licenseInfoInFiles": [
-        "MIT"
-      ],
-      "copyrightText": "See adjacent full upstream licenses and libfido2 source notices"
-    },
-    {
-      "fileName": "./libs/fido2-ohos/arm64-v8a/include/cbor/internal/encoders.h",
-      "SPDXID": "SPDXRef-File-ProFido-65935d032eb22a07c23de48d",
-      "fileTypes": [
-        "SOURCE"
-      ],
-      "checksums": [
-        {
-          "algorithm": "SHA1",
-          "checksumValue": "49ec1e93b27a6fcebca4d3835d6b2e328ca363d4"
-        },
-        {
-          "algorithm": "SHA256",
-          "checksumValue": "39ffbf43a937d7cbe17dcaf1c61f3d2edf2f649928da0d318b5a306b98440043"
-        }
-      ],
-      "licenseConcluded": "MIT",
-      "licenseInfoInFiles": [
-        "MIT"
-      ],
-      "copyrightText": "See adjacent full upstream licenses and libfido2 source notices"
-    },
-    {
-      "fileName": "./libs/fido2-ohos/arm64-v8a/include/cbor/internal/loaders.h",
-      "SPDXID": "SPDXRef-File-ProFido-c990a89fc96bd916fcdce6c6",
-      "fileTypes": [
-        "SOURCE"
-      ],
-      "checksums": [
-        {
-          "algorithm": "SHA1",
-          "checksumValue": "fbdbf7177148a1dbd36a426d2e6b69d53d929e1a"
-        },
-        {
-          "algorithm": "SHA256",
-          "checksumValue": "34e2bdbe84f9892b8b8604a063c2652cf18aed5858a7b1d1ed9a62251cf7553c"
-        }
-      ],
-      "licenseConcluded": "MIT",
-      "licenseInfoInFiles": [
-        "MIT"
-      ],
-      "copyrightText": "See adjacent full upstream licenses and libfido2 source notices"
-    },
-    {
-      "fileName": "./libs/fido2-ohos/arm64-v8a/include/cbor/internal/memory_utils.h",
-      "SPDXID": "SPDXRef-File-ProFido-07f408cd35ee18edf9a159e2",
-      "fileTypes": [
-        "SOURCE"
-      ],
-      "checksums": [
-        {
-          "algorithm": "SHA1",
-          "checksumValue": "44c15638bd466de77ad3a1e3c9bcb8634198fd6d"
-        },
-        {
-          "algorithm": "SHA256",
-          "checksumValue": "3c8a6f06d1de3b501c5c6f0ad2acd59a307cd199381a7c3d42fdef1ee88147ed"
-        }
-      ],
-      "licenseConcluded": "MIT",
-      "licenseInfoInFiles": [
-        "MIT"
-      ],
-      "copyrightText": "See adjacent full upstream licenses and libfido2 source notices"
-    },
-    {
-      "fileName": "./libs/fido2-ohos/arm64-v8a/include/cbor/internal/stack.h",
-      "SPDXID": "SPDXRef-File-ProFido-f9509eb56f64d70e5aea57e9",
-      "fileTypes": [
-        "SOURCE"
-      ],
-      "checksums": [
-        {
-          "algorithm": "SHA1",
-          "checksumValue": "6217816e88cd0a73a4376c4c5796c9a41db4e54a"
-        },
-        {
-          "algorithm": "SHA256",
-          "checksumValue": "f962a7d3427da8e152e27c5a956272325cfe1763c7e3db3e587172730d6a6931"
-        }
-      ],
-      "licenseConcluded": "MIT",
-      "licenseInfoInFiles": [
-        "MIT"
-      ],
-      "copyrightText": "See adjacent full upstream licenses and libfido2 source notices"
-    },
-    {
-      "fileName": "./libs/fido2-ohos/arm64-v8a/include/cbor/internal/unicode.h",
-      "SPDXID": "SPDXRef-File-ProFido-1f256f2c9859b0916ce029b6",
-      "fileTypes": [
-        "SOURCE"
-      ],
-      "checksums": [
-        {
-          "algorithm": "SHA1",
-          "checksumValue": "4c0804dd7b9cc76b5417f006e3205f323d720e1a"
-        },
-        {
-          "algorithm": "SHA256",
-          "checksumValue": "3b961d100fb83b140c71b5ef84952adb66ae886df8a7d56456d36f9b031ed7ee"
-        }
-      ],
-      "licenseConcluded": "MIT",
-      "licenseInfoInFiles": [
-        "MIT"
-      ],
-      "copyrightText": "See adjacent full upstream licenses and libfido2 source notices"
-    },
-    {
-      "fileName": "./libs/fido2-ohos/arm64-v8a/include/cbor/ints.h",
-      "SPDXID": "SPDXRef-File-ProFido-6adf14767ff726fe11b3f67c",
-      "fileTypes": [
-        "SOURCE"
-      ],
-      "checksums": [
-        {
-          "algorithm": "SHA1",
-          "checksumValue": "c2484c70ffa70b86d8bc58b1cfaabc13ee5a3f0d"
-        },
-        {
-          "algorithm": "SHA256",
-          "checksumValue": "7e92b07eababef3ba90f7a355bd4a284d02ae168184525036a66f68f51e1cd35"
-        }
-      ],
-      "licenseConcluded": "MIT",
-      "licenseInfoInFiles": [
-        "MIT"
-      ],
-      "copyrightText": "See adjacent full upstream licenses and libfido2 source notices"
-    },
-    {
-      "fileName": "./libs/fido2-ohos/arm64-v8a/include/cbor/maps.h",
-      "SPDXID": "SPDXRef-File-ProFido-5b9a9908e8b01ebe4854417e",
-      "fileTypes": [
-        "SOURCE"
-      ],
-      "checksums": [
-        {
-          "algorithm": "SHA1",
-          "checksumValue": "c87df7d0316dd46f62b9bb019ddb20a2a7ae5b17"
-        },
-        {
-          "algorithm": "SHA256",
-          "checksumValue": "00eb3e81ce25986d55dec30a95c909ebe3a79e62301ff1ff96e6859be67e400e"
-        }
-      ],
-      "licenseConcluded": "MIT",
-      "licenseInfoInFiles": [
-        "MIT"
-      ],
-      "copyrightText": "See adjacent full upstream licenses and libfido2 source notices"
-    },
-    {
-      "fileName": "./libs/fido2-ohos/arm64-v8a/include/cbor/serialization.h",
-      "SPDXID": "SPDXRef-File-ProFido-5e7d6fa01d9982c6fc194ec2",
-      "fileTypes": [
-        "SOURCE"
-      ],
-      "checksums": [
-        {
-          "algorithm": "SHA1",
-          "checksumValue": "ff181af9f186ca6220eae8c6260d50e5611c38eb"
-        },
-        {
-          "algorithm": "SHA256",
-          "checksumValue": "a7c2f4ac128f8e7a5dec4098ad6bc635f66b4c751df5f4c931ca0ec2d217cb50"
-        }
-      ],
-      "licenseConcluded": "MIT",
-      "licenseInfoInFiles": [
-        "MIT"
-      ],
-      "copyrightText": "See adjacent full upstream licenses and libfido2 source notices"
-    },
-    {
-      "fileName": "./libs/fido2-ohos/arm64-v8a/include/cbor/streaming.h",
-      "SPDXID": "SPDXRef-File-ProFido-a082b7be1d984615fccefa58",
-      "fileTypes": [
-        "SOURCE"
-      ],
-      "checksums": [
-        {
-          "algorithm": "SHA1",
-          "checksumValue": "97f52712ce0ed0960b706480e3d4ff412ed25f27"
-        },
-        {
-          "algorithm": "SHA256",
-          "checksumValue": "38816c04debc1ddaae11234695f572799a153135bad44f4bf68847133facfe3a"
-        }
-      ],
-      "licenseConcluded": "MIT",
-      "licenseInfoInFiles": [
-        "MIT"
-      ],
-      "copyrightText": "See adjacent full upstream licenses and libfido2 source notices"
-    },
-    {
-      "fileName": "./libs/fido2-ohos/arm64-v8a/include/cbor/strings.h",
-      "SPDXID": "SPDXRef-File-ProFido-6ca4b479ac371260083d4f06",
-      "fileTypes": [
-        "SOURCE"
-      ],
-      "checksums": [
-        {
-          "algorithm": "SHA1",
-          "checksumValue": "980b4b90b7001a1347501683bbe5b81d70124f16"
-        },
-        {
-          "algorithm": "SHA256",
-          "checksumValue": "8a21db080e677d37dd494bd0386b7669fe84388069b8f9a2c26f669952e395c8"
-        }
-      ],
-      "licenseConcluded": "MIT",
-      "licenseInfoInFiles": [
-        "MIT"
-      ],
-      "copyrightText": "See adjacent full upstream licenses and libfido2 source notices"
-    },
-    {
-      "fileName": "./libs/fido2-ohos/arm64-v8a/include/cbor/tags.h",
-      "SPDXID": "SPDXRef-File-ProFido-ebc0d927f7b7ae2689394076",
-      "fileTypes": [
-        "SOURCE"
-      ],
-      "checksums": [
-        {
-          "algorithm": "SHA1",
-          "checksumValue": "e408df77350281b81cca9cda12db1bea70e5f9ee"
-        },
-        {
-          "algorithm": "SHA256",
-          "checksumValue": "2cc775fa7ca9b952a553bb834f5552ddfe0adca61f76a663f0bbe5dc3db01bff"
-        }
-      ],
-      "licenseConcluded": "MIT",
-      "licenseInfoInFiles": [
-        "MIT"
-      ],
-      "copyrightText": "See adjacent full upstream licenses and libfido2 source notices"
-    },
-    {
-      "fileName": "./libs/fido2-ohos/arm64-v8a/include/cbor.h",
-      "SPDXID": "SPDXRef-File-ProFido-fdd489bf10964d4b173f33bc",
-      "fileTypes": [
-        "SOURCE"
-      ],
-      "checksums": [
-        {
-          "algorithm": "SHA1",
-          "checksumValue": "4b2363199e25679bdd944df579d017897a909e9e"
-        },
-        {
-          "algorithm": "SHA256",
-          "checksumValue": "afd1cbead7c877ad320f61df96aa03f5ed4cd385d8de785959d05f124d2a600d"
-        }
-      ],
-      "licenseConcluded": "MIT",
-      "licenseInfoInFiles": [
-        "MIT"
-      ],
-      "copyrightText": "See adjacent full upstream licenses and libfido2 source notices"
-    },
-    {
-      "fileName": "./libs/fido2-ohos/arm64-v8a/lib/libcbor.a",
-      "SPDXID": "SPDXRef-File-ProFido-7fff3a65474a6531e0043586",
-      "fileTypes": [
-        "BINARY"
-      ],
-      "checksums": [
-        {
-          "algorithm": "SHA1",
-          "checksumValue": "028e4bc4f3e9089d2f743e8b796ace8d2289a467"
-        },
-        {
-          "algorithm": "SHA256",
-          "checksumValue": "aa052467bc785e35bfcb637c0f8b406f5a770661627e81eb8926d37f6d9dd6a3"
-        }
-      ],
-      "licenseConcluded": "MIT",
-      "licenseInfoInFiles": [
-        "MIT"
-      ],
-      "copyrightText": "See adjacent full upstream licenses and libfido2 source notices"
-    },
-    {
-      "fileName": "./libs/fido2-ohos/arm64-v8a/licenses/libcbor-LICENSE.txt",
-      "SPDXID": "SPDXRef-File-ProFido-a495e9bd69b079b806ffcbae",
+      "fileName": "./libs/jpeg-turbo-ohos/arm64-v8a/licenses/src-spng-LICENSE",
+      "SPDXID": "SPDXRef-File-VncJpeg-77a7e20ec24d882f7e470d90",
       "fileTypes": [
         "TEXT"
       ],
       "checksums": [
         {
           "algorithm": "SHA1",
-          "checksumValue": "6d7043cf5c99126e691b25b52b7327ca407978c0"
+          "checksumValue": "48fff9b3876e7da9c04344dcd93693478f54c7cb"
         },
         {
           "algorithm": "SHA256",
-          "checksumValue": "6a5e182d758db66ecad6e6fa304dc637d4d2585bafceb5003c86e8dc9f6344ff"
+          "checksumValue": "0622b0794d0fecde47d743f1bb70a03e6fdf082be8e71f39de672ed995d96ff9"
         }
       ],
-      "licenseConcluded": "MIT",
+      "licenseConcluded": "BSD-2-Clause",
       "licenseInfoInFiles": [
-        "MIT"
+        "BSD-2-Clause"
       ],
-      "copyrightText": "See adjacent full upstream licenses and libfido2 source notices"
+      "copyrightText": "Upstream authors; exact full notices in the source archive and packaged notice text"
     },
     {
-      "fileName": "./libs/fido2-ohos/x86_64/include/cbor/arrays.h",
-      "SPDXID": "SPDXRef-File-ProFido-bde5280541b6d1ea507cfc88",
-      "fileTypes": [
-        "SOURCE"
-      ],
-      "checksums": [
-        {
-          "algorithm": "SHA1",
-          "checksumValue": "8a2006d90966db6f43d55564850681e7b03eb775"
-        },
-        {
-          "algorithm": "SHA256",
-          "checksumValue": "c0231518656735d1f80b8509c06bd581b02c0b022c1586b8024a1924b13a41e3"
-        }
-      ],
-      "licenseConcluded": "MIT",
-      "licenseInfoInFiles": [
-        "MIT"
-      ],
-      "copyrightText": "See adjacent full upstream licenses and libfido2 source notices"
-    },
-    {
-      "fileName": "./libs/fido2-ohos/x86_64/include/cbor/bytestrings.h",
-      "SPDXID": "SPDXRef-File-ProFido-6b9fafad4878cf4994aacc8e",
-      "fileTypes": [
-        "SOURCE"
-      ],
-      "checksums": [
-        {
-          "algorithm": "SHA1",
-          "checksumValue": "af6255f48c88f397f10177f6163afb0a5877e2d0"
-        },
-        {
-          "algorithm": "SHA256",
-          "checksumValue": "70f5b6eecbea6645b5218c566cd8fe524a89e6ec46e9dc0d73928d2b2620736a"
-        }
-      ],
-      "licenseConcluded": "MIT",
-      "licenseInfoInFiles": [
-        "MIT"
-      ],
-      "copyrightText": "See adjacent full upstream licenses and libfido2 source notices"
-    },
-    {
-      "fileName": "./libs/fido2-ohos/x86_64/include/cbor/callbacks.h",
-      "SPDXID": "SPDXRef-File-ProFido-f5eddda6940523196a9e27d2",
-      "fileTypes": [
-        "SOURCE"
-      ],
-      "checksums": [
-        {
-          "algorithm": "SHA1",
-          "checksumValue": "fa0d030b52e7e56182fd197a29dc01489cb531e8"
-        },
-        {
-          "algorithm": "SHA256",
-          "checksumValue": "c11f87194bc96852934cb50b198bebe987d29b6faa7bf8e587c4ca1e0cb12cf1"
-        }
-      ],
-      "licenseConcluded": "MIT",
-      "licenseInfoInFiles": [
-        "MIT"
-      ],
-      "copyrightText": "See adjacent full upstream licenses and libfido2 source notices"
-    },
-    {
-      "fileName": "./libs/fido2-ohos/x86_64/include/cbor/cbor_export.h",
-      "SPDXID": "SPDXRef-File-ProFido-a1d3b48653c322b86230f9d1",
-      "fileTypes": [
-        "SOURCE"
-      ],
-      "checksums": [
-        {
-          "algorithm": "SHA1",
-          "checksumValue": "a3f6e169e1a7d7a4c15c86147fc761eb1ea1dc10"
-        },
-        {
-          "algorithm": "SHA256",
-          "checksumValue": "2b0eec9b198f887beb5c3ed9a8f7447c3c232f064ddecbc614616dfe945a2bc5"
-        }
-      ],
-      "licenseConcluded": "MIT",
-      "licenseInfoInFiles": [
-        "MIT"
-      ],
-      "copyrightText": "See adjacent full upstream licenses and libfido2 source notices"
-    },
-    {
-      "fileName": "./libs/fido2-ohos/x86_64/include/cbor/common.h",
-      "SPDXID": "SPDXRef-File-ProFido-4eaf74e81286b81493d71de1",
-      "fileTypes": [
-        "SOURCE"
-      ],
-      "checksums": [
-        {
-          "algorithm": "SHA1",
-          "checksumValue": "ed410be8cadd8e464fdfaabe7736b0ff6b3ca814"
-        },
-        {
-          "algorithm": "SHA256",
-          "checksumValue": "db50d5bf0a03f91587a5f784e932bac739563f90383c7831d642e6106c363a09"
-        }
-      ],
-      "licenseConcluded": "MIT",
-      "licenseInfoInFiles": [
-        "MIT"
-      ],
-      "copyrightText": "See adjacent full upstream licenses and libfido2 source notices"
-    },
-    {
-      "fileName": "./libs/fido2-ohos/x86_64/include/cbor/configuration.h",
-      "SPDXID": "SPDXRef-File-ProFido-e6522e803d9948731797d0d1",
-      "fileTypes": [
-        "SOURCE"
-      ],
-      "checksums": [
-        {
-          "algorithm": "SHA1",
-          "checksumValue": "5852e493cb1807c5c2f2cfafe5a9ad35a027268f"
-        },
-        {
-          "algorithm": "SHA256",
-          "checksumValue": "72bcf905423fcf752932b99261dfab857c533813785838c07c0c08fcd47a8b5a"
-        }
-      ],
-      "licenseConcluded": "MIT",
-      "licenseInfoInFiles": [
-        "MIT"
-      ],
-      "copyrightText": "See adjacent full upstream licenses and libfido2 source notices"
-    },
-    {
-      "fileName": "./libs/fido2-ohos/x86_64/include/cbor/data.h",
-      "SPDXID": "SPDXRef-File-ProFido-8c0a0177a51a0782d8731d52",
-      "fileTypes": [
-        "SOURCE"
-      ],
-      "checksums": [
-        {
-          "algorithm": "SHA1",
-          "checksumValue": "ff1703b0da55b783e07caa65490f1633da4503bb"
-        },
-        {
-          "algorithm": "SHA256",
-          "checksumValue": "9d5bd7ae00acc18e7860bb299853461733e0961520d9e6cbcf386ac88bc75056"
-        }
-      ],
-      "licenseConcluded": "MIT",
-      "licenseInfoInFiles": [
-        "MIT"
-      ],
-      "copyrightText": "See adjacent full upstream licenses and libfido2 source notices"
-    },
-    {
-      "fileName": "./libs/fido2-ohos/x86_64/include/cbor/encoding.h",
-      "SPDXID": "SPDXRef-File-ProFido-bc5c57baad61e0f08d786a7c",
-      "fileTypes": [
-        "SOURCE"
-      ],
-      "checksums": [
-        {
-          "algorithm": "SHA1",
-          "checksumValue": "9c9c70208650ba3c49cd380516bfaa0a8556a57b"
-        },
-        {
-          "algorithm": "SHA256",
-          "checksumValue": "4295721a09491018f8dd770a5af636c47dedc1103e4f0caf9c293dfb1bdbb693"
-        }
-      ],
-      "licenseConcluded": "MIT",
-      "licenseInfoInFiles": [
-        "MIT"
-      ],
-      "copyrightText": "See adjacent full upstream licenses and libfido2 source notices"
-    },
-    {
-      "fileName": "./libs/fido2-ohos/x86_64/include/cbor/floats_ctrls.h",
-      "SPDXID": "SPDXRef-File-ProFido-e017821f03b675edd8728add",
-      "fileTypes": [
-        "SOURCE"
-      ],
-      "checksums": [
-        {
-          "algorithm": "SHA1",
-          "checksumValue": "b687cae20c16dcfc2e084fd762ffce5f44234bdd"
-        },
-        {
-          "algorithm": "SHA256",
-          "checksumValue": "c73a8f4e1981596a86565879107fbd2b553c65efcdd6bda72bf9c016af8e35b9"
-        }
-      ],
-      "licenseConcluded": "MIT",
-      "licenseInfoInFiles": [
-        "MIT"
-      ],
-      "copyrightText": "See adjacent full upstream licenses and libfido2 source notices"
-    },
-    {
-      "fileName": "./libs/fido2-ohos/x86_64/include/cbor/internal/builder_callbacks.h",
-      "SPDXID": "SPDXRef-File-ProFido-9fa1e6b2b2607763231d7e20",
-      "fileTypes": [
-        "SOURCE"
-      ],
-      "checksums": [
-        {
-          "algorithm": "SHA1",
-          "checksumValue": "583272dfec340d045ab5ed86da56a0b5198c9920"
-        },
-        {
-          "algorithm": "SHA256",
-          "checksumValue": "08e43aab2577bfb3a31694b78f6e9dfc6802b17749c37e8f234b2b0ad6cdb406"
-        }
-      ],
-      "licenseConcluded": "MIT",
-      "licenseInfoInFiles": [
-        "MIT"
-      ],
-      "copyrightText": "See adjacent full upstream licenses and libfido2 source notices"
-    },
-    {
-      "fileName": "./libs/fido2-ohos/x86_64/include/cbor/internal/encoders.h",
-      "SPDXID": "SPDXRef-File-ProFido-0d36f6011cf56134568a73a4",
-      "fileTypes": [
-        "SOURCE"
-      ],
-      "checksums": [
-        {
-          "algorithm": "SHA1",
-          "checksumValue": "49ec1e93b27a6fcebca4d3835d6b2e328ca363d4"
-        },
-        {
-          "algorithm": "SHA256",
-          "checksumValue": "39ffbf43a937d7cbe17dcaf1c61f3d2edf2f649928da0d318b5a306b98440043"
-        }
-      ],
-      "licenseConcluded": "MIT",
-      "licenseInfoInFiles": [
-        "MIT"
-      ],
-      "copyrightText": "See adjacent full upstream licenses and libfido2 source notices"
-    },
-    {
-      "fileName": "./libs/fido2-ohos/x86_64/include/cbor/internal/loaders.h",
-      "SPDXID": "SPDXRef-File-ProFido-91dcbe958a9b035d85914199",
-      "fileTypes": [
-        "SOURCE"
-      ],
-      "checksums": [
-        {
-          "algorithm": "SHA1",
-          "checksumValue": "fbdbf7177148a1dbd36a426d2e6b69d53d929e1a"
-        },
-        {
-          "algorithm": "SHA256",
-          "checksumValue": "34e2bdbe84f9892b8b8604a063c2652cf18aed5858a7b1d1ed9a62251cf7553c"
-        }
-      ],
-      "licenseConcluded": "MIT",
-      "licenseInfoInFiles": [
-        "MIT"
-      ],
-      "copyrightText": "See adjacent full upstream licenses and libfido2 source notices"
-    },
-    {
-      "fileName": "./libs/fido2-ohos/x86_64/include/cbor/internal/memory_utils.h",
-      "SPDXID": "SPDXRef-File-ProFido-d8dd2e4e9b727af282c124a7",
-      "fileTypes": [
-        "SOURCE"
-      ],
-      "checksums": [
-        {
-          "algorithm": "SHA1",
-          "checksumValue": "44c15638bd466de77ad3a1e3c9bcb8634198fd6d"
-        },
-        {
-          "algorithm": "SHA256",
-          "checksumValue": "3c8a6f06d1de3b501c5c6f0ad2acd59a307cd199381a7c3d42fdef1ee88147ed"
-        }
-      ],
-      "licenseConcluded": "MIT",
-      "licenseInfoInFiles": [
-        "MIT"
-      ],
-      "copyrightText": "See adjacent full upstream licenses and libfido2 source notices"
-    },
-    {
-      "fileName": "./libs/fido2-ohos/x86_64/include/cbor/internal/stack.h",
-      "SPDXID": "SPDXRef-File-ProFido-5f33fa6503494ebed408f3b6",
-      "fileTypes": [
-        "SOURCE"
-      ],
-      "checksums": [
-        {
-          "algorithm": "SHA1",
-          "checksumValue": "6217816e88cd0a73a4376c4c5796c9a41db4e54a"
-        },
-        {
-          "algorithm": "SHA256",
-          "checksumValue": "f962a7d3427da8e152e27c5a956272325cfe1763c7e3db3e587172730d6a6931"
-        }
-      ],
-      "licenseConcluded": "MIT",
-      "licenseInfoInFiles": [
-        "MIT"
-      ],
-      "copyrightText": "See adjacent full upstream licenses and libfido2 source notices"
-    },
-    {
-      "fileName": "./libs/fido2-ohos/x86_64/include/cbor/internal/unicode.h",
-      "SPDXID": "SPDXRef-File-ProFido-37abab80b6a2932ff359e2d7",
-      "fileTypes": [
-        "SOURCE"
-      ],
-      "checksums": [
-        {
-          "algorithm": "SHA1",
-          "checksumValue": "4c0804dd7b9cc76b5417f006e3205f323d720e1a"
-        },
-        {
-          "algorithm": "SHA256",
-          "checksumValue": "3b961d100fb83b140c71b5ef84952adb66ae886df8a7d56456d36f9b031ed7ee"
-        }
-      ],
-      "licenseConcluded": "MIT",
-      "licenseInfoInFiles": [
-        "MIT"
-      ],
-      "copyrightText": "See adjacent full upstream licenses and libfido2 source notices"
-    },
-    {
-      "fileName": "./libs/fido2-ohos/x86_64/include/cbor/ints.h",
-      "SPDXID": "SPDXRef-File-ProFido-11434c004ba69ce5b090c415",
-      "fileTypes": [
-        "SOURCE"
-      ],
-      "checksums": [
-        {
-          "algorithm": "SHA1",
-          "checksumValue": "c2484c70ffa70b86d8bc58b1cfaabc13ee5a3f0d"
-        },
-        {
-          "algorithm": "SHA256",
-          "checksumValue": "7e92b07eababef3ba90f7a355bd4a284d02ae168184525036a66f68f51e1cd35"
-        }
-      ],
-      "licenseConcluded": "MIT",
-      "licenseInfoInFiles": [
-        "MIT"
-      ],
-      "copyrightText": "See adjacent full upstream licenses and libfido2 source notices"
-    },
-    {
-      "fileName": "./libs/fido2-ohos/x86_64/include/cbor/maps.h",
-      "SPDXID": "SPDXRef-File-ProFido-5e11ed0e6b5215cf79fc3fb0",
-      "fileTypes": [
-        "SOURCE"
-      ],
-      "checksums": [
-        {
-          "algorithm": "SHA1",
-          "checksumValue": "c87df7d0316dd46f62b9bb019ddb20a2a7ae5b17"
-        },
-        {
-          "algorithm": "SHA256",
-          "checksumValue": "00eb3e81ce25986d55dec30a95c909ebe3a79e62301ff1ff96e6859be67e400e"
-        }
-      ],
-      "licenseConcluded": "MIT",
-      "licenseInfoInFiles": [
-        "MIT"
-      ],
-      "copyrightText": "See adjacent full upstream licenses and libfido2 source notices"
-    },
-    {
-      "fileName": "./libs/fido2-ohos/x86_64/include/cbor/serialization.h",
-      "SPDXID": "SPDXRef-File-ProFido-5c55ec46069360e51479dffd",
-      "fileTypes": [
-        "SOURCE"
-      ],
-      "checksums": [
-        {
-          "algorithm": "SHA1",
-          "checksumValue": "ff181af9f186ca6220eae8c6260d50e5611c38eb"
-        },
-        {
-          "algorithm": "SHA256",
-          "checksumValue": "a7c2f4ac128f8e7a5dec4098ad6bc635f66b4c751df5f4c931ca0ec2d217cb50"
-        }
-      ],
-      "licenseConcluded": "MIT",
-      "licenseInfoInFiles": [
-        "MIT"
-      ],
-      "copyrightText": "See adjacent full upstream licenses and libfido2 source notices"
-    },
-    {
-      "fileName": "./libs/fido2-ohos/x86_64/include/cbor/streaming.h",
-      "SPDXID": "SPDXRef-File-ProFido-723a4373c4bd0e50dd343606",
-      "fileTypes": [
-        "SOURCE"
-      ],
-      "checksums": [
-        {
-          "algorithm": "SHA1",
-          "checksumValue": "97f52712ce0ed0960b706480e3d4ff412ed25f27"
-        },
-        {
-          "algorithm": "SHA256",
-          "checksumValue": "38816c04debc1ddaae11234695f572799a153135bad44f4bf68847133facfe3a"
-        }
-      ],
-      "licenseConcluded": "MIT",
-      "licenseInfoInFiles": [
-        "MIT"
-      ],
-      "copyrightText": "See adjacent full upstream licenses and libfido2 source notices"
-    },
-    {
-      "fileName": "./libs/fido2-ohos/x86_64/include/cbor/strings.h",
-      "SPDXID": "SPDXRef-File-ProFido-9213919d97126d2b6cf0b961",
-      "fileTypes": [
-        "SOURCE"
-      ],
-      "checksums": [
-        {
-          "algorithm": "SHA1",
-          "checksumValue": "980b4b90b7001a1347501683bbe5b81d70124f16"
-        },
-        {
-          "algorithm": "SHA256",
-          "checksumValue": "8a21db080e677d37dd494bd0386b7669fe84388069b8f9a2c26f669952e395c8"
-        }
-      ],
-      "licenseConcluded": "MIT",
-      "licenseInfoInFiles": [
-        "MIT"
-      ],
-      "copyrightText": "See adjacent full upstream licenses and libfido2 source notices"
-    },
-    {
-      "fileName": "./libs/fido2-ohos/x86_64/include/cbor/tags.h",
-      "SPDXID": "SPDXRef-File-ProFido-bd249ac830627a52b3572d3a",
-      "fileTypes": [
-        "SOURCE"
-      ],
-      "checksums": [
-        {
-          "algorithm": "SHA1",
-          "checksumValue": "e408df77350281b81cca9cda12db1bea70e5f9ee"
-        },
-        {
-          "algorithm": "SHA256",
-          "checksumValue": "2cc775fa7ca9b952a553bb834f5552ddfe0adca61f76a663f0bbe5dc3db01bff"
-        }
-      ],
-      "licenseConcluded": "MIT",
-      "licenseInfoInFiles": [
-        "MIT"
-      ],
-      "copyrightText": "See adjacent full upstream licenses and libfido2 source notices"
-    },
-    {
-      "fileName": "./libs/fido2-ohos/x86_64/include/cbor.h",
-      "SPDXID": "SPDXRef-File-ProFido-9b634296025f9be2fac47a2b",
-      "fileTypes": [
-        "SOURCE"
-      ],
-      "checksums": [
-        {
-          "algorithm": "SHA1",
-          "checksumValue": "4b2363199e25679bdd944df579d017897a909e9e"
-        },
-        {
-          "algorithm": "SHA256",
-          "checksumValue": "afd1cbead7c877ad320f61df96aa03f5ed4cd385d8de785959d05f124d2a600d"
-        }
-      ],
-      "licenseConcluded": "MIT",
-      "licenseInfoInFiles": [
-        "MIT"
-      ],
-      "copyrightText": "See adjacent full upstream licenses and libfido2 source notices"
-    },
-    {
-      "fileName": "./libs/fido2-ohos/x86_64/lib/libcbor.a",
-      "SPDXID": "SPDXRef-File-ProFido-46e01cd969eaf8845f7340cf",
-      "fileTypes": [
-        "BINARY"
-      ],
-      "checksums": [
-        {
-          "algorithm": "SHA1",
-          "checksumValue": "9c12a2544b9c64dc97cd6b1f9ec4b8e6129e94c2"
-        },
-        {
-          "algorithm": "SHA256",
-          "checksumValue": "6c30e99c846951cc8e211a20a124d7a9d8a7e06a3f762eef494d8301fadf20d1"
-        }
-      ],
-      "licenseConcluded": "MIT",
-      "licenseInfoInFiles": [
-        "MIT"
-      ],
-      "copyrightText": "See adjacent full upstream licenses and libfido2 source notices"
-    },
-    {
-      "fileName": "./libs/fido2-ohos/x86_64/licenses/libcbor-LICENSE.txt",
-      "SPDXID": "SPDXRef-File-ProFido-a86f73070a56d4abcd25f283",
+      "fileName": "./libs/jpeg-turbo-ohos/arm64-v8a/licenses/src-spng-libpng-LICENSE.txt",
+      "SPDXID": "SPDXRef-File-VncJpeg-3406a0752044077410244fdf",
       "fileTypes": [
         "TEXT"
       ],
       "checksums": [
         {
           "algorithm": "SHA1",
-          "checksumValue": "6d7043cf5c99126e691b25b52b7327ca407978c0"
+          "checksumValue": "4ffc0887ba78375bfd9b1848a9c546c67bc1d666"
         },
         {
           "algorithm": "SHA256",
-          "checksumValue": "6a5e182d758db66ecad6e6fa304dc637d4d2585bafceb5003c86e8dc9f6344ff"
+          "checksumValue": "4f52a606ef0eb8a1bedee6088364f483df777611c0d554b090bf9b0f7cd3e798"
         }
       ],
-      "licenseConcluded": "MIT",
+      "licenseConcluded": "libpng-2.0",
       "licenseInfoInFiles": [
-        "MIT"
+        "libpng-2.0"
       ],
-      "copyrightText": "See adjacent full upstream licenses and libfido2 source notices"
+      "copyrightText": "Upstream authors; exact full notices in the source archive and packaged notice text"
+    },
+    {
+      "fileName": "./libs/jpeg-turbo-ohos/arm64-v8a/licenses/src-spng-zlib-LICENSE",
+      "SPDXID": "SPDXRef-File-VncJpeg-a01968831e3172b9f807bf95",
+      "fileTypes": [
+        "TEXT"
+      ],
+      "checksums": [
+        {
+          "algorithm": "SHA1",
+          "checksumValue": "58b8a933b18e2476d289982426a4dfde471133bb"
+        },
+        {
+          "algorithm": "SHA256",
+          "checksumValue": "e32ff4e00d9d94930537635291da39e7e612703334bf6fde8c7f1686fe8a45a2"
+        }
+      ],
+      "licenseConcluded": "Zlib",
+      "licenseInfoInFiles": [
+        "Zlib"
+      ],
+      "copyrightText": "Upstream authors; exact full notices in the source archive and packaged notice text"
+    },
+    {
+      "fileName": "./libs/jpeg-turbo-ohos/arm64-v8a/licenses/testimages-LICENSE.txt",
+      "SPDXID": "SPDXRef-File-VncJpeg-9b8c56f34e7181411e7d8bd5",
+      "fileTypes": [
+        "TEXT"
+      ],
+      "checksums": [
+        {
+          "algorithm": "SHA1",
+          "checksumValue": "aab9e50d8eb29f29c708ae9841bba294bd96dbb2"
+        },
+        {
+          "algorithm": "SHA256",
+          "checksumValue": "1c4d5dfc985d5061ba11180a8ffb541cc1778bccf87fd9f0fb92cbae69d8a9cc"
+        }
+      ],
+      "licenseConcluded": "MIT AND LicenseRef-ICC-Profile-2015 AND IJG AND BSD-3-Clause",
+      "licenseInfoInFiles": [
+        "MIT",
+        "LicenseRef-ICC-Profile-2015",
+        "IJG",
+        "BSD-3-Clause"
+      ],
+      "copyrightText": "Upstream authors; exact full notices in the source archive and packaged notice text"
+    },
+    {
+      "fileName": "./libs/jpeg-turbo-ohos/arm64-v8a/manifest.json",
+      "SPDXID": "SPDXRef-File-VncJpeg-59c03e18e04bc856fe45b0af",
+      "fileTypes": [
+        "TEXT"
+      ],
+      "checksums": [
+        {
+          "algorithm": "SHA1",
+          "checksumValue": "3b0eaa09dc5607e5307b4db39025437d2893976f"
+        },
+        {
+          "algorithm": "SHA256",
+          "checksumValue": "ee5d5890da3e551fe93dfb5642b2141622042a9157db8829f2e8c0108696aa59"
+        }
+      ],
+      "licenseConcluded": "AGPL-3.0-or-later",
+      "licenseInfoInFiles": [
+        "AGPL-3.0-or-later"
+      ],
+      "copyrightText": "Upstream authors; exact full notices in the source archive and packaged notice text"
+    },
+    {
+      "fileName": "./libs/jpeg-turbo-ohos/x86_64/include/turbojpeg.h",
+      "SPDXID": "SPDXRef-File-VncJpeg-3b7b85c5e112fb58a58673fb",
+      "fileTypes": [
+        "TEXT"
+      ],
+      "checksums": [
+        {
+          "algorithm": "SHA1",
+          "checksumValue": "e1864b05ce6fc69ac379fca44e7f242e4b452b4e"
+        },
+        {
+          "algorithm": "SHA256",
+          "checksumValue": "ee8e591463a70bdd35ec66edf5fee562adfa9c95a3d537571fb954086940226d"
+        }
+      ],
+      "licenseConcluded": "BSD-3-Clause AND IJG",
+      "licenseInfoInFiles": [
+        "BSD-3-Clause",
+        "IJG"
+      ],
+      "copyrightText": "Upstream authors; exact full notices in the source archive and packaged notice text"
+    },
+    {
+      "fileName": "./libs/jpeg-turbo-ohos/x86_64/lib/libturbojpeg.a",
+      "SPDXID": "SPDXRef-File-VncJpeg-03b55f8bc17066fc20fffbdf",
+      "fileTypes": [
+        "ARCHIVE"
+      ],
+      "checksums": [
+        {
+          "algorithm": "SHA1",
+          "checksumValue": "00101eaf82fb4b43347641b71d9bb134479af3c8"
+        },
+        {
+          "algorithm": "SHA256",
+          "checksumValue": "481974aa683f01ad32613e6158574a9723c08dd7c24fa17d989d9addd5828d73"
+        }
+      ],
+      "licenseConcluded": "BSD-3-Clause AND IJG AND Zlib AND BSD-2-Clause AND libpng-2.0",
+      "licenseInfoInFiles": [
+        "BSD-3-Clause",
+        "IJG",
+        "Zlib",
+        "BSD-2-Clause",
+        "libpng-2.0"
+      ],
+      "copyrightText": "Upstream authors; exact full notices in the source archive and packaged notice text"
+    },
+    {
+      "fileName": "./libs/jpeg-turbo-ohos/x86_64/licenses/LICENSE.md",
+      "SPDXID": "SPDXRef-File-VncJpeg-079af980ffba6a5d561a0500",
+      "fileTypes": [
+        "TEXT"
+      ],
+      "checksums": [
+        {
+          "algorithm": "SHA1",
+          "checksumValue": "ec52b5ef63257b991b03c1733d2c1af4c91cadbc"
+        },
+        {
+          "algorithm": "SHA256",
+          "checksumValue": "ba6bceebcba0fdd35488477c2cca8c4632ce82c74dbfbc87d886ce6fc4433579"
+        }
+      ],
+      "licenseConcluded": "BSD-3-Clause AND IJG",
+      "licenseInfoInFiles": [
+        "BSD-3-Clause",
+        "IJG"
+      ],
+      "copyrightText": "Upstream authors; exact full notices in the source archive and packaged notice text"
+    },
+    {
+      "fileName": "./libs/jpeg-turbo-ohos/x86_64/licenses/README.ijg",
+      "SPDXID": "SPDXRef-File-VncJpeg-08b31eb469e5301e9f1598a1",
+      "fileTypes": [
+        "TEXT"
+      ],
+      "checksums": [
+        {
+          "algorithm": "SHA1",
+          "checksumValue": "f2b087f0055f4c168e26c9e05fd2bd7b983f4662"
+        },
+        {
+          "algorithm": "SHA256",
+          "checksumValue": "75815e3bf6484201a3c3d17a1bbf10f2e8e3237f84df10a2357ea896db2a81d6"
+        }
+      ],
+      "licenseConcluded": "IJG",
+      "licenseInfoInFiles": [
+        "IJG"
+      ],
+      "copyrightText": "Upstream authors; exact full notices in the source archive and packaged notice text"
+    },
+    {
+      "fileName": "./libs/jpeg-turbo-ohos/x86_64/licenses/src-spng-LICENSE",
+      "SPDXID": "SPDXRef-File-VncJpeg-18d3fee42823e2fe9ae87b8b",
+      "fileTypes": [
+        "TEXT"
+      ],
+      "checksums": [
+        {
+          "algorithm": "SHA1",
+          "checksumValue": "48fff9b3876e7da9c04344dcd93693478f54c7cb"
+        },
+        {
+          "algorithm": "SHA256",
+          "checksumValue": "0622b0794d0fecde47d743f1bb70a03e6fdf082be8e71f39de672ed995d96ff9"
+        }
+      ],
+      "licenseConcluded": "BSD-2-Clause",
+      "licenseInfoInFiles": [
+        "BSD-2-Clause"
+      ],
+      "copyrightText": "Upstream authors; exact full notices in the source archive and packaged notice text"
+    },
+    {
+      "fileName": "./libs/jpeg-turbo-ohos/x86_64/licenses/src-spng-libpng-LICENSE.txt",
+      "SPDXID": "SPDXRef-File-VncJpeg-36971fa1b7d7b6192b535943",
+      "fileTypes": [
+        "TEXT"
+      ],
+      "checksums": [
+        {
+          "algorithm": "SHA1",
+          "checksumValue": "4ffc0887ba78375bfd9b1848a9c546c67bc1d666"
+        },
+        {
+          "algorithm": "SHA256",
+          "checksumValue": "4f52a606ef0eb8a1bedee6088364f483df777611c0d554b090bf9b0f7cd3e798"
+        }
+      ],
+      "licenseConcluded": "libpng-2.0",
+      "licenseInfoInFiles": [
+        "libpng-2.0"
+      ],
+      "copyrightText": "Upstream authors; exact full notices in the source archive and packaged notice text"
+    },
+    {
+      "fileName": "./libs/jpeg-turbo-ohos/x86_64/licenses/src-spng-zlib-LICENSE",
+      "SPDXID": "SPDXRef-File-VncJpeg-37ae641a390c1e3673776a47",
+      "fileTypes": [
+        "TEXT"
+      ],
+      "checksums": [
+        {
+          "algorithm": "SHA1",
+          "checksumValue": "58b8a933b18e2476d289982426a4dfde471133bb"
+        },
+        {
+          "algorithm": "SHA256",
+          "checksumValue": "e32ff4e00d9d94930537635291da39e7e612703334bf6fde8c7f1686fe8a45a2"
+        }
+      ],
+      "licenseConcluded": "Zlib",
+      "licenseInfoInFiles": [
+        "Zlib"
+      ],
+      "copyrightText": "Upstream authors; exact full notices in the source archive and packaged notice text"
+    },
+    {
+      "fileName": "./libs/jpeg-turbo-ohos/x86_64/licenses/testimages-LICENSE.txt",
+      "SPDXID": "SPDXRef-File-VncJpeg-0c022e2d682e902aac6dfb9f",
+      "fileTypes": [
+        "TEXT"
+      ],
+      "checksums": [
+        {
+          "algorithm": "SHA1",
+          "checksumValue": "aab9e50d8eb29f29c708ae9841bba294bd96dbb2"
+        },
+        {
+          "algorithm": "SHA256",
+          "checksumValue": "1c4d5dfc985d5061ba11180a8ffb541cc1778bccf87fd9f0fb92cbae69d8a9cc"
+        }
+      ],
+      "licenseConcluded": "MIT AND LicenseRef-ICC-Profile-2015 AND IJG AND BSD-3-Clause",
+      "licenseInfoInFiles": [
+        "MIT",
+        "LicenseRef-ICC-Profile-2015",
+        "IJG",
+        "BSD-3-Clause"
+      ],
+      "copyrightText": "Upstream authors; exact full notices in the source archive and packaged notice text"
+    },
+    {
+      "fileName": "./libs/jpeg-turbo-ohos/x86_64/manifest.json",
+      "SPDXID": "SPDXRef-File-VncJpeg-98ccb0ba9ab5cbc8b9662cad",
+      "fileTypes": [
+        "TEXT"
+      ],
+      "checksums": [
+        {
+          "algorithm": "SHA1",
+          "checksumValue": "19e970e28e120ac9fb1021be56f09ca574dc6a81"
+        },
+        {
+          "algorithm": "SHA256",
+          "checksumValue": "fff2784dd159f509aff7ad37b57971e54d8286635ff9e3f41f3c6f9fed2836d4"
+        }
+      ],
+      "licenseConcluded": "AGPL-3.0-or-later",
+      "licenseInfoInFiles": [
+        "AGPL-3.0-or-later"
+      ],
+      "copyrightText": "Upstream authors; exact full notices in the source archive and packaged notice text"
+    },
+    {
+      "fileName": "./libs/jpeg-turbo-source/LJT-GPG-KEY",
+      "SPDXID": "SPDXRef-File-VncJpeg-871869c770676bf4e1441921",
+      "fileTypes": [
+        "TEXT"
+      ],
+      "checksums": [
+        {
+          "algorithm": "SHA1",
+          "checksumValue": "f85c4d2ec9fc24c2c3664913e684b77f667d3fe3"
+        },
+        {
+          "algorithm": "SHA256",
+          "checksumValue": "9a34027e528eea605be09ec3bf2a3cc3926f6c853e97b86914eb37f350691ca9"
+        }
+      ],
+      "licenseConcluded": "NONE",
+      "licenseInfoInFiles": [
+        "NONE"
+      ],
+      "copyrightText": "Upstream authors; exact full notices in the source archive and packaged notice text"
+    },
+    {
+      "fileName": "./libs/jpeg-turbo-source/libjpeg-turbo-3.2.1.tar.gz",
+      "SPDXID": "SPDXRef-File-VncJpeg-866c09f992b71d0d17aa2990",
+      "fileTypes": [
+        "ARCHIVE"
+      ],
+      "checksums": [
+        {
+          "algorithm": "SHA1",
+          "checksumValue": "8713ea9302966e47c639c3efbad9cff3ba9e8868"
+        },
+        {
+          "algorithm": "SHA256",
+          "checksumValue": "c27ad72a68da151177929aa969ae773a2da5ac2af9ce946079314fdac8cece7f"
+        }
+      ],
+      "licenseConcluded": "BSD-3-Clause AND IJG AND Zlib AND BSD-2-Clause AND libpng-2.0 AND MIT AND LicenseRef-ICC-Profile-2015",
+      "licenseInfoInFiles": [
+        "BSD-3-Clause",
+        "IJG",
+        "Zlib",
+        "BSD-2-Clause",
+        "libpng-2.0",
+        "MIT",
+        "LicenseRef-ICC-Profile-2015"
+      ],
+      "copyrightText": "Upstream authors; exact full notices in the source archive and packaged notice text"
+    },
+    {
+      "fileName": "./libs/jpeg-turbo-source/libjpeg-turbo-3.2.1.tar.gz.sig",
+      "SPDXID": "SPDXRef-File-VncJpeg-e4eac230dece86f67c68a52c",
+      "fileTypes": [
+        "TEXT"
+      ],
+      "checksums": [
+        {
+          "algorithm": "SHA1",
+          "checksumValue": "b4568a009f83342bb8214c9963386b8649f24e6f"
+        },
+        {
+          "algorithm": "SHA256",
+          "checksumValue": "13e3c138f82703574c1503865b688b9c1112c1a15f4f12fab99171403b4fb46b"
+        }
+      ],
+      "licenseConcluded": "NONE",
+      "licenseInfoInFiles": [
+        "NONE"
+      ],
+      "copyrightText": "Upstream authors; exact full notices in the source archive and packaged notice text"
     }
   ],
   "relationships": [
+    {
+      "spdxElementId": "SPDXRef-Native-FreeRDP-WinPR",
+      "relationshipType": "DEPENDS_ON",
+      "relatedSpdxElement": "SPDXRef-Native-Opus",
+      "comment": "ARM64 audio DSP"
+    },
+    {
+      "spdxElementId": "SPDXRef-Package-RemoteDeskHarmonyOS",
+      "relationshipType": "DEPENDS_ON",
+      "relatedSpdxElement": "SPDXRef-Native-libssh2"
+    },
     {
       "spdxElementId": "SPDXRef-Package-SimpleIcons-TOTP-16.21.0",
       "relationshipType": "CONTAINS",
@@ -11592,6 +10762,131 @@
       "relatedSpdxElement": "SPDXRef-Package-Moonlight-Qt-Icon"
     },
     {
+      "spdxElementId": "SPDXRef-Package-VncJpeg-libjpeg-turbo",
+      "relationshipType": "CONTAINS",
+      "relatedSpdxElement": "SPDXRef-File-VncJpeg-b91c5c6be60357d6adda3bc5"
+    },
+    {
+      "spdxElementId": "SPDXRef-Package-VncJpeg-libjpeg-turbo",
+      "relationshipType": "CONTAINS",
+      "relatedSpdxElement": "SPDXRef-File-VncJpeg-1478d000503aff10d5807c2b"
+    },
+    {
+      "spdxElementId": "SPDXRef-Package-VncJpeg-libjpeg-turbo",
+      "relationshipType": "CONTAINS",
+      "relatedSpdxElement": "SPDXRef-File-VncJpeg-0e3b3317584f92ecf764ae5f"
+    },
+    {
+      "spdxElementId": "SPDXRef-Package-VncJpeg-libjpeg-turbo",
+      "relationshipType": "CONTAINS",
+      "relatedSpdxElement": "SPDXRef-File-VncJpeg-dab997be33c919fb59c4ec8f"
+    },
+    {
+      "spdxElementId": "SPDXRef-Package-VncJpeg-libjpeg-turbo",
+      "relationshipType": "CONTAINS",
+      "relatedSpdxElement": "SPDXRef-File-VncJpeg-bc6e3d40f4868ffc7ed84237"
+    },
+    {
+      "spdxElementId": "SPDXRef-Package-VncJpeg-libjpeg-turbo",
+      "relationshipType": "CONTAINS",
+      "relatedSpdxElement": "SPDXRef-File-VncJpeg-77a7e20ec24d882f7e470d90"
+    },
+    {
+      "spdxElementId": "SPDXRef-Package-VncJpeg-libjpeg-turbo",
+      "relationshipType": "CONTAINS",
+      "relatedSpdxElement": "SPDXRef-File-VncJpeg-3406a0752044077410244fdf"
+    },
+    {
+      "spdxElementId": "SPDXRef-Package-VncJpeg-libjpeg-turbo",
+      "relationshipType": "CONTAINS",
+      "relatedSpdxElement": "SPDXRef-File-VncJpeg-a01968831e3172b9f807bf95"
+    },
+    {
+      "spdxElementId": "SPDXRef-Package-VncJpeg-libjpeg-turbo",
+      "relationshipType": "CONTAINS",
+      "relatedSpdxElement": "SPDXRef-File-VncJpeg-9b8c56f34e7181411e7d8bd5"
+    },
+    {
+      "spdxElementId": "SPDXRef-Package-VncJpeg-libjpeg-turbo",
+      "relationshipType": "CONTAINS",
+      "relatedSpdxElement": "SPDXRef-File-VncJpeg-59c03e18e04bc856fe45b0af"
+    },
+    {
+      "spdxElementId": "SPDXRef-Package-VncJpeg-libjpeg-turbo",
+      "relationshipType": "CONTAINS",
+      "relatedSpdxElement": "SPDXRef-File-VncJpeg-3b7b85c5e112fb58a58673fb"
+    },
+    {
+      "spdxElementId": "SPDXRef-Package-VncJpeg-libjpeg-turbo",
+      "relationshipType": "CONTAINS",
+      "relatedSpdxElement": "SPDXRef-File-VncJpeg-03b55f8bc17066fc20fffbdf"
+    },
+    {
+      "spdxElementId": "SPDXRef-Package-VncJpeg-libjpeg-turbo",
+      "relationshipType": "CONTAINS",
+      "relatedSpdxElement": "SPDXRef-File-VncJpeg-079af980ffba6a5d561a0500"
+    },
+    {
+      "spdxElementId": "SPDXRef-Package-VncJpeg-libjpeg-turbo",
+      "relationshipType": "CONTAINS",
+      "relatedSpdxElement": "SPDXRef-File-VncJpeg-08b31eb469e5301e9f1598a1"
+    },
+    {
+      "spdxElementId": "SPDXRef-Package-VncJpeg-libjpeg-turbo",
+      "relationshipType": "CONTAINS",
+      "relatedSpdxElement": "SPDXRef-File-VncJpeg-18d3fee42823e2fe9ae87b8b"
+    },
+    {
+      "spdxElementId": "SPDXRef-Package-VncJpeg-libjpeg-turbo",
+      "relationshipType": "CONTAINS",
+      "relatedSpdxElement": "SPDXRef-File-VncJpeg-36971fa1b7d7b6192b535943"
+    },
+    {
+      "spdxElementId": "SPDXRef-Package-VncJpeg-libjpeg-turbo",
+      "relationshipType": "CONTAINS",
+      "relatedSpdxElement": "SPDXRef-File-VncJpeg-37ae641a390c1e3673776a47"
+    },
+    {
+      "spdxElementId": "SPDXRef-Package-VncJpeg-libjpeg-turbo",
+      "relationshipType": "CONTAINS",
+      "relatedSpdxElement": "SPDXRef-File-VncJpeg-0c022e2d682e902aac6dfb9f"
+    },
+    {
+      "spdxElementId": "SPDXRef-Package-VncJpeg-libjpeg-turbo",
+      "relationshipType": "CONTAINS",
+      "relatedSpdxElement": "SPDXRef-File-VncJpeg-98ccb0ba9ab5cbc8b9662cad"
+    },
+    {
+      "spdxElementId": "SPDXRef-Package-VncJpeg-libjpeg-turbo",
+      "relationshipType": "CONTAINS",
+      "relatedSpdxElement": "SPDXRef-File-VncJpeg-871869c770676bf4e1441921"
+    },
+    {
+      "spdxElementId": "SPDXRef-Package-VncJpeg-libjpeg-turbo",
+      "relationshipType": "CONTAINS",
+      "relatedSpdxElement": "SPDXRef-File-VncJpeg-866c09f992b71d0d17aa2990"
+    },
+    {
+      "spdxElementId": "SPDXRef-Package-VncJpeg-libjpeg-turbo",
+      "relationshipType": "CONTAINS",
+      "relatedSpdxElement": "SPDXRef-File-VncJpeg-e4eac230dece86f67c68a52c"
+    },
+    {
+      "spdxElementId": "SPDXRef-Package-RemoteDeskHarmonyOS",
+      "relationshipType": "DEPENDS_ON",
+      "relatedSpdxElement": "SPDXRef-Package-VncJpeg-libjpeg-turbo"
+    },
+    {
+      "spdxElementId": "SPDXRef-Package-VncJpeg-libjpeg-turbo",
+      "relationshipType": "DEPENDS_ON",
+      "relatedSpdxElement": "SPDXRef-Package-VncJpeg-libspng"
+    },
+    {
+      "spdxElementId": "SPDXRef-Package-VncJpeg-libjpeg-turbo",
+      "relationshipType": "DEPENDS_ON",
+      "relatedSpdxElement": "SPDXRef-Package-VncJpeg-zlib"
+    },
+    {
       "spdxElementId": "SPDXRef-Package-RemoteDeskHarmonyOS",
       "relationshipType": "DEPENDS_ON",
       "relatedSpdxElement": "SPDXRef-Cargo-kcp-sys-0.1.0"
@@ -11600,421 +10895,14 @@
       "spdxElementId": "SPDXRef-Cargo-kcp-sys-0.1.0",
       "relationshipType": "CONTAINS",
       "relatedSpdxElement": "SPDXRef-Native-skywind3000-KCP"
-    },
-    {
-      "spdxElementId": "SPDXRef-Package-ProFido-libfido2",
-      "relationshipType": "CONTAINS",
-      "relatedSpdxElement": "SPDXRef-File-ProFido-cd75c840c265ad10bdf2893c"
-    },
-    {
-      "spdxElementId": "SPDXRef-Package-ProFido-libfido2",
-      "relationshipType": "CONTAINS",
-      "relatedSpdxElement": "SPDXRef-File-ProFido-a39ef2c76a69a8327ad94f82"
-    },
-    {
-      "spdxElementId": "SPDXRef-Package-ProFido-libfido2",
-      "relationshipType": "CONTAINS",
-      "relatedSpdxElement": "SPDXRef-File-ProFido-ab132d1d342edee803442ded"
-    },
-    {
-      "spdxElementId": "SPDXRef-Package-ProFido-libfido2",
-      "relationshipType": "CONTAINS",
-      "relatedSpdxElement": "SPDXRef-File-ProFido-a7ae84710386b8df6d2f61f9"
-    },
-    {
-      "spdxElementId": "SPDXRef-Package-ProFido-libfido2",
-      "relationshipType": "CONTAINS",
-      "relatedSpdxElement": "SPDXRef-File-ProFido-fd3a1bd4813d8d8d12937873"
-    },
-    {
-      "spdxElementId": "SPDXRef-Package-ProFido-libfido2",
-      "relationshipType": "CONTAINS",
-      "relatedSpdxElement": "SPDXRef-File-ProFido-6e1eea213db22fc9549e0bcb"
-    },
-    {
-      "spdxElementId": "SPDXRef-Package-ProFido-libfido2",
-      "relationshipType": "CONTAINS",
-      "relatedSpdxElement": "SPDXRef-File-ProFido-842fb7ef44d3db2b482172c2"
-    },
-    {
-      "spdxElementId": "SPDXRef-Package-ProFido-libfido2",
-      "relationshipType": "CONTAINS",
-      "relatedSpdxElement": "SPDXRef-File-ProFido-0d62c2d5eefe37ec98515cb8"
-    },
-    {
-      "spdxElementId": "SPDXRef-Package-ProFido-libfido2",
-      "relationshipType": "CONTAINS",
-      "relatedSpdxElement": "SPDXRef-File-ProFido-8969373aadbfb0ac86a1645e"
-    },
-    {
-      "spdxElementId": "SPDXRef-Package-ProFido-libfido2",
-      "relationshipType": "CONTAINS",
-      "relatedSpdxElement": "SPDXRef-File-ProFido-d0f19f9a957da931e58388c9"
-    },
-    {
-      "spdxElementId": "SPDXRef-Package-ProFido-libfido2",
-      "relationshipType": "CONTAINS",
-      "relatedSpdxElement": "SPDXRef-File-ProFido-58f589c3d6b3b768edbcad19"
-    },
-    {
-      "spdxElementId": "SPDXRef-Package-ProFido-libfido2",
-      "relationshipType": "CONTAINS",
-      "relatedSpdxElement": "SPDXRef-File-ProFido-33578ef610b81a21e28724f7"
-    },
-    {
-      "spdxElementId": "SPDXRef-Package-ProFido-libfido2",
-      "relationshipType": "CONTAINS",
-      "relatedSpdxElement": "SPDXRef-File-ProFido-519476fde3745ea49a3d5144"
-    },
-    {
-      "spdxElementId": "SPDXRef-Package-ProFido-libfido2",
-      "relationshipType": "CONTAINS",
-      "relatedSpdxElement": "SPDXRef-File-ProFido-e82d3d97a1de99cb7cc45fb9"
-    },
-    {
-      "spdxElementId": "SPDXRef-Package-ProFido-libfido2",
-      "relationshipType": "CONTAINS",
-      "relatedSpdxElement": "SPDXRef-File-ProFido-691ef8af093c0a4d6f820cb6"
-    },
-    {
-      "spdxElementId": "SPDXRef-Package-ProFido-libfido2",
-      "relationshipType": "CONTAINS",
-      "relatedSpdxElement": "SPDXRef-File-ProFido-25172ffa23009d6a6a1b81c7"
-    },
-    {
-      "spdxElementId": "SPDXRef-Package-ProFido-libfido2",
-      "relationshipType": "CONTAINS",
-      "relatedSpdxElement": "SPDXRef-File-ProFido-65e23f50b6c5ca9d56d406ff"
-    },
-    {
-      "spdxElementId": "SPDXRef-Package-ProFido-libfido2",
-      "relationshipType": "CONTAINS",
-      "relatedSpdxElement": "SPDXRef-File-ProFido-7a509a5f41e380097d41ec6e"
-    },
-    {
-      "spdxElementId": "SPDXRef-Package-ProFido-libfido2",
-      "relationshipType": "CONTAINS",
-      "relatedSpdxElement": "SPDXRef-File-ProFido-ea3dcc59adcbaf4e95d078f4"
-    },
-    {
-      "spdxElementId": "SPDXRef-Package-ProFido-libfido2",
-      "relationshipType": "CONTAINS",
-      "relatedSpdxElement": "SPDXRef-File-ProFido-b3e09094c25274ac3fa2b399"
-    },
-    {
-      "spdxElementId": "SPDXRef-Package-ProFido-libfido2",
-      "relationshipType": "CONTAINS",
-      "relatedSpdxElement": "SPDXRef-File-ProFido-90d8fe7634dc31a7169700cf"
-    },
-    {
-      "spdxElementId": "SPDXRef-Package-ProFido-libfido2",
-      "relationshipType": "CONTAINS",
-      "relatedSpdxElement": "SPDXRef-File-ProFido-1000d5079bf8fea62e44dedf"
-    },
-    {
-      "spdxElementId": "SPDXRef-Package-ProFido-libfido2",
-      "relationshipType": "CONTAINS",
-      "relatedSpdxElement": "SPDXRef-File-ProFido-4f5d83b5ef9d1769c01cda17"
-    },
-    {
-      "spdxElementId": "SPDXRef-Package-ProFido-libfido2",
-      "relationshipType": "CONTAINS",
-      "relatedSpdxElement": "SPDXRef-File-ProFido-a6b038abde685199d58ddb82"
-    },
-    {
-      "spdxElementId": "SPDXRef-Package-ProFido-libfido2",
-      "relationshipType": "CONTAINS",
-      "relatedSpdxElement": "SPDXRef-File-ProFido-0dcca7d314502bb92233fee5"
-    },
-    {
-      "spdxElementId": "SPDXRef-Package-ProFido-libfido2",
-      "relationshipType": "CONTAINS",
-      "relatedSpdxElement": "SPDXRef-File-ProFido-5ae86d033ecbdff87afc0557"
-    },
-    {
-      "spdxElementId": "SPDXRef-Package-ProFido-libfido2",
-      "relationshipType": "CONTAINS",
-      "relatedSpdxElement": "SPDXRef-File-ProFido-7c46fb7b18bfbeb260e904c7"
-    },
-    {
-      "spdxElementId": "SPDXRef-Package-ProFido-libfido2",
-      "relationshipType": "CONTAINS",
-      "relatedSpdxElement": "SPDXRef-File-ProFido-3a43a3b4abe5aed7767eb9db"
-    },
-    {
-      "spdxElementId": "SPDXRef-Package-RemoteDeskHarmonyOS",
-      "relationshipType": "DEPENDS_ON",
-      "relatedSpdxElement": "SPDXRef-Package-ProFido-libfido2",
-      "comment": "Debug USB capability probe only"
-    },
-    {
-      "spdxElementId": "SPDXRef-Package-ProFido-libcbor",
-      "relationshipType": "CONTAINS",
-      "relatedSpdxElement": "SPDXRef-File-ProFido-e296e7467ae474c0da56b72d"
-    },
-    {
-      "spdxElementId": "SPDXRef-Package-ProFido-libcbor",
-      "relationshipType": "CONTAINS",
-      "relatedSpdxElement": "SPDXRef-File-ProFido-b93b9e23743062041f64206b"
-    },
-    {
-      "spdxElementId": "SPDXRef-Package-ProFido-libcbor",
-      "relationshipType": "CONTAINS",
-      "relatedSpdxElement": "SPDXRef-File-ProFido-45724118da4316bd96874598"
-    },
-    {
-      "spdxElementId": "SPDXRef-Package-ProFido-libcbor",
-      "relationshipType": "CONTAINS",
-      "relatedSpdxElement": "SPDXRef-File-ProFido-54d103b55b55d31e99008ce7"
-    },
-    {
-      "spdxElementId": "SPDXRef-Package-ProFido-libcbor",
-      "relationshipType": "CONTAINS",
-      "relatedSpdxElement": "SPDXRef-File-ProFido-206491cbf9d08782928bd5de"
-    },
-    {
-      "spdxElementId": "SPDXRef-Package-ProFido-libcbor",
-      "relationshipType": "CONTAINS",
-      "relatedSpdxElement": "SPDXRef-File-ProFido-b8ce8409cf3acc4216d10e03"
-    },
-    {
-      "spdxElementId": "SPDXRef-Package-ProFido-libcbor",
-      "relationshipType": "CONTAINS",
-      "relatedSpdxElement": "SPDXRef-File-ProFido-f97d108fc9620178bc4779ec"
-    },
-    {
-      "spdxElementId": "SPDXRef-Package-ProFido-libcbor",
-      "relationshipType": "CONTAINS",
-      "relatedSpdxElement": "SPDXRef-File-ProFido-8625da929023e415e2498ad7"
-    },
-    {
-      "spdxElementId": "SPDXRef-Package-ProFido-libcbor",
-      "relationshipType": "CONTAINS",
-      "relatedSpdxElement": "SPDXRef-File-ProFido-b52e10324d44161ce239a64d"
-    },
-    {
-      "spdxElementId": "SPDXRef-Package-ProFido-libcbor",
-      "relationshipType": "CONTAINS",
-      "relatedSpdxElement": "SPDXRef-File-ProFido-b391c60fbdf23905e0834116"
-    },
-    {
-      "spdxElementId": "SPDXRef-Package-ProFido-libcbor",
-      "relationshipType": "CONTAINS",
-      "relatedSpdxElement": "SPDXRef-File-ProFido-65935d032eb22a07c23de48d"
-    },
-    {
-      "spdxElementId": "SPDXRef-Package-ProFido-libcbor",
-      "relationshipType": "CONTAINS",
-      "relatedSpdxElement": "SPDXRef-File-ProFido-c990a89fc96bd916fcdce6c6"
-    },
-    {
-      "spdxElementId": "SPDXRef-Package-ProFido-libcbor",
-      "relationshipType": "CONTAINS",
-      "relatedSpdxElement": "SPDXRef-File-ProFido-07f408cd35ee18edf9a159e2"
-    },
-    {
-      "spdxElementId": "SPDXRef-Package-ProFido-libcbor",
-      "relationshipType": "CONTAINS",
-      "relatedSpdxElement": "SPDXRef-File-ProFido-f9509eb56f64d70e5aea57e9"
-    },
-    {
-      "spdxElementId": "SPDXRef-Package-ProFido-libcbor",
-      "relationshipType": "CONTAINS",
-      "relatedSpdxElement": "SPDXRef-File-ProFido-1f256f2c9859b0916ce029b6"
-    },
-    {
-      "spdxElementId": "SPDXRef-Package-ProFido-libcbor",
-      "relationshipType": "CONTAINS",
-      "relatedSpdxElement": "SPDXRef-File-ProFido-6adf14767ff726fe11b3f67c"
-    },
-    {
-      "spdxElementId": "SPDXRef-Package-ProFido-libcbor",
-      "relationshipType": "CONTAINS",
-      "relatedSpdxElement": "SPDXRef-File-ProFido-5b9a9908e8b01ebe4854417e"
-    },
-    {
-      "spdxElementId": "SPDXRef-Package-ProFido-libcbor",
-      "relationshipType": "CONTAINS",
-      "relatedSpdxElement": "SPDXRef-File-ProFido-5e7d6fa01d9982c6fc194ec2"
-    },
-    {
-      "spdxElementId": "SPDXRef-Package-ProFido-libcbor",
-      "relationshipType": "CONTAINS",
-      "relatedSpdxElement": "SPDXRef-File-ProFido-a082b7be1d984615fccefa58"
-    },
-    {
-      "spdxElementId": "SPDXRef-Package-ProFido-libcbor",
-      "relationshipType": "CONTAINS",
-      "relatedSpdxElement": "SPDXRef-File-ProFido-6ca4b479ac371260083d4f06"
-    },
-    {
-      "spdxElementId": "SPDXRef-Package-ProFido-libcbor",
-      "relationshipType": "CONTAINS",
-      "relatedSpdxElement": "SPDXRef-File-ProFido-ebc0d927f7b7ae2689394076"
-    },
-    {
-      "spdxElementId": "SPDXRef-Package-ProFido-libcbor",
-      "relationshipType": "CONTAINS",
-      "relatedSpdxElement": "SPDXRef-File-ProFido-fdd489bf10964d4b173f33bc"
-    },
-    {
-      "spdxElementId": "SPDXRef-Package-ProFido-libcbor",
-      "relationshipType": "CONTAINS",
-      "relatedSpdxElement": "SPDXRef-File-ProFido-7fff3a65474a6531e0043586"
-    },
-    {
-      "spdxElementId": "SPDXRef-Package-ProFido-libcbor",
-      "relationshipType": "CONTAINS",
-      "relatedSpdxElement": "SPDXRef-File-ProFido-a495e9bd69b079b806ffcbae"
-    },
-    {
-      "spdxElementId": "SPDXRef-Package-ProFido-libcbor",
-      "relationshipType": "CONTAINS",
-      "relatedSpdxElement": "SPDXRef-File-ProFido-bde5280541b6d1ea507cfc88"
-    },
-    {
-      "spdxElementId": "SPDXRef-Package-ProFido-libcbor",
-      "relationshipType": "CONTAINS",
-      "relatedSpdxElement": "SPDXRef-File-ProFido-6b9fafad4878cf4994aacc8e"
-    },
-    {
-      "spdxElementId": "SPDXRef-Package-ProFido-libcbor",
-      "relationshipType": "CONTAINS",
-      "relatedSpdxElement": "SPDXRef-File-ProFido-f5eddda6940523196a9e27d2"
-    },
-    {
-      "spdxElementId": "SPDXRef-Package-ProFido-libcbor",
-      "relationshipType": "CONTAINS",
-      "relatedSpdxElement": "SPDXRef-File-ProFido-a1d3b48653c322b86230f9d1"
-    },
-    {
-      "spdxElementId": "SPDXRef-Package-ProFido-libcbor",
-      "relationshipType": "CONTAINS",
-      "relatedSpdxElement": "SPDXRef-File-ProFido-4eaf74e81286b81493d71de1"
-    },
-    {
-      "spdxElementId": "SPDXRef-Package-ProFido-libcbor",
-      "relationshipType": "CONTAINS",
-      "relatedSpdxElement": "SPDXRef-File-ProFido-e6522e803d9948731797d0d1"
-    },
-    {
-      "spdxElementId": "SPDXRef-Package-ProFido-libcbor",
-      "relationshipType": "CONTAINS",
-      "relatedSpdxElement": "SPDXRef-File-ProFido-8c0a0177a51a0782d8731d52"
-    },
-    {
-      "spdxElementId": "SPDXRef-Package-ProFido-libcbor",
-      "relationshipType": "CONTAINS",
-      "relatedSpdxElement": "SPDXRef-File-ProFido-bc5c57baad61e0f08d786a7c"
-    },
-    {
-      "spdxElementId": "SPDXRef-Package-ProFido-libcbor",
-      "relationshipType": "CONTAINS",
-      "relatedSpdxElement": "SPDXRef-File-ProFido-e017821f03b675edd8728add"
-    },
-    {
-      "spdxElementId": "SPDXRef-Package-ProFido-libcbor",
-      "relationshipType": "CONTAINS",
-      "relatedSpdxElement": "SPDXRef-File-ProFido-9fa1e6b2b2607763231d7e20"
-    },
-    {
-      "spdxElementId": "SPDXRef-Package-ProFido-libcbor",
-      "relationshipType": "CONTAINS",
-      "relatedSpdxElement": "SPDXRef-File-ProFido-0d36f6011cf56134568a73a4"
-    },
-    {
-      "spdxElementId": "SPDXRef-Package-ProFido-libcbor",
-      "relationshipType": "CONTAINS",
-      "relatedSpdxElement": "SPDXRef-File-ProFido-91dcbe958a9b035d85914199"
-    },
-    {
-      "spdxElementId": "SPDXRef-Package-ProFido-libcbor",
-      "relationshipType": "CONTAINS",
-      "relatedSpdxElement": "SPDXRef-File-ProFido-d8dd2e4e9b727af282c124a7"
-    },
-    {
-      "spdxElementId": "SPDXRef-Package-ProFido-libcbor",
-      "relationshipType": "CONTAINS",
-      "relatedSpdxElement": "SPDXRef-File-ProFido-5f33fa6503494ebed408f3b6"
-    },
-    {
-      "spdxElementId": "SPDXRef-Package-ProFido-libcbor",
-      "relationshipType": "CONTAINS",
-      "relatedSpdxElement": "SPDXRef-File-ProFido-37abab80b6a2932ff359e2d7"
-    },
-    {
-      "spdxElementId": "SPDXRef-Package-ProFido-libcbor",
-      "relationshipType": "CONTAINS",
-      "relatedSpdxElement": "SPDXRef-File-ProFido-11434c004ba69ce5b090c415"
-    },
-    {
-      "spdxElementId": "SPDXRef-Package-ProFido-libcbor",
-      "relationshipType": "CONTAINS",
-      "relatedSpdxElement": "SPDXRef-File-ProFido-5e11ed0e6b5215cf79fc3fb0"
-    },
-    {
-      "spdxElementId": "SPDXRef-Package-ProFido-libcbor",
-      "relationshipType": "CONTAINS",
-      "relatedSpdxElement": "SPDXRef-File-ProFido-5c55ec46069360e51479dffd"
-    },
-    {
-      "spdxElementId": "SPDXRef-Package-ProFido-libcbor",
-      "relationshipType": "CONTAINS",
-      "relatedSpdxElement": "SPDXRef-File-ProFido-723a4373c4bd0e50dd343606"
-    },
-    {
-      "spdxElementId": "SPDXRef-Package-ProFido-libcbor",
-      "relationshipType": "CONTAINS",
-      "relatedSpdxElement": "SPDXRef-File-ProFido-9213919d97126d2b6cf0b961"
-    },
-    {
-      "spdxElementId": "SPDXRef-Package-ProFido-libcbor",
-      "relationshipType": "CONTAINS",
-      "relatedSpdxElement": "SPDXRef-File-ProFido-bd249ac830627a52b3572d3a"
-    },
-    {
-      "spdxElementId": "SPDXRef-Package-ProFido-libcbor",
-      "relationshipType": "CONTAINS",
-      "relatedSpdxElement": "SPDXRef-File-ProFido-9b634296025f9be2fac47a2b"
-    },
-    {
-      "spdxElementId": "SPDXRef-Package-ProFido-libcbor",
-      "relationshipType": "CONTAINS",
-      "relatedSpdxElement": "SPDXRef-File-ProFido-46e01cd969eaf8845f7340cf"
-    },
-    {
-      "spdxElementId": "SPDXRef-Package-ProFido-libcbor",
-      "relationshipType": "CONTAINS",
-      "relatedSpdxElement": "SPDXRef-File-ProFido-a86f73070a56d4abcd25f283"
-    },
-    {
-      "spdxElementId": "SPDXRef-Package-RemoteDeskHarmonyOS",
-      "relationshipType": "DEPENDS_ON",
-      "relatedSpdxElement": "SPDXRef-Package-ProFido-libcbor",
-      "comment": "Debug USB capability probe only"
-    },
-    {
-      "spdxElementId": "SPDXRef-Package-ProFido-libfido2",
-      "relationshipType": "DEPENDS_ON",
-      "relatedSpdxElement": "SPDXRef-Package-ProFido-libcbor"
-    },
-    {
-      "spdxElementId": "SPDXRef-Package-ProFido-libfido2",
-      "relationshipType": "DEPENDS_ON",
-      "relatedSpdxElement": "SPDXRef-Native-OpenSSL"
-    },
-    {
-      "spdxElementId": "SPDXRef-Package-ProFido-libfido2",
-      "relationshipType": "DEPENDS_ON",
-      "relatedSpdxElement": "SPDXRef-Native-zlib"
     }
   ],
   "hasExtractedLicensingInfos": [
     {
-      "licenseId": "LicenseRef-Public-Domain",
-      "name": "Upstream public-domain compatibility declarations",
-      "extractedText": "openbsd-compat/bsd-getpagesize.c\n/* Placed in the public domain */\n\nopenbsd-compat/err.h\n/*\n * Public domain\n * err.h compatibility shim\n */\n\nopenbsd-compat/explicit_bzero.c\n/* OPENBSD ORIGINAL: lib/libc/string/explicit_bzero.c */\n/*\t$OpenBSD: explicit_bzero.c,v 1.1 2014/01/22 21:06:45 tedu Exp $ */\n/*\n * Public domain.\n * Written by Ted Unangst\n */\n\nopenbsd-compat/explicit_bzero_win32.c\n/*\n * Public domain.\n * Win32 explicit_bzero compatibility shim.\n */\n\nopenbsd-compat/posix_win.c\n/*\n * Public domain\n *\n * File IO compatibility shims\n * Brent Cook <bcook@openbsd.org>\n */\n\nopenbsd-compat/posix_win.h\n/*\n * Public domain\n *\n * BSD socket emulation code for Winsock2\n * Brent Cook <bcook@openbsd.org>\n */\n\nopenbsd-compat/time.h\n/*\n * Public domain\n * sys/time.h compatibility shim\n */\n\nopenbsd-compat/types.h\n/*\n * Public domain\n * sys/types.h compatibility shim\n */\n",
-      "comment": "Exact upstream declarations retained in libfido2 source notices; not a relicensing of other library code."
+      "licenseId": "LicenseRef-ICC-Profile-2015",
+      "name": "ICC profile redistribution terms",
+      "extractedText": "Copyright International Color Consortium, 2015\n\nThis profile is made available by the International Color Consortium, and may\nbe copied, distributed, embedded, made, used, and sold without restriction.\nAltered versions of this profile shall have the original identification and\ncopyright information removed and shall not be misrepresented as the original\nprofile.",
+      "comment": "Source-only original sRGB2014.icc notice from upstream testimages/LICENSE.txt; not an application runtime profile"
     }
   ]
 }

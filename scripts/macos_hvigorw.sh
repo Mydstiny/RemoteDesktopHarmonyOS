@@ -230,7 +230,7 @@ process_target_alive_or_inaccessible() {
     if [ "$process_probe_status" -eq 0 ]; then
         return 0
     fi
-    # Some macOS sandboxes can return EPERM while the process is
+    # Codex and other macOS sandboxes can return EPERM while the process is
     # alive. Treat an inaccessible owner as live; stealing that lock would let
     # a clean/build invocation delete another Hvigor process's inputs.
     case "$process_probe_message" in

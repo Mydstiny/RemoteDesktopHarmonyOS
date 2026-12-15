@@ -26,7 +26,10 @@ const REMOTE_INPUT_REASONS: string[] = [
   'floating-clear', 'docked', 'floating', 'floating-above', 'floating-below', 'floating-left',
   'floating-right', 'out-of-range', 'verified-focus', 'click', 'not-eligible', 'owner-changed',
   'target-rejected', 'presented', 'helper-source-lost', 'connecting', 'unconfigured',
-  'no-editable-focus', 'available', 'unavailable', 'disabled'
+  'no-editable-focus', 'available', 'unavailable', 'disabled',
+  // Focus barrier (remote_text_focus): system stop failed while composing / stop skipped, nothing composing /
+  // queued text could not drain / queued input not replayed / barrier cancelled.
+  'stop-failed', 'stop-bypassed', 'drain-failed', 'replay-failed', 'cancelled'
 ];
 
 export function remoteInputReasonCode(reason: string): number {

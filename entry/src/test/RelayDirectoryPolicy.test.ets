@@ -7,6 +7,7 @@ import {
   relayProbeToast,
   relaySaveStageLabel,
   summarizeRustDeskRelayProbe,
+  summarizeRustDeskAdvertisedRelayProbe,
   vncGatewayCheckMessage
 } from '../main/ets/services/RelayDirectoryPolicy';
 
@@ -28,6 +29,10 @@ export default function relayDirectoryPolicyTest(): void {
     });
 
     it('a_relay_test_needs_both_endpoints', 0, (): void => {
+      // A blank Relay is assigned per connection: only the ID server is judged.
+      expect(summarizeRustDeskAdvertisedRelayProbe(true, 18).status).assertEqual('online');
+      expect(summarizeRustDeskAdvertisedRelayProbe(true, 18).detail.indexOf('不可达') < 0).assertTrue();
+      expect(summarizeRustDeskAdvertisedRelayProbe(false, 0).status).assertEqual('offline');
       expect(summarizeRustDeskRelayProbe(true, 20, true, 30).status).assertEqual('online');
       expect(summarizeRustDeskRelayProbe(true, 20, true, 30).latency).assertEqual(30);
       expect(summarizeRustDeskRelayProbe(false, 0, true, 30).status).assertEqual('error');

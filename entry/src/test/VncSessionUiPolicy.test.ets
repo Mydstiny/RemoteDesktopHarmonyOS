@@ -221,7 +221,7 @@ export default function vncSessionUiPolicyTest(): void {
       const placement: OverlayPlacement = resolveOverlayPlacement(viewport, vncPhoneRailRequest());
       const moved = resolveOverlayDragPreference(viewport, placement, -1000, 1000);
       expect(moved.side).assertEqual('left');
-      expect(moved.yRatio <= 520 / 760).assertTrue();
+      expect(moved.yRatio).assertEqual(1);
     });
   });
 }

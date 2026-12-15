@@ -1,0 +1,264 @@
+diff --git a/channels/drdynvc/client/drdynvc_main.c b/channels/drdynvc/client/drdynvc_main.c
+index 85a44b785..c88c17992 100644
+--- a/channels/drdynvc/client/drdynvc_main.c
++++ b/channels/drdynvc/client/drdynvc_main.c
+@@ -32,6 +32,9 @@
+ #include <freerdp/channels/channels.h>
+ #endif
+ #include <freerdp/channels/drdynvc.h>
++#include <freerdp/channels/audin.h>
++#include <freerdp/channels/rdpgfx.h>
++#include <freerdp/channels/rdpsnd.h>
+ #include <freerdp/utils/drdynvc.h>
+ #include <freerdp/codec/zgfx.h>
+ 
+@@ -514,6 +517,26 @@ static UINT32 dvcman_channel_get_tunnel(DVCMAN_CHANNEL* channel)
+ 	return tunnelType;
+ }
+ 
++/* The class a channel is counted in once it moved to a tunnel, for the diagnostics only: the
++ * bridge of a static channel first, then the two channels the user notices, everything else. */
++WINPR_ATTR_NODISCARD
++static UINT32 dvcman_channel_class(const DVCMAN_CHANNEL* channel)
++{
++	WINPR_ASSERT(channel);
++#if defined(WITH_RDPEUDP)
++	if (channel->staticBridge)
++		return FREERDP_MULTITRANSPORT_CHANNEL_STATIC_BRIDGE;
++#endif
++	const char* name = channel->channel_name;
++	if (name && (strcmp(name, RDPGFX_DVC_CHANNEL_NAME) == 0))
++		return FREERDP_MULTITRANSPORT_CHANNEL_GRAPHICS;
++	if (name && ((strcmp(name, RDPSND_DVC_CHANNEL_NAME) == 0) ||
++	             (strcmp(name, RDPSND_LOSSY_DVC_CHANNEL_NAME) == 0) ||
++	             (strcmp(name, AUDIN_DVC_CHANNEL_NAME) == 0)))
++		return FREERDP_MULTITRANSPORT_CHANNEL_AUDIO;
++	return FREERDP_MULTITRANSPORT_CHANNEL_OTHER;
++}
++
+ /* Waits for a message the channel is writing to be out, see DVCMAN_CHANNEL::tunnelType. */
+ static void dvcman_channel_set_tunnel(DVCMAN_CHANNEL* channel, UINT32 tunnelType)
+ {
+@@ -522,7 +545,8 @@ static void dvcman_channel_set_tunnel(DVCMAN_CHANNEL* channel, UINT32 tunnelType
+ 	const BOOL changed = channel->tunnelType != tunnelType;
+ 	channel->tunnelType = tunnelType;
+ 	if (changed)
+-		freerdp_multitransport_record_channel(channel->dvcman->drdynvc->rdpcontext, tunnelType);
++		freerdp_multitransport_record_channel(channel->dvcman->drdynvc->rdpcontext, tunnelType,
++		                                      dvcman_channel_class(channel));
+ 	LeaveCriticalSection(&channel->lock);
+ }
+ 
+@@ -2775,6 +2799,15 @@ static void drdynvc_queue_object_free(void* obj)
+ 
+ 	s = (wStream*)msg->wParam;
+ 
++	/* The budget of drdynvc_on_tunnel_data is given back for what is dropped with the queue
++	 * (disconnect, a failed session); a message the thread took is settled there. */
++	if (s && (msg->id == DRDYNVC_MSG_TUNNEL_DATA) && msg->context)
++	{
++		drdynvcPlugin* drdynvc = msg->context;
++		(void)InterlockedExchangeAdd(&drdynvc->tunnelQueuedBytes,
++		                             -WINPR_ASSERTING_INT_CAST(LONG, Stream_Length(s) + sizeof(wMessage)));
++	}
++
+ 	if (s)
+ 		Stream_Release(s);
+ }
+@@ -2800,7 +2833,7 @@ static BOOL drdynvc_on_tunnel_data(void* custom, UINT32 tunnelType, wStream* s)
+ 		const LONG cost = WINPR_ASSERTING_INT_CAST(LONG, Stream_Length(s) + sizeof(wMessage));
+ 		const LONG before = InterlockedExchangeAdd(&drdynvc->tunnelQueuedBytes, cost);
+ 		if ((before > 8 * 1024 * 1024 - cost) ||
+-		    !MessageQueue_Post(drdynvc->queue, nullptr, DRDYNVC_MSG_TUNNEL_DATA, s,
++		    !MessageQueue_Post(drdynvc->queue, drdynvc, DRDYNVC_MSG_TUNNEL_DATA, s,
+ 		                       (void*)(UINT_PTR)tunnelType))
+ 		{
+ 			(void)InterlockedExchangeAdd(&drdynvc->tunnelQueuedBytes, -cost);
+diff --git a/include/freerdp/multitransport.h b/include/freerdp/multitransport.h
+index 9a75ded1b..f82076846 100644
+--- a/include/freerdp/multitransport.h
++++ b/include/freerdp/multitransport.h
+@@ -45,11 +45,21 @@ extern "C"
+ 		UINT64 wireBytesReceived;
+ 		UINT64 channelBytesSent;
+ 		UINT64 channelBytesReceived;
++		UINT32 channelMask; /* FREERDP_MULTITRANSPORT_CHANNEL_*: classes that moved to the tunnel */
++		UINT32 silenceMs;   /* since the last valid datagram; 0 unless the tunnel is ready */
+ 	} FreeRDP_MultitransportStats;
+ 
++	/* Classes of a dynamic channel that moved to the tunnel; a bridged static channel (its data is
++	 * carried on a dynamic channel named like it) is only ever the bridge bit. */
++#define FREERDP_MULTITRANSPORT_CHANNEL_GRAPHICS 0x01u
++#define FREERDP_MULTITRANSPORT_CHANNEL_AUDIO 0x02u
++#define FREERDP_MULTITRANSPORT_CHANNEL_OTHER 0x04u
++#define FREERDP_MULTITRANSPORT_CHANNEL_STATIC_BRIDGE 0x08u
++
+ 	FREERDP_API BOOL freerdp_multitransport_get_stats(rdpContext* context,
+ 	                                                 FreeRDP_MultitransportStats* stats);
+-	FREERDP_API void freerdp_multitransport_record_channel(rdpContext* context, UINT32 tunnelType);
++	FREERDP_API void freerdp_multitransport_record_channel(rdpContext* context, UINT32 tunnelType,
++	                                                      UINT32 channelClass);
+ 	FREERDP_API void freerdp_multitransport_record_channel_data(rdpContext* context,
+ 	    UINT32 tunnelType, BOOL incoming, size_t length);
+ 
+diff --git a/libfreerdp/core/multitransport.c b/libfreerdp/core/multitransport.c
+index a9c62be54..bdf1768cb 100644
+--- a/libfreerdp/core/multitransport.c
++++ b/libfreerdp/core/multitransport.c
+@@ -93,6 +93,7 @@ struct rdp_multitransport
+ 	BOOL serverOffered;
+ 	UINT32 fallbackReason;
+ 	LONG channelMigrations;
++	LONG channelMask;
+ 	LONG64 channelBytesSent;
+ 	LONG64 channelBytesReceived;
+ 	LONG64 softSyncPendingSince;
+@@ -741,6 +742,7 @@ void multitransport_reset(rdpMultitransport* multi)
+ 	multi->udpVersion = 0;
+ 	multi->queuedEventBytes = 0;
+ 	multi->channelMigrations = 0;
++	multi->channelMask = 0;
+ 	multi->channelBytesSent = multi->channelBytesReceived = 0;
+ 	multi->softSyncPendingSince = 0;
+ 	if (InterlockedCompareExchange(&multi->tunnelEventLost, 0, 1) != 0)
+@@ -915,21 +917,41 @@ BOOL freerdp_multitransport_get_stats(rdpContext* context, FreeRDP_Multitranspor
+ 	stats->tunnelState = multi->reliableState;
+ 	if (multi->reliable)
+ 		rdpemt_get_counters(multi->reliable, &multi->wireBytesSent, &multi->wireBytesReceived, &multi->udpVersion);
++	if (multi->reliable && (multi->reliableState == FREERDP_MULTITRANSPORT_TUNNEL_READY))
++		stats->silenceMs = rdpemt_get_silence_ms(multi->reliable);
+ 	stats->wireBytesSent = multi->wireBytesSent;
+ 	stats->wireBytesReceived = multi->wireBytesReceived;
+ 	stats->udpVersion = multi->udpVersion;
+ 	LeaveCriticalSection(&multi->lock);
+ 	stats->channelMigrations = WINPR_ASSERTING_INT_CAST(UINT32, InterlockedCompareExchange(&multi->channelMigrations, 0, 0));
++	stats->channelMask = WINPR_ASSERTING_INT_CAST(UINT32, InterlockedCompareExchange(&multi->channelMask, 0, 0));
+ 	stats->channelBytesSent = WINPR_ASSERTING_INT_CAST(UINT64, InterlockedCompareExchange64(&multi->channelBytesSent, 0, 0));
+ 	stats->channelBytesReceived = WINPR_ASSERTING_INT_CAST(UINT64, InterlockedCompareExchange64(&multi->channelBytesReceived, 0, 0));
+ 	return TRUE;
+ }
+ 
+-void freerdp_multitransport_record_channel(rdpContext* context, UINT32 tunnelType)
++void freerdp_multitransport_record_channel(rdpContext* context, UINT32 tunnelType,
++                                           UINT32 channelClass)
+ {
+ 	rdpMultitransport* multi = multitransport_from_context(context);
+-	if (multi && (tunnelType == TUNNELTYPE_UDPFECR))
+-		(void)InterlockedIncrement(&multi->channelMigrations);
++	if (!multi || (tunnelType != TUNNELTYPE_UDPFECR))
++		return;
++	(void)InterlockedIncrement(&multi->channelMigrations);
++
++	/* Only the known bits, the mask is a set of classes that were on the tunnel at some point. */
++	const LONG bits = WINPR_ASSERTING_INT_CAST(
++	    LONG, channelClass & (FREERDP_MULTITRANSPORT_CHANNEL_GRAPHICS |
++	                          FREERDP_MULTITRANSPORT_CHANNEL_AUDIO |
++	                          FREERDP_MULTITRANSPORT_CHANNEL_OTHER |
++	                          FREERDP_MULTITRANSPORT_CHANNEL_STATIC_BRIDGE));
++	LONG before = InterlockedCompareExchange(&multi->channelMask, 0, 0);
++	while ((before & bits) != bits)
++	{
++		const LONG actual = InterlockedCompareExchange(&multi->channelMask, before | bits, before);
++		if (actual == before)
++			break;
++		before = actual;
++	}
+ }
+ 
+ static void mt_add_bytes(LONG64* destination, size_t length)
+diff --git a/libfreerdp/core/rdpemt.c b/libfreerdp/core/rdpemt.c
+index 4f854c533..5f08cc852 100644
+--- a/libfreerdp/core/rdpemt.c
++++ b/libfreerdp/core/rdpemt.c
+@@ -987,3 +987,11 @@ void rdpemt_get_counters(rdpEmt* emt, UINT64* sent, UINT64* received, UINT32* ve
+ 	rdpudp_get_counters(emt->udp, sent, received, version);
+ 	LeaveCriticalSection(&emt->lock);
+ }
++
++UINT32 rdpemt_get_silence_ms(rdpEmt* emt)
++{
++	EnterCriticalSection(&emt->lock);
++	const UINT32 silence = rdpudp_get_silence_ms(emt->udp);
++	LeaveCriticalSection(&emt->lock);
++	return silence;
++}
+diff --git a/libfreerdp/core/rdpemt.h b/libfreerdp/core/rdpemt.h
+index 9e05f6ff1..d590a8ab6 100644
+--- a/libfreerdp/core/rdpemt.h
++++ b/libfreerdp/core/rdpemt.h
+@@ -60,6 +60,7 @@ FREERDP_LOCAL BOOL rdpemt_is_supported(void);
+ 
+ FREERDP_LOCAL void rdpemt_free(rdpEmt* emt);
+ FREERDP_LOCAL void rdpemt_get_counters(rdpEmt* emt, UINT64* sent, UINT64* received, UINT32* version);
++FREERDP_LOCAL UINT32 rdpemt_get_silence_ms(rdpEmt* emt);
+ 
+ /**
+  * @param requestId the requestId of the Initiate Multitransport Request PDU
+@@ -115,6 +116,10 @@ static inline void rdpemt_get_counters(WINPR_ATTR_UNUSED rdpEmt* emt,
+ {
+ 	*sent = 0; *received = 0; *version = 0;
+ }
++static inline UINT32 rdpemt_get_silence_ms(WINPR_ATTR_UNUSED rdpEmt* emt)
++{
++	return 0;
++}
+ WINPR_ATTR_NODISCARD
+ static inline BOOL rdpemt_is_supported(void)
+ {
+diff --git a/libfreerdp/core/rdpudp.c b/libfreerdp/core/rdpudp.c
+index 88aca11dc..2dc4a6d92 100644
+--- a/libfreerdp/core/rdpudp.c
++++ b/libfreerdp/core/rdpudp.c
+@@ -268,6 +268,7 @@ struct rdp_udp
+ 
+ 	/* One received datagram. Kept here rather than on the stack, rdpudp_check is not reentrant. */
+ 	BYTE recvBuffer[0x10000];
++	BOOL oversizeLogged;
+ };
+ 
+ /* RDP-UDP sequence numbers are 16 (RDPUDP2) or 32 (RDPUDP) bit counters that wrap around, they
+@@ -2217,8 +2218,16 @@ BOOL rdpudp_check(rdpUdp* udp)
+ 		 * SYN is padded to the protocol MTU; established packets have the same hard cap. */
+ 		if (rc > RDPUDP_MTU)
+ 		{
+-			rdpudp_fail(udp, "datagram exceeds protocol MTU");
+-			return FALSE;
++			/* One forged or misrouted datagram must not end the tunnel. It counts neither as
++			 * received bytes nor as a sign of life from the server. */
++			if (!udp->oversizeLogged)
++			{
++				udp->oversizeLogged = TRUE;
++				WLog_Print(udp->log, WLOG_WARN,
++				           "dropping a %d byte datagram, above the protocol MTU (reported once)",
++				           rc);
++			}
++			continue;
+ 		}
+ 		udp->wireBytesReceived += WINPR_ASSERTING_INT_CAST(UINT64, rc);
+ 		if (!process_datagram(udp, buffer, WINPR_ASSERTING_INT_CAST(size_t, rc)))
+@@ -2248,3 +2257,13 @@ void rdpudp_get_counters(const rdpUdp* udp, UINT64* sent, UINT64* received, UINT
+ 	*received = udp->wireBytesReceived;
+ 	*version = udp->version;
+ }
++
++/* Caller holds the EMT lock. */
++UINT32 rdpudp_get_silence_ms(const rdpUdp* udp)
++{
++	if (udp->state != RDPUDP_STATE_ESTABLISHED)
++		return 0;
++	const UINT64 now = now_ms();
++	const UINT64 silence = (now > udp->lastReceived) ? now - udp->lastReceived : 0;
++	return (silence > UINT32_MAX) ? UINT32_MAX : (UINT32)silence;
++}
+diff --git a/libfreerdp/core/rdpudp.h b/libfreerdp/core/rdpudp.h
+index 31ab1d7c5..c0ad0b166 100644
+--- a/libfreerdp/core/rdpudp.h
++++ b/libfreerdp/core/rdpudp.h
+@@ -93,4 +93,7 @@ FREERDP_LOCAL BOOL rdpudp_send(rdpUdp* udp, const BYTE* data, size_t length);
+ 
+ FREERDP_LOCAL void rdpudp_get_counters(const rdpUdp* udp, UINT64* sent, UINT64* received, UINT32* version);
+ 
++/** Milliseconds since the last valid datagram, 0 unless the stream is established. */
++FREERDP_LOCAL UINT32 rdpudp_get_silence_ms(const rdpUdp* udp);
++
+ #endif /* FREERDP_LIB_CORE_RDPUDP_H */

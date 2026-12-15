@@ -43,6 +43,8 @@ enum class RustDeskTransportErrorClass {
     Crypto,
     UserDisconnected,
     Unknown,
+    PeerSessionEnded,
+    StreamLoginRejected,
 };
 
 inline RustDeskTransportErrorClass RustDeskTransportErrorClassFromString(
@@ -69,6 +71,8 @@ inline RustDeskTransportErrorClass RustDeskTransportErrorClassFromString(
     if (value == "user_disconnected" || value == "user") {
         return RustDeskTransportErrorClass::UserDisconnected;
     }
+    if (value == "peer_session_ended") return RustDeskTransportErrorClass::PeerSessionEnded;
+    if (value == "stream_login_rejected") return RustDeskTransportErrorClass::StreamLoginRejected;
     if (value.empty() || value == "none" || value == "normal") {
         return RustDeskTransportErrorClass::None;
     }
@@ -93,8 +97,30 @@ inline const char* RustDeskTransportErrorClassName(RustDeskTransportErrorClass v
         case RustDeskTransportErrorClass::Crypto: return "crypto";
         case RustDeskTransportErrorClass::UserDisconnected: return "user_disconnected";
         case RustDeskTransportErrorClass::Unknown: return "unknown";
+        case RustDeskTransportErrorClass::PeerSessionEnded: return "peer_session_ended";
+        case RustDeskTransportErrorClass::StreamLoginRejected: return "stream_login_rejected";
     }
     return "unknown";
+}
+
+inline std::string_view RustDeskTerminalStreamCode(RustDeskTransportErrorClass value) {
+    if (value == RustDeskTransportErrorClass::PeerSessionEnded ||
+        value == RustDeskTransportErrorClass::StreamLoginRejected) {
+        return RustDeskTransportErrorClassName(value);
+    }
+    return {};
+}
+
+// Only the fixed envelope produced by the streaming worker can identify an
+// orderly peer end or a final login rejection on an already ended stream.
+inline RustDeskTransportErrorClass RustDeskStructuredStreamFailure(std::string_view message) {
+    constexpr std::string_view prefix = "RDERR|stage=stream|code=";
+    if (message.substr(0, prefix.size()) != prefix) {
+        return RustDeskTransportErrorClass::Unknown;
+    }
+    message.remove_prefix(prefix.size());
+    const auto value = RustDeskTransportErrorClassFromString(message.substr(0, message.find('|')));
+    return RustDeskTerminalStreamCode(value).empty() ? RustDeskTransportErrorClass::Unknown : value;
 }
 
 struct RustDeskTransportEvent {
@@ -121,6 +147,17 @@ public:
     static constexpr uint32_t kMaxAttemptsPerWindow = 5;
     static constexpr uint64_t kAttemptWindowMs = 60'000;
     static constexpr uint64_t kQuiesceBudgetMs = 500;
+    /**
+     * After a window's fast attempts are spent the session keeps its recovery intent: it waits
+     * 30 s, then 60 s, then every 120 s (and gets a fresh fast window once 60 s have passed),
+     * instead of sitting in TransportLost until some unrelated network event. Explicit
+     * disconnect, account change and authentication failures still end it, and so does a peer
+     * that stays unreachable for the whole slow phase (about ten minutes): the user then sees
+     * the failure instead of an endless "reconnecting".
+     */
+    static constexpr uint64_t kSlowRetryBaseMs = 30'000;
+    static constexpr uint64_t kSlowRetryMaxMs = 120'000;
+    static constexpr uint32_t kSlowRetryMaxRounds = 6;
 
     void begin(uint64_t sessionId, uint64_t sessionGeneration, uint64_t nowMs) {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -134,6 +171,7 @@ public:
         networkAvailable_ = true;
         cancelled_ = false;
         attempts_ = 0;
+        slowRounds_ = 0;
         windowStartedMs_ = nowMs;
         nextRetryMs_ = 0;
         retryScheduled_ = false;
@@ -222,6 +260,7 @@ public:
                 // retry window. Never charge it for candidates selected on
                 // the retired network.
                 attempts_ = 0;
+                slowRounds_ = 0;
                 windowStartedMs_ = nowMs;
             }
             if (available) {
@@ -263,6 +302,7 @@ public:
             retryScheduled_ = false;
             nextRetryMs_ = 0;
             attempts_ = 0;
+            slowRounds_ = 0;
             attemptInFlight_ = false;
             fastQuiesced_ = false;
             return;
@@ -272,10 +312,14 @@ public:
             attempts_ = 0;
         }
         attemptInFlight_ = false;
-        if (attempts_ >= kMaxAttemptsPerWindow || cancelled_ || !networkAvailable_) {
+        if (cancelled_ || !networkAvailable_) {
             state_ = RustDeskContinuityState::TransportLost;
             retryScheduled_ = false;
             attemptInFlight_ = false;
+            return;
+        }
+        if (attempts_ >= kMaxAttemptsPerWindow) {
+            scheduleSlowRetry(nowMs);
             return;
         }
         static constexpr uint64_t kBaseDelaysMs[] = {1000, 2000, 5000, 10000};
@@ -353,6 +397,13 @@ private:
             attempts_ = 0;
         }
         if (attempts_ >= kMaxAttemptsPerWindow) {
+            if (!scheduleSlowRetry(nowMs)) {
+                // The slow phase is over and a network return or late transport event asked
+                // again: end visibly instead of showing "reconnecting" with nothing scheduled.
+                cancelled_ = true;
+                action.visibleTransportLost = true;
+                action.terminal = true;
+            }
             return action;
         }
         ++attempts_;
@@ -363,7 +414,24 @@ private:
         return action;
     }
 
+    /** Returns false once the slow phase is spent (state TransportLost, nothing scheduled). */
+    bool scheduleSlowRetry(uint64_t nowMs) {
+        if (slowRounds_ >= kSlowRetryMaxRounds) {
+            state_ = RustDeskContinuityState::TransportLost;
+            retryScheduled_ = false;
+            return false;
+        }
+        const uint32_t shift = std::min<uint32_t>(slowRounds_, 2);
+        const uint64_t delay = std::min<uint64_t>(kSlowRetryMaxMs, kSlowRetryBaseMs << shift);
+        ++slowRounds_;
+        nextRetryMs_ = nowMs + delay;
+        retryScheduled_ = true;
+        state_ = RustDeskContinuityState::RetryPending;
+        return true;
+    }
+
     mutable std::mutex mutex_;
+    uint32_t slowRounds_ = 0;
     uint64_t sessionId_ = 0;
     uint64_t sessionGeneration_ = 0;
     uint64_t networkGeneration_ = 0;

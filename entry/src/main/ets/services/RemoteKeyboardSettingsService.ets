@@ -5,12 +5,28 @@ import { common } from '@kit.AbilityKit';
 import { settings } from '@kit.BasicServicesKit';
 import { inputMethod, InputMethodSubtype } from '@kit.IMEKit';
 import {
-  defaultRemoteKeyboardBehavior, RemoteKeyboardBehavior,
+  DEFAULT_REMOTE_SOFT_KEYBOARD_MODIFIER_TAP_MODE,
+  normalizeRemoteSoftModifierTapMode,
+  REMOTE_SOFT_KEYBOARD_MODIFIER_TAP_MODE_KEY
+} from './RemoteSoftKeyboardInputPolicy';
+import {
+  normalizeRemoteSoftKeyboardLayoutId,
+  normalizeRemoteSoftKeyboardScale,
+  REMOTE_SOFT_KEYBOARD_LIFT_CANVAS_KEY,
+  REMOTE_SOFT_KEYBOARD_SETTINGS_REVISION_KEY,
+  RemoteSoftKeyboardDeviceClass,
+  remoteSoftKeyboardFloatingKey,
+  remoteSoftKeyboardLayoutKey,
+  remoteSoftKeyboardScaleKey
+} from './RemoteSoftKeyboardLayout';
+import {
+  defaultRemoteKeyboardBehavior, freshRemoteKeyboardBehavior, RemoteKeyboardAutoOpenPolicy, RemoteKeyboardBehavior,
+  RemoteKeyboardInputIntent,
   normalizeRemoteKeyboardAutoOpenPolicy, normalizeRemoteKeyboardInputIntent,
   normalizeRemoteKeyboardPlacement, normalizeRemoteKeyboardGap,
   REMOTE_KEYBOARD_BEHAVIOR_VERSION_KEY, REMOTE_KEYBOARD_AUTO_OPEN_POLICY_KEY,
   REMOTE_KEYBOARD_INPUT_INTENT_KEY, REMOTE_KEYBOARD_AVOIDANCE_ENABLED_KEY,
-  REMOTE_KEYBOARD_PLACEMENT_KEY, REMOTE_KEYBOARD_GAP_KEY
+  REMOTE_KEYBOARD_PLACEMENT_KEY, REMOTE_KEYBOARD_GAP_KEY, REMOTE_KEYBOARD_SCREEN_AVOIDANCE_ASKED_KEY
 } from './RemoteTextInputPolicy';
 import {
   decodeRemoteCustomShortcuts,
@@ -39,7 +55,8 @@ import {
   HarmonyShortcutDeviceClass,
   HarmonyShortcutProtocol,
   HarmonyShortcutStorageTransactionPort,
-  HARMONY_SYSTEM_KEY_CAPTURE_STORAGE_KEY,
+  HARMONY_VOLUME_KEY_FORWARD_DEFAULT,
+  HARMONY_VOLUME_KEY_FORWARD_STORAGE_KEY,
   mutateHarmonyShortcutBlockingPreferences,
   readHarmonyShortcutBlockingPreferences,
   HARMONY_SHORTCUT_BLOCKING_STORAGE_KEY
@@ -132,7 +149,7 @@ export class RemoteKeyboardSettingsService {
 
   private copyPreferences(values: RemoteKeyboardPreferences): RemoteKeyboardPreferences {
     return normalizeRemoteKeyboardPreferences(values.shortcutPlatform, values.simpleKeyboardEnabled,
-      values.functionKeysVisible, values.closePanelAfterShortcut, values.autoOpenOnRemoteClick, values.behavior);
+      values.functionKeysVisible, values.closePanelAfterShortcut, values.behavior);
   }
 
   static getInstance(): RemoteKeyboardSettingsService {
@@ -151,8 +168,9 @@ export class RemoteKeyboardSettingsService {
     if (harmonyShortcutBlocking !== null) {
       this.publishHarmonyShortcutBlocking(harmonyShortcutBlocking);
     }
-    this.loadSystemKeyCaptureEnabled(context);
+    this.loadVolumeKeyForward(context);
     this.loadLocalKeyboardPreference(context);
+    this.loadSoftKeyboardPreferences(context);
     this.applySimpleKeyboardMode(values.simpleKeyboardEnabled);
     return values;
   }
@@ -189,35 +207,36 @@ export class RemoteKeyboardSettingsService {
     return true;
   }
 
-  /** Full physical-key capture opt-in (default off); published to AppStorage. */
-  loadSystemKeyCaptureEnabled(context?: common.Context): boolean {
+  /** Volume and media keys go to the remote (off by default: they control this device); published to AppStorage. */
+  loadVolumeKeyForward(context?: common.Context): boolean {
     const activeContext: common.Context | null = context ?? this.appContext;
-    let enabled: boolean = AppStorage.get<boolean>(HARMONY_SYSTEM_KEY_CAPTURE_STORAGE_KEY) ?? false;
+    let enabled: boolean = AppStorage.get<boolean>(HARMONY_VOLUME_KEY_FORWARD_STORAGE_KEY) ??
+      HARMONY_VOLUME_KEY_FORWARD_DEFAULT;
     if (activeContext !== null) {
       try {
         const prefs: preferences.Preferences = preferences.getPreferencesSync(
           activeContext, { name: REMOTE_KEYBOARD_PREFERENCES_NAME });
-        enabled = prefs.getSync(HARMONY_SYSTEM_KEY_CAPTURE_STORAGE_KEY, false) === true;
+        enabled = prefs.getSync(HARMONY_VOLUME_KEY_FORWARD_STORAGE_KEY, HARMONY_VOLUME_KEY_FORWARD_DEFAULT) === true;
       } catch (_error) {
-        // Keep the runtime value; capture stays off unless it was already opted in.
+        // Keep the runtime value.
       }
     }
-    AppStorage.setOrCreate<boolean>(HARMONY_SYSTEM_KEY_CAPTURE_STORAGE_KEY, enabled);
+    AppStorage.setOrCreate<boolean>(HARMONY_VOLUME_KEY_FORWARD_STORAGE_KEY, enabled);
     return enabled;
   }
 
-  saveSystemKeyCaptureEnabled(enabled: boolean, context?: common.Context): boolean {
+  saveVolumeKeyForward(enabled: boolean, context?: common.Context): boolean {
     const activeContext: common.Context | null = context ?? this.appContext;
     if (activeContext === null) { return false; }
     try {
       const prefs: preferences.Preferences = preferences.getPreferencesSync(
         activeContext, { name: REMOTE_KEYBOARD_PREFERENCES_NAME });
-      prefs.putSync(HARMONY_SYSTEM_KEY_CAPTURE_STORAGE_KEY, enabled);
+      prefs.putSync(HARMONY_VOLUME_KEY_FORWARD_STORAGE_KEY, enabled);
       prefs.flushSync();
     } catch (_error) {
       return false;
     }
-    AppStorage.setOrCreate<boolean>(HARMONY_SYSTEM_KEY_CAPTURE_STORAGE_KEY, enabled);
+    AppStorage.setOrCreate<boolean>(HARMONY_VOLUME_KEY_FORWARD_STORAGE_KEY, enabled);
     return true;
   }
 
@@ -291,11 +310,14 @@ export class RemoteKeyboardSettingsService {
     try {
       const prefs: preferences.Preferences = preferences.getPreferencesSync(
         activeContext, { name: REMOTE_KEYBOARD_PREFERENCES_NAME });
-      const legacyClick: boolean = prefs.getSync(REMOTE_KEYBOARD_AUTO_OPEN_ON_REMOTE_CLICK_KEY,
-        defaults.autoOpenOnRemoteClick) as boolean;
+      // The old click switch is read only to migrate a device that never saved a behavior version.
+      const legacyClick: boolean = prefs.getSync(REMOTE_KEYBOARD_AUTO_OPEN_ON_REMOTE_CLICK_KEY, false) === true;
       const version: number = prefs.getSync(REMOTE_KEYBOARD_BEHAVIOR_VERSION_KEY, 0) as number;
       this.futurePreferencesVersion = version !== 0 && version !== 1;
-      const behavior: RemoteKeyboardBehavior = version === 0 ? defaultRemoteKeyboardBehavior(legacyClick) : {
+      // No version and no old switch: never saved here, so the current default applies instead of an old choice.
+      const behavior: RemoteKeyboardBehavior = version === 0 ?
+        (prefs.hasSync(REMOTE_KEYBOARD_AUTO_OPEN_ON_REMOTE_CLICK_KEY) ?
+          defaultRemoteKeyboardBehavior(legacyClick) : freshRemoteKeyboardBehavior()) : {
         version: 1,
         autoOpenPolicy: version === 1 ? normalizeRemoteKeyboardAutoOpenPolicy(
           prefs.getSync(REMOTE_KEYBOARD_AUTO_OPEN_POLICY_KEY, 'off') as string) : 'off',
@@ -315,7 +337,7 @@ export class RemoteKeyboardSettingsService {
           defaults.functionKeysVisible) as boolean,
         prefs.getSync(REMOTE_KEYBOARD_CLOSE_AFTER_SHORTCUT_KEY,
           defaults.closePanelAfterShortcut) as boolean,
-        legacyClick, behavior
+        behavior
       );
       this.lastPreferences = this.copyPreferences(loaded);
       this.preferencesReadFailed = false;
@@ -326,20 +348,99 @@ export class RemoteKeyboardSettingsService {
     }
   }
 
+  /**
+   * 屏幕避让 alone: whether a keyboard (the system IME or a Windows/Mac soft keyboard) moves the remote picture.
+   * Every other keyboard preference is kept.
+   */
+  saveScreenAvoidance(enabled: boolean, context?: common.Context): boolean {
+    const current: RemoteKeyboardPreferences = this.loadPreferences(context);
+    if (this.preferencesReadFailed || this.futurePreferencesVersion) { return false; }
+    const behavior: RemoteKeyboardBehavior = current.behavior ??
+      defaultRemoteKeyboardBehavior();
+    current.behavior = { version: behavior.version, autoOpenPolicy: behavior.autoOpenPolicy,
+      inputIntent: behavior.inputIntent, avoidanceEnabled: enabled, placement: behavior.placement, gapVp: behavior.gapVp };
+    return this.savePreferences(current, context);
+  }
+
+  saveAutoOpenPolicy(policy: RemoteKeyboardAutoOpenPolicy, context?: common.Context): boolean {
+    const current: RemoteKeyboardPreferences = this.loadPreferences(context);
+    if (this.preferencesReadFailed || this.futurePreferencesVersion) { return false; }
+    const behavior: RemoteKeyboardBehavior = current.behavior ??
+      defaultRemoteKeyboardBehavior();
+    current.behavior = { version: behavior.version, autoOpenPolicy: policy, inputIntent: behavior.inputIntent,
+      avoidanceEnabled: behavior.avoidanceEnabled, placement: behavior.placement, gapVp: behavior.gapVp };
+    return this.savePreferences(current, context);
+  }
+
+  /** Device-local one-time flags and the keyboard used last; none of them is part of the saved preferences. */
+  deviceValue(key: string, fallback: string | boolean, context?: common.Context): string | boolean {
+    const activeContext: common.Context | null = context ?? this.appContext;
+    if (activeContext === null) { return fallback; }
+    try {
+      const prefs: preferences.Preferences = preferences.getPreferencesSync(
+        activeContext, { name: REMOTE_KEYBOARD_PREFERENCES_NAME });
+      return prefs.getSync(key, fallback) as string | boolean;
+    } catch (_error) { return fallback; }
+  }
+
+  saveDeviceValue(key: string, value: string | boolean, context?: common.Context): void {
+    const activeContext: common.Context | null = context ?? this.appContext;
+    if (activeContext === null) { return; }
+    try {
+      const prefs: preferences.Preferences = preferences.getPreferencesSync(
+        activeContext, { name: REMOTE_KEYBOARD_PREFERENCES_NAME });
+      prefs.putSync(key, value);
+      prefs.flushSync();
+    } catch (_error) { /* read back as the fallback next time */ }
+  }
+
+  /** 键盘 alone (自动 / 虚拟键盘 / 实体键盘), chosen apart from the pointer; every other preference is kept. */
+  saveInputIntent(intent: RemoteKeyboardInputIntent, context?: common.Context): boolean {
+    const current: RemoteKeyboardPreferences = this.loadPreferences(context);
+    if (this.preferencesReadFailed || this.futurePreferencesVersion) { return false; }
+    const behavior: RemoteKeyboardBehavior = current.behavior ??
+      defaultRemoteKeyboardBehavior();
+    current.behavior = { version: behavior.version, autoOpenPolicy: behavior.autoOpenPolicy,
+      inputIntent: normalizeRemoteKeyboardInputIntent(intent), avoidanceEnabled: behavior.avoidanceEnabled,
+      placement: behavior.placement, gapVp: behavior.gapVp };
+    return this.savePreferences(current, context);
+  }
+
+  /** Whether the one-time 屏幕避让 question was already asked on this device. Unreadable counts as asked. */
+  screenAvoidanceAsked(context?: common.Context): boolean {
+    const activeContext: common.Context | null = context ?? this.appContext;
+    if (activeContext === null) { return true; }
+    try {
+      const prefs: preferences.Preferences = preferences.getPreferencesSync(
+        activeContext, { name: REMOTE_KEYBOARD_PREFERENCES_NAME });
+      return prefs.getSync(REMOTE_KEYBOARD_SCREEN_AVOIDANCE_ASKED_KEY, false) === true;
+    } catch (_error) { return true; }
+  }
+
+  markScreenAvoidanceAsked(context?: common.Context): void {
+    const activeContext: common.Context | null = context ?? this.appContext;
+    if (activeContext === null) { return; }
+    try {
+      const prefs: preferences.Preferences = preferences.getPreferencesSync(
+        activeContext, { name: REMOTE_KEYBOARD_PREFERENCES_NAME });
+      prefs.putSync(REMOTE_KEYBOARD_SCREEN_AVOIDANCE_ASKED_KEY, true);
+      prefs.flushSync();
+    } catch (_error) { /* asked again next time */ }
+  }
+
   savePreferences(values: RemoteKeyboardPreferences,
     context?: common.Context): boolean {
     const activeContext: common.Context | null = context ?? this.appContext;
     if (activeContext === null) { return false; }
     const current: RemoteKeyboardPreferences = this.loadPreferences(activeContext);
     if (this.preferencesReadFailed || this.futurePreferencesVersion) { return false; }
-    const suppliedBehavior: RemoteKeyboardBehavior | undefined = values.behavior ??
-      (current.autoOpenOnRemoteClick === values.autoOpenOnRemoteClick ? current.behavior : undefined);
+    const suppliedBehavior: RemoteKeyboardBehavior | undefined = values.behavior ?? current.behavior;
     const normalized: RemoteKeyboardPreferences = normalizeRemoteKeyboardPreferences(
       values.shortcutPlatform,
       values.simpleKeyboardEnabled,
       values.functionKeysVisible,
       values.closePanelAfterShortcut,
-      values.autoOpenOnRemoteClick, suppliedBehavior
+      suppliedBehavior
     );
     try {
       const prefs: preferences.Preferences = preferences.getPreferencesSync(
@@ -350,7 +451,6 @@ export class RemoteKeyboardSettingsService {
         { key: REMOTE_KEYBOARD_SIMPLE_MODE_KEY, value: normalized.simpleKeyboardEnabled },
         { key: REMOTE_KEYBOARD_FUNCTION_KEYS_VISIBLE_KEY, value: normalized.functionKeysVisible },
         { key: REMOTE_KEYBOARD_CLOSE_AFTER_SHORTCUT_KEY, value: normalized.closePanelAfterShortcut },
-        { key: REMOTE_KEYBOARD_AUTO_OPEN_ON_REMOTE_CLICK_KEY, value: normalized.autoOpenOnRemoteClick },
         { key: REMOTE_KEYBOARD_AUTO_OPEN_POLICY_KEY, value: behavior.autoOpenPolicy },
         { key: REMOTE_KEYBOARD_INPUT_INTENT_KEY, value: behavior.inputIntent },
         { key: REMOTE_KEYBOARD_AVOIDANCE_ENABLED_KEY, value: behavior.avoidanceEnabled },
@@ -373,6 +473,72 @@ export class RemoteKeyboardSettingsService {
     const current: RemoteKeyboardPreferences = this.loadPreferences(context);
     current.shortcutPlatform = normalizeRemoteShortcutPlatform(platform);
     return this.savePreferences(current, context);
+  }
+
+  /** Windows 软键盘：每类设备的配列、浮动与缩放，以及画面上移开关；published to AppStorage. */
+  loadSoftKeyboardPreferences(context?: common.Context): void {
+    const activeContext: common.Context | null = context ?? this.appContext;
+    let prefs: preferences.Preferences | null = null;
+    if (activeContext !== null) {
+      try {
+        prefs = preferences.getPreferencesSync(activeContext, { name: REMOTE_KEYBOARD_PREFERENCES_NAME });
+      } catch (_error) { prefs = null; }
+    }
+    const classes: Array<RemoteSoftKeyboardDeviceClass> = ['phone', 'pad', 'pc'];
+    for (const deviceClass of classes) {
+      const layoutKey: string = remoteSoftKeyboardLayoutKey(deviceClass);
+      const macLayoutKey: string = remoteSoftKeyboardLayoutKey(deviceClass, 'mac');
+      let macLayout: string = AppStorage.get<string>(macLayoutKey) ?? 'mac';
+      const floatingKey: string = remoteSoftKeyboardFloatingKey(deviceClass);
+      const scaleKey: string = remoteSoftKeyboardScaleKey(deviceClass);
+      let layout: string = AppStorage.get<string>(layoutKey) ?? '65f';
+      let floating: boolean = AppStorage.get<boolean>(floatingKey) ?? false;
+      let scale: number = AppStorage.get<number>(scaleKey) ?? 1;
+      if (prefs !== null) {
+        try {
+          layout = prefs.getSync(layoutKey, layout) as string;
+          macLayout = prefs.getSync(macLayoutKey, macLayout) as string;
+          floating = prefs.getSync(floatingKey, floating) === true;
+          scale = prefs.getSync(scaleKey, scale) as number;
+        } catch (_error) { /* keep the runtime values */ }
+      }
+      AppStorage.setOrCreate<string>(layoutKey, normalizeRemoteSoftKeyboardLayoutId(layout));
+      AppStorage.setOrCreate<string>(macLayoutKey, normalizeRemoteSoftKeyboardLayoutId(macLayout, 'mac'));
+      AppStorage.setOrCreate<boolean>(floatingKey, floating);
+      AppStorage.setOrCreate<number>(scaleKey, normalizeRemoteSoftKeyboardScale(scale));
+    }
+    let lift: boolean = AppStorage.get<boolean>(REMOTE_SOFT_KEYBOARD_LIFT_CANVAS_KEY) ?? false;
+    let modifierTapMode: string = AppStorage.get<string>(REMOTE_SOFT_KEYBOARD_MODIFIER_TAP_MODE_KEY) ??
+      DEFAULT_REMOTE_SOFT_KEYBOARD_MODIFIER_TAP_MODE;
+    if (prefs !== null) {
+      try {
+        lift = prefs.getSync(REMOTE_SOFT_KEYBOARD_LIFT_CANVAS_KEY, lift) === true;
+        modifierTapMode = prefs.getSync(REMOTE_SOFT_KEYBOARD_MODIFIER_TAP_MODE_KEY, modifierTapMode) as string;
+      } catch (_error) { /* keep */ }
+    }
+    AppStorage.setOrCreate<boolean>(REMOTE_SOFT_KEYBOARD_LIFT_CANVAS_KEY, lift);
+    AppStorage.setOrCreate<string>(REMOTE_SOFT_KEYBOARD_MODIFIER_TAP_MODE_KEY,
+      normalizeRemoteSoftModifierTapMode(modifierTapMode));
+  }
+
+  /** Store one soft keyboard preference; AppStorage is updated even when the write fails. */
+  saveSoftKeyboardPreference(key: string, value: string | number | boolean, context?: common.Context): boolean {
+    if (typeof value === 'string') { AppStorage.setOrCreate<string>(key, value); }
+    else if (typeof value === 'number') { AppStorage.setOrCreate<number>(key, value); }
+    else { AppStorage.setOrCreate<boolean>(key, value); }
+    AppStorage.setOrCreate<number>(REMOTE_SOFT_KEYBOARD_SETTINGS_REVISION_KEY,
+      (AppStorage.get<number>(REMOTE_SOFT_KEYBOARD_SETTINGS_REVISION_KEY) ?? 0) + 1);
+    const activeContext: common.Context | null = context ?? this.appContext;
+    if (activeContext === null) { return false; }
+    try {
+      const prefs: preferences.Preferences = preferences.getPreferencesSync(
+        activeContext, { name: REMOTE_KEYBOARD_PREFERENCES_NAME });
+      prefs.putSync(key, value);
+      prefs.flushSync();
+      return true;
+    } catch (_error) {
+      return false;
+    }
   }
 
   loadCustomShortcuts(context?: common.Context): Array<RemoteCustomShortcut> {
@@ -405,7 +571,7 @@ export class RemoteKeyboardSettingsService {
   }
 
   private publish(values: RemoteKeyboardPreferences): void {
-    const behavior: RemoteKeyboardBehavior = values.behavior ?? defaultRemoteKeyboardBehavior(values.autoOpenOnRemoteClick);
+    const behavior: RemoteKeyboardBehavior = values.behavior ?? defaultRemoteKeyboardBehavior();
     AppStorage.setOrCreate<string>(REMOTE_KEYBOARD_SHORTCUT_PLATFORM_KEY,
       values.shortcutPlatform);
     AppStorage.setOrCreate<boolean>(REMOTE_KEYBOARD_SIMPLE_MODE_KEY,
@@ -414,8 +580,6 @@ export class RemoteKeyboardSettingsService {
       values.functionKeysVisible);
     AppStorage.setOrCreate<boolean>(REMOTE_KEYBOARD_CLOSE_AFTER_SHORTCUT_KEY,
       values.closePanelAfterShortcut);
-    AppStorage.setOrCreate<boolean>(REMOTE_KEYBOARD_AUTO_OPEN_ON_REMOTE_CLICK_KEY,
-      values.autoOpenOnRemoteClick);
     AppStorage.setOrCreate<string>(REMOTE_KEYBOARD_AUTO_OPEN_POLICY_KEY, behavior.autoOpenPolicy);
     AppStorage.setOrCreate<string>(REMOTE_KEYBOARD_INPUT_INTENT_KEY, behavior.inputIntent);
     AppStorage.setOrCreate<boolean>(REMOTE_KEYBOARD_AVOIDANCE_ENABLED_KEY, behavior.avoidanceEnabled);

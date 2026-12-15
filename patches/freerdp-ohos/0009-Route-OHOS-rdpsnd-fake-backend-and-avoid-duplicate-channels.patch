@@ -1,0 +1,196 @@
+diff --git a/channels/rdpsnd/client/fake/rdpsnd_fake.c b/channels/rdpsnd/client/fake/rdpsnd_fake.c
+index e1f1d6fb98d417deed68b9a297620eb2d08eb45c..ec6ee5203cb79b4b99605072430ce1ac1bd6fc00 100644
+--- a/channels/rdpsnd/client/fake/rdpsnd_fake.c
++++ b/channels/rdpsnd/client/fake/rdpsnd_fake.c
+@@ -33,20 +33,51 @@
+ 
+ #include "rdpsnd_main.h"
+ 
++#if defined(__OHOS__)
++#include <hilog/log.h>
++#undef LOG_DOMAIN
++#undef LOG_TAG
++#define LOG_DOMAIN 0x0001
++#define LOG_TAG "RDP_RDPSND_FAKE"
++#define RDPSND_FAKE_LOG(...) OH_LOG_INFO(LOG_APP, __VA_ARGS__)
++#else
++#define RDPSND_FAKE_LOG(...) \
++	do                       \
++	{                        \
++	} while (0)
++#endif
++
+ typedef struct
+ {
+ 	rdpsndDevicePlugin device;
++	AUDIO_FORMAT format;
++	BOOL isOpen;
+ } rdpsndFakePlugin;
+ 
+-static BOOL rdpsnd_fake_open(WINPR_ATTR_UNUSED rdpsndDevicePlugin* device,
+-                             WINPR_ATTR_UNUSED const AUDIO_FORMAT* format,
++extern UINT freerdp_ohos_rdpsnd_play(const BYTE* data, size_t size, UINT32 sampleRate,
++                                     UINT16 channels, UINT16 bitsPerSample) __attribute__((weak));
++
++static BOOL rdpsnd_fake_open(rdpsndDevicePlugin* device,
++                             const AUDIO_FORMAT* format,
+                              WINPR_ATTR_UNUSED UINT32 latency)
+ {
++	rdpsndFakePlugin* fake = (rdpsndFakePlugin*)device;
++	if (!fake || !format)
++		return FALSE;
++	fake->format = *format;
++	fake->isOpen = TRUE;
++	RDPSND_FAKE_LOG("[RDP] rdpsnd open format=%{public}u rate=%{public}u channels=%{public}u "
++	                "bits=%{public}u bridge=%{public}s",
++	                format->wFormatTag, format->nSamplesPerSec, format->nChannels,
++	                format->wBitsPerSample, freerdp_ohos_rdpsnd_play ? "yes" : "no");
+ 	return TRUE;
+ }
+ 
+-static void rdpsnd_fake_close(WINPR_ATTR_UNUSED rdpsndDevicePlugin* device)
++static void rdpsnd_fake_close(rdpsndDevicePlugin* device)
+ {
++	rdpsndFakePlugin* fake = (rdpsndFakePlugin*)device;
++	if (fake)
++		fake->isOpen = FALSE;
+ }
+ 
+ static BOOL rdpsnd_fake_set_volume(WINPR_ATTR_UNUSED rdpsndDevicePlugin* device,
+@@ -66,14 +97,28 @@ static void rdpsnd_fake_free(rdpsndDevicePlugin* device)
+ }
+ 
+ static BOOL rdpsnd_fake_format_supported(WINPR_ATTR_UNUSED rdpsndDevicePlugin* device,
+-                                         WINPR_ATTR_UNUSED const AUDIO_FORMAT* format)
++                                         const AUDIO_FORMAT* format)
+ {
+-	return TRUE;
++	if (!format)
++		return FALSE;
++	const BOOL supported = (format->wFormatTag == WAVE_FORMAT_PCM) && (format->wBitsPerSample == 16) &&
++	                       (format->nChannels > 0) && (format->nSamplesPerSec > 0);
++	if (!supported)
++		RDPSND_FAKE_LOG("[RDP] rdpsnd format rejected format=%{public}u rate=%{public}u "
++		                "channels=%{public}u bits=%{public}u",
++		                format->wFormatTag, format->nSamplesPerSec, format->nChannels,
++		                format->wBitsPerSample);
++	return supported;
+ }
+ 
+-static UINT rdpsnd_fake_play(WINPR_ATTR_UNUSED rdpsndDevicePlugin* device,
+-                             WINPR_ATTR_UNUSED const BYTE* data, WINPR_ATTR_UNUSED size_t size)
++static UINT rdpsnd_fake_play(rdpsndDevicePlugin* device, const BYTE* data, size_t size)
+ {
++	rdpsndFakePlugin* fake = (rdpsndFakePlugin*)device;
++	if (!fake || !fake->isOpen || !data || (size == 0))
++		return CHANNEL_RC_OK;
++	if (freerdp_ohos_rdpsnd_play)
++		return freerdp_ohos_rdpsnd_play(data, size, fake->format.nSamplesPerSec,
++		                                fake->format.nChannels, fake->format.wBitsPerSample);
+ 	return CHANNEL_RC_OK;
+ }
+ 
+diff --git a/client/common/cmdline.c b/client/common/cmdline.c
+index 8e53b6a4e9a2480c15cd984707744f890d2f8877..53e81191f8cc1603dbecea6ce3e29a0810f2f36a 100644
+--- a/client/common/cmdline.c
++++ b/client/common/cmdline.c
+@@ -118,6 +118,26 @@ typedef enum
+ 
+ static const char str_force[] = "force";
+ 
++static BOOL freerdp_client_add_dynamic_channel_once(rdpSettings* settings, size_t count,
++                                                    const char* const* params)
++{
++	if (!settings || !params || (count == 0) || !params[0])
++		return FALSE;
++	if (freerdp_dynamic_channel_collection_find(settings, params[0]))
++		return TRUE;
++	return freerdp_client_add_dynamic_channel(settings, count, params);
++}
++
++static BOOL freerdp_client_add_static_channel_once(rdpSettings* settings, size_t count,
++                                                   const char* const* params)
++{
++	if (!settings || !params || (count == 0) || !params[0])
++		return FALSE;
++	if (freerdp_static_channel_collection_find(settings, params[0]))
++		return TRUE;
++	return freerdp_client_add_static_channel(settings, count, params);
++}
++
+ static const char* credential_args[] = { "p",         "smartcard-logon",
+ #if defined(WITH_FREERDP_DEPRECATED_COMMANDLINE)
+ 	                                     "gp",        "gat",
+@@ -6460,6 +6480,8 @@ BOOL freerdp_client_load_addins(rdpChannels* channels, rdpSettings* settings)
+ #endif
+ 	};
+ 
++	const BOOL audioPlayback = freerdp_settings_get_bool(settings, FreeRDP_AudioPlayback);
++
+ 	/**
+ 	 * Step 1: first load dynamic channels according to the settings
+ 	 */
+@@ -6470,11 +6492,24 @@ BOOL freerdp_client_load_addins(rdpChannels* channels, rdpSettings* settings)
+ 		{
+ 			const char* const p[] = { dynChannels[i].channelName };
+ 
+-			if (!freerdp_client_add_dynamic_channel(settings, ARRAYSIZE(p), p))
++			if (audioPlayback && (strcmp(dynChannels[i].channelName, RDPSND_CHANNEL_NAME) == 0))
++				continue;
++
++			if (!freerdp_client_add_dynamic_channel_once(settings, ARRAYSIZE(p), p))
+ 				return FALSE;
+ 		}
+ 	}
+ 
++#ifdef CHANNEL_RDPSND_CLIENT
++	if (audioPlayback)
++	{
++		const char* const params[] = { RDPSND_CHANNEL_NAME, "sys:fake" };
++		if (!freerdp_client_add_static_channel_once(settings, ARRAYSIZE(params), params) ||
++		    !freerdp_client_add_dynamic_channel_once(settings, ARRAYSIZE(params), params))
++			return FALSE;
++	}
++#endif
++
+ 	/**
+ 	 * step 2: do various adjustments in the settings to handle channels and settings dependencies
+ 	 */
+@@ -6611,15 +6646,15 @@ BOOL freerdp_client_load_addins(rdpChannels* channels, rdpSettings* settings)
+ 		                                              settings))
+ 			return FALSE;
+ 
+-		if (!freerdp_static_channel_collection_find(settings, RDPSND_CHANNEL_NAME) &&
++		if (audioPlayback && !freerdp_static_channel_collection_find(settings, RDPSND_CHANNEL_NAME) &&
+ 		    !freerdp_dynamic_channel_collection_find(settings, RDPSND_CHANNEL_NAME))
+ 		{
+ 			const char* const params[] = { RDPSND_CHANNEL_NAME, "sys:fake" };
+ 
+-			if (!freerdp_client_add_static_channel(settings, ARRAYSIZE(params), params))
++			if (!freerdp_client_add_static_channel_once(settings, ARRAYSIZE(params), params))
+ 				return FALSE;
+ 
+-			if (!freerdp_client_add_dynamic_channel(settings, ARRAYSIZE(params), params))
++			if (!freerdp_client_add_dynamic_channel_once(settings, ARRAYSIZE(params), params))
+ 				return FALSE;
+ 		}
+ 	}
+@@ -6684,6 +6719,9 @@ BOOL freerdp_client_load_addins(rdpChannels* channels, rdpSettings* settings)
+ 		if ((staticChannels[i].settingId == 0) ||
+ 		    freerdp_settings_get_bool(settings, staticChannels[i].settingId))
+ 		{
++			if (audioPlayback && (strcmp(staticChannels[i].channelName, RDPSND_CHANNEL_NAME) == 0))
++				continue;
++
+ 			if (staticChannels[i].args)
+ 			{
+ 				if (!freerdp_client_load_static_channel_addin(
+@@ -6693,7 +6731,7 @@ BOOL freerdp_client_load_addins(rdpChannels* channels, rdpSettings* settings)
+ 			else
+ 			{
+ 				const char* const p[] = { staticChannels[i].channelName };
+-				if (!freerdp_client_add_static_channel(settings, ARRAYSIZE(p), p))
++				if (!freerdp_client_add_static_channel_once(settings, ARRAYSIZE(p), p))
+ 					return FALSE;
+ 			}
+ 		}

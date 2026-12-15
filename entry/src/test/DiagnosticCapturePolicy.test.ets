@@ -29,7 +29,7 @@ export default function diagnosticCapturePolicyTest(): void {
     it('accepts_only_the_six_fixed_one_to_thirty_minute_options', 0, (): void => {
       expect(diagnosticDurationOptions().join(',')).assertEqual('1,3,5,10,15,30');
       expect(DIAGNOSTIC_DEFAULT_DURATION_MINUTES).assertEqual(10);
-      expect(DIAGNOSTIC_CAPTURE_SCHEMA_VERSION).assertEqual(10);
+      expect(DIAGNOSTIC_CAPTURE_SCHEMA_VERSION).assertEqual(16);
       expect(DIAGNOSTIC_REDACTION_POLICY_VERSION).assertEqual(5);
       expect(diagnosticDurationIsAllowed(1)).assertTrue();
       expect(diagnosticDurationIsAllowed(30)).assertTrue();
@@ -47,7 +47,7 @@ export default function diagnosticCapturePolicyTest(): void {
       expect(selected[0]).assertEqual('core.app');
       expect(selected[1]).assertEqual('connection.rdp');
       expect(selected[2]).assertEqual('connection.vnc');
-      expect(diagnosticAllModules().length).assertEqual(11);
+      expect(diagnosticAllModules().length).assertEqual(14);
       expect(diagnosticModuleSpecs()[0].alwaysEnabled).assertTrue();
       expect(diagnosticModuleIsKnown('security.ssh_key')).assertTrue();
       expect(diagnosticModuleIsKnown('security.totp')).assertFalse();

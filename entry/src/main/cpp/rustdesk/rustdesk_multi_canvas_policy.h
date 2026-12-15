@@ -22,7 +22,10 @@ struct RustDeskMultiCanvasBudgetDecision {
     uint64_t totalPixels = 0;
 };
 
-constexpr size_t kRustDeskMultiCanvasMaxDisplays = 2;
+// The focused display plus up to three previews. What actually limits them is
+// the pixel budget: decoder and texture memory for two 4K surfaces, which also
+// fits four 1080p or two 1440p plus one 1080p, but never four 4K displays.
+constexpr size_t kRustDeskMultiCanvasMaxDisplays = 4;
 constexpr uint64_t kRustDeskMultiCanvasMaxPixels =
     2ULL * 3840ULL * 2160ULL;
 
@@ -81,6 +84,36 @@ inline RustDeskMultiCanvasBudgetDecision RustDeskSelectMultiCanvasDisplays(
         result.reason = "ok";
     }
     return result;
+}
+
+/**
+ * Budget for adding one preview while keeping the previews already shown.
+ * Accepted only when the focused display, every kept preview and the new
+ * target all fit; otherwise nothing changes (reason "resource_budget").
+ */
+inline RustDeskMultiCanvasBudgetDecision RustDeskPlanAdditionalPreview(
+    const RustDeskMultiCanvasDisplayBudgetInput& focused,
+    const std::vector<RustDeskMultiCanvasDisplayBudgetInput>& kept,
+    const RustDeskMultiCanvasDisplayBudgetInput& target) {
+    std::vector<RustDeskMultiCanvasDisplayBudgetInput> catalog;
+    std::vector<int> requested;
+    catalog.push_back(focused);
+    for (const auto& preview : kept) {
+        if (preview.display == focused.display || preview.display == target.display) {
+            continue;
+        }
+        catalog.push_back(preview);
+        requested.push_back(preview.display);
+    }
+    catalog.push_back(target);
+    requested.push_back(target.display);
+    RustDeskMultiCanvasBudgetDecision decision =
+        RustDeskSelectMultiCanvasDisplays(focused.display, requested, catalog);
+    if (decision.accepted && decision.displays.size() != requested.size() + 1U) {
+        decision.accepted = false;
+        decision.reason = "resource_budget";
+    }
+    return decision;
 }
 
 #endif // RUSTDESK_MULTI_CANVAS_POLICY_H

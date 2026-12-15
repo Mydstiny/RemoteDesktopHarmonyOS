@@ -1,10 +1,14 @@
 *.sh text eol=lf
 patches/**/*.patch text eol=lf whitespace=-blank-at-eol,-blank-at-eof,-space-before-tab
 entry/src/main/cpp/moonlight/upstream/moonlight-common-c/** -text whitespace=-blank-at-eol,-blank-at-eof,-space-before-tab,cr-at-eol
-server/pro-entitlement/agc/pkix/licenses/** -text whitespace=-blank-at-eof
-libs/fido2-ohos/** -text whitespace=-blank-at-eol,-blank-at-eof,-space-before-tab,cr-at-eol
 entry/src/main/resources/rawfile/ssh-terminal/fonts/** -text whitespace=-blank-at-eol,-blank-at-eof,-space-before-tab,cr-at-eol
-# Hashed by scripts/verify_fido2_dependencies.py: a CRLF checkout (Windows CI) would change their bytes.
+# Hashed by scripts/verify_vnc_jpeg.py: a CRLF checkout (Windows CI) would change its bytes.
 scripts/build_fido2_ohos.py text eol=lf
-docs/compliance/FIDO2_DEPENDENCIES.lock.json text eol=lf
+libs/libssh2/source/*.tar.gz -text
+libs/libssh2/install/arm64-v8a/BUILD_METADATA.json text eol=lf
+libs/libssh2/install/include/libssh2*.h text eol=lf
+libs/libssh2/install/share/doc/libssh2/COPYING text eol=lf
+scripts/patches/libssh2/*.patch text eol=lf
 libs/openssl/install/** -text
+libs/freerdp-ohos/** -text whitespace=-blank-at-eol,-blank-at-eof,-space-before-tab,cr-at-eol
+docs/compliance/RUSTDESK_WEBSOCKET_LICENSE_NOTICES.txt -text whitespace=-blank-at-eof

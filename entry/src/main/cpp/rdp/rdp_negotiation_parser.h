@@ -13,6 +13,10 @@
 #include <string>
 #include <vector>
 
+#ifdef USE_REAL_FREERDP
+#include <freerdp/settings.h>
+#endif
+
 namespace RdpNegotiation {
 
 constexpr uint8_t kTpktVersion = 0x03;
@@ -112,12 +116,60 @@ inline const char* failureCodeName(uint32_t failureCode) {
 }
 
 /**
- * SSL_NOT_ALLOWED_BY_SERVER: the server (often a bastion host or an old
- * Windows) refuses TLS and only speaks Standard RDP Security. It means the
- * same as a confirm without negotiation data.
+ * The server can only speak Standard RDP Security: SSL_NOT_ALLOWED_BY_SERVER
+ * (often a bastion host or an old Windows that refuses TLS), or
+ * SSL_CERT_NOT_ON_SERVER (TLS has no certificate configured; mstsc then falls
+ * back to the old layer). Both mean the same as a confirm without
+ * negotiation data.
  */
 inline bool failureRequiresStandardSecurity(uint32_t failureCode) {
-    return failureCode == 0x00000002;
+    return failureCode == 0x00000002 || failureCode == 0x00000003;
+}
+
+/** Longest cookie that keeps the X.224 length indicator within one byte. */
+constexpr size_t kMaxCookieBytes = 221;
+
+#ifdef USE_REAL_FREERDP
+inline bool configureFreeRdpCookieLimit(rdpSettings* settings) {
+    return freerdp_settings_set_uint32(settings, FreeRDP_CookieMaxLength,
+                                       static_cast<uint32_t>(kMaxCookieBytes));
+}
+#endif
+
+/**
+ * The X.224 Connection Request carrying RDP_NEG_REQ, byte for byte as
+ * FreeRDP sends it for a direct connection: an optional
+ * "Cookie: mstshash=<user>\r\n" routing cookie (bastion hosts and load
+ * balancers route on it), then the requested protocols. A probe that sends
+ * the same cookie sees the same server behaviour as the real connection.
+ */
+inline std::vector<uint8_t> buildConnectionRequest(const std::string* cookie, uint32_t requestedProtocols) {
+    std::vector<uint8_t> variable;
+    if (cookie != nullptr) {
+        static const char kPrefix[] = "Cookie: mstshash=";
+        variable.insert(variable.end(), kPrefix, kPrefix + sizeof(kPrefix) - 1);
+        const size_t length = cookie->size() < kMaxCookieBytes ? cookie->size() : kMaxCookieBytes;
+        variable.insert(variable.end(), cookie->begin(), cookie->begin() + static_cast<std::ptrdiff_t>(length));
+        variable.push_back(0x0D);
+        variable.push_back(0x0A);
+    }
+    const uint8_t negotiation[] = {
+        0x01, 0x00, 0x08, 0x00,
+        static_cast<uint8_t>(requestedProtocols & 0xFF),
+        static_cast<uint8_t>((requestedProtocols >> 8) & 0xFF),
+        static_cast<uint8_t>((requestedProtocols >> 16) & 0xFF),
+        static_cast<uint8_t>((requestedProtocols >> 24) & 0xFF),
+    };
+    variable.insert(variable.end(), negotiation, negotiation + sizeof(negotiation));
+    const size_t lengthIndicator = 6 + variable.size();
+    const size_t total = 5 + lengthIndicator;
+    std::vector<uint8_t> frame = {
+        0x03, 0x00,
+        static_cast<uint8_t>((total >> 8) & 0xFF), static_cast<uint8_t>(total & 0xFF),
+        static_cast<uint8_t>(lengthIndicator), 0xE0, 0x00, 0x00, 0x00, 0x00, 0x00,
+    };
+    frame.insert(frame.end(), variable.begin(), variable.end());
+    return frame;
 }
 
 inline ParseResult invalidResult(const char* error) {

@@ -24,6 +24,20 @@ export default function vncSessionSettingsPolicyTest(): void {
       expect(defaultVncSettings(9).controlMode).assertEqual(0);
     });
 
+    it('preserves_custom_encoding_and_jpeg_requests_in_the_session_snapshot', 0, (): void => {
+      const settings: VncSettingsValues = defaultVncSettings();
+      settings.imageQualityPreset = 'custom';
+      settings.preferredEncoding = 'tight';
+      settings.jpegQuality = 9;
+      const effective = resolveEffectiveVncSessionSettings(settings, hostWithScaling('fit', false));
+      expect(effective.imageQualityPreset).assertEqual('custom');
+      expect(effective.preferredEncoding).assertEqual('tight');
+      expect(effective.jpegQuality).assertEqual(9);
+      settings.preferredEncoding = 'hextile';
+      expect(resolveEffectiveVncSessionSettings(settings, hostWithScaling('fit', false)).preferredEncoding)
+        .assertEqual('hextile');
+    });
+
     it('keeps_an_explicit_host_scale_choice', 0, (): void => {
       const settings: VncSettingsValues = defaultVncSettings();
       const effective = resolveEffectiveVncSessionSettings(settings, hostWithScaling('one_to_one', true));

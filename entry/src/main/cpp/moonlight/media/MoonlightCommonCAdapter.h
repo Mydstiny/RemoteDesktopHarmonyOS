@@ -64,6 +64,12 @@ enum class MoonlightCommonCCode : std::uint8_t {
     ConnectionTerminated,
     DriverException,
     StaleOwner,
+    // `required` stream encryption was requested and the host did not enable encrypted video (and audio, when
+    // audio is on) during the RTSP handshake. The connection stops before any media stream starts.
+    EncryptionRequiredUnavailable,
+    // The stream's media route (virtual network or proxy forwards for the ports the host announced in RTSP SETUP)
+    // could not be opened.
+    TransportRouteUnavailable,
 };
 
 enum class MoonlightCommonCEventType : std::uint8_t {
@@ -196,6 +202,16 @@ private:
     bool consumed_ = false;
 };
 
+// What the RTSP handshake settled, read once its stage completes and before the control, video and audio streams
+// start. encryptionStreams uses the MoonlightStreamEncrypt* bits; a port is 0 when common-c did not settle it.
+struct REMOTEDESK_MOONLIGHT_COMMON_C_HIDDEN MoonlightCommonCNegotiatedTransport final {
+    std::uint32_t encryptionStreams = 0U;
+    std::uint16_t rtspPort = 0U;
+    std::uint16_t controlPort = 0U;
+    std::uint16_t videoPort = 0U;
+    std::uint16_t audioPort = 0U;
+};
+
 struct REMOTEDESK_MOONLIGHT_COMMON_C_HIDDEN MoonlightCommonCRequest final {
     MoonlightCommonCRequest() = default;
     MoonlightCommonCRequest(const MoonlightCommonCRequest&) = delete;
@@ -223,6 +239,10 @@ struct REMOTEDESK_MOONLIGHT_COMMON_C_HIDDEN MoonlightCommonCRequest final {
     // media release. Hooks must be noexcept in behavior and identity-fenced.
     std::function<void(const MoonlightSessionKey&)> terminalInputTeardown;
     std::function<void(const MoonlightSessionKey&)> terminalComplete;
+    // Optional: called once on the connection thread when the RTSP handshake has completed, before the control, video
+    // and audio streams start, with what common-c settled (all ports 0 when the driver cannot report them). Returning
+    // false stops the connection with TransportRouteUnavailable. Must not call back into the adapter.
+    std::function<bool(const MoonlightCommonCNegotiatedTransport&)> transportNegotiated;
 };
 
 struct REMOTEDESK_MOONLIGHT_COMMON_C_HIDDEN MoonlightCommonCStartResult final {
@@ -270,6 +290,8 @@ struct REMOTEDESK_MOONLIGHT_COMMON_C_HIDDEN MoonlightCommonCTestDriver final {
     std::function<int()> start;
     std::function<void()> interrupt;
     std::function<void()> stop;
+    // Optional: what the fake host settled in its RTSP handshake. Absent means the driver cannot report it.
+    std::function<bool(MoonlightCommonCNegotiatedTransport&)> negotiatedTransport;
 
     bool valid() const noexcept {
         return static_cast<bool>(start) && static_cast<bool>(interrupt) &&
@@ -296,13 +318,15 @@ struct REMOTEDESK_MOONLIGHT_COMMON_C_HIDDEN MoonlightCommonCTestWireSnapshot fin
     std::int32_t colorSpace = 0;
     std::int32_t colorRange = 0;
     std::int32_t encryptionFlags = 0;
+    std::int32_t videoCapabilities = 0;
     std::array<std::uint8_t, 16U> remoteInputKey {};
     std::array<std::uint8_t, 16U> remoteInputIv {};
 };
 
 class REMOTEDESK_MOONLIGHT_COMMON_C_HIDDEN MoonlightCommonCTestHarness final {
 public:
-    static bool stageStarting(std::int32_t rawStage) noexcept;
+    static bool stageStarting(std::int32_t rawStage,
+                              MoonlightCoreSlot slot = MoonlightCoreSlot::Primary) noexcept;
     static bool stageComplete(std::int32_t rawStage) noexcept;
     static bool stageFailed(std::int32_t rawStage, std::int32_t errorCode) noexcept;
     static bool connectionStarted() noexcept;
@@ -343,14 +367,15 @@ private:
     struct Impl;
 
 public:
-    static MoonlightCommonCAdapter& process();
+    static MoonlightCommonCAdapter& process(MoonlightCoreSlot slot = MoonlightCoreSlot::Primary);
 
 #if defined(RDP_NATIVE_CALLBACK_TESTING)
     static std::unique_ptr<MoonlightCommonCAdapter> createForTesting(
         MoonlightSessionOwner& owner,
         MoonlightCommonCTestDriver driver,
         std::shared_ptr<MoonlightCommonCMediaPort> mediaPort,
-        std::function<std::uint64_t()> monotonicClock);
+        std::function<std::uint64_t()> monotonicClock,
+        MoonlightCoreSlot slot = MoonlightCoreSlot::Primary);
     void notifyClockForTesting() noexcept;
 #endif
 
@@ -362,6 +387,7 @@ public:
     MoonlightCommonCStartResult startWithMedia(
         MoonlightCommonCRequest request,
         std::shared_ptr<MoonlightCommonCMediaPort> mediaPort) noexcept;
+    bool requestPresentationIdr(const MoonlightSessionKey& key) noexcept;
     MoonlightStopStatus requestStop(const MoonlightSessionKey& key) noexcept;
     MoonlightStopStatus stop(
         const MoonlightSessionKey& key,

@@ -1,6 +1,7 @@
 import { MoonlightAppCacheEntry } from '../model/MoonlightAppCache';
 import { MoonlightInputControlMode, MoonlightProfile } from '../model/MoonlightModels';
 import { MoonlightSessionErrorCode, MoonlightSessionPhase } from './MoonlightSessionState';
+import { t } from './i18n/I18nService';
 
 export const MOONLIGHT_CONNECT_STAGE_DELAY_MS: number = 400;
 export const MOONLIGHT_CONNECT_DURATION_DELAY_MS: number = 3000;
@@ -19,7 +20,8 @@ export type MoonlightLaunchBlocker =
 export type MoonlightConnectionQuality = 'good' | 'unstable' | 'poor' | 'reconnecting';
 export type MoonlightToolbarAction =
   'control' | 'keyboard' | 'modifiers' | 'controller' | 'audio' | 'display' |
-  'resetCanvas' | 'portrait' | 'diagnostics' | 'more' | 'disconnect';
+  'resetCanvas' | 'portrait' | 'diagnostics' | 'more' | 'disconnect' | 'workspaceSwitch' |
+  'resolution';
 export type MoonlightSettingsSection =
   'video' | 'audio' | 'input' | 'networkSecurity' | 'diagnostics' | 'trust' |
   'data';
@@ -121,6 +123,13 @@ export function moonlightSystemKeyReserved(
   }
   return metaKey || (altKey && (keyCode === 2049 || keyCode === 2093)) ||
     (ctrlKey && keyCode === 2070);
+}
+
+/** Only a phone-form window turns for the stream; a Pad, a PC and an independent window keep their own. */
+export function moonlightRequestsOrientation(
+  isDesktopDevice: boolean, isPadDevice: boolean, sessionWindowId: string
+): boolean {
+  return !isDesktopDevice && !isPadDevice && sessionWindowId.length === 0;
 }
 
 /** PC session windows own immersion through RemoteSessionWindowFrameController. */
@@ -443,7 +452,7 @@ export function moonlightCatalogOperationIsCurrent(
     current.generation === candidate.generation;
 }
 
-function profileForApp(
+export function moonlightProfileForApp(
   profiles: MoonlightProfile[], hostId: string, appId: string
 ): MoonlightProfile | null {
   let selected: MoonlightProfile | null = null;
@@ -463,7 +472,7 @@ export function moonlightCatalogItems(
   const result: MoonlightCatalogItem[] = [];
   for (let i = 0; i < entries.length; i++) {
     const entry: MoonlightAppCacheEntry = entries[i];
-    const profile: MoonlightProfile | null = profileForApp(
+    const profile: MoonlightProfile | null = moonlightProfileForApp(
       profiles, entry.hostId, entry.appId);
     result.push({
       id: entry.id,
@@ -515,51 +524,51 @@ export function moonlightCatalogPresentation(
 ): MoonlightCatalogPresentation {
   if (hostBusy) {
     return {
-      status: 'host_busy', title: '主机正在运行其他会话',
-      detail: '保留当前目录；稍后刷新或先在主机端结束会话。',
+      status: 'host_busy', title: t('moonlight.moonlightuipolicy.114a6c', undefined, '主机正在运行其他会话'),
+      detail: t('moonlight.moonlightuipolicy.c42209', undefined, '保留当前目录；稍后刷新或先在主机端结束会话。'),
       preservesPreviousCatalog: itemCount > 0, refreshEnabled: !refreshing
     };
   }
   if (readFailed) {
     return {
       status: itemCount > 0 ? 'stale' : 'error',
-      title: itemCount > 0 ? '暂时无法更新，正在显示旧目录' : '无法读取应用目录',
-      detail: '本地主机和应用配置不会因此删除。',
+      title: itemCount > 0 ? t('moonlight.moonlightuipolicy.4e58a1', undefined, '暂时无法更新，正在显示旧目录') : t('moonlight.moonlightuipolicy.2e8de4', undefined, '无法读取应用目录'),
+      detail: t('moonlight.moonlightuipolicy.eaf55e', undefined, '本地主机和应用配置不会因此删除。'),
       preservesPreviousCatalog: itemCount > 0, refreshEnabled: !refreshing
     };
   }
   if (!online) {
     return {
       status: itemCount > 0 ? 'offline' : 'empty',
-      title: itemCount > 0 ? '主机离线，正在显示缓存' : '主机离线',
-      detail: itemCount > 0 ? '应用封面与配置来自本地缓存。' : '主机上线后可刷新应用目录。',
+      title: itemCount > 0 ? t('moonlight.moonlightuipolicy.1b943e', undefined, '主机离线，正在显示缓存') : t('moonlight.moonlightappcatalogpage.4df53a', undefined, '主机离线'),
+      detail: itemCount > 0 ? t('moonlight.moonlightuipolicy.004e5b', undefined, '应用封面与配置来自本地缓存。') : t('moonlight.moonlightuipolicy.83b9e8', undefined, '主机上线后可刷新应用目录。'),
       preservesPreviousCatalog: itemCount > 0, refreshEnabled: !refreshing
     };
   }
   if (itemCount === 0) {
     return {
-      status: 'empty', title: refreshing ? '正在读取应用目录' : '暂无可用应用',
-      detail: refreshing ? '旧目录会保留到刷新成功。' : '请确认 Sunshine 已配置可串流应用。',
+      status: 'empty', title: refreshing ? t('moonlight.moonlightuipolicy.b562ea', undefined, '正在读取应用目录') : t('moonlight.moonlightuipolicy.b9ca44', undefined, '暂无可用应用'),
+      detail: refreshing ? t('moonlight.moonlightuipolicy.fc5dcd', undefined, '旧目录会保留到刷新成功。') : t('moonlight.moonlightuipolicy.4abb41', undefined, '请确认 Sunshine 已配置可串流应用。'),
       preservesPreviousCatalog: false, refreshEnabled: !refreshing
     };
   }
   if (partial || unavailableCount > 0) {
     return {
-      status: 'partial', title: '目录已部分更新',
-      detail: '消失的应用会保留配置并标记为当前不可用。',
+      status: 'partial', title: t('moonlight.moonlightuipolicy.a6ee06', undefined, '目录已部分更新'),
+      detail: t('moonlight.moonlightuipolicy.462e01', undefined, '消失的应用会保留配置并标记为当前不可用。'),
       preservesPreviousCatalog: true, refreshEnabled: !refreshing
     };
   }
   if (staleCount > 0) {
     return {
-      status: 'stale', title: '正在显示缓存目录',
-      detail: '刷新成功前不会清空现有应用。',
+      status: 'stale', title: t('moonlight.moonlightuipolicy.9b7ce2', undefined, '正在显示缓存目录'),
+      detail: t('moonlight.moonlightuipolicy.436b49', undefined, '刷新成功前不会清空现有应用。'),
       preservesPreviousCatalog: true, refreshEnabled: !refreshing
     };
   }
   return {
-    status: 'fresh', title: refreshing ? '正在检查更新' : '目录已更新',
-    detail: refreshing ? '仍可使用当前目录。' : '应用信息来自当前本地目录快照。',
+    status: 'fresh', title: refreshing ? t('moonlight.moonlightuipolicy.ec4376', undefined, '正在检查更新') : t('moonlight.moonlightuipolicy.f8390a', undefined, '目录已更新'),
+    detail: refreshing ? t('moonlight.moonlightuipolicy.bdc062', undefined, '仍可使用当前目录。') : t('moonlight.moonlightuipolicy.c8ebaa', undefined, '应用信息来自本机保存的应用目录。'),
     preservesPreviousCatalog: true, refreshEnabled: !refreshing
   };
 }
@@ -579,50 +588,50 @@ export function moonlightLaunchPreflight(
   else if (!input.runtimeAvailable) { blocker = 'runtime_unavailable'; }
   if (blocker === 'none') {
     return {
-      allowed: true, blocker: blocker, title: '准备开始串流',
+      allowed: true, blocker: blocker, title: t('moonlight.moonlightuipolicy.cab45a', undefined, '准备开始串流'),
       detail: input.adjustmentCount > 0 ?
-        '有 ' + input.adjustmentCount.toString() + ' 项设置将按设备能力调整。' :
-        '主机、身份、应用和设备能力检查已通过。',
+        t('moonlight.moonlightuipolicy.3ad5e1', undefined, '有 ') + input.adjustmentCount.toString() + t('moonlight.moonlightuipolicy.435a54', undefined, ' 项设置将按设备能力调整。') :
+        t('moonlight.moonlightuipolicy.6ef4c6', undefined, '主机、身份、应用和设备能力检查已通过。'),
       canRetry: false, canDowngrade: input.adjustmentCount > 0
     };
   }
   if (blocker === 'certificate_changed') {
-    return { allowed: false, blocker: blocker, title: '主机证书已变化',
-      detail: '为保护配对身份，必须重新核对并配对。', canRetry: false, canDowngrade: false };
+    return { allowed: false, blocker: blocker, title: t('moonlight.moonlighthostaddflow.b94bcc', undefined, '主机证书已变化'),
+      detail: t('moonlight.moonlightuipolicy.eec42e', undefined, '为保护配对身份，必须重新核对并配对。'), canRetry: false, canDowngrade: false };
   }
   if (blocker === 'runtime_unavailable') {
-    return { allowed: false, blocker: blocker, title: '串流能力尚未开放',
-      detail: '页面与本地数据已就绪，Host Control 和媒体运行时仍保持关闭。',
+    return { allowed: false, blocker: blocker, title: t('moonlight.moonlightuipolicy.66fe48', undefined, '串流能力尚未开放'),
+      detail: t('moonlight.moonlightuipolicy.8bee1a', undefined, '页面与本地数据已就绪，主机控制和串流功能仍未开放。'),
       canRetry: false, canDowngrade: false };
   }
   const retryable: boolean = blocker === 'host_unavailable' || blocker === 'host_busy' ||
     blocker === 'app_unavailable';
   return {
     allowed: false, blocker: blocker,
-    title: blocker === 'session_active' ? '已有远程会话正在运行' : '启动前检查未通过',
-    detail: blocker === 'metered_denied' ? '当前为计费网络，设置不允许自动串流。' :
-      (blocker === 'identity_unavailable' ? '本地安全身份不可用，请重新配对。' :
-        (blocker === 'host_unavailable' ? '主机当前不可用，请刷新目录后重试。' :
-          (blocker === 'host_busy' ? '主机正在运行其他应用，请先结束现有会话。' :
-            (blocker === 'app_unavailable' ? '主机当前未报告此应用，请刷新目录。' :
-              '请按提示处理后再次检查。')))),
+    title: blocker === 'session_active' ? t('moonlight.moonlightuipolicy.392d5c', undefined, '已有远程会话正在运行') : t('moonlight.moonlightuipolicy.95e0dd', undefined, '启动前检查未通过'),
+    detail: blocker === 'metered_denied' ? t('moonlight.moonlightuipolicy.aa4f0b', undefined, '当前为计费网络，设置不允许自动串流。') :
+      (blocker === 'identity_unavailable' ? t('moonlight.moonlightuipolicy.c91800', undefined, '本地安全身份不可用，请重新配对。') :
+        (blocker === 'host_unavailable' ? t('moonlight.moonlightuipolicy.bc3ec9', undefined, '主机当前不可用，请刷新目录后重试。') :
+          (blocker === 'host_busy' ? t('moonlight.moonlightuipolicy.bca716', undefined, '主机正在运行其他应用，请先结束现有会话。') :
+            (blocker === 'app_unavailable' ? t('moonlight.moonlightuipolicy.640905', undefined, '主机当前未报告此应用，请刷新目录。') :
+              t('moonlight.moonlightuipolicy.812712', undefined, '请按提示处理后再次检查。'))))),
     canRetry: retryable, canDowngrade: false
   };
 }
 
 function phaseTitle(phase: MoonlightSessionPhase): string {
-  if (phase === 'disconnected') { return '连接已结束'; }
-  if (phase === 'launching') { return '正在启动主机应用'; }
-  if (phase === 'negotiating') { return '正在协商串流'; }
-  if (phase === 'video') { return '正在准备画面'; }
-  if (phase === 'audio') { return '正在准备音频'; }
-  if (phase === 'input') { return '正在准备控制'; }
-  if (phase === 'firstFrame') { return '正在显示首帧'; }
-  if (phase === 'reconnecting') { return '画面已暂停，正在重连'; }
-  if (phase === 'stopping') { return '正在安全断开'; }
-  if (phase === 'failed') { return '连接未完成'; }
-  if (phase === 'streaming') { return '串流中'; }
-  return '正在检查主机';
+  if (phase === 'disconnected') { return t('moonlight.moonlightuipolicy.9f6b99', undefined, '连接已结束'); }
+  if (phase === 'launching') { return t('moonlight.moonlightuipolicy.905297', undefined, '正在启动主机应用'); }
+  if (phase === 'negotiating') { return t('moonlight.moonlightstreampage.4085b8', undefined, '正在建立串流'); }
+  if (phase === 'video') { return t('moonlight.moonlightuipolicy.aa44d2', undefined, '正在准备画面'); }
+  if (phase === 'audio') { return t('moonlight.moonlightuipolicy.ee25c1', undefined, '正在准备音频'); }
+  if (phase === 'input') { return t('moonlight.moonlightuipolicy.071121', undefined, '正在准备控制'); }
+  if (phase === 'firstFrame') { return t('moonlight.moonlightuipolicy.c350b3', undefined, '正在显示首个画面'); }
+  if (phase === 'reconnecting') { return t('moonlight.moonlightuipolicy.b2f778', undefined, '画面已暂停，正在重连'); }
+  if (phase === 'stopping') { return t('moonlight.moonlightuipolicy.8c6695', undefined, '正在安全断开'); }
+  if (phase === 'failed') { return t('moonlight.moonlightuipolicy.68d48b', undefined, '连接未完成'); }
+  if (phase === 'streaming') { return t('moonlight.moonlightstreampage.697c90', undefined, '串流中'); }
+  return t('moonlight.moonlightuipolicy.376e55', undefined, '正在检查主机');
 }
 
 export function moonlightConnectStagePresentation(
@@ -640,24 +649,28 @@ export function moonlightConnectStagePresentation(
     terminal: terminal,
     title: phaseTitle(phase),
     detail: phase === 'failed' ? moonlightErrorActionText(errorCode) :
-      (phase === 'disconnected' ? '连接已停止，可返回应用目录。' :
+      (phase === 'disconnected' ? t('moonlight.moonlightuipolicy.46b3b3', undefined, '连接已停止，可返回应用目录。') :
       (elapsed >= MOONLIGHT_CONNECT_DIAGNOSTICS_DELAY_MS ?
-        '连接时间较长，可展开诊断或取消。' : '首帧出现前不会显示“已连接”。'))
+        t('moonlight.moonlightuipolicy.657088', undefined, '连接时间较长，可展开诊断或取消。') : t('moonlight.moonlightuipolicy.5ed7fc', undefined, '画面出现前不会显示「已连接」。')))
   };
 }
 
 export function moonlightErrorActionText(errorCode: MoonlightSessionErrorCode): string {
-  if (errorCode === 'certificate_changed') { return '证书已变化，请重新配对。'; }
-  if (errorCode === 'host_busy') { return '主机正在运行其他会话，请稍后重试。'; }
+  if (errorCode === 'certificate_changed') { return t('moonlight.moonlightuipolicy.b73f59', undefined, '证书已变化，请重新配对。'); }
+  if (errorCode === 'host_busy') { return t('moonlight.moonlightuipolicy.6d5b56', undefined, '主机正在运行其他会话，请稍后重试。'); }
   if (errorCode === 'codec_unsupported' || errorCode === 'decoder_failed') {
-    return '当前画面能力不兼容，可降低设置后重试。';
+    return t('moonlight.moonlightuipolicy.4ddda0', undefined, '当前画面能力不兼容，可降低设置后重试。');
   }
-  if (errorCode === 'audio_failed') { return '音频初始化失败，可选择无音频继续。'; }
-  if (errorCode === 'input_failed') { return '输入初始化失败，可选择只观看继续。'; }
+  if (errorCode === 'encryption_unavailable') {
+    return t('moonlight.moonlightuipolicy.encryption_required_unavailable', undefined,
+      '主机未启用加密串流，已按「要求加密」停止连接。可在主机上开启加密，或把「串流加密」改为「自动协商」后重试。');
+  }
+  if (errorCode === 'audio_failed') { return t('moonlight.moonlightuipolicy.8ea885', undefined, '音频初始化失败，请重试，或在 Moonlight 设置中关闭「接收主机音频」。'); }
+  if (errorCode === 'input_failed') { return t('moonlight.moonlightuipolicy.ef14de', undefined, '输入初始化失败，请重试或返回应用目录。'); }
   if (errorCode === 'network_unreachable' || errorCode === 'host_not_found') {
-    return '无法到达主机，请检查网络或打开诊断。';
+    return t('moonlight.moonlightuipolicy.a7200a', undefined, '无法到达主机，请检查网络或打开诊断。');
   }
-  return '连接已停止，可重试或返回应用目录。';
+  return t('moonlight.moonlightuipolicy.9c7fdf', undefined, '连接已停止，可重试或返回应用目录。');
 }
 
 export function moonlightToolbarDeviceClass(isDesktopDevice: boolean,
@@ -766,56 +779,56 @@ export function moonlightToolbarItems(
   breakpoint: string, audioAvailable: boolean,
   controllerAvailable: boolean, pipAvailable: boolean,
   maxVisibleItems: number = 0, keyboardAvailable: boolean = false,
-  controlModeLabel: string = '触控板', portraitEnabled: boolean = false,
+  controlModeLabel: string = t('moonlight.moonlightsessiontoolbar.d19ab1', undefined, '触控板'), portraitEnabled: boolean = false,
   portraitActive: boolean = false
 ): MoonlightToolbarItem[] {
   const normalized: string = breakpoint.trim().toLowerCase();
-  const keyboard: MoonlightToolbarItem = toolbarItem('keyboard', '键盘');
+  const keyboard: MoonlightToolbarItem = toolbarItem('keyboard', t('moonlight.moonlightstreampage.e2766f', undefined, '键盘'));
   keyboard.enabled = keyboardAvailable;
-  keyboard.disabledReason = keyboardAvailable ? '' : '键盘输入通道尚未就绪';
+  keyboard.disabledReason = keyboardAvailable ? '' : t('moonlight.moonlightstreampage.cd91e6', undefined, '键盘输入通道尚未就绪');
   const items: MoonlightToolbarItem[] = [
     toolbarItem('control', controlModeLabel),
-    keyboard, toolbarItem('modifiers', '组合键')
+    keyboard, toolbarItem('modifiers', t('moonlight.moonlightuipolicy.e86638', undefined, '组合键'))
   ];
   if (portraitEnabled) {
-    items.push(toolbarItem('portrait', '竖屏显示'));
+    items.push(toolbarItem('portrait', t('moonlight.moonlightcontrolcenter.3837a3', undefined, '竖屏显示')));
   }
   const limit: number = maxVisibleItems > 0 ? maxVisibleItems :
     (normalized === 'sm' ? 7 : 8);
   if (limit <= 7) {
-    const controller: MoonlightToolbarItem = toolbarItem('controller', '手柄');
+    const controller: MoonlightToolbarItem = toolbarItem('controller', t('moonlight.moonlightstreampage.c1f191', undefined, '手柄'));
     // This entry owns physical-controller management. It must remain
     // reachable before hardware is paired or a controller channel is ready.
     controller.enabled = true;
     controller.disabledReason = '';
     items.push(controller);
-    const display: MoonlightToolbarItem = toolbarItem('display', pipAvailable ? '画中画' : '画面');
+    const display: MoonlightToolbarItem = toolbarItem('display', pipAvailable ? t('moonlight.moonlightcontrolcenter.d2a731', undefined, '画中画') : t('moonlight.moonlightdiagnosticshud.bfffd0', undefined, '画面'));
     display.enabled = pipAvailable;
-    display.disabledReason = pipAvailable ? '' : '当前窗口或系统能力不支持画中画';
+    display.disabledReason = pipAvailable ? '' : t('moonlight.moonlightuipolicy.4e053d', undefined, '当前窗口或系统能力不支持画中画');
     items.push(display);
-    items.push(toolbarItem('diagnostics', '性能'));
-    items.push(toolbarItem('more', '更多'));
-    items.push(toolbarItem('disconnect', '退出', true));
+    items.push(toolbarItem('diagnostics', t('moonlight.moonlightuipolicy.cb1df6', undefined, '性能')));
+    items.push(toolbarItem('more', t('moonlight.moonlightuipolicy.9b0c6c', undefined, '更多')));
+    items.push(toolbarItem('disconnect', t('moonlight.moonlightsessiontoolbar.feecb1', undefined, '退出'), true));
     return items;
   }
-  const controller: MoonlightToolbarItem = toolbarItem('controller', '手柄');
+  const controller: MoonlightToolbarItem = toolbarItem('controller', t('moonlight.moonlightstreampage.c1f191', undefined, '手柄'));
   controller.enabled = true;
   controller.disabledReason = '';
   items.push(controller);
   if (normalized !== 'sm') {
-    // 音频 is only a note: volume is the system's.
-    const audio: MoonlightToolbarItem = toolbarItem('audio', '音频');
+    // 音频 is only a note (volume is the system's).
+    const audio: MoonlightToolbarItem = toolbarItem('audio', t('moonlight.moonlightcontrolcenter.461189', undefined, '音频'));
     audio.enabled = false;
-    audio.disabledReason = audioAvailable ? '音量请使用系统媒体音量调节' : '音频能力不可用';
+    audio.disabledReason = audioAvailable ? t('moonlight.moonlightcontrolcenter.08313f', undefined, '音量请使用系统媒体音量调节') : t('moonlight.moonlightuipolicy.b345b3', undefined, '音频能力不可用');
     items.push(audio);
-    const display: MoonlightToolbarItem = toolbarItem('display', pipAvailable ? '画中画' : '画面');
+    const display: MoonlightToolbarItem = toolbarItem('display', pipAvailable ? t('moonlight.moonlightcontrolcenter.d2a731', undefined, '画中画') : t('moonlight.moonlightdiagnosticshud.bfffd0', undefined, '画面'));
     display.enabled = pipAvailable;
-    display.disabledReason = pipAvailable ? '' : '当前窗口或系统能力不支持画中画';
+    display.disabledReason = pipAvailable ? '' : t('moonlight.moonlightuipolicy.4e053d', undefined, '当前窗口或系统能力不支持画中画');
     items.push(display);
   }
-  items.push(toolbarItem('diagnostics', '性能'));
-  items.push(toolbarItem('more', '更多'));
-  items.push(toolbarItem('disconnect', '退出', true));
+  items.push(toolbarItem('diagnostics', t('moonlight.moonlightuipolicy.cb1df6', undefined, '性能')));
+  items.push(toolbarItem('more', t('moonlight.moonlightuipolicy.9b0c6c', undefined, '更多')));
+  items.push(toolbarItem('disconnect', t('moonlight.moonlightsessiontoolbar.feecb1', undefined, '退出'), true));
   return items;
 }
 
@@ -833,10 +846,10 @@ export function moonlightRecoverySheetDismissAllowed(recoveryActing: boolean): b
 }
 
 export function moonlightQualityLabel(quality: MoonlightConnectionQuality): string {
-  if (quality === 'good') { return '良好'; }
-  if (quality === 'unstable') { return '波动'; }
-  if (quality === 'poor') { return '较差'; }
-  return '正在重连';
+  if (quality === 'good') { return t('moonlight.moonlightsessiontoolbar.9d2c3d', undefined, '良好'); }
+  if (quality === 'unstable') { return t('moonlight.moonlightuipolicy.a8350e', undefined, '波动'); }
+  if (quality === 'poor') { return t('moonlight.moonlightuipolicy.8046a5', undefined, '较差'); }
+  return t('moonlight.moonlightuipolicy.981c7a', undefined, '正在重连');
 }
 
 export function moonlightSettingsSections(): MoonlightSettingsSection[] {
@@ -846,13 +859,13 @@ export function moonlightSettingsSections(): MoonlightSettingsSection[] {
 }
 
 export function moonlightSettingsSectionLabel(section: MoonlightSettingsSection): string {
-  if (section === 'video') { return '画面'; }
-  if (section === 'audio') { return '音频'; }
-  if (section === 'input') { return '控制与手柄'; }
-  if (section === 'networkSecurity') { return '网络与安全'; }
-  if (section === 'diagnostics') { return '诊断'; }
-  if (section === 'trust') { return '配对与信任'; }
-  return '数据管理';
+  if (section === 'video') { return t('moonlight.moonlightdiagnosticshud.bfffd0', undefined, '画面'); }
+  if (section === 'audio') { return t('moonlight.moonlightcontrolcenter.461189', undefined, '音频'); }
+  if (section === 'input') { return t('moonlight.moonlightsettingspage.c4584e', undefined, '控制与手柄'); }
+  if (section === 'networkSecurity') { return t('moonlight.moonlightsettingspage.a9af28', undefined, '网络与安全'); }
+  if (section === 'diagnostics') { return t('moonlight.moonlightcontrolcenter.e0b478', undefined, '诊断'); }
+  if (section === 'trust') { return t('moonlight.moonlighthostaddflow.8ca705', undefined, '配对与信任'); }
+  return t('moonlight.moonlightsettingspage.d97701', undefined, '数据管理');
 }
 
 export function moonlightMetric(value: number, suffix: string,

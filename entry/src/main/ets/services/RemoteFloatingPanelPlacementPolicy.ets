@@ -9,10 +9,22 @@ export interface FloatingPanelViewport {
   topMargin: number;
   bottomMargin: number;
   sideMargin: number;
+  /**
+   * Extra room kept free at the right edge (≥ sideMargin to matter): the RDP rail's handle stays above the panels
+   * there, so a panel under it could not be used without folding the rail away.
+   */
+  rightInset?: number;
 }
 
 function finitePositive(value: number, fallback: number): number {
   return Number.isFinite(value) && value > 0 ? value : fallback;
+}
+
+/** The margin at the right edge: the side margin, or the reserved inset when that is wider. */
+export function floatingPanelRightMargin(viewport: FloatingPanelViewport): number {
+  const side: number = Math.max(0, viewport.sideMargin);
+  const inset: number = viewport.rightInset ?? 0;
+  return Number.isFinite(inset) && inset > side ? inset : side;
 }
 
 /**
@@ -51,11 +63,12 @@ export function clampFloatingPanel(x: number, y: number, panelWidth: number, pan
   const width: number = finitePositive(viewport.width, 360);
   const height: number = finitePositive(viewport.height, 640);
   const side: number = Math.max(0, viewport.sideMargin);
+  const right: number = floatingPanelRightMargin(viewport);
   const top: number = Math.max(0, viewport.topMargin);
   const bottom: number = Math.max(0, viewport.bottomMargin);
   const measuredWidth: number = finitePositive(panelWidth, 260);
   const measuredHeight: number = finitePositive(panelHeight, 136);
-  const maxX: number = Math.max(side, width - side - measuredWidth);
+  const maxX: number = Math.max(side, width - right - measuredWidth);
   const maxY: number = Math.max(top, height - bottom - measuredHeight);
   return {
     x: Math.max(side, Math.min(Number.isFinite(x) ? x : side, maxX)),
@@ -67,7 +80,8 @@ export function anchorFloatingPanelToHandle(handleSide: string, handleY: number,
   panelWidth: number, panelHeight: number, viewport: FloatingPanelViewport): FloatingPanelRect {
   const width: number = finitePositive(viewport.width, 360);
   const side: number = Math.max(0, viewport.sideMargin);
-  const x: number = handleSide === 'left' ? side : width - side - finitePositive(panelWidth, 260);
+  const x: number = handleSide === 'left' ? side :
+    width - floatingPanelRightMargin(viewport) - finitePositive(panelWidth, 260);
   return clampFloatingPanel(x, handleY - 20, panelWidth, panelHeight, viewport);
 }
 
@@ -75,7 +89,7 @@ function fullyVisible(x: number, y: number, panelWidth: number, panelHeight: num
   viewport: FloatingPanelViewport): boolean {
   return x >= viewport.sideMargin &&
     y >= viewport.topMargin &&
-    x + panelWidth <= viewport.width - viewport.sideMargin &&
+    x + panelWidth <= viewport.width - floatingPanelRightMargin(viewport) &&
     y + panelHeight <= viewport.height - viewport.bottomMargin;
 }
 
@@ -103,7 +117,7 @@ export function placeFloatingCompanion(primaryX: number, primaryY: number,
     }
   }
   const maxX: number = Math.max(viewport.sideMargin,
-    viewport.width - viewport.sideMargin - companionWidth);
+    viewport.width - floatingPanelRightMargin(viewport) - companionWidth);
   const maxY: number = Math.max(viewport.topMargin,
     viewport.height - viewport.bottomMargin - companionHeight);
   const fallbackCandidates: FloatingPanelRect[] = [

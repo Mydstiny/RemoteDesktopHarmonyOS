@@ -1,3 +1,8 @@
 {
-  "allowToBackupRestore": false
+  "allowToBackupRestore": false,
+  "fullBackupOnly": true,
+  "includes": [
+    "/data/storage/el2/base/files/system_transfer/outbox/"
+  ],
+  "excludes": []
 }

@@ -38,6 +38,8 @@ add_custom_target(remotedesk_build_identity ALL
 set(COMMON_SOURCES
     common/endpoint_address_policy.cpp
     common/happy_eyeballs_connector.cpp
+    common/socks5_client.cpp
+    common/proxy_transport.cpp
     common/local_name_resolver.cpp
     common/local_name_resolver_napi.cpp
     common/network_generation_fence.cpp
@@ -55,7 +57,10 @@ set(EXTENSION_SOURCES
 # -- 协议适配器 --
 set(PROTOCOL_SOURCES
     rdp/freerdp_adapter.cpp
+    rdp/rdp_drive_async_napi.cpp
     rdp/rdp_audio_policy.cpp
+    rdp/rdp_audin_device.cpp
+    rdp/rdp_audin_packets.cpp
     rdp/rdp_auth_identity_policy.cpp
     rdp/rdp_auth_mode_policy.cpp
     rdp/rdp_background_frame_cache.cpp
@@ -73,14 +78,26 @@ set(PROTOCOL_SOURCES
     rdp/rdp_clipboard_content.cpp
     rdp/rdp_file_clipboard_offer.cpp
     rustdesk/rustdesk_bridge.cpp
+    rustdesk/rustdesk_terminal_session.cpp
 )
 
 # -- 渲染管线 --
 set(RENDER_SOURCES
     render/gl_renderer.cpp
+    render/page_sweep.cpp
+    render/page_sweep_napi.cpp
+    render/glass_control.cpp
+    render/glass_control_napi.cpp
+    render/frame_motion_policy.cpp
+    render/frame_motion_clock.cpp
     render/hw_decoder.cpp
     render/video_orientation_self_test.cpp
     render/software_decoder.cpp
+    render/planar_video_frame.cpp
+    render/planar_software_decoder.cpp
+    render/planar_software_probe.cpp
+    render/planar_yuv_converter.cpp
+    render/planar_gl_probe.cpp
     video/video_activity_state.cpp
     render/video_backpressure_controller.cpp
     render/video_perf_counters.cpp
@@ -92,20 +109,24 @@ set(AUDIO_SOURCES
     audio/audio_activity_state.cpp
     audio/audio_queue_policy.cpp
     audio/audio_player.cpp
-    audio/audio_capturer.cpp
-    audio/input_handler.cpp
-    audio/clipboard_bridge.cpp
+    audio/mic_capture_stream.cpp
+    audio/mic_uplink_registry.cpp
 )
 
 # -- SSH 适配器 --
 set(SSH_SOURCES
     ssh/ssh_adapter.cpp
+    ssh/ssh_adapter_file_fallback.cpp
+    ssh/ssh_file_fallback.cpp
     ssh/ssh_libssh2_session.cpp
     ssh/ssh_proxy_target_policy.cpp
     ssh/ssh_forward_target_connector.cpp
     ssh/ssh_forwarding_manager.cpp
     ssh/ssh_session_manager.cpp
     ssh/ssh_key_tool.cpp
+    ssh/ssh_key_tool_napi.cpp
+    ssh/openssh_private_key.cpp
+    ssh/ssh_agent_forwarding.cpp
     ssh/ssh_operation_executor.cpp
     ssh/ssh_operation_client.cpp
 )
@@ -117,23 +138,31 @@ set(VNC_SOURCES
     vnc/vnc_des.cpp
     vnc/vnc_rfb_protocol.cpp
     vnc/vnc_certificate_probe.cpp
+    vnc/vnc_rsa_aes_eax.cpp
+    vnc/vnc_rsa_aes_session.cpp
     vnc/vnc_transport.cpp
+    vnc/vnc_engine_factory.cpp
+    vnc/vnc_engine_lifecycle.cpp
+    vnc/vnc_media_types.cpp
+    vnc/vnc_raw_frame_queue.cpp
+    vnc/vnc_update_flow.cpp
     vnc/vnc_rfb_engine.cpp
+    vnc/vnc_tight_decoder.cpp
+    vnc/vnc_jpeg_decoder.cpp
+    vnc/vnc_media_probe_napi.cpp
+    vnc/vnc_linear420_samples.cpp
+    vnc/vnc_software_probe.cpp
 )
 
 # -- 终端核心 (Rust terminal_core NAPI bridge) --
 set(TERMINAL_SOURCES
     terminal/terminal_core_napi.cpp
-    terminal/ssh_terminal_renderer.cpp
-    terminal/ssh_terminal_renderer_napi.cpp
+    ssh/ssh_lifecycle_napi.cpp
 )
 
 # -- 安全管理 --
 set(SECURITY_SOURCES
     security/crypto_utils.cpp
-    security/host_locker.cpp
-    security/security_napi.cpp
-    rdp/rdp_security_key_napi.cpp
 )
 
 # -- Moonlight native ownership and bounded Host API protocol core --
@@ -165,10 +194,14 @@ set(MOONLIGHT_HTTP_REQUEST_FORMATTING_SOURCE
 set(MOONLIGHT_REQUEST_UUID_SOURCE
     moonlight/runtime/MoonlightRequestUuid.cpp
 )
+set(MOONLIGHT_PRODUCT_HTTP_TRANSPORT_SOURCE
+    moonlight/runtime/MoonlightProductHttpTransport.cpp
+)
 set(MOONLIGHT_PRODUCT_RUNTIME_SOURCE
     ${MOONLIGHT_HTTP_REQUEST_FORMATTING_SOURCE}
     ${MOONLIGHT_HTTP_RESPONSE_FRAMING_SOURCE}
     ${MOONLIGHT_REQUEST_UUID_SOURCE}
+    ${MOONLIGHT_PRODUCT_HTTP_TRANSPORT_SOURCE}
     moonlight/runtime/MoonlightProductRuntime.cpp
     moonlight/runtime/MoonlightProductStreamingRuntime.cpp
 )
@@ -216,6 +249,8 @@ set(MOONLIGHT_PRODUCT_INPUT_SOURCES
     moonlight/input/MoonlightCommonCInputPort.cpp
     moonlight/input/MoonlightProductInputRuntime.cpp
     moonlight/input/MoonlightGameControllerListener.cpp
+    moonlight/input/MoonlightControllerIdentity.cpp
+    moonlight/input/MoonlightControllerTuning.cpp
 )
 set(MOONLIGHT_KEYBOARD_MAPPER_SOURCE
     moonlight/input/MoonlightKeyboardMapper.cpp
@@ -240,6 +275,8 @@ set(MOONLIGHT_CONTROLLER_AGGREGATOR_SOURCE
 )
 set(MOONLIGHT_GAME_CONTROLLER_LISTENER_SOURCE
     moonlight/input/MoonlightGameControllerListener.cpp
+    moonlight/input/MoonlightControllerIdentity.cpp
+    moonlight/input/MoonlightControllerTuning.cpp
 )
 set(MOONLIGHT_SOURCES
     moonlight/core/MoonlightSessionOwner.cpp
@@ -297,6 +334,7 @@ option(RDP_TESTS_ONLY "Configure only lightweight native unit tests" OFF)
 option(RDP_BUILD_CALLBACK_TESTS "Build OHOS production callback-entry barrier tests" OFF)
 option(MOONLIGHT_BUILD_PLATFORM_PROBE
     "Build the standalone Moonlight API/ABI compile-link probe" OFF)
+include(cmake/VncJpeg.cmake)
 if(RDP_BUILD_TESTS)
     # Compile the actual VNC transport and RFB engine into the host test
     # target as a link/ABI gate. Wire-level decisions are additionally
@@ -324,7 +362,13 @@ if(RDP_BUILD_TESTS)
         test/ssh_connect_error_policy_test.cpp
         test/ssh_sensitive_buffer_test.cpp
         ssh/ssh_adapter.cpp
+        ssh/ssh_adapter_file_fallback.cpp
+        ssh/ssh_agent_forwarding.cpp
+        ssh/openssh_private_key.cpp
+        ssh/ssh_file_fallback.cpp
         ssh/ssh_libssh2_session.cpp
+        common/socks5_client.cpp
+        common/proxy_transport.cpp
         test/ssh_adapter_runtime_test.cpp
         test/ssh_session_manager_test.cpp
         test/ssh_pending_connect_registry_test.cpp
@@ -332,12 +376,14 @@ if(RDP_BUILD_TESTS)
         test/ssh_operation_executor_test.cpp
         test/ssh_route_policy_test.cpp
         test/ssh_proxy_target_policy_test.cpp
+        test/socks5_client_test.cpp
         test/ssh_forward_target_connector_test.cpp
         test/ssh_forwarding_manager_test.cpp
         test/ssh_sftp_operation_policy_test.cpp
         test/video_activity_state_test.cpp
         test/rdp_audio_policy_test.cpp
         test/audio_queue_policy_test.cpp
+        test/rdp_audin_packets_test.cpp
         test/audio_activity_state_test.cpp
         test/rdp_frame_pump_contract_test.cpp
         test/rdp_redraw_notifier_test.cpp
@@ -359,6 +405,7 @@ if(RDP_BUILD_TESTS)
         test/rdp_network_retry_policy_test.cpp
         test/rdp_preflight_operation_fence_test.cpp
         test/rdp_negotiation_parser_test.cpp
+        test/rdp_tls_probe_policy_test.cpp
         test/rdp_auth_identity_policy_test.cpp
         test/rdp_auth_mode_policy_test.cpp
         test/rdp_performance_policy_test.cpp
@@ -399,6 +446,7 @@ if(RDP_BUILD_TESTS)
         test/moonlight_host_api_test.cpp
         test/moonlight_http_request_formatting_test.cpp
         test/moonlight_http_response_framing_test.cpp
+        test/moonlight_product_http_transport_test.cpp
         test/moonlight_request_uuid_test.cpp
         test/moonlight_secure_identity_test.cpp
         test/moonlight_pairing_manager_test.cpp
@@ -449,7 +497,14 @@ if(RDP_BUILD_TESTS)
         rdp/rdp_graphics_lifecycle.cpp
         rdp/rdp_gfx_wire_evidence.cpp
         rdp/rdp_file_clipboard_offer.cpp
+        rdp/rdp_channel_observer.cpp
+        rdp/rdp_remote_file_offer.cpp
+        rdp/rdp_clipboard_receive.cpp
+        rdp/rdp_clipboard_content.cpp
+        transfer/transfer_export_files.cpp
+        common/local_name_resolver.cpp
         audio/audio_queue_policy.cpp
+        rdp/rdp_audin_packets.cpp
         audio/audio_activity_state.cpp
         video/video_activity_state.cpp
         render/video_backpressure_controller.cpp
@@ -459,6 +514,7 @@ if(RDP_BUILD_TESTS)
         ${MOONLIGHT_HTTP_REQUEST_FORMATTING_SOURCE}
         ${MOONLIGHT_HTTP_RESPONSE_FRAMING_SOURCE}
         ${MOONLIGHT_REQUEST_UUID_SOURCE}
+        ${MOONLIGHT_PRODUCT_HTTP_TRANSPORT_SOURCE}
         moonlight/core/MoonlightSessionOwner.cpp
         moonlight/security/MoonlightSecureIdentity.cpp
         moonlight/pairing/MoonlightPairingManager.cpp
@@ -466,6 +522,7 @@ if(RDP_BUILD_TESTS)
         ${MOONLIGHT_BRIDGE_SOURCE}
         ${MOONLIGHT_STREAM_CONFIG_SOURCE}
         ${MOONLIGHT_COMMON_C_ADAPTER_SOURCE}
+        moonlight/media/MoonlightCommonCoreApi.cpp
         ${MOONLIGHT_VIDEO_BRIDGE_SOURCE}
         ${MOONLIGHT_VIDEO_DECODER_SINK_SOURCE}
         ${MOONLIGHT_VIDEO_SURFACE_LIFECYCLE_SOURCE}
@@ -488,11 +545,28 @@ if(RDP_BUILD_TESTS)
         vnc/vnc_cursor_protocol.cpp
         vnc/vnc_rfb_protocol.cpp
         vnc/vnc_certificate_probe.cpp
+        vnc/vnc_rsa_aes_eax.cpp
+        vnc/vnc_rsa_aes_session.cpp
         vnc/vnc_transport.cpp
+        vnc/vnc_engine_factory.cpp
+        vnc/vnc_engine_lifecycle.cpp
+        vnc/vnc_media_types.cpp
+        vnc/vnc_raw_frame_queue.cpp
+        vnc/vnc_update_flow.cpp
         vnc/vnc_rfb_engine.cpp
+        vnc/vnc_tight_decoder.cpp
+        vnc/vnc_jpeg_decoder.cpp
         vnc/vnc_adapter.cpp
         test/vnc_keymap_test.cpp
         test/vnc_rfb_protocol_test.cpp
+        test/vnc_pixel_rows_test.cpp
+        test/vnc_media_probe_contract_test.cpp
+        test/vnc_engine_contract_test.cpp
+        test/vnc_raw_frame_queue_test.cpp
+        test/vnc_update_flow_test.cpp
+        test/vnc_update_flow_wire_test.cpp
+        test/vnc_tight_decoder_test.cpp
+        test/vnc_jpeg_decoder_test.cpp
     )
     target_include_directories(rdp_native_tests PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}
@@ -504,6 +578,7 @@ if(RDP_BUILD_TESTS)
         RDP_TESTS_ONLY=1
         RDP_MOONLIGHT_HOST_OPUS_TEST=1
         REMOTEDESK_NATIVE_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
+        REMOTEDESK_VNC_JPEG_CORPUS="${CMAKE_CURRENT_SOURCE_DIR}/../../../../scripts/tests/fixtures/vnc-jpeg"
     )
     # RDP_TESTS_ONLY returns before the production-wide C++ standard block
     # below. Keep the standalone host test target explicit so headers using
@@ -512,8 +587,14 @@ if(RDP_BUILD_TESTS)
     target_include_directories(rdp_native_tests PRIVATE ${OPENSSL_INCLUDE_DIR})
     find_library(REMOTEDESK_HOST_OPUS_LIBRARY NAMES opus REQUIRED)
     find_library(REMOTEDESK_HOST_LIBSSH2_LIBRARY NAMES ssh2 REQUIRED)
+    find_path(REMOTEDESK_HOST_OPUS_INCLUDE_DIR NAMES opus/opus.h REQUIRED)
+    find_path(REMOTEDESK_HOST_LIBSSH2_INCLUDE_DIR NAMES libssh2.h REQUIRED)
+    target_include_directories(rdp_native_tests PRIVATE
+        ${REMOTEDESK_HOST_OPUS_INCLUDE_DIR}
+        ${REMOTEDESK_HOST_LIBSSH2_INCLUDE_DIR}
+    )
     target_link_libraries(rdp_native_tests PRIVATE
-        OpenSSL::SSL OpenSSL::Crypto ZLIB::ZLIB
+        OpenSSL::SSL OpenSSL::Crypto ZLIB::ZLIB remotedesk_vnc_jpeg_dependency
         ${REMOTEDESK_HOST_OPUS_LIBRARY}
         ${REMOTEDESK_HOST_LIBSSH2_LIBRARY}
     )
@@ -578,7 +659,7 @@ if(USE_REAL_FREERDP)
     # The prebuilt FreeRDP headers intentionally expose a small set of
     # deprecated compatibility entry points. Keep the exemption on the one
     # production translation unit that calls those third-party APIs; project
-    # sources and all other headers remain under -Werror.
+    # sources and project headers remain under -Werror.
     if(RDP_STRICT_WARNINGS)
         set_source_files_properties(rdp/freerdp_adapter.cpp PROPERTIES
             COMPILE_OPTIONS "-Wno-deprecated-declarations")
@@ -591,11 +672,13 @@ if(USE_REAL_FREERDP)
     #   freerdp/winpr/include/        — WinPR API (<winpr/wtypes.h>, <winpr/thread.h>, ...)
     #   libs/freerdp-ohos/${OHOS_ARCH}/include/       — 生成的 freerdp/config.h
     #   libs/freerdp-ohos/${OHOS_ARCH}/winpr/include/ — 生成的 winpr/config.h
-    include_directories(
-        ${CMAKE_CURRENT_SOURCE_DIR}/../../../../freerdp/include
-        ${CMAKE_CURRENT_SOURCE_DIR}/../../../../freerdp/winpr/include
+    # 作为第三方系统头引入：3.33.0 的 rail.h 在 WITH_FREERDP_DEPRECATED 下
+    # 重复定义 RAIL_EXEC_FLAG_*，不应让上游头文件的告警触发项目的 -Werror。
+    include_directories(SYSTEM
         ${FREERDP_PREBUILT_DIR}/include
         ${FREERDP_PREBUILT_DIR}/winpr/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/../../../../freerdp/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/../../../../freerdp/winpr/include
     )
 
     message(STATUS "RDP: USE_REAL_FREERDP=ON (prebuilt_dir=${FREERDP_PREBUILT_DIR})")
@@ -1152,6 +1235,17 @@ target_link_options(rdpnapi PRIVATE
     "-Wl,--exclude-libs,libremotedesk_moonlight_controller_aggregator.a"
 )
 
+target_link_libraries(rdpnapi PRIVATE remotedesk_vnc_jpeg_dependency)
+target_link_options(rdpnapi PRIVATE "-Wl,--exclude-libs,libturbojpeg.a")
+# FFmpeg stays private to rdpnapi. Its AArch64 FFT assembly (pulled in by the AAC decoder) addresses
+# libavutil tables PC-relatively, which a shared object accepts only for non-exported symbols.
+if(FFMPEG_SOFTDEC_LIBS)
+    target_link_options(rdpnapi PRIVATE
+        "-Wl,--exclude-libs,libavcodec.a"
+        "-Wl,--exclude-libs,libavutil.a"
+        "-Wl,--exclude-libs,libswscale.a")
+endif()
+
 # VNC full-screen ZRLE decode is production-rate code even in a signed Debug
 # HAP used for on-device diagnostics. Keep symbols and assertions, but compile
 # only the hot wire/decode sources with optimization so Debug does not turn a
@@ -1161,6 +1255,8 @@ if(CMAKE_BUILD_TYPE STREQUAL "Debug")
         vnc/vnc_rfb_protocol.cpp
         vnc/vnc_transport.cpp
         vnc/vnc_rfb_engine.cpp
+        vnc/vnc_tight_decoder.cpp
+        vnc/vnc_jpeg_decoder.cpp
         APPEND PROPERTY COMPILE_OPTIONS -O2)
 endif()
 
@@ -1186,14 +1282,17 @@ target_link_libraries(rdpnapi PUBLIC
     libGLESv3.so           # OpenGL ES 3.0
     libnative_image.so     # NativeImage 零拷贝纹理
     libnative_window.so    # SurfaceId -> OHNativeWindow
+    libnative_vsync.so     # 画面过渡动画的 vsync 时钟
     libnative_drawing.so   # OH_Drawing 终端画布
 )
 
-# 多媒体 (硬件解码)
+# 多媒体 (硬件解码 / HarmonyOS Link 编码与采集)
 target_link_libraries(rdpnapi PUBLIC
     libnative_media_codecbase.so  # OH_AVCodec 基础
     libnative_media_core.so       # 多媒体核心
     libnative_media_vdec.so       # 视频解码器
+    libnative_media_venc.so       # 视频编码器 (HarmonyOS Link host)
+    libnative_avscreen_capture.so # 屏幕采集 (API<=22 符号; API 24+ 走 dlsym)
     libqos.so                     # 前台解码/呈现线程 QoS
 )
 
@@ -1243,6 +1342,53 @@ target_link_libraries(rdpnapi PUBLIC
     crypto
 )
 
+# Reliable RDP-UDP in a release build: off by default, so a release build refuses it natively and the app hides every
+# UDP entry. Turn it on with -DREMOTEDESK_RDP_UDP_RELEASE=ON in entry/build-profile.json5 only after the real-Windows
+# acceptance passed and the owner agreed.
+option(REMOTEDESK_RDP_UDP_RELEASE "Offer reliable RDP-UDP in release builds" OFF)
+if(REMOTEDESK_RDP_UDP_RELEASE)
+    target_compile_definitions(rdpnapi PRIVATE REMOTEDESK_RDP_UDP_RELEASE=1)
+endif()
+
+# RDP graphics mode (auto / classic RemoteFX / compat) in a release build: off by default, so a release build connects
+# with auto whatever is stored and the app hides every graphics-mode entry. Turn it on with
+# -DREMOTEDESK_RDP_GRAPHICS_MODE_RELEASE=ON in entry/build-profile.json5 only after the real-Windows check passed.
+option(REMOTEDESK_RDP_GRAPHICS_MODE_RELEASE "Offer the RDP graphics mode choice in release builds" OFF)
+if(REMOTEDESK_RDP_GRAPHICS_MODE_RELEASE)
+    target_compile_definitions(rdpnapi PRIVATE REMOTEDESK_RDP_GRAPHICS_MODE_RELEASE=1)
+endif()
+
+# RustDesk route rollout (rustdesk/rustdesk_transport_rollout_policy.h): bit 0 AUTO_TCP_FIRST (NAT probe, 1.8 s
+# direct TCP race, relay fallback), bit 1 UDP_KCP (needs bit 0), bit 2 NAT_IPV6 (needs bit 1). 0 by default: AUTO
+# is refused (-42 auto_unavailable) and no UDP/IPv6 candidate is advertised. Raise it per staged rollout only after
+# the fixed hbbs/hbbr and cross-NAT device matrix has accepted that bit; an invalid mask fails to compile.
+set(RUSTDESK_TRANSPORT_ROLLOUT_MASK "0" CACHE STRING "RustDesk route rollout bits published to the Rust core")
+if(NOT RUSTDESK_TRANSPORT_ROLLOUT_MASK MATCHES "^[0-7]$")
+    message(FATAL_ERROR "RUSTDESK_TRANSPORT_ROLLOUT_MASK must be a number from 0 to 7")
+endif()
+target_compile_definitions(rdpnapi PRIVATE RUSTDESK_TRANSPORT_ROLLOUT_MASK=${RUSTDESK_TRANSPORT_ROLLOUT_MASK}u)
+
+# RustDesk shared connection layer (SSH over RustDesk, native terminal) in a release build: off by default, so a
+# release build reports no usable purpose natively (rustdesk/rustdesk_channel_policy.h) and the library refuses every
+# open (`channel_unavailable`); the app hides every entry. Turn it on with -DREMOTEDESK_RUSTDESK_CHANNEL_RELEASE=ON in
+# entry/build-profile.json5 only after the real-peer acceptance passed and the owner decided.
+option(REMOTEDESK_RUSTDESK_CHANNEL_RELEASE "Offer the RustDesk tunnel/terminal channel layer in release builds" OFF)
+if(REMOTEDESK_RUSTDESK_CHANNEL_RELEASE)
+    target_compile_definitions(rdpnapi PRIVATE REMOTEDESK_RUSTDESK_CHANNEL_RELEASE=1)
+endif()
+
+# Debug-only experiments.
+if(CMAKE_BUILD_TYPE STREQUAL "Debug")
+    target_compile_definitions(rdpnapi PRIVATE REMOTEDESK_DEBUG_VNC_MEDIA_PROBE=1)
+    target_link_libraries(rdpnapi PRIVATE libnative_buffer.so)
+    # Reliable UDP is offered in Debug builds. Release builds get it only through REMOTEDESK_RDP_UDP_RELEASE above.
+    target_compile_definitions(rdpnapi PRIVATE REMOTEDESK_EXPERIMENTAL_RDP_UDP=1)
+    # The RustDesk tunnel/terminal channel layer is offered in Debug builds only (see the release switch above).
+    target_compile_definitions(rdpnapi PRIVATE REMOTEDESK_EXPERIMENTAL_RUSTDESK_CHANNEL=1)
+    # RDP graphics mode (classic RemoteFX / compat) is offered in Debug builds. Release builds get it only through
+    # REMOTEDESK_RDP_GRAPHICS_MODE_RELEASE above.
+    target_compile_definitions(rdpnapi PRIVATE REMOTEDESK_EXPERIMENTAL_RDP_GRAPHICS_MODE=1)
+endif()
 
 # N1-02 build-only Moonlight boundary. The pinned common-c/ENet archives are
 # linked privately and expose no NAPI or runtime registration. Product sources
@@ -1251,9 +1397,46 @@ target_link_libraries(rdpnapi PUBLIC
 set(REMOTEDESK_MOONLIGHT_OPENSSL_ROOT "${OPENSSL_DIR}")
 add_subdirectory(moonlight)
 target_link_libraries(rdpnapi PRIVATE remotedesk_moonlight_common)
+target_link_options(rdpnapi PRIVATE
+    "-Wl,--exclude-libs,libmoonlight-common-c.a"
+    "-Wl,--exclude-libs,libenet.a"
+)
 target_link_libraries(remotedesk_moonlight_common_c_adapter PRIVATE
     remotedesk_moonlight_common
 )
+target_sources(remotedesk_moonlight_common_c_adapter PRIVATE
+    moonlight/media/MoonlightCommonCoreApi.cpp
+)
+if(CMAKE_SYSTEM_NAME STREQUAL "OHOS" AND OHOS_ARCH STREQUAL "arm64-v8a")
+    # The fixed common-c state is internal to each ELF. The optional second
+    # copy exports only its versioned table and is loaded on Moonlight use.
+    add_library(remotedesk_moonlight_secondary SHARED
+        moonlight/media/MoonlightCommonCoreApi.cpp
+    )
+    target_compile_definitions(remotedesk_moonlight_secondary PRIVATE
+        REMOTEDESK_MOONLIGHT_SECONDARY_MODULE=1
+    )
+    target_compile_features(remotedesk_moonlight_secondary PRIVATE cxx_std_17)
+    target_include_directories(remotedesk_moonlight_secondary PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}
+    )
+    target_compile_options(remotedesk_moonlight_secondary PRIVATE
+        -fvisibility=hidden -fvisibility-inlines-hidden
+    )
+    target_link_libraries(remotedesk_moonlight_secondary PRIVATE
+        remotedesk_moonlight_common
+    )
+    set(moonlight_secondary_exports
+        "${CMAKE_CURRENT_SOURCE_DIR}/moonlight/media/moonlight_secondary.exports")
+    set_property(TARGET remotedesk_moonlight_secondary APPEND PROPERTY
+        LINK_DEPENDS "${moonlight_secondary_exports}")
+    target_link_options(remotedesk_moonlight_secondary PRIVATE
+        "-Wl,--exclude-libs,ALL"
+        "-Wl,--version-script=${moonlight_secondary_exports}"
+    )
+    target_link_libraries(remotedesk_moonlight_common_c_adapter PRIVATE dl)
+    add_dependencies(rdpnapi remotedesk_moonlight_secondary)
+endif()
 
 # Explicitly built in N2-02 receipts. Calling the hidden smoke symbol forces
 # the otherwise dormant archive to resolve all official common-c entry points.
@@ -1493,6 +1676,7 @@ set_target_properties(rustdesk_ffi PROPERTIES
     IMPORTED_LOCATION ${RUSTDESK_FFI_LIB}
 )
 target_link_libraries(rdpnapi PUBLIC rustdesk_ffi)
+target_link_libraries(rdpnapi PRIVATE ${RUSTDESK_OPUS_LIBRARY})
 
 # Deliberately last: existing product/static-library COMDAT definitions retain
 # their established visibility before the dormant Moonlight bridge is pulled.
@@ -1505,6 +1689,7 @@ if(RDP_BUILD_CALLBACK_TESTS)
             "callback carrier always registers all 9 production entries")
     endif()
     target_compile_definitions(rdpnapi PRIVATE RDP_NATIVE_CALLBACK_TESTING=1)
+    target_sources(rdpnapi PRIVATE audio/audio_capturer.cpp)
     add_executable(rdp_callback_tests
         test/callback_entry_integration_test.cpp
     )

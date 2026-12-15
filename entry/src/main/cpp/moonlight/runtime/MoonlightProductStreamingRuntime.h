@@ -7,6 +7,7 @@
 #include "moonlight/media/MoonlightVideoDecoderSink.h"
 #include "moonlight/input/MoonlightProductInputRuntime.h"
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -17,6 +18,17 @@
 namespace remotedesk::moonlight {
 
 struct MoonlightProductLaunchStage final {
+    MoonlightProductLaunchStage() = default;
+    MoonlightProductLaunchStage(MoonlightProductLaunchStage&&) noexcept = default;
+    MoonlightProductLaunchStage& operator=(MoonlightProductLaunchStage&&) noexcept = default;
+    MoonlightProductLaunchStage(const MoonlightProductLaunchStage&) = delete;
+    MoonlightProductLaunchStage& operator=(const MoonlightProductLaunchStage&) = delete;
+    ~MoonlightProductLaunchStage() {
+        for (volatile auto& byte : remoteInputKey) {
+            byte = 0U;
+        }
+    }
+
     MoonlightBridgeRequestKey key {};
     std::string hostId;
     std::string serverUuid;
@@ -30,6 +42,38 @@ struct MoonlightProductLaunchStage final {
     std::string rtspSessionUrl;
     std::uint64_t expiresAtMonotonicMs = 0U;
 };
+
+// common-c's own default when the launch's session URL carries no port (Connection.c).
+constexpr std::uint16_t kMoonlightCommonCDefaultRtspPort = 48010U;
+
+// The RTSP port common-c will dial for this launch: exactly its own
+// parseRtspPortNumberFromUrl (the digits after the last ':' of the session URL
+// Sunshine returned from /launch, 1..65535), else its default. Matching it
+// byte for byte keeps the forward on the port common-c actually connects to.
+inline std::uint16_t moonlightRtspPortFromSessionUrl(const std::string& url) noexcept {
+    const auto colon = url.rfind(':');
+    if (colon == std::string::npos) {
+        return kMoonlightCommonCDefaultRtspPort;
+    }
+    std::size_t index = colon + 1U;
+    while (index < url.size() && (url[index] == ' ' || (url[index] >= '\t' && url[index] <= '\r'))) {
+        ++index;
+    }
+    bool negative = false;
+    if (index < url.size() && (url[index] == '+' || url[index] == '-')) {
+        negative = url[index] == '-';
+        ++index;
+    }
+    std::uint64_t value = 0U;
+    for (; index < url.size() && url[index] >= '0' && url[index] <= '9'; ++index) {
+        value = value * 10U + static_cast<std::uint64_t>(url[index] - '0');
+        if (value > 65535U) {
+            return kMoonlightCommonCDefaultRtspPort;
+        }
+    }
+    return negative || value == 0U ? kMoonlightCommonCDefaultRtspPort :
+        static_cast<std::uint16_t>(value);
+}
 
 struct MoonlightProductStreamStartRequest final {
     MoonlightBridgeRequestKey launchKey {};
@@ -55,6 +99,7 @@ struct MoonlightProductStreamStartRequest final {
     // Local presentation capability only. It is never inferred from the
     // remote host or persisted as a host setting.
     bool desktopSurfaceCompatibility = false;
+    bool workspaceWithoutSurface = false;
     MoonlightStreamEncryptionPolicy encryptionPolicy =
         MoonlightStreamEncryptionPolicy::Auto;
 };
@@ -101,10 +146,36 @@ constexpr bool moonlightProductAudioContractAllows(
 constexpr bool moonlightProductStreamingPolicyAllows(
     MoonlightStreamLatencyMode latencyMode,
     MoonlightStreamEncryptionPolicy encryptionPolicy) noexcept {
-    // The current product lane has one measured queueing profile and common-c
-    // does not expose proof that required A/V encryption was negotiated.
+    // The current product lane has one measured queueing profile. Required
+    // A/V encryption is admitted: the adapter reads what the host enabled at
+    // the end of the RTSP handshake and stops before any media stream starts
+    // when the host declined (EncryptionRequiredUnavailable).
     return latencyMode == MoonlightStreamLatencyMode::LowLatency &&
-        encryptionPolicy != MoonlightStreamEncryptionPolicy::Required;
+        (encryptionPolicy == MoonlightStreamEncryptionPolicy::Auto ||
+         encryptionPolicy == MoonlightStreamEncryptionPolicy::Required ||
+         encryptionPolicy == MoonlightStreamEncryptionPolicy::Compatible);
+}
+
+struct MoonlightProductEncryptionOffer final {
+    std::uint32_t required = MoonlightStreamEncryptNone;
+    std::uint32_t candidate = MoonlightStreamEncryptNone;
+};
+
+// Compatible offers no media encryption; Auto offers it and accepts what the
+// host chose; Required offers it and makes video (and audio while audio is on)
+// a hard condition checked after the RTSP handshake.
+constexpr MoonlightProductEncryptionOffer moonlightProductEncryptionOffer(
+    MoonlightStreamEncryptionPolicy policy, bool audioEnabled) noexcept {
+    const std::uint32_t media = static_cast<std::uint32_t>(MoonlightStreamEncryptVideo) |
+        (audioEnabled ? static_cast<std::uint32_t>(MoonlightStreamEncryptAudio) : 0U);
+    if (policy == MoonlightStreamEncryptionPolicy::Compatible) {
+        return {MoonlightStreamEncryptNone, MoonlightStreamEncryptNone};
+    }
+    const std::uint32_t candidate = static_cast<std::uint32_t>(MoonlightStreamEncryptAudio) |
+        static_cast<std::uint32_t>(MoonlightStreamEncryptVideo);
+    return {policy == MoonlightStreamEncryptionPolicy::Required ? media :
+                static_cast<std::uint32_t>(MoonlightStreamEncryptNone),
+            candidate};
 }
 
 constexpr bool moonlightProductTerminalInputMayBeStuck(
@@ -192,6 +263,7 @@ struct MoonlightProductStreamSnapshot final {
     bool inputReady = false;
     bool controllerReady = false;
     bool physicalControllerReady = false;
+    std::uint64_t controllerMenuHeldMs = 0U;
     bool inputMayBeStuck = false;
     bool presentationFrameReady = false;
     bool firstFrameReady = false;
@@ -225,15 +297,31 @@ struct MoonlightProductStreamSnapshot final {
     MoonlightStreamCodec codec = MoonlightStreamCodec::H264;
 };
 
+struct MoonlightWorkspaceMediaReclaimTarget final {
+    MoonlightCoreSlot slot = MoonlightCoreSlot::Primary;
+    MoonlightBridgeRequestKey launchKey {};
+    MoonlightSessionKey sessionKey {};
+};
+
+using MoonlightWorkspaceMediaReclaimTargets = std::array<MoonlightWorkspaceMediaReclaimTarget, 2>;
+
 class MoonlightProductStreamingRuntime final {
 public:
-    static MoonlightProductStreamingRuntime& process() noexcept;
+    static MoonlightProductStreamingRuntime& process(
+        MoonlightCoreSlot slot = MoonlightCoreSlot::Primary) noexcept;
+    static MoonlightProductStreamingRuntime& forLaunch(
+        const MoonlightBridgeRequestKey& launchKey) noexcept;
+    static MoonlightProductStreamingRuntime* reserveLaunch(
+        const MoonlightBridgeRequestKey& launchKey, const std::string& serverUuid,
+        bool workspaceWithoutSurface, bool& sameServerActive) noexcept;
+    static std::size_t availableWorkspaceSlots() noexcept;
+    static MoonlightWorkspaceMediaReclaimTargets workspaceMediaReclaimTargets() noexcept;
+    static void reclaimWorkspaceMedia(const MoonlightWorkspaceMediaReclaimTargets& targets) noexcept;
+    static std::size_t cancelLaunchOwner(std::uint64_t ownerToken) noexcept;
+    static void shutdownAll() noexcept;
 
-    // Reserve the process-wide Moonlight streaming slot before dispatching a
-    // remote launch/resume mutation. This prevents a second host mutation from
-    // succeeding only to discover afterwards that its local launch lease
-    // cannot be represented.
-    bool reserveLaunch(const MoonlightBridgeRequestKey& launchKey) noexcept;
+    MoonlightCoreSlot slot() const noexcept { return slot_; }
+    void shareWorkspaceOwner(const MoonlightBridgeRequestKey& launchKey) noexcept;
     bool releaseLaunchReservation(
         const MoonlightBridgeRequestKey& launchKey) noexcept;
     bool stageLaunch(MoonlightProductLaunchStage stage) noexcept;
@@ -244,6 +332,8 @@ public:
     std::size_t cancelOwner(std::uint64_t ownerToken) noexcept;
     bool requestStop(const MoonlightBridgeRequestKey& launchKey) noexcept;
     bool stop(const MoonlightBridgeRequestKey& launchKey) noexcept;
+    bool updatePresentationClaim(const MoonlightBridgeRequestKey& launchKey,
+                                 std::uint64_t generation, bool claimed) noexcept;
     bool suspendSurface(const MoonlightBridgeRequestKey& launchKey) noexcept;
     bool rebindSurface(const MoonlightBridgeRequestKey& launchKey,
                        std::int64_t rendererHandle) noexcept;
@@ -271,7 +361,8 @@ public:
     void shutdown() noexcept;
 
 private:
-    MoonlightProductStreamingRuntime() = default;
+    explicit MoonlightProductStreamingRuntime(MoonlightCoreSlot slot) noexcept : slot_(slot) {}
+    const MoonlightCoreSlot slot_;
     struct State;
     State& state() noexcept;
     void completeTerminal(const MoonlightBridgeRequestKey& launchKey,

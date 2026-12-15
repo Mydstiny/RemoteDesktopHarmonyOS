@@ -1,6 +1,14 @@
-import { promptAction, router } from '@kit.ArkUI';
+import { appUiAccentInk, appUiButtonFill, appUiTint } from '../common/AppUiColorPolicy';
+import { ColorMetrics, LengthMetrics, router } from '@kit.ArkUI';
 import { common } from '@kit.AbilityKit';
-import { AppTheme, Palette, buildDark, buildLight } from '../common/Theme';
+import { AppMotion, AppTheme, Palette, themePalette } from '../common/Theme';
+import {
+  AppElevationLevel, AppRadius, AppSize, AppSpace, AppStroke, AppType, AppWeight, appElevation
+} from '../common/AppTokens';
+import { AppButton, AppButtonKind, AppButtonSize } from '../components/ui/AppButton';
+import { AppIconButton, AppIconTone } from '../components/ui/AppIconButton';
+import { AppFormField } from '../components/ui/AppFormField';
+import { AppToastKind, appConfirm, appToast } from '../components/ui/AppFeedback';
 import { MoonlightBrandIcon } from '../components/moonlight/MoonlightBrandIcon';
 import { LockGateResult, lockGateErrorMessage, showLockGate } from '../components/LockGate';
 import {
@@ -39,10 +47,23 @@ import {
   moonlightHostRouteParams,
   moonlightRouteIdentity
 } from '../services/MoonlightUiPolicy';
+import { I18N_STORAGE_REVISION_KEY } from '../services/i18n/I18nManifest.generated';
+import { t, tp } from '../services/i18n/I18nService';
+
+interface MoonlightQuickAction {
+  icon: Resource;
+  title: string;
+  detail: string;
+  enabled: boolean;
+  /** 解除配对 and 删除: drawn in red so they do not read as ordinary actions. */
+  danger: boolean;
+  action: () => void;
+}
 
 @Entry
 @Component
 struct MoonlightHostDetailPage {
+  @StorageProp(I18N_STORAGE_REVISION_KEY) i18nRevision: number = 0;
   @StorageLink('currentTheme') theme: string = 'light';
   @StorageLink('accentColor') accentColor: string = '#007DFF';
   @StorageProp('topRectHeight') topRectHeight: number = 0;
@@ -75,7 +96,7 @@ struct MoonlightHostDetailPage {
   private pageActive: boolean = false;
 
   private pal(): Palette {
-    return this.theme === 'light' ? buildLight(this.accentColor) : buildDark(this.accentColor);
+    return themePalette(this.theme, this.accentColor);
   }
 
   private topSafeHeight(): number {
@@ -172,7 +193,7 @@ struct MoonlightHostDetailPage {
     if (!gate.ok) {
       this.sensitiveAccessGranted = false;
       const message: string = lockGateErrorMessage(gate);
-      if (message !== '') { promptAction.showToast({ message: message, duration: 2000 }); }
+      if (message !== '') { appToast(message, AppToastKind.INFO); }
       return false;
     }
     const confirmed: MoonlightHostLocalView =
@@ -187,7 +208,7 @@ struct MoonlightHostDetailPage {
   }
 
   private addressLabel(): string {
-    if (this.host === null || this.host.addresses.length === 0) { return '未保存地址'; }
+    if (this.host === null || this.host.addresses.length === 0) { return t('moonlight.moonlighthostdetailpage.ea5e5b', undefined, '未保存地址', this.i18nRevision); }
     const first: MoonlightAddress = this.host.addresses[0];
     const scope: string = first.scope === undefined ? '' : first.scope;
     const scopedHost: string = first.host + (scope === '' ? '' : '%' + scope);
@@ -196,7 +217,7 @@ struct MoonlightHostDetailPage {
   }
 
   private lastUpdateLabel(): string {
-    if (this.updatedAt <= 0) { return '尚无更新时间'; }
+    if (this.updatedAt <= 0) { return t('moonlight.moonlighthostdetailpage.f6f6ee', undefined, '尚无更新时间', this.i18nRevision); }
     return new Date(this.updatedAt).toLocaleString();
   }
 
@@ -264,7 +285,7 @@ struct MoonlightHostDetailPage {
     if (opened) { return; }
     rejectMoonlightCatalogLaunchHandoff(context, handoff);
     if (this.pageActive) {
-      promptAction.showToast({ message: '无法打开 Moonlight 串流窗口，启动租约已安全释放', duration: 2200 });
+      appToast(t('moonlight.moonlighthostdetailpage.6d3a62', undefined, '无法打开 Moonlight 串流窗口，请重试', this.i18nRevision), AppToastKind.ERROR);
     }
   }
 
@@ -279,14 +300,12 @@ struct MoonlightHostDetailPage {
       this.showSettingsSheet = false;
       return;
     }
-    promptAction.showDialog({
-      title: '放弃未保存的 Moonlight 设置？',
-      message: '当前修改只在本地草稿中，放弃后不会写入 Moonlight 本地记录。',
-      buttons: [{ text: '继续编辑', color: this.pal().text2 },
-        { text: '放弃修改', color: this.pal().danger }]
-    }).then((result: Object): void => {
-      const dialogResult: Record<string, number> = result as Record<string, number>;
-      if (dialogResult['index'] === 1) {
+    appConfirm({
+      title: t('moonlight.moonlighthostdetailpage.51b133', undefined, '放弃未保存的 Moonlight 设置？', this.i18nRevision),
+      message: t('moonlight.moonlighthostdetailpage.5ed359', undefined, '当前修改只在草稿中，放弃后不会保存。', this.i18nRevision),
+      cancelLabel: t('moonlight.moonlighthostdetailpage.3a481b', undefined, '继续编辑', this.i18nRevision), confirmLabel: t('moonlight.moonlighthostdetailpage.1cead0', undefined, '放弃修改', this.i18nRevision), destructive: true
+    }).then((confirmed: boolean): void => {
+      if (confirmed) {
         this.settingsDirty = false;
         this.showSettingsSheet = false;
       }
@@ -330,35 +349,32 @@ struct MoonlightHostDetailPage {
     const result: MoonlightLocalHostMutationResult =
       this.hostService.updateDisplayName(this.hostId, this.renameValue, Date.now());
     if (!result.ok) {
-      promptAction.showToast({ message: result.errorText || '主机名称保存失败', duration: 2200 });
+      appToast(result.errorText || t('moonlight.moonlighthostdetailpage.c90af4', undefined, '主机名称保存失败', this.i18nRevision), AppToastKind.ERROR);
       return;
     }
     this.showRenameEditor = false;
     this.load();
-    promptAction.showToast({
-      message: result.code === 'pending_local_verification' ?
-        '主机名称已保存，正在后台核验' : '主机名称已保存',
-      duration: 1800
-    });
+    appToast(result.code === 'pending_local_verification' ?
+        t('moonlight.moonlighthostdetailpage.ec1c4f', undefined, '主机名称已保存，正在后台核验', this.i18nRevision) : t('moonlight.moonlighthostdetailpage.98ac03', undefined, '主机名称已保存', this.i18nRevision), AppToastKind.SUCCESS);
   }
 
   private deletionFailureMessage(code: string): string {
     if (code === 'stale_lease') {
-      return '当前账号数据域已变化，请重新进入页面';
+      return t('moonlight.moonlightappcatalogpage.ac1741', undefined, '账号数据已切换，请重新进入页面', this.i18nRevision);
     }
     if (code === 'stale_preview' || code === 'not_found') {
-      return '主机数据在确认期间发生变化，请刷新后重新确认';
+      return t('moonlight.moonlighthostdetailpage.489eba', undefined, '主机数据在确认期间发生变化，请刷新后重新确认', this.i18nRevision);
     }
     if (code === 'read_failed' || code === 'invalid_data') {
-      return '本地主机数据暂时无法读取，请刷新或重启应用后重试';
+      return t('moonlight.moonlighthostdetailpage.05e8df', undefined, '本地主机数据暂时无法读取，请刷新或重启应用后重试', this.i18nRevision);
     }
     if (code === 'local_write_failed') {
-      return '本地主机删除未能保存，请检查设备存储后重试';
+      return t('moonlight.moonlighthostdetailpage.37a72f', undefined, '本地主机删除未能保存，请检查设备存储后重试', this.i18nRevision);
     }
     if (code === 'cloud_unavailable') {
-      return '云端暂不可用；本地主机未发生不确定修改，请稍后重试';
+      return t('moonlight.moonlighthostdetailpage.aa2cae', undefined, '云端暂不可用；本地主机没有改动，请稍后重试', this.i18nRevision);
     }
-    return '主机删除未完成，请刷新后重试';
+    return t('moonlight.moonlighthostdetailpage.0e9d94', undefined, '主机删除未完成，请刷新后重试', this.i18nRevision);
   }
 
   private async requestDelete(): Promise<void> {
@@ -367,35 +383,28 @@ struct MoonlightHostDetailPage {
     const capturedHostId: string = this.hostId;
     if (lease === null || !this.deletionRuntime.isLeaseCurrent(lease) ||
         capturedHostId === '') {
-      promptAction.showToast({ message: '当前账号数据域已变化，请重新进入页面', duration: 2200 });
+      appToast(t('moonlight.moonlightappcatalogpage.ac1741', undefined, '账号数据已切换，请重新进入页面', this.i18nRevision), AppToastKind.ERROR);
       return;
     }
     const preview: MoonlightDeletionPreview = this.deletionRuntime.preview(
       lease, 'forget_host', capturedHostId);
     if (preview.code !== 'ok') {
-      promptAction.showToast({
-        message: this.deletionFailureMessage(preview.code),
-        duration: 2400
-      });
+      appToast(this.deletionFailureMessage(preview.code), AppToastKind.ERROR);
       return;
     }
     const hostName: string = this.host.displayName;
     const cloudMessage: string = preview.impact.cloudTombstonesRequired > 0 ?
-      ' 主机与配置会先从本机删除；云同步可用后自动同步删除状态。配对信任始终只从本机移除。' :
-      ' 主机与配置会立即从本机删除，并保留防止以后重新启用同步时复活的删除状态。';
-    promptAction.showDialog({
-      title: '删除 Moonlight 主机？',
-      message: '将删除“' + hostName + '”在此账号下的主机、' +
-        preview.context.profileRecordCount.toString() + ' 个应用配置、配对信任和 ' +
-        preview.context.appCacheCount.toString() + ' 条目录缓存。' + cloudMessage +
-        ' 此操作不会删除 Sunshine 主机。',
-      buttons: [
-        { text: '取消', color: this.pal().text2 },
-        { text: '删除', color: this.pal().danger }
-      ]
-    }).then((value: Object): void => {
-      const selected: Record<string, number> = value as Record<string, number>;
-      if (selected['index'] !== 1) { return; }
+      t('moonlight.moonlighthostdetailpage.0d8f5e', undefined, '主机与配置会先从本机删除；云同步可用后自动同步删除状态。配对信任始终只从本机移除。', this.i18nRevision) :
+      t('moonlight.moonlighthostdetailpage.0086a7', undefined, '主机与配置会立即从本机删除，并保留删除标记，防止以后重新启用同步时恢复。', this.i18nRevision);
+    appConfirm({
+      title: t('moonlight.moonlighthostdetailpage.69a43c', undefined, '删除 Moonlight 主机？', this.i18nRevision),
+      message: t('moonlight.moonlighthostdetailpage.6760c8', undefined, '将删除「', this.i18nRevision) + hostName + t('moonlight.moonlighthostdetailpage.1e7d13', undefined, '」在此账号下的主机、', this.i18nRevision) +
+        tp('moonlight.host_delete_profile_count', preview.context.profileRecordCount, undefined, '{count} 个应用配置、配对信任和 ', this.i18nRevision) +
+        tp('moonlight.host_delete_cache_count', preview.context.appCacheCount, undefined, '{count} 条目录缓存。', this.i18nRevision) + cloudMessage +
+        t('moonlight.moonlighthostdetailpage.3b11ac', undefined, '此操作不会删除 Sunshine 主机。', this.i18nRevision),
+      confirmLabel: t('moonlight.moonlighthostdetailpage.3755f5', undefined, '删除', this.i18nRevision), destructive: true
+    }).then((confirmed: boolean): void => {
+      if (!confirmed) { return; }
       void this.executeDelete(lease, preview, capturedHostId);
     });
   }
@@ -408,7 +417,7 @@ struct MoonlightHostDetailPage {
         currentLease === null || !accountSessionLeaseEquals(currentLease, lease) ||
         !this.deletionRuntime.isLeaseCurrent(lease)) {
       if (this.pageActive) {
-        promptAction.showToast({ message: '账号或页面状态已变化，未执行删除', duration: 2200 });
+        appToast(t('moonlight.moonlighthostdetailpage.92b79c', undefined, '账号或页面状态已变化，未执行删除', this.i18nRevision), AppToastKind.ERROR);
       }
       return;
     }
@@ -417,18 +426,15 @@ struct MoonlightHostDetailPage {
     if (!this.pageActive) { return; }
     if (!result.ok) {
       const message: string = this.deletionFailureMessage(result.code);
-      promptAction.showToast({ message, duration: 2600 });
+      appToast(message, AppToastKind.ERROR);
       if (result.localCommitted) { this.load(); }
       return;
     }
-    promptAction.showToast({
-      message: result.code === 'pending_cloud' ?
-        '本机主机已删除；云同步可用后会自动同步删除状态' :
+    appToast(result.code === 'pending_cloud' ?
+        t('moonlight.moonlighthostdetailpage.aaa897', undefined, '本机主机已删除；云同步可用后会自动同步删除状态', this.i18nRevision) :
         result.code === 'pending_local_verification' ?
-          '本机删除已保存，正在后台核验并同步状态' :
-        'Moonlight 主机及其本机信任已删除',
-      duration: 2200
-    });
+          t('moonlight.moonlighthostdetailpage.fbca04', undefined, '已从本机删除，正在后台核验并同步状态', this.i18nRevision) :
+        t('moonlight.moonlighthostdetailpage.cb036b', undefined, 'Moonlight 主机及其本机信任已删除', this.i18nRevision), AppToastKind.SUCCESS);
     router.back();
   }
 
@@ -437,29 +443,22 @@ struct MoonlightHostDetailPage {
     const lease: AccountSessionLease | null = this.deletionRuntime.currentLease();
     const capturedHostId: string = this.hostId;
     if (lease === null || !this.deletionRuntime.isLeaseCurrent(lease)) {
-      promptAction.showToast({ message: '当前账号数据域已变化，请重试', duration: 2200 });
+      appToast(t('moonlight.moonlighthostdetailpage.b0425f', undefined, '账号数据已切换，请重试', this.i18nRevision), AppToastKind.ERROR);
       return;
     }
     const preview: MoonlightDeletionPreview = this.deletionRuntime.preview(
       lease, 'unpair_host', capturedHostId);
     if (preview.code !== 'ok') {
-      promptAction.showToast({
-        message: this.deletionFailureMessage(preview.code),
-        duration: 2400
-      });
+      appToast(this.deletionFailureMessage(preview.code), AppToastKind.ERROR);
       return;
     }
-    promptAction.showDialog({
-      title: '解除与此主机的配对？',
-      message: '将先从本机撤销证书信任，再尽力通知 Sunshine 删除此客户端。' +
-        '主机、应用配置、目录缓存和云端公开数据都会保留；再次连接需要重新输入 PIN。',
-      buttons: [
-        { text: '取消', color: this.pal().text2 },
-        { text: '解除配对', color: this.pal().danger }
-      ]
-    }).then((value: Object): void => {
-      const selected: Record<string, number> = value as Record<string, number>;
-      if (selected['index'] === 1) {
+    appConfirm({
+      title: t('moonlight.moonlighthostdetailpage.f22464', undefined, '解除与此主机的配对？', this.i18nRevision),
+      message: t('moonlight.moonlighthostdetailpage.bf7262', undefined, '将先从本机撤销证书信任，再尽力通知 Sunshine 删除此客户端。', this.i18nRevision) +
+        t('moonlight.moonlighthostdetailpage.4f2949', undefined, '主机、应用配置、目录缓存和云端公开数据都会保留；再次连接需要重新输入 PIN。', this.i18nRevision),
+      confirmLabel: t('moonlight.moonlighthostdetailpage.3e9d06', undefined, '解除配对', this.i18nRevision), destructive: true
+    }).then((confirmed: boolean): void => {
+      if (confirmed) {
         void this.executeUnpair(lease, preview, capturedHostId);
       }
     });
@@ -473,7 +472,7 @@ struct MoonlightHostDetailPage {
         currentLease === null || !accountSessionLeaseEquals(currentLease, lease) ||
         !this.deletionRuntime.isLeaseCurrent(lease)) {
       if (this.pageActive) {
-        promptAction.showToast({ message: '账号或页面状态已变化，未解除配对', duration: 2200 });
+        appToast(t('moonlight.moonlighthostdetailpage.cb0cca', undefined, '账号或页面状态已变化，未解除配对', this.i18nRevision), AppToastKind.ERROR);
       }
       return;
     }
@@ -481,205 +480,250 @@ struct MoonlightHostDetailPage {
       await this.deletionRuntime.execute(lease, preview);
     if (!this.pageActive) { return; }
     if (!result.ok) {
-      promptAction.showToast({
-        message: result.code === 'host_unavailable' ?
-          'Host Control 尚未就绪，配对信任保持不变' :
-          '解除配对失败：' + result.code,
-        duration: 2400
-      });
+      appToast(result.code === 'host_unavailable' ?
+          t('moonlight.moonlighthostdetailpage.bf8010', undefined, '主机控制尚未就绪，配对信任保持不变', this.i18nRevision) :
+          t('moonlight.moonlighthostdetailpage.ca3e75', undefined, '解除配对失败：', this.i18nRevision) + result.code, AppToastKind.ERROR);
       return;
     }
     this.load();
-    promptAction.showToast({
-      message: result.code === 'ok_with_remote_warning' ?
-        '本机信任已撤销；Sunshine 当前不可达，可稍后在主机端清理客户端' :
-        '已解除配对，主机和应用配置均已保留',
-      duration: 2800
-    });
+    appToast(result.code === 'ok_with_remote_warning' ?
+        t('moonlight.moonlighthostdetailpage.41003a', undefined, '本机信任已撤销；Sunshine 当前不可达，可稍后在主机端清理客户端', this.i18nRevision) :
+        t('moonlight.moonlighthostdetailpage.69735f', undefined, '已解除配对，主机和应用配置均已保留', this.i18nRevision), AppToastKind.SUCCESS);
   }
 
   @Builder private header() {
     Row() {
-      Button() { SymbolGlyph($r('sys.symbol.chevron_left')).fontSize(21).fontColor([this.pal().text]) }
-        .width(42).height(42).borderRadius(21).backgroundColor(this.pal().surface)
-        .onClick((): void => { router.back(); }).accessibilityText('返回')
+      AppIconButton({
+        symbol: $r('sys.symbol.chevron_left'), label: t('moonlight.moonlightappcatalogpage.11d024', undefined, '返回', this.i18nRevision), tone: AppIconTone.SURFACE,
+        diameter: AppSize.minTouchTarget, iconSize: AppSize.iconMd + 1,
+        onTap: (): void => { router.back(); }
+      })
       Column() {
-        Text('Moonlight 主机').fontSize(24).fontWeight(FontWeight.Bold)
+        Text(t('moonlight.moonlighthostdetailpage.8e1e19', undefined, 'Moonlight 主机', this.i18nRevision)).fontSize(AppType.title2.size).fontWeight(AppWeight.bold)
           .fontColor(this.pal().text).fontFamily(AppTheme.fontFamily)
-        Text('主机详情、应用目录与配对状态').fontSize(11).fontColor(this.pal().text3)
-          .fontFamily(AppTheme.fontFamily).margin({ top: 2 })
-      }.alignItems(HorizontalAlign.Start).layoutWeight(1).margin({ left: 12 })
-      Button() { SymbolGlyph($r('sys.symbol.gearshape_fill')).fontSize(19).fontColor([this.pal().text]) }
-        .width(42).height(42).borderRadius(21).backgroundColor(this.pal().surface)
-        .enabled(this.host !== null).onClick((): void => { void this.openSettings(); })
-        .accessibilityText('Moonlight 设置')
-    }.width('100%').padding({ left: 18, right: 18, top: this.topSafeHeight() + 8, bottom: 12 })
+          .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+        Text(t('moonlight.moonlighthostdetailpage.fa2048', undefined, '主机详情、应用目录与配对状态', this.i18nRevision)).fontSize(AppType.caption.size).fontColor(this.pal().text3)
+          .fontFamily(AppTheme.fontFamily).margin({ top: AppSpace.xxs })
+      }.alignItems(HorizontalAlign.Start).layoutWeight(1).margin({ left: AppSpace.lg })
+      AppIconButton({
+        symbol: $r('sys.symbol.gearshape_fill'), label: t('moonlight.moonlightappcatalogpage.e959f7', undefined, 'Moonlight 设置', this.i18nRevision), tone: AppIconTone.SURFACE,
+        diameter: AppSize.minTouchTarget, iconSize: AppSize.iconMd - 1, isEnabled: this.host !== null,
+        onTap: (): void => { void this.openSettings(); }
+      })
+    }.width('100%').padding({ left: AppSpace.xl + 2, right: AppSpace.xl + 2, top: this.topSafeHeight() + AppSpace.md,
+      bottom: AppSpace.lg })
   }
 
-  @Builder private quickAction(icon: Resource, title: string, detail: string,
-    enabled: boolean, action: () => void) {
+  // One object parameter, so a tile follows its state (V1 by-value builder params go stale).
+  @Builder private quickAction($$: MoonlightQuickAction) {
     Button() {
-      Column({ space: 5 }) {
-        SymbolGlyph(icon).fontSize(21).fontColor([enabled ? this.accentColor : this.pal().text3])
-        Text(title).fontSize(12).fontWeight(FontWeight.Medium)
-          .fontColor(enabled ? this.pal().text : this.pal().text3)
-        Text(detail).fontSize(9).fontColor(this.pal().text3).maxLines(1)
-      }.width('100%')
-    }.height(78).layoutWeight(1).borderRadius(16).backgroundColor(this.pal().surface)
-      .enabled(true).opacity(enabled ? 1 : 0.64)
-      .onClick((): void => {
-        if (enabled) { action(); }
-        else { promptAction.showToast({ message: detail, duration: 1800 }); }
+      Column({ space: AppSpace.xs }) {
+        SymbolGlyph($$.icon).fontSize(AppSize.iconMd + 1)
+          .fontColor([!$$.enabled ? this.pal().text3 :
+            ($$.danger ? this.pal().danger : appUiAccentInk(this.accentColor, this.pal().text))])
+        Text($$.title).fontSize(AppType.caption.size).fontWeight(AppWeight.medium)
+          .fontColor(!$$.enabled ? this.pal().text3 : ($$.danger ? this.pal().danger : this.pal().text))
+        Text($$.detail).fontSize(AppType.caption.size).fontColor(this.pal().text3).maxLines(2)
+          .lineHeight(AppType.caption.lineHeight).textAlign(TextAlign.Center)
+          .textOverflow({ overflow: TextOverflow.Ellipsis }).padding({ left: AppSpace.xs, right: AppSpace.xs })
+      }.width('100%').padding({ top: AppSpace.sm, bottom: AppSpace.sm })
+      // Two detail lines fit on a phone's narrow tile, so a row of tiles stays level; large fonts grow the tile.
+    }.constraintSize({ minHeight: this.breakpoint === 'sm' ? 92 : 78 }).width('100%').borderRadius(AppRadius.xl)
+      .backgroundColor($$.danger ? this.pal().dangerSoft : this.pal().surface)
+      .enabled(true).opacity($$.enabled ? 1 : 0.64)
+      .focusBox({
+        margin: LengthMetrics.vp(AppStroke.thin),
+        strokeColor: ColorMetrics.resourceColor(appUiButtonFill(this.accentColor)),
+        strokeWidth: LengthMetrics.vp(AppStroke.focus)
       })
+      .accessibilityText($$.title + t('common.punct.comma_sep', undefined, '，', this.i18nRevision) + $$.detail)
+      .onClick((): void => {
+        if ($$.enabled) { $$.action(); }
+        else { appToast($$.detail, AppToastKind.INFO); }
+      })
+  }
+
+  @Builder private chip(text: string, color: string) {
+    Text(text)
+      .fontSize(AppType.caption.size).fontColor(color).fontWeight(AppWeight.medium)
+      .padding({ left: AppSpace.md + 1, right: AppSpace.md + 1, top: AppSpace.xs + 1, bottom: AppSpace.xs + 1 })
+      .backgroundColor(appUiTint(color, '16')).borderRadius(AppRadius.full)
+      .margin({ right: AppSpace.sm, bottom: AppSpace.sm })
   }
 
   @Builder private hostSummary() {
     Column() {
       Row() {
         Stack({ alignContent: Alignment.Center }) {
-          MoonlightBrandIcon({ iconSize: 38, tint: this.accentColor })
-        }.width(66).height(66).borderRadius(20).backgroundColor(this.pal().surface)
+          MoonlightBrandIcon({ iconSize: AppSize.iconXl + AppSpace.sm, tint: appUiAccentInk(this.accentColor, this.pal().text) })
+        }.width(66).height(66).borderRadius(AppRadius.xxl).backgroundColor(this.pal().surface)
         Column() {
-          Text(this.host?.displayName || '未知主机').fontSize(21).fontWeight(FontWeight.Bold)
+          Text(this.host?.displayName || t('moonlight.moonlighthostaddflow.fce106', undefined, '未知主机', this.i18nRevision)).fontSize(AppType.title3.size).fontWeight(AppWeight.bold)
             .fontColor(this.pal().text).fontFamily(AppTheme.fontFamily)
-          Text(this.addressLabel()).fontSize(12).fontColor(this.pal().text2)
-            .fontFamily('monospace').margin({ top: 5 })
+            .maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis })
+          Text(this.addressLabel()).fontSize(AppType.caption.size).fontColor(this.pal().text2)
+            .fontFamily('monospace').margin({ top: AppSpace.xs })
           Text(this.host?.hostType === 'gamestream' ? 'NVIDIA GameStream' : 'Sunshine')
-            .fontSize(10).fontColor(this.pal().text3).margin({ top: 3 })
-        }.alignItems(HorizontalAlign.Start).layoutWeight(1).margin({ left: 14 })
+            .fontSize(AppType.caption.size).fontColor(this.pal().text3).margin({ top: AppSpace.xxs })
+        }.alignItems(HorizontalAlign.Start).layoutWeight(1).margin({ left: AppSpace.lg + 2 })
         Column() {
-          Column().width(9).height(9).borderRadius(5).backgroundColor(this.pal().text3)
-          Text('离线/未探测').fontSize(10).fontColor(this.pal().text3).margin({ top: 5 })
-        }.alignItems(HorizontalAlign.End)
+          Column().width(AppSpace.md).height(AppSpace.md).borderRadius(AppRadius.full).backgroundColor(this.pal().text3)
+          Text(t('moonlight.moonlighthostdetailpage.ede6cc', undefined, '离线 / 未检测', this.i18nRevision)).fontSize(AppType.caption.size).fontColor(this.pal().text3).margin({ top: AppSpace.xs })
+        }.alignItems(HorizontalAlign.End).accessibilityGroup(true)
       }.width('100%')
 
       Flex({ wrap: FlexWrap.Wrap }) {
         // These values change after returning from catalog refresh. ArkUI V1
         // freezes primitive @Builder arguments at their first render, so keep
         // the state-dependent chips in the owning builder.
-        Text(this.cloudSelected ? '此设备已选云同步' : '保存在本机')
-          .fontSize(10).fontColor(this.accentColor).fontWeight(FontWeight.Medium)
-          .padding({ left: 9, right: 9, top: 5, bottom: 5 })
-          .backgroundColor(this.accentColor + '16').borderRadius(11)
-          .margin({ right: 6, bottom: 6 })
-        Text(this.items.length.toString() + ' 个缓存应用')
-          .fontSize(10).fontColor(this.pal().text2).fontWeight(FontWeight.Medium)
-          .padding({ left: 9, right: 9, top: 5, bottom: 5 })
-          .backgroundColor(this.pal().text2 + '16').borderRadius(11)
-          .margin({ right: 6, bottom: 6 })
-        Text('Host Control 已接入')
-          .fontSize(10).fontColor(this.pal().success).fontWeight(FontWeight.Medium)
-          .padding({ left: 9, right: 9, top: 5, bottom: 5 })
-          .backgroundColor(this.pal().success + '16').borderRadius(11)
-          .margin({ right: 6, bottom: 6 })
-      }.width('100%').margin({ top: 16 })
+        Text(this.cloudSelected ? t('moonlight.moonlighthostdetailpage.2d76d2', undefined, '此设备已开启云同步', this.i18nRevision) : t('moonlight.moonlighthostdetailpage.f7b539', undefined, '保存在本机', this.i18nRevision))
+          .fontSize(AppType.caption.size).fontColor(appUiAccentInk(this.accentColor, this.pal().text))
+          .fontWeight(AppWeight.medium)
+          .padding({ left: AppSpace.md + 1, right: AppSpace.md + 1, top: AppSpace.xs + 1, bottom: AppSpace.xs + 1 })
+          .backgroundColor(appUiTint(this.accentColor, '16')).borderRadius(AppRadius.full)
+          .margin({ right: AppSpace.sm, bottom: AppSpace.sm })
+        Text(tp('moonlight.cached_app_count', this.items.length, undefined, '{count} 个缓存应用', this.i18nRevision))
+          .fontSize(AppType.caption.size).fontColor(this.pal().text2).fontWeight(AppWeight.medium)
+          .padding({ left: AppSpace.md + 1, right: AppSpace.md + 1, top: AppSpace.xs + 1, bottom: AppSpace.xs + 1 })
+          .backgroundColor(appUiTint(this.pal().text2, '16')).borderRadius(AppRadius.full)
+          .margin({ right: AppSpace.sm, bottom: AppSpace.sm })
+        this.chip(t('moonlight.moonlighthostdetailpage.f36823', undefined, '主机控制已接入', this.i18nRevision), this.pal().success)
+      }.width('100%').margin({ top: AppSpace.xl })
 
-      Text('最近更新：' + this.lastUpdateLabel()).fontSize(10).fontColor(this.pal().text3)
-        .width('100%').margin({ top: 4 })
-    }.width('100%').padding(20).backgroundColor(this.pal().card).borderRadius(24)
-      .border({ width: 0.5, color: this.pal().cardBorder })
-      .shadow({ radius: 16, color: 'rgba(0,0,0,0.04)', offsetY: 4 })
+      Text(t('moonlight.moonlighthostdetailpage.8d8174', undefined, '最近更新：', this.i18nRevision) + this.lastUpdateLabel()).fontSize(AppType.caption.size).fontColor(this.pal().text3)
+        .width('100%').margin({ top: AppSpace.xs })
+    }.width('100%').padding(AppSpace.xxl).backgroundColor(this.pal().card).borderRadius(AppRadius.xxxl)
+      .border({ width: AppStroke.hairline, color: this.pal().cardBorder })
+      .shadow(appElevation(AppElevationLevel.LOW, this.theme !== 'light'))
   }
 
   @Builder private content() {
     Scroll() {
       Column() {
         this.hostSummary()
-        Text('快捷操作').fontSize(13).fontWeight(FontWeight.Medium).fontColor(this.pal().text3)
-          .width('100%').margin({ top: 20, bottom: 8, left: 6 })
+        Text(t('moonlight.moonlighthostdetailpage.309c0a', undefined, '快捷操作', this.i18nRevision)).fontSize(AppType.footnote.size).fontWeight(AppWeight.medium).fontColor(this.pal().text3)
+          .width('100%').margin({ top: AppSpace.xxl, bottom: AppSpace.md, left: AppSpace.sm })
         Grid() {
           GridItem() {
-            this.quickAction($r('sys.symbol.list_bullet'), '应用', '刷新与启动应用', true,
-              (): void => { void this.openCatalog(); })
+            this.quickAction({ icon: $r('sys.symbol.list_bullet'), title: t('moonlight.moonlighthostdetailpage.456202', undefined, '应用', this.i18nRevision), detail: t('moonlight.moonlighthostdetailpage.32d023', undefined, '刷新与启动应用', this.i18nRevision),
+              enabled: true, danger: false, action: (): void => { void this.openCatalog(); } })
           }
           GridItem() {
-            this.quickAction($r('sys.symbol.square_and_pencil'), '重命名', '修改本地显示名称', true,
-              (): void => { void this.beginRename(); })
+            this.quickAction({ icon: $r('sys.symbol.square_and_pencil'), title: t('moonlight.moonlighthostdetailpage.1cd80f', undefined, '重命名', this.i18nRevision), detail: t('moonlight.moonlighthostdetailpage.61e6e6', undefined, '修改本地显示名称', this.i18nRevision),
+              enabled: true, danger: false, action: (): void => { void this.beginRename(); } })
           }
           GridItem() {
-            this.quickAction($r('sys.symbol.gearshape_fill'), '设置', 'Moonlight 专属设置', true,
-              (): void => { void this.openSettings(); })
+            this.quickAction({ icon: $r('sys.symbol.gearshape_fill'), title: t('moonlight.moonlighthostdetailpage.7debf9', undefined, '设置', this.i18nRevision), detail: t('moonlight.moonlighthostdetailpage.01d234', undefined, 'Moonlight 专属设置', this.i18nRevision),
+              enabled: true, danger: false, action: (): void => { void this.openSettings(); } })
           }
           if (this.paired) {
             GridItem() {
-              this.quickAction($r('sys.symbol.lock_open'), '解除配对', '保留主机与应用配置', true,
-                (): void => { void this.requestUnpair(); })
+              this.quickAction({ icon: $r('sys.symbol.lock_open'), title: t('moonlight.moonlighthostdetailpage.3e9d06', undefined, '解除配对', this.i18nRevision), detail: t('moonlight.moonlighthostdetailpage.2897a0', undefined, '保留主机与应用配置', this.i18nRevision),
+                enabled: true, danger: true, action: (): void => { void this.requestUnpair(); } })
             }
           }
           GridItem() {
-            this.quickAction($r('sys.symbol.ohos_trash'), '删除', '删除主机及关联配置', true,
-              (): void => { void this.requestDelete(); })
+            this.quickAction({ icon: $r('sys.symbol.ohos_trash'), title: t('moonlight.moonlighthostdetailpage.3755f5', undefined, '删除', this.i18nRevision), detail: t('moonlight.moonlighthostdetailpage.80d8f5', undefined, '删除主机及关联配置', this.i18nRevision),
+              enabled: true, danger: true, action: (): void => { void this.requestDelete(); } })
           }
         }.columnsTemplate(this.breakpoint === 'sm' ? '1fr 1fr' : '1fr 1fr 1fr')
-          .columnsGap(9).rowsGap(9).width('100%')
+          .columnsGap(AppSpace.md + 1).rowsGap(AppSpace.md + 1).width('100%')
 
         if (this.showRenameEditor) {
           Column() {
-            Text('本地显示名称').fontSize(12).fontWeight(FontWeight.Medium)
-              .fontColor(this.pal().text).width('100%')
-            TextInput({ text: this.renameValue, placeholder: '输入主机名称' })
-              .height(44).fontSize(14).fontColor(this.pal().text)
-              .backgroundColor(this.pal().surface).borderRadius(12).margin({ top: 9 })
-              .onChange((value: string): void => { this.renameValue = value; })
-            Row({ space: 12 }) {
-              Button('取消').layoutWeight(1).height(42).borderRadius(12)
-                .backgroundColor(this.pal().surface).fontColor(this.pal().text2)
-                .onClick((): void => { this.showRenameEditor = false; })
-              Button('保存').layoutWeight(1).height(42).borderRadius(12)
-                .backgroundColor(this.accentColor).fontColor(Color.White)
-                .enabled(this.renameValue.trim().length > 0 && this.renameValue.trim().length <= 128)
-                .onClick((): void => { void this.saveRename(); })
-            }.width('100%').margin({ top: 12 })
-          }.width('100%').padding(16).backgroundColor(this.pal().card).borderRadius(18)
-            .border({ width: 0.5, color: this.pal().cardBorder }).margin({ top: 12 })
+            AppFormField({
+              label: t('moonlight.moonlighthostdetailpage.724fdd', undefined, '本地显示名称', this.i18nRevision), value: this.renameValue, placeholder: t('moonlight.moonlighthostdetailpage.645a00', undefined, '输入主机名称', this.i18nRevision),
+              onChange: (value: string): void => { this.renameValue = value; },
+              onSubmit: (): void => {
+                if (this.renameValue.trim().length > 0 && this.renameValue.trim().length <= 128) {
+                  void this.saveRename();
+                }
+              }
+            })
+            Row({ space: AppSpace.lg }) {
+              AppButton({
+                label: t('moonlight.moonlightconnectstageoverlay.4d0b46', undefined, '取消', this.i18nRevision), kind: AppButtonKind.SECONDARY, stretch: true,
+                onTap: (): void => { this.showRenameEditor = false; }
+              }).layoutWeight(1)
+              AppButton({
+                label: t('moonlight.moonlighthostaddflow.fadf24', undefined, '保存', this.i18nRevision), kind: AppButtonKind.PRIMARY, stretch: true,
+                isEnabled: this.renameValue.trim().length > 0 && this.renameValue.trim().length <= 128,
+                onTap: (): void => { void this.saveRename(); }
+              }).layoutWeight(1)
+            }.width('100%').margin({ top: AppSpace.lg })
+          }.width('100%').padding(AppSpace.xl).backgroundColor(this.pal().card).borderRadius(AppRadius.xl + 2)
+            .border({ width: AppStroke.hairline, color: this.pal().cardBorder }).margin({ top: AppSpace.lg })
+            .transition(AppMotion.slideUpTransition(AppSpace.md))
         }
 
         Row() {
           Column() {
-            Text('应用目录').fontSize(17).fontWeight(FontWeight.Bold).fontColor(this.pal().text)
-            Text(this.items.length === 0 ? '本地尚无目录缓存' :
-              '按主机分类，刷新失败不会清空旧目录').fontSize(11).fontColor(this.pal().text3)
-              .margin({ top: 4 })
+            Text(t('moonlight.moonlighthostdetailpage.ea8237', undefined, '应用目录', this.i18nRevision)).fontSize(AppType.headline.size).fontWeight(AppWeight.bold).fontColor(this.pal().text)
+            Text(this.items.length === 0 ? t('moonlight.moonlighthostdetailpage.a36a68', undefined, '本地尚无目录缓存', this.i18nRevision) :
+              t('moonlight.moonlighthostdetailpage.b4b123', undefined, '按主机分类，刷新失败不会清空旧目录', this.i18nRevision)).fontSize(AppType.caption.size).fontColor(this.pal().text3)
+              .margin({ top: AppSpace.xs })
           }.alignItems(HorizontalAlign.Start).layoutWeight(1)
-          Button('查看全部').height(36).fontSize(12).borderRadius(12)
-            .backgroundColor(this.accentColor).fontColor(Color.White)
-            .onClick((): void => { void this.openCatalog(); })
-        }.width('100%').margin({ top: 24, bottom: 10 })
+          AppButton({
+            label: t('moonlight.moonlighthostdetailpage.ed2172', undefined, '查看全部', this.i18nRevision), kind: AppButtonKind.PRIMARY, buttonSize: AppButtonSize.SM,
+            onTap: (): void => { void this.openCatalog(); }
+          })
+        }.width('100%').margin({ top: AppSpace.xxxl, bottom: AppSpace.md + 2 })
 
         if (this.items.length === 0) {
           Column() {
-            MoonlightBrandIcon({ iconSize: 34, tint: this.pal().text3 })
-            Text('主机上线后刷新应用目录').fontSize(13).fontColor(this.pal().text2).margin({ top: 10 })
-            Text('不会删除已有主机或应用配置').fontSize(10).fontColor(this.pal().text3).margin({ top: 4 })
+            MoonlightBrandIcon({ iconSize: AppSize.iconXl + AppSpace.xxs, tint: this.pal().text3 })
+            Text(t('moonlight.moonlighthostdetailpage.1199b1', undefined, '主机上线后刷新应用目录', this.i18nRevision)).fontSize(AppType.footnote.size).fontColor(this.pal().text2)
+              .margin({ top: AppSpace.md + 2 })
+            Text(t('moonlight.moonlighthostdetailpage.ccfe72', undefined, '不会删除已有主机或应用配置', this.i18nRevision)).fontSize(AppType.caption.size).fontColor(this.pal().text3)
+              .margin({ top: AppSpace.xs })
           }.width('100%').height(170).justifyContent(FlexAlign.Center)
-            .backgroundColor(this.pal().card).borderRadius(20)
+            .backgroundColor(this.pal().card).borderRadius(AppRadius.xxl)
         } else {
           Column() {
             ForEach(this.items.slice(0, 4), (item: MoonlightCatalogItem): void => {
               Row() {
                 Stack({ alignContent: Alignment.Center }) {
-                  MoonlightBrandIcon({ iconSize: 22, tint: this.accentColor })
-                }.width(44).height(44).borderRadius(12).backgroundColor(this.pal().surface)
+                  MoonlightBrandIcon({ iconSize: AppSize.iconMd + 2, tint: appUiAccentInk(this.accentColor, this.pal().text) })
+                }.width(AppSize.minTouchTarget).height(AppSize.minTouchTarget).borderRadius(AppRadius.lg)
+                  .backgroundColor(this.pal().surface)
                 Column() {
-                  Text(item.title).fontSize(14).fontWeight(FontWeight.Medium).fontColor(this.pal().text)
+                  Text(item.title).fontSize(AppType.body.size).fontWeight(AppWeight.medium).fontColor(this.pal().text)
                     .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
-                  Text(item.available && !item.stale ? '可用' : '缓存/当前不可用')
-                    .fontSize(10).fontColor(item.available && !item.stale ? this.pal().success : this.pal().text3)
-                    .margin({ top: 3 })
-                }.alignItems(HorizontalAlign.Start).layoutWeight(1).margin({ left: 10 })
-                SymbolGlyph($r('sys.symbol.chevron_right')).fontSize(15).fontColor([this.pal().text3])
-              }.width('100%').height(62).padding({ left: 10, right: 12 })
+                  Text(item.available && !item.stale ? t('moonlight.moonlightappcatalogpage.e91365', undefined, '可用', this.i18nRevision) : t('moonlight.moonlighthostdetailpage.59051c', undefined, '缓存/当前不可用', this.i18nRevision))
+                    .fontSize(AppType.caption.size)
+                    .fontColor(item.available && !item.stale ? this.pal().success : this.pal().text3)
+                    .margin({ top: AppSpace.xxs })
+                }.alignItems(HorizontalAlign.Start).layoutWeight(1).margin({ left: AppSpace.md + 2 })
+                SymbolGlyph($r('sys.symbol.chevron_right')).fontSize(AppSize.iconXs + 1).fontColor([this.pal().text3])
+              }.width('100%').height(62).padding({ left: AppSpace.md + 2, right: AppSpace.lg })
+                .accessibilityGroup(true)
               if (item.id !== this.items[Math.min(this.items.length, 4) - 1].id) {
                 Divider().color(this.pal().divider).margin({ left: 64 })
               }
-            }, (item: MoonlightCatalogItem): string => item.id)
-          }.width('100%').backgroundColor(this.pal().card).borderRadius(20)
-            .border({ width: 0.5, color: this.pal().cardBorder })
+            }, (item: MoonlightCatalogItem): string => item.id + (item.available && !item.stale ? ':ok' : ':off'))
+          }.width('100%').backgroundColor(this.pal().card).borderRadius(AppRadius.xxl)
+            .border({ width: AppStroke.hairline, color: this.pal().cardBorder })
         }
       }.width('100%').constraintSize({ maxWidth: 1040 })
-        .padding({ left: this.breakpoint === 'sm' ? 18 : 28, right: this.breakpoint === 'sm' ? 18 : 28,
-          bottom: 32 })
+        .padding({ left: this.breakpoint === 'sm' ? AppSpace.xl + 2 : AppSpace.huge - 4,
+          right: this.breakpoint === 'sm' ? AppSpace.xl + 2 : AppSpace.huge - 4, bottom: AppSpace.huge })
     }.width('100%').layoutWeight(1).scrollBar(BarState.Off)
+  }
+
+  private sheetOptions(onWillDismiss: (action: DismissSheetAction) => void,
+    onDisappear: () => void): SheetOptions {
+    // LARGE and as wide as the system gives a centred sheet: the catalog grid inside picks its columns from that.
+    return {
+      height: SheetSize.LARGE,
+      preferType: this.breakpoint === 'sm' ? SheetType.BOTTOM : SheetType.CENTER,
+      dragBar: this.breakpoint === 'sm',
+      backgroundColor: this.pal().sheetBg,
+      blurStyle: BlurStyle.NONE,
+      showClose: false,
+      maskColor: this.pal().scrim,
+      onWillDismiss: onWillDismiss,
+      onDisappear: onDisappear
+    };
   }
 
   build() {
@@ -687,64 +731,64 @@ struct MoonlightHostDetailPage {
       this.header()
       if (this.host === null) {
         Column() {
-          SymbolGlyph($r('sys.symbol.exclamationmark_triangle_fill')).fontSize(42)
-            .fontColor([this.pal().editColor])
-          Text(this.loadCode === 'loading' ? '正在读取本地主机' : '无法打开 Moonlight 主机')
-            .fontSize(17).fontWeight(FontWeight.Bold).fontColor(this.pal().text).margin({ top: 14 })
-          Text(this.loadCode).fontSize(11).fontColor(this.pal().text3).fontFamily('monospace').margin({ top: 6 })
-          Button('返回').height(42).width(160).borderRadius(12).backgroundColor(this.accentColor)
-            .fontColor(Color.White).margin({ top: 18 }).onClick((): void => { router.back(); })
+          if (this.loadCode === 'loading') {
+            LoadingProgress().width(AppSize.spinnerLg).height(AppSize.spinnerLg)
+              .color(appUiAccentInk(this.accentColor, this.pal().text))
+          } else {
+            SymbolGlyph($r('sys.symbol.exclamationmark_triangle_fill')).fontSize(AppSize.iconXl + AppSpace.md + 2)
+              .fontColor([this.pal().warning])
+          }
+          Text(this.loadCode === 'loading' ? t('moonlight.moonlighthostdetailpage.2209de', undefined, '正在读取本地主机', this.i18nRevision) : t('moonlight.moonlighthostdetailpage.16b952', undefined, '无法打开 Moonlight 主机', this.i18nRevision))
+            .fontSize(AppType.headline.size).fontWeight(AppWeight.bold).fontColor(this.pal().text)
+            .margin({ top: AppSpace.lg + 2 })
+          if (this.loadCode !== 'loading') {
+            Text(this.loadCode).fontSize(AppType.caption.size).fontColor(this.pal().text3).fontFamily('monospace')
+              .margin({ top: AppSpace.sm })
+          }
+          Row() {
+            AppButton({
+              label: t('moonlight.moonlightappcatalogpage.11d024', undefined, '返回', this.i18nRevision), kind: AppButtonKind.PRIMARY, stretch: true,
+              onTap: (): void => { router.back(); }
+            })
+          }.width(160).margin({ top: AppSpace.xl + 2 })
         }.layoutWeight(1).width('100%').justifyContent(FlexAlign.Center)
       } else if (this.host.locked === true && !this.sensitiveAccessGranted) {
         Column() {
-          SymbolGlyph($r('sys.symbol.ohos_lock')).fontSize(42)
-            .fontColor([this.accentColor])
-          Text('此 Moonlight 主机已锁定').fontSize(17).fontWeight(FontWeight.Bold)
-            .fontColor(this.pal().text).margin({ top: 14 })
-          Text('验证身份后才会显示地址、应用目录和主机操作')
-            .fontSize(11).fontColor(this.pal().text3).margin({ top: 6 })
-          Button(this.sensitiveAccessChecking ? '正在验证…' : '验证身份')
-            .height(42).width(160).borderRadius(12).backgroundColor(this.accentColor)
-            .fontColor(Color.White).enabled(!this.sensitiveAccessChecking)
-            .margin({ top: 18 }).onClick((): void => { void this.ensureHostAccess(); })
+          SymbolGlyph($r('sys.symbol.ohos_lock')).fontSize(AppSize.iconXl + AppSpace.md + 2)
+            .fontColor([appUiAccentInk(this.accentColor, this.pal().text)])
+          Text(t('moonlight.moonlighthostdetailpage.52a804', undefined, '此 Moonlight 主机已锁定', this.i18nRevision)).fontSize(AppType.headline.size).fontWeight(AppWeight.bold)
+            .fontColor(this.pal().text).margin({ top: AppSpace.lg + 2 })
+          Text(t('moonlight.moonlighthostdetailpage.7ef91f', undefined, '验证身份后才会显示地址、应用目录和主机操作', this.i18nRevision))
+            .fontSize(AppType.caption.size).fontColor(this.pal().text3).margin({ top: AppSpace.sm })
+          Row() {
+            AppButton({
+              label: this.sensitiveAccessChecking ? t('moonlight.moonlighthostaddflow.36a20a', undefined, '正在验证…', this.i18nRevision) : t('moonlight.moonlighthostdetailpage.2dde10', undefined, '验证身份', this.i18nRevision), kind: AppButtonKind.PRIMARY,
+              stretch: true, isEnabled: !this.sensitiveAccessChecking, loading: this.sensitiveAccessChecking,
+              onTap: (): void => { void this.ensureHostAccess(); }
+            })
+          }.width(160).margin({ top: AppSpace.xl + 2 })
         }.layoutWeight(1).width('100%').justifyContent(FlexAlign.Center)
       } else {
         this.content()
       }
     }.width('100%').height('100%').backgroundColor(this.pal().bg)
-      .bindSheet($$this.showCatalogSheet, this.catalogSheet(), {
-        height: SheetSize.LARGE,
-        preferType: this.breakpoint === 'sm' ? SheetType.BOTTOM : SheetType.CENTER,
-        dragBar: this.breakpoint === 'sm',
-        backgroundColor: this.pal().sheetBg,
-        blurStyle: BlurStyle.NONE,
-        showClose: false,
-        maskColor: 'rgba(0,0,0,0.4)',
-        onWillDismiss: (action: DismissSheetAction): void => {
+      .bindSheet($$this.showCatalogSheet, this.catalogSheet(), this.sheetOptions(
+        (action: DismissSheetAction): void => {
           if (!this.catalogDismissAllowed) { return; }
           this.showCatalogSheet = false;
           action.dismiss();
         },
-        onDisappear: (): void => {
+        (): void => {
           this.catalogDismissAllowed = true;
           this.handleCatalogSheetDisappear();
-        }
-      })
-      .bindSheet($$this.showSettingsSheet, this.settingsSheet(), {
-        height: SheetSize.LARGE,
-        preferType: this.breakpoint === 'sm' ? SheetType.BOTTOM : SheetType.CENTER,
-        dragBar: this.breakpoint === 'sm',
-        backgroundColor: this.pal().sheetBg,
-        blurStyle: BlurStyle.NONE,
-        showClose: false,
-        maskColor: 'rgba(0,0,0,0.4)',
-        onWillDismiss: (action: DismissSheetAction): void => {
+        }))
+      .bindSheet($$this.showSettingsSheet, this.settingsSheet(), this.sheetOptions(
+        (action: DismissSheetAction): void => {
           if (!this.settingsDirty) { action.dismiss(); }
         },
-        onDisappear: (): void => {
+        (): void => {
           this.showSettingsSheet = false;
           this.settingsDirty = false;
-        }
-      })
+        }))
   }
 }

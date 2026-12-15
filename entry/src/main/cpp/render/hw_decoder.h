@@ -11,14 +11,17 @@
 #ifndef HW_DECODER_H
 #define HW_DECODER_H
 
+#include "decoder_recovery_policy.h"
 #include "decoder_callback_gate.h"
 #include "callback_admission_context.h"
 #include "extensions/protocol_adapter.h"
 #include "native_image_context_policy.h"
 #include "video_stream_inspection.h"
 #include "decoder_attempt_diagnostics.h"
+#include "decoder_output_policy.h"
 #include "video_perf_counters.h"
 #include "video_backpressure_controller.h"
+#include <EGL/egl.h>
 #include <GLES3/gl3.h>
 #include <napi/native_api.h>
 #include <atomic>
@@ -213,7 +216,7 @@ enum class REMOTEDESK_DECODER_INTERNAL HardwareDecodeAdmission : uint8_t {
 /** 解码帧就绪回调 */
 using DecoderFrameCallback = std::function<void(GLuint textureId, int width, int height,
     const Render::NativeImageTransform& textureTransform, const Render::PhoneDecodedFramePtr& phoneFrame)>;
-using DecoderMakeCurrentCallback = std::function<void()>;
+using DecoderMakeCurrentCallback = std::function<void(bool& current)>;
 using DecoderReleaseCurrentCallback = std::function<void()>;
 
 /** 解码器错误回调 */
@@ -251,6 +254,8 @@ public:
     // because DecoderNapi reserves other positive values for owner/display
     // admission decisions.
     static constexpr int kDecodeKeyframeRequired = 1;
+    static constexpr int kInitCreateFailed = -1;
+    static constexpr int kInitConfigureFailed = -6;
 
     HardwareDecoder();
     ~HardwareDecoder();
@@ -266,6 +271,8 @@ public:
              bool desktopSurfaceCompatibility = false,
              Render::NativeImagePresentationMode presentationMode =
                  Render::NativeImagePresentationMode::Identity);
+
+    static uint32_t RustDeskDecoderMask(bool verifyAv1Creation = false);
 
     /** Update the protocol-owned OES orientation without rebuilding AVCodec. */
     void SetNativeImagePresentationMode(
@@ -308,6 +315,10 @@ public:
     /** 是否已初始化 */
     bool IsInitialized() const { return initialized_; }
 
+    /** True once when input keeps flowing but no picture has come out. Caller holds the pipeline mutex. */
+    bool OutputStalled();
+    uint64_t RenderedOutputCount() const { return renderedOutputBufferCount_.load(std::memory_order_acquire); }
+
     /** 当前解码器编码类型 */
     CodecType GetCodecType() const { return codecType_; }
     size_t QueuedFrameCount() const;
@@ -327,6 +338,10 @@ public:
     void SetMakeCurrentCallback(DecoderMakeCurrentCallback callback);
     void SetReleaseCurrentCallback(DecoderReleaseCurrentCallback callback);
     void StartRenderThread();
+    /** Pause OES presentation, detach NativeImage and release EGL context for hybrid RAW_BGRA switching (hmlink W20). */
+    void PausePresentation();
+    /** Resume OES presentation on the next decoded frame. */
+    void ResumePresentation();
     /** Clear presentation failure state when a new Surface bind is published. */
     void ResetSurfaceRecoveryForBind();
     bool StopRenderThreadForDetach();
@@ -392,6 +407,7 @@ private:
     OH_NativeImage* nativeImage_ = nullptr;    // NativeImage (零拷贝纹理)
     void*          nativeWindow_ = nullptr;     // OHNativeWindow* (从 NativeImage 获取, 存为 void* 避免头文件冲突)
     GLuint          textureId_ = 0;            // NativeImage 关联的 GL 纹理 ID
+    EGLContext textureContext_ = EGL_NO_CONTEXT;
     Render::NativeImageTransform textureTransform_ =
         Render::IdentityNativeImageTransform();
     bool            desktopSurfaceCompatibility_ = false;
@@ -428,8 +444,8 @@ private:
     std::mutex streamInspectionMutex_;
     Render::VideoStreamInspection streamInspection_ {};
     int32_t streamInspectedFrames_ = 0;
-    int             width_ = 0;
-    int             height_ = 0;
+    std::atomic<Render::PresentationGeometrySize> streamPicture_ {Render::PresentationGeometrySize {0, 0}};
+    Render::PresentationGeometrySize retainedPicture_ {0, 0};  // Render thread after Init().
     CodecType       codecType_ = CodecType::H264;
     bool            initialized_ = false;
 
@@ -451,6 +467,7 @@ private:
     std::atomic<uint64_t> inputTruncatedCount_ {0};
     std::atomic<uint64_t> renderOutputFailureCount_ {0};
     std::atomic<uint64_t> renderedOutputBufferCount_ {0};
+    Render::DecoderOutputStallDetector outputStall_;
     std::atomic<uint64_t> updateSurfaceFailureCount_ {0};
     std::atomic<uint64_t> coalescedSurfaceNotificationCount_ {0};
     std::atomic<uint64_t> inputPushFailureCount_ {0};
@@ -472,6 +489,10 @@ private:
     // every output notification. DecoderContext owns the bounded recreation
     // decision; this flag only prevents a render-thread recovery storm.
     std::atomic<bool> surfaceRecoveryBlocked_ {false};
+    std::atomic<bool> presentationPaused_ {false};
+    bool presentationPauseAck_ = false;
+    std::atomic<bool> renderThreadExited_ {true};
+    std::condition_variable presentationPauseCv_;
     std::condition_variable inputCv_;
     std::thread inputThread_;
     std::atomic<bool> inputThreadStop_ {true};
@@ -535,7 +556,7 @@ private:
     void discardInputSubmission(int64_t timestamp,
                                 std::chrono::steady_clock::time_point submittedAt);
     void recordOutputLatency(int64_t timestamp);
-    void drainInputBuffers();
+    void drainInputBuffers(Render::DecoderInputTruncationRun& truncation);
     void inputLoop();
     void startInputThread();
     bool stopInputThread();
@@ -563,6 +584,8 @@ namespace DecoderNapi {
     constexpr int kDecodeHardwareKeyframeRequired = 5;
     constexpr int kDecodeAuxReconfigureRequired = 6;
     constexpr int kDecodeAuxBackpressure = 7;
+    // A failed AV1 creation or configuration needs new capabilities sent to the peer.
+    constexpr int kDecodeAv1Unavailable = -10;
     enum class OwnedSubmitStatus : uint8_t {
         Accepted,
         // The current frame was queued, but an older dependent frame was
@@ -576,7 +599,8 @@ namespace DecoderNapi {
     };
     napi_value Init(napi_env env, napi_value exports);
     int DecodeNative(int64_t handle, const VideoFrame& frame);
-    int DecodeActiveNative(const DecoderSessionIdentity& owner, const VideoFrame& frame);
+    int DecodeActiveNative(const DecoderSessionIdentity& owner, const VideoFrame& frame,
+                           bool preferNativeSoftwareOutput = false, bool allowAv1Fallback = false);
     /** Exact-owner typed boundary for non-NAPI protocol sinks. */
     REMOTEDESK_DECODER_INTERNAL OwnedSubmitStatus DecodeOwnedNative(
         int64_t decoderHandle, uint64_t decoderGeneration,
@@ -611,6 +635,7 @@ namespace DecoderNapi {
         Render::NativeImagePresentationMode presentationMode);
     bool SetActiveDisplay(const DecoderSessionIdentity& owner, int display);
     bool RequestActiveDecoderRecovery(const DecoderSessionIdentity& owner);
+    bool SetActivePresentationPaused(const DecoderSessionIdentity& owner, bool paused);
     /** Rebind a surviving decoder to the current renderer after transport continuity. */
     bool RebindActiveVideoPipeline(const DecoderSessionIdentity& owner);
     /** Exact hidden rebind seam for a protocol-owned detached decoder. */

@@ -1,3 +1,4 @@
+import { systemDateTime } from '@kit.BasicServicesKit';
 import { RustDeskClipboardSnapshot, RustDeskClipboardEntry, RustDeskClipboardSource, RustDeskClipboardPublication, SessionTransferStatus } from '../types/rdpnapi';
 import { ManagedTransferControl } from './ManagedTransferTaskService';
 import { ManagedTransferOutcome } from './ManagedTransferTaskPolicy';
@@ -89,8 +90,8 @@ export class RustDeskClipboardClient {
     if (id <= 0) { return true; }
     // Revocation is allowed after UI ownership changes, but only for this captured identity.
     this.native.revokeSessionRustDeskClipboardPublication(this.sid, this.generation, id);
-    const deadline: number = Date.now() + 5000;
-    while (Date.now() < deadline) {
+    const deadline: number = systemDateTime.getUptime(systemDateTime.TimeType.STARTUP, false) + 5000;
+    while (systemDateTime.getUptime(systemDateTime.TimeType.STARTUP, false) < deadline) {
       const status: RustDeskClipboardPublication = this.native.getSessionRustDeskClipboardPublication(this.sid, this.generation, id);
       if (status.publicationId !== id || status.state === 0) { return false; }
       if (status.drained && (status.state === 5 || status.state === 6)) { return true; }
@@ -111,8 +112,8 @@ export class RustDeskClipboardClient {
     };
     if (!(this.authorityWriter !== undefined ? this.authorityWriter(publish) : publish())) { return failed; }
     if (id <= 0) { return failed; }
-    const deadline: number = Date.now() + 10000;
-    while (this.alive() && Date.now() < deadline) {
+    const deadline: number = systemDateTime.getUptime(systemDateTime.TimeType.STARTUP, false) + 10000;
+    while (this.alive() && systemDateTime.getUptime(systemDateTime.TimeType.STARTUP, false) < deadline) {
       const status: RustDeskClipboardPublication = this.native.getSessionRustDeskClipboardPublication(this.sid, this.generation, id);
       if (status.publicationId !== id || status.state === 0 || status.state >= 4) { break; }
       if (status.state === 2 || status.state === 3) { return { publicationId: id, ready: true, drained: false }; }
@@ -122,8 +123,8 @@ export class RustDeskClipboardClient {
   }
   private async drain(id: number): Promise<boolean> {
     this.native.cancelSessionFileTransfer(this.sid, this.generation, id);
-    const deadline: number = Date.now() + 5000;
-    while (Date.now() < deadline) {
+    const deadline: number = systemDateTime.getUptime(systemDateTime.TimeType.STARTUP, false) + 5000;
+    while (systemDateTime.getUptime(systemDateTime.TimeType.STARTUP, false) < deadline) {
       const status: SessionTransferStatus = this.native.getSessionFileTransfer(this.sid, this.generation, id);
       if (status.transferId !== id || status.rustdeskTransferState === 0) { return false; }
       if ([3, 4, 5, 6].indexOf(status.rustdeskTransferState) >= 0) { return true; }
@@ -142,16 +143,28 @@ export class RustDeskClipboardClient {
       if (id <= 0) { return { outcome: { stage: 'failed', evidence: 'none', diagnosticCode: 'clipboard_receive_rejected' }, drained }; }
       drained = false;
       control.onCancel((): void => { this.native.cancelSessionFileTransfer(this.sid, this.generation, id); });
+      let lastBytes: number = 0;
+      let lastProgressAt: number = systemDateTime.getUptime(systemDateTime.TimeType.STARTUP, false);
       while (this.alive() && control.isCurrent()) {
         const status: SessionTransferStatus = this.native.getSessionFileTransfer(this.sid, this.generation, id);
         if (status.transferId !== id || status.rustdeskTransferState === 0) { break; }
-        if (status.transferredBytes > entry.size) { break; }
+        if (!Number.isSafeInteger(status.transferredBytes) || status.transferredBytes > entry.size ||
+          status.transferredBytes < lastBytes) { break; }
         control.update({ writtenBytes: writtenBefore + status.transferredBytes });
         if ([3, 4, 5, 6].indexOf(status.rustdeskTransferState) >= 0) {
           drained = true;
           const complete: boolean = status.rustdeskTransferState === 6 && status.transferredBytes === entry.size;
           return { outcome: { stage: complete ? 'completed' : 'failed', evidence: complete ? 'metadataVerified' : 'none',
             diagnosticCode: complete ? '' : 'clipboard_receive_incomplete' }, drained };
+        }
+        const now: number = systemDateTime.getUptime(systemDateTime.TimeType.STARTUP, false);
+        if (status.transferredBytes > lastBytes) {
+          lastBytes = status.transferredBytes;
+          lastProgressAt = now;
+        } else if (now - lastProgressAt >= 30000) {
+          drained = await this.drain(id);
+          return { outcome: { stage: drained ? 'failed' : 'paused', evidence: 'none',
+            diagnosticCode: 'clipboard_receive_incomplete' }, drained };
         }
         await this.wait();
       }

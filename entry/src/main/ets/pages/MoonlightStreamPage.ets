@@ -1,28 +1,66 @@
 import { HarmonySystemKeyCapture } from '../services/HarmonySystemKeyCapture';
-import { RemoteSessionInputOwner, withRemoteInputDialog } from '../services/RemoteSessionInputOwner';
+import { mapArkUiMouseButtonToMoonlight } from '../services/RemoteNumpadPolicy';
+import { remotePointerPassesFloatingPanels, RemoteSessionInputOwner, withRemoteInputDialog } from '../services/RemoteSessionInputOwner';
 import { RemoteKeyboardAvoidModeLease, RemoteKeyboardAvoidModePort, RemoteKeyboardAvoidModeCallbacks } from '../services/RemoteKeyboardAvoidModeLease';
-import { RemoteTextHelperRuntime, remoteTextNow } from '../services/RemoteTextHelperRuntime';
-import { remoteTextHostProfile, remoteTextMoonlightProfile } from '../services/RemoteTextHelperProfiles';
-import { RemoteTextHelperProfile, RemoteTextHelperSnapshot } from '../services/RemoteTextHelperWirePolicy';
 import { MoonlightNativeStreamSnapshot } from '../services/MoonlightHostService';
 import { inputMethod } from '@kit.IMEKit';
-import { RemoteImeFocusBarrier } from '../services/RemoteImeFocusBarrier';
+import { systemDateTime } from '@kit.BasicServicesKit';
+import { RemoteImeFocusBarrier, stopRemoteImeSession } from '../services/RemoteImeFocusBarrier';
+import { recordRemoteInputEvent } from '../services/RemoteInputDiagnosticEvents';
 import { RemoteHardwareKeyLease } from '../services/RemoteHardwareKeyLease';
+import { DEBUG } from 'BuildProfile';
+import { SessionTouchShield, SessionTouchShieldTracker } from '../services/SessionTouchShield';
 import { diagnosticMoonlightRuntimeFacts } from '../services/DiagnosticRuntimeSnapshotPolicy';
 import { recordVideoOrientation } from '../services/VideoOrientationCapture';
 import {
   recordDiagnosticWindowObservation
 } from '../services/DiagnosticCaptureRuntime';
 import { DiagnosticWindowOrientation } from '../services/DiagnosticCapturePolicy';
-import { display, KeyboardAvoidMode, promptAction, router, window } from '@kit.ArkUI';
+import { display, KeyboardAvoidMode, promptAction, window } from '@kit.ArkUI';
+import { SessionRail, SessionRailItem, sessionRailItemsFit } from '../components/session/SessionRail';
+import { SessionTitleBar } from '../components/session/SessionTitleBar';
+import { SessionChromeController } from '../services/SessionChromeController';
+import {
+  SessionBarAction, SessionChromeForm, sessionChromeFormWithMode, sessionChromeTopInset
+} from '../services/SessionChromePolicy';
+import { SessionChromeModePanel } from '../components/session/SessionChromeModePanel';
+import { SESSION_EDGE_HANDLE_WIDTH, SessionEdgeHandle } from '../components/session/SessionEdgeHandle';
+import {
+  SESSION_CORNER_SNOOZE_BUTTON_WIDTH, SessionCornerButtonsPane, afterSessionCornerSnooze
+} from '../components/session/SessionCornerButtonsPane';
+import { SessionChromeCornerButtons } from '../services/SessionChromeCornerButtons';
+import {
+  SESSION_PC_HANDLE_KEY, SESSION_PC_PICKER_SHORTCUT_KEY, SESSION_RAIL_DRAGGED_SIDE_KEY, SESSION_RAIL_SIDE_KEY,
+  SESSION_TOOLBAR_BUTTONS_KEY, arrangeSessionToolbarItems, normalizeSessionPcHandle, normalizeSessionPickerShortcut,
+  normalizeSessionRailSide, sessionPickerChord, sessionPickerKeyCode, sessionRailEdge, sessionRailEdgeAfterDrag
+} from '../services/SessionToolbarSettings';
+import { SessionToolbarSettingsStore } from '../services/SessionToolbarSettingsStore';
+import {
+  SESSION_CHROME_PICKER_CLOSE_KEY_CODE, SessionWindowChromeMode,
+  sessionChromeButtonsBackdrop, defaultSessionWindowChromeMode,
+  resolveSessionWindowChromeMode, sessionChromeFormForMode, sessionChromeModeAfterPin
+} from '../services/SessionWindowChromeMode';
+import {
+  SESSION_WINDOW_CHROME_DEFAULT_STORAGE_KEY, SESSION_WINDOW_CORNER_BUTTONS_STORAGE_KEY, SessionWindowChromeModeStore,
+  SessionWindowChromeScope
+} from '../services/SessionWindowChromeModeStore';
+import { SessionMenuCard, SessionMenuChoice } from '../components/session/SessionMenuCard';
+import { SessionTabsCard } from '../components/session/SessionTabsCard';
 import { common } from '@kit.AbilityKit';
 import { preferences } from '@kit.ArkData';
 import { wifiManager } from '@kit.ConnectivityKit';
 import { connection } from '@kit.NetworkKit';
-import { KeyCode, pointer } from '@kit.InputKit';
+import { KeyCode, inputDevice, pointer } from '@kit.InputKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { pasteboard } from '@kit.BasicServicesKit';
-import { Palette, buildDark, buildLight } from '../common/Theme';
+import { AppMotion, Palette, themePalette } from '../common/Theme';
+import { AppRadius, AppSpace, AppStroke, AppType, AppWeight } from '../common/AppTokens';
+import { appUiAccentInk } from '../common/AppUiColorPolicy';
+import { AppButton, AppButtonKind, AppButtonSize } from '../components/ui/AppButton';
+import { AppToastKind, appToast } from '../components/ui/AppFeedback';
+import {
+  SessionGlassTone, sessionBarFromHandleTransition, sessionEdgeHandleTransition, sessionGlass
+} from '../common/SessionGlass';
 import { guideDeviceFor, GuideDevice } from '../services/GuideContentRegistry';
 import {
   SessionContextualGuide,
@@ -30,7 +68,6 @@ import {
   shouldRetrySessionContextualGuide,
   shouldShowSessionContextualGuide
 } from '../services/SessionContextualGuidePolicy';
-import { GUIDE_ALWAYS_VISIBLE_STORAGE_KEY } from '../services/GuideVisibilityPolicy';
 import { GuideVisibilityService } from '../services/GuideVisibilityService';
 import {
   REMOTE_SESSION_CONTROL_BAR_HIDDEN_MOONLIGHT_KEY,
@@ -44,6 +81,7 @@ import {
 import { MoonlightConnectStageOverlay } from '../components/moonlight/MoonlightConnectStageOverlay';
 import { MoonlightDiagnosticsHud } from '../components/moonlight/MoonlightDiagnosticsHud';
 import { MoonlightControlCenter, MoonlightControlMode } from '../components/moonlight/MoonlightControlCenter';
+import { logMoonlightControllerCapabilities, moonlightPadInputDeviceIds } from '../services/MoonlightControllerProbe';
 import { RemoteTextInputSession, RemoteTextOwner, RemoteTextTarget, RemoteInputRect,
   RemoteKeyboardAutoOpenPolicy, RemoteKeyboardInputIntent, RemoteKeyboardPlacement,
   REMOTE_KEYBOARD_AUTO_OPEN_POLICY_KEY, REMOTE_KEYBOARD_INPUT_INTENT_KEY,
@@ -56,18 +94,25 @@ import {
   MoonlightControllerOverlay,
   MoonlightControllerSemanticEvent
 } from '../components/moonlight/MoonlightControllerOverlay';
+import { MoonlightKeyboardTypeCard } from '../components/moonlight/MoonlightKeyboardTypeCard';
 import { MoonlightSessionToolbar } from '../components/moonlight/MoonlightSessionToolbar';
-import { MoonlightPhysicalControllerSheet } from '../components/moonlight/MoonlightPhysicalControllerSheet';
+import { MoonlightPadPanel, moonlightPadTitle } from '../components/moonlight/MoonlightPadPanel';
+import {
+  MoonlightPad, MoonlightPadRumble, applyMoonlightPadSettings, connectedMoonlightPads, loadMoonlightPadSettings,
+  moonlightPadMotor, saveMoonlightPadSettings
+} from '../services/MoonlightPads';
+import { MoonlightPadSettings, defaultMoonlightPadSettings } from '../services/MoonlightControllerBrandPolicy';
 import { RemoteCursorOverlay, RemoteCursorOverlayState } from '../components/RemoteCursorOverlay';
 import { normalizeRemoteCursorStyle } from '../services/RemoteCursorStylePolicy';
 import { RemoteModifierPanel } from '../components/RemoteModifierPanel';
 import {
+  decodeRemoteCustomShortcuts,
+  encodeRemoteCustomShortcuts,
   RemoteCustomShortcut,
   RemoteCustomShortcutUpdate,
   removeRemoteCustomShortcut,
   upsertRemoteCustomShortcut
 } from '../services/RemoteCustomShortcutPolicy';
-import { RemoteKeyboardSettingsService } from '../services/RemoteKeyboardSettingsService';
 import { RemoteShortcutPlatform } from '../services/RemoteKeyboardSettingsPolicy';
 import {
   decodeHarmonyShortcutBlockingPreferences,
@@ -76,9 +121,12 @@ import {
   harmonyShortcutBlockingEnabled,
   harmonyShortcutDeviceClass,
   HARMONY_SHORTCUT_BLOCKING_STORAGE_KEY,
-  HARMONY_SYSTEM_KEY_CAPTURE_STORAGE_KEY,
-  harmonyNativeKeyCaptureConfigured
+  HARMONY_VOLUME_KEY_FORWARD_DEFAULT,
+  HARMONY_VOLUME_KEY_FORWARD_STORAGE_KEY,
+  harmonyNativeKeyCaptureConfigured,
+  harmonyVolumeOrMediaKeyCode
 } from '../services/HarmonyShortcutBlockingPolicy';
+import { LocalVolumeKeyBridge, requestLocalVolumeKey } from '../components/LocalVolumeKeyBridge';
 import {
   HarmonyCapturedSystemKeyEvent,
   HarmonyShortcutCaptureService
@@ -92,6 +140,7 @@ import {
   MoonlightEffectiveSettings,
   MoonlightInputControlMode,
   MoonlightKeyboardTarget,
+  MoonlightResolutionMode,
   MoonlightSettings,
   defaultMoonlightSettings,
   moonlightInputControlMode
@@ -118,15 +167,17 @@ import {
   MOONLIGHT_DISAPPEAR_BACKGROUND_SIGNAL_WAIT_MS,
   MOONLIGHT_PRESENTATION_STALL_MS,
   MoonlightConnectSheetExitPlan,
-  moonlightConnectSheetMountReady,
   moonlightConnectSheetExitPlan,
   moonlightCanResizeRendererInPlace,
+  moonlightControlCenterLayout,
   moonlightAdaptiveControlModeForSource,
   moonlightInitialAdaptiveControlMode,
   moonlightPhysicalKeyboardCaptureEnabled,
   moonlightRemoteInputSurfaceWidth,
+  moonlightRequestsOrientation,
   moonlightResolvedControlMode,
   moonlightRouteIdentity,
+  MoonlightCatalogItem,
   moonlightSystemKeyReserved,
   moonlightToolbarLayout,
   moonlightUsesEntryAbilityImmersiveBars,
@@ -138,23 +189,51 @@ import {
   TouchpadPointerCurveState,
   touchpadPointerCurve
 } from '../services/TouchpadPointerCurvePolicy';
-import { applyRemoteWheelDirection, MOONLIGHT_TOUCHPAD_WHEEL_GAIN } from '../services/RemoteWheelPolicy';
+import {
+  DEFAULT_TOUCHPAD_GESTURE_SCHEME,
+  TOUCH_TAP_MAX_TRAVEL_VP,
+  TouchpadGestureScheme,
+  TouchpadHoldRelease,
+  isMultiFingerTap,
+  isTouchpadEdgeScrollStart,
+  isTouchpadTap,
+  isTouchpadTapDragPress,
+  normalizeTouchpadGestureScheme,
+  normalizeTouchpadSpeed,
+  threeFingerScrollEngaged,
+  touchpadHoldDelayMs,
+  touchpadHoldDue,
+  touchpadHoldRelease,
+  touchpadTapDragShouldStart
+} from '../services/TouchGestureTimingPolicy';
+import { playTouchHaptic } from '../services/TouchHaptics';
+import {
+  ScrollMomentumState,
+  ScrollVelocityTracker,
+  SCROLL_MOMENTUM_FRAME_MS,
+  advanceScrollMomentum,
+  idleScrollMomentum,
+  resetScrollVelocityTracker,
+  startScrollMomentum,
+  trackScrollVelocity
+} from '../services/RemoteScrollMomentumPolicy';
+import {
+  applyRemoteWheelDirection, MOONLIGHT_HIGH_RES_WHEEL_DETENT, MOONLIGHT_MAC_TOUCHPAD_WHEEL_GAIN,
+  MOONLIGHT_TOUCHPAD_WHEEL_GAIN
+} from '../services/RemoteWheelPolicy';
 import {
   accumulateRemoteScroll,
+  filterTouchpadAxes,
+  TouchpadAxes,
   axisEventCarriesWheelDetent,
   mouseWheelUnits,
   RemoteScrollState,
   RemoteScrollStep,
   resetRemoteScrollState
 } from '../services/RemoteScrollPolicy';
-import { MOONLIGHT_REVERSE_WHEEL_KEY, MOONLIGHT_WHEEL_SPEED_KEY, normalizeRemoteWheelSpeed } from '../services/RemoteWheelPreferencePolicy';
-import { MOONLIGHT_PINCH_ZOOM_ENABLED_KEY } from
-  '../services/RemotePinchZoomPreferencePolicy';
-import { REMOTE_KEYBOARD_AUTO_OPEN_ON_REMOTE_CLICK_KEY } from
-  '../services/RemoteKeyboardSettingsPolicy';
+import { normalizeRemoteWheelSpeed } from '../services/RemoteWheelPreferencePolicy';
 import {
   MOONLIGHT_PORTRAIT_DISPLAY_ENABLED_KEY,
-  MOONLIGHT_PORTRAIT_DISPLAY_MODE_KEY,
   REMOTE_PORTRAIT_DISPLAY_REVISION_KEY,
   RemotePortraitDisplayMode,
   RemotePortraitDisplayPreferences,
@@ -162,6 +241,31 @@ import {
   remotePortraitDisplayActionVisible
 } from '../services/RemotePortraitDisplayPreferencePolicy';
 import { RemotePortraitDisplayStore } from '../services/RemotePortraitDisplayStore';
+import { hostSessionOverrides } from '../services/hostsession/HostSessionOverrideRuntime';
+import { HostSessionOverrideStore } from '../services/hostsession/HostSessionOverrideStore';
+import { HostSessionDeviceScope, HostSessionResolution, HostSessionValue } from '../services/hostsession/HostSessionSettingPolicy';
+import {
+  HS_CUSTOM_SHORTCUTS,
+  HS_TOUCHPAD_GESTURE,
+  HS_WINDOW_CHROME,
+  MOONLIGHT_HS_BITRATE,
+  MOONLIGHT_HS_CONTROL_MODE,
+  MOONLIGHT_HS_DESKTOP_FLIP,
+  MOONLIGHT_HS_DIAGNOSTICS,
+  MOONLIGHT_HS_FPS,
+  MOONLIGHT_HS_KEYBOARD_TARGET,
+  MOONLIGHT_HS_PINCH_ZOOM,
+  MOONLIGHT_HS_PORTRAIT_MODE,
+  MOONLIGHT_HS_RESOLUTION,
+  MOONLIGHT_HS_REVERSE_WHEEL,
+  MOONLIGHT_HS_TOUCHPAD_SPEED,
+  MOONLIGHT_HS_WHEEL_SPEED
+} from '../services/hostsession/HostSessionSettingCatalog';
+import { currentHostSessionDeviceScope } from '../services/hostsession/RdpHostSessionLookup';
+import { encodeMoonlightResolution } from '../services/hostsession/MoonlightHostSessionLayer';
+import { moonlightHostScopeNeedsReconnect } from '../services/hostsession/MoonlightHostScopePanelPolicy';
+import { moonlightHostScopeApplicable, moonlightHostScopeEntries } from '../components/hostsession/MoonlightHostScopeEntries';
+import { HostScopeSummaryEntry, HostScopeSummarySheet } from '../components/hostsession/HostScopeSummarySheet';
 import {
   REMOTE_PORTRAIT_SIDEBAR_HEIGHT_MODE_KEY,
   RemotePortraitSidebarHeightMode,
@@ -209,6 +313,10 @@ import {
 } from '../services/RemoteCanvasPointerFollowPolicy';
 import rdpnapi from 'librdpnapi.so';
 import {
+  REMOTE_FRAME_MOTION_DEFAULT_ENABLED, REMOTE_FRAME_MOTION_ENABLED_KEY, RemoteFrameMotionOrigin,
+  remoteFrameMotionHoldsFirstFrame, remoteFrameMotionRandomOrigin
+} from '../services/RemoteFrameMotionPolicy';
+import {
   MoonlightHostService,
   MoonlightHostContext,
   MoonlightHostServiceResult,
@@ -219,7 +327,11 @@ import {
   moonlightInstallationId,
   moonlightOwnerScopeFingerprint
 } from '../services/MoonlightRuntimeSupport';
-import { decodeMoonlightEffectiveSettings } from '../services/MoonlightSettingsPolicy';
+import {
+  decodeMoonlightEffectiveSettings,
+  encodeMoonlightEffectiveSettings,
+  moonlightCodecFallbackSettings
+} from '../services/MoonlightSettingsPolicy';
 import {
   RemoteSessionBackgroundTaskService,
   RemoteSessionBgInfo
@@ -229,6 +341,7 @@ import {
   LiveViewConnectionInfo
 } from '../services/RemoteSessionLiveViewService';
 import { LiveViewMode } from '../services/LiveViewTypes';
+import { I18N_STORAGE_REVISION_KEY } from '../services/i18n/I18nManifest.generated';
 import {
   RemoteSessionPipService,
   RemoteSessionPipRestoreTarget,
@@ -269,6 +382,7 @@ import {
   MoonlightRuntimeOwnerTokenAllocator,
   moonlightLaunchConfiguration,
   moonlightNetworkSafeBitrateKbps,
+  moonlightScaledDefaultBitrateKbps,
   moonlightRuntimeContext,
   moonlightSelectedHostAddress,
   moonlightWifiReceiveLinkSpeedMbps
@@ -299,6 +413,7 @@ import {
   moonlightImeAsciiKeyStroke
 } from '../services/MoonlightImeTextInputPolicy';
 import {
+  MoonlightHardwareDecoderCapability,
   moonlightDecoderCapability,
   probeMoonlightHardwareDecoderCapabilities
 } from '../services/MoonlightVideoCapabilityService';
@@ -313,12 +428,13 @@ import {
   shouldChoosePhysicalKeyboardLayout,
   mapPhysicalKeyForRemote
 } from '../services/RemotePhysicalKeyboardPolicy';
-import { isAmbiguousSystemKeyCode, keyCodeForLog } from '../services/HarmonySystemKeyPolicy';
+import { isAmbiguousSystemKeyCode, isHarmonySystemKeyEvent, keyCodeForLog, LocalFullscreenKeyGate } from '../services/HarmonySystemKeyPolicy';
 import { LocalKeyboardKindService } from '../services/LocalKeyboardKindService';
 import {
   shouldHideSystemPointerForEmbeddedRemoteCursor,
   shouldWakeEmbeddedMacRemoteCursor
 } from '../services/RemotePointerModePolicy';
+import { t } from '../services/i18n/I18nService';
 
 const MOONLIGHT_KEYCODE_DPAD_LEFT = 2014;
 const MOONLIGHT_KEYCODE_DPAD_RIGHT = 2015;
@@ -329,6 +445,20 @@ const MOONLIGHT_KEYCODE_SHIFT_LEFT = 2047;
 const MOONLIGHT_IME_SELECTION_ACK_TIMEOUT_MS = 600;
 const MOONLIGHT_IME_COMMAND_RETRY_MS = 50;
 const MOONLIGHT_DIAGNOSTICS_POLL_MS = 250;
+// With the HUD closed the sampler only feeds stall detection; sampling it at
+// 1 Hz keeps the synchronous NAPI snapshot off the UI thread's hot path.
+const MOONLIGHT_CONTROLLER_MENU_HOLD_MS: number = 1500;
+const MOONLIGHT_SURFACE_LEAVE_DELAY_MS: number = 120;
+
+/** 12:05, or 1:02:05 past an hour. */
+function moonlightDurationLabel(totalSeconds: number): string {
+  const two = (value: number): string => value.toString().padStart(2, '0');
+  const hours: number = Math.floor(totalSeconds / 3600);
+  const rest: string = two(Math.floor(totalSeconds / 60) % 60) + ':' + two(totalSeconds % 60);
+  return hours > 0 ? hours.toString() + ':' + rest : rest;
+}
+
+const MOONLIGHT_DIAGNOSTICS_IDLE_POLL_MS = 1000;
 const MOONLIGHT_DIAGNOSTICS_NEW_SAMPLE_WEIGHT = 0.65;
 // Keep virtual-trackpad travel stable across phone and Pad sizes. The scale is
 // derived from the whole reference-plane area below, so X/Y always retain the
@@ -366,7 +496,7 @@ class MoonlightStreamXComponentController extends XComponentController {
   onSurfaceDestroyed(surfaceId: string): void { this.onSurfaceDetached(surfaceId); }
 }
 
-type MoonlightSessionSheetMode = 'none' | 'connect' | 'control' | 'controller' | 'stop';
+type MoonlightSessionSheetMode = 'none' | 'control' | 'controller' | 'stop' | 'hostScope' | 'resolution';
 type MoonlightPointerAction = 'relative' | 'absolute' | 'absoluteButton' | 'button' | 'scroll';
 type MoonlightTouchPhase = 'down' | 'move' | 'up' | 'cancel';
 type MoonlightInputLifecycleReason = 'overlay_opened' | 'control_mode_changed' |
@@ -406,13 +536,23 @@ interface MoonlightTouchPoint {
   y: number;
 }
 
+/** Monotonic milliseconds for the remote text input session's timing. */
+function remoteTextNow(): number {
+  return systemDateTime.getUptime(systemDateTime.TimeType.STARTUP, false);
+}
+
 @Entry
 @Component
 struct MoonlightStreamPage {
+  @StorageProp(I18N_STORAGE_REVISION_KEY) i18nRevision: number = 0;
+  @StorageProp('currentTheme') @Watch('onGlassThemeChange') glassTheme: string = 'light';
+  private gt(): SessionGlassTone { return sessionGlass(this.glassTheme === 'dark'); }
+
+  private onGlassThemeChange(): void { this.sessionChrome.applyTheme(); }
   @Provide('sessionInputOwner') sessionInputOwner: RemoteSessionInputOwner = new RemoteSessionInputOwner();
   @StorageLink('currentTheme') theme: string = 'light';
   @StorageLink('accentColor') accentColor: string = '#007DFF';
-  @StorageLink('virtualMouseStyle') @Watch('onVirtualMouseStyleChanged')
+  @StorageLink('virtualMouseStyleMoonlight') @Watch('onVirtualMouseStyleChanged')
   virtualMouseStyle: string = 'arrow';
   @StorageProp('currentBreakpoint') breakpoint: string = 'sm';
   @StorageProp('isDesktopDevice') isDesktopDevice: boolean = false;
@@ -420,28 +560,36 @@ struct MoonlightStreamPage {
   @StorageLink(HARMONY_SHORTCUT_BLOCKING_STORAGE_KEY)
   @Watch('onHarmonyShortcutBlockingChange')
   harmonyShortcutBlockingEncoded: string = '';
-  @StorageLink(HARMONY_SYSTEM_KEY_CAPTURE_STORAGE_KEY)
+  /** Volume and media keys go to the remote (off: they keep controlling this device). */
+  @StorageLink(HARMONY_VOLUME_KEY_FORWARD_STORAGE_KEY)
   @Watch('onHarmonyShortcutBlockingChange')
-  harmonySystemKeyCaptureOptIn: boolean = false;
-  @StorageProp(GUIDE_ALWAYS_VISIBLE_STORAGE_KEY) guideAlwaysVisible: boolean = false;
+  harmonyVolumeKeyForward: boolean = HARMONY_VOLUME_KEY_FORWARD_DEFAULT;
+  private localFullscreenKey: LocalFullscreenKeyGate = new LocalFullscreenKeyGate();
   @StorageProp('liveViewEnabled') liveViewEnabled: boolean = true;
   @StorageProp('liveViewMode') liveViewMode: number = 1;
-  @StorageLink(MOONLIGHT_REVERSE_WHEEL_KEY) moonlightReverseWheel: boolean = false;
-  /** 设置 › 显示与交互 › 远程滚轮 › Moonlight 速度 (percent). */
-  @StorageProp(MOONLIGHT_WHEEL_SPEED_KEY) moonlightWheelSpeed: number = 100;
+  /** 滚轮, 手势缩放 and 触控板单指手势: per host (host-follow, M7), filled by applyMoonlightHostSettings. */
+  @State moonlightReverseWheel: boolean = false;
   /** Per-axis carried scroll fractions (RemoteScrollPolicy). */
   private moonlightScrollStateV: RemoteScrollState = resetRemoteScrollState();
   private moonlightScrollStateH: RemoteScrollState = resetRemoteScrollState();
-  @StorageLink(MOONLIGHT_PINCH_ZOOM_ENABLED_KEY) @Watch('onMoonlightPinchZoomSettingChange')
+  /** Percent; the default is 设置 › 显示与交互 › 远程滚轮 › Moonlight 速度. */
+  @State moonlightWheelSpeed: number = 100;
+  /**
+   * 会话设置跟随主机 (plan 2026-12-09 §9.11): these take this host's value when the page starts
+   * (applyMoonlightHostSettings); a change here is kept for this host (setMoonlightHostSetting), never the default.
+   */
+  @State moonlightTouchpadSpeed: number = 1.0;
+  @State moonlightHostScopeOverridden: string[] = [];
+  /** The summary also lists a window chrome choice, which is never counted. */
+  @State moonlightHostScopeExtra: boolean = false;
+  @State touchpadGestureSchemeValue: string = DEFAULT_TOUCHPAD_GESTURE_SCHEME;
+  @State @Watch('onMoonlightPinchZoomSettingChange')
   moonlightPinchZoomEnabled: boolean = false;
   @StorageLink(MOONLIGHT_PORTRAIT_DISPLAY_ENABLED_KEY)
   moonlightPortraitDisplayEnabled: boolean = false;
-  @StorageLink(MOONLIGHT_PORTRAIT_DISPLAY_MODE_KEY)
-  moonlightPortraitDisplayMode: string = 'default';
+  @State moonlightPortraitDisplayMode: string = 'default';
   @StorageLink(REMOTE_PORTRAIT_SIDEBAR_HEIGHT_MODE_KEY)
   remotePortraitSidebarHeightMode: RemotePortraitSidebarHeightMode = 'auto';
-  @StorageProp(REMOTE_KEYBOARD_AUTO_OPEN_ON_REMOTE_CLICK_KEY)
-  autoOpenKeyboardOnRemoteClick: boolean = false;
   @StorageProp(REMOTE_KEYBOARD_AUTO_OPEN_POLICY_KEY) @Watch('onMoonlightKeyboardBehaviorChanged')
   remoteKeyboardAutoPolicy: RemoteKeyboardAutoOpenPolicy = 'off';
   @StorageProp(REMOTE_KEYBOARD_INPUT_INTENT_KEY) @Watch('onMoonlightKeyboardBehaviorChanged')
@@ -467,23 +615,80 @@ struct MoonlightStreamPage {
   @State appInBackground: boolean = false;
   @State hostId: string = '';
   @State appId: string = '';
+  @State streamHostLabel: string = '';
+  @State streamAppLabel: string = '';
   @State phase: MoonlightSessionPhase = 'failed';
   @State errorCode: MoonlightSessionErrorCode = 'internal';
   @State degradationReasons: string[] = [];
   @State elapsedMs: number = 0;
-  @State firstFrameSeen: boolean = false;
+  /** How long the picture has been up, refreshed only while 控制中心 shows it; elapsedMs stops at the first frame. */
+  @State streamSeconds: number = 0;
+  private streamStartedAtMs: number = 0;
+  @State @Watch('onFirstFrameSeenChange') firstFrameSeen: boolean = false;
+  /** 画面过渡动画: the renderer that stays black until the first streamed picture, then reveals it. */
+  private frameRevealHeldHandle: number = -1;
+  private frameRevealWanted: boolean = false;
   @State inputReady: boolean = false;
   @State controllerReady: boolean = false;
   @State physicalControllerPathReady: boolean = false;
   @State audioReady: boolean = false;
   @State showConnectStage: boolean = true;
-  @State pendingConnectStageSheet: boolean = false;
   @State @Watch('onHarmonyShortcutInputOwnerChange') showSessionSheet: boolean = false;
+  /** The Pad and phone rail: put away or out, and the two small cards its buttons open. */
+  @State private railCollapsed: boolean = false;
+  // PC: the session bar in place of the window's title bar, mirrored from the controller.
+  @State private chromeCustomTitle: boolean = false;
+  @State private chromeFullscreen: boolean = false;
+  @State private chromeShown: boolean = false;
+  @State private chromePinned: boolean = false;
+  @State private chromeButtonsInset: number = 0;
+  @State private chromeMode: SessionWindowChromeMode = defaultSessionWindowChromeMode();
+  @State private chromeHandleWake: number = 0;
+  @State private chromeModeHostOwn: boolean = false;
+  /** 窗口与会话栏: from the bar's 更多 menu, or Ctrl+Alt+B. */
+  @State private chromePickerOpen: boolean = false;
+  private chromePickerKeyHeld: boolean = false;
+  /** 仅系统三键: the system's buttons are out of the top-right corner. */
+  @State private chromeCornerShown: boolean = false;
+  @State private chromeCornerButtonsWidth: number = 140;
+  private chromeCorner: SessionChromeCornerButtons = new SessionChromeCornerButtons((): void => {
+    this.chromeCornerShown = this.chromeCorner.shown;
+    if (this.chromeCornerShown) {
+      setTimeout((): void => {
+        const width: number = RemoteSessionWindowCoordinator.getInstance().titleButtonsWidth(this.sessionWindowId);
+        if (width > 0) { this.chromeCornerButtonsWidth = width; }
+      }, 120);
+    }
+  });
+  @StorageProp(SESSION_WINDOW_CORNER_BUTTONS_STORAGE_KEY) @Watch('syncSessionChromeCorner')
+  sessionChromeCornerSetting: string = '';
+  /** 会话工具栏 settings this page reads live. */
+  @StorageProp(SESSION_RAIL_SIDE_KEY) sessionRailSideSetting: string = 'right';
+  @StorageProp(SESSION_RAIL_DRAGGED_SIDE_KEY) sessionRailDraggedSide: string = '';
+  @StorageProp(SESSION_TOOLBAR_BUTTONS_KEY) sessionToolbarButtons: string = '';
+  @StorageProp(SESSION_PC_HANDLE_KEY) sessionPcHandleSetting: string = 'dim';
+  @StorageProp(SESSION_PC_PICKER_SHORTCUT_KEY) sessionPickerShortcutSetting: string = 'ctrlAltB';
+  @StorageProp(SESSION_WINDOW_CHROME_DEFAULT_STORAGE_KEY) @Watch('onSessionChromeDefaultChange')
+  sessionChromeDefaultEncoded: string = '';
+  private sessionChrome: SessionChromeController = new SessionChromeController((): void => {
+    this.chromeCustomTitle = this.sessionChrome.customTitle;
+    this.chromeMode = this.sessionChrome.mode;
+    this.chromeHandleWake = this.sessionChrome.handleWake;
+    if (!this.sessionChrome.customTitle) { this.chromePickerOpen = false; }
+    this.syncSessionChromeCorner();
+    this.chromeFullscreen = this.sessionChrome.fullscreen;
+    this.chromeShown = this.sessionChrome.shown;
+    this.chromePinned = this.sessionChrome.pinned;
+    this.chromeButtonsInset = this.sessionChrome.buttonsInset;
+  }, (): boolean => this.showSessionSheet && (this.sheetMode === 'control' || this.sheetMode === 'resolution' || this.sheetMode === 'controller'));
+  @State private railKeyboardMenuOpen: boolean = false;
+  @State private railControlTabsOpen: boolean = false;
   @State sheetMode: MoonlightSessionSheetMode = 'none';
   @State pendingSheetMode: MoonlightSessionSheetMode = 'none';
   @State controlMode: MoonlightControlMode = 'adaptive';
+  /** Bumped when a control-mode change is not made (键鼠 without a layout picked): the control center's slider goes back. */
+  @State controlModeRefusals: number = 0;
   @State adaptiveControlMode: MoonlightResolvedControlMode = 'trackpad';
-  @State sessionChanges: number = 0;
   @State @Watch('onHarmonyShortcutInputOwnerChange') showController: boolean = false;
   @State controllerEditing: boolean = false;
   @State @Watch('onHarmonyShortcutInputOwnerChange') showModifierPanel: boolean = false;
@@ -521,7 +726,8 @@ struct MoonlightStreamPage {
   @State terminationBusy: boolean = false;
   @State trackpadCursorOverlayState: RemoteCursorOverlayState =
     new RemoteCursorOverlayState();
-  private readonly sessionCoordinator: MoonlightSessionCoordinator =
+  private sessionViewVisibilityGeneration: number = 0;
+  private sessionCoordinator: MoonlightSessionCoordinator =
     MoonlightSessionCoordinator.getInstance();
   // getUniqueId() returns -1 until the component node exists. Capture the
   // @Entry page ID from lifecycle/runtime code instead of a field initializer
@@ -556,6 +762,7 @@ struct MoonlightStreamPage {
   private sessionGeneration: number = 0;
   private appliedTouchModeSessionGeneration: number = 0;
   private sessionStartedAtMs: number = 0;
+  /** 虚拟组网 (backend W12): this page's hold on the host's route; resume, reconnect and quit go through it. */
   private elapsedTimer: number = -1;
   private sheetReopenGeneration: number = 0;
   private sheetReopenTimer: number = -1;
@@ -580,20 +787,21 @@ struct MoonlightStreamPage {
   private remoteTextClickSequence: number = 0;
   private keyboardWindowRect: RemoteInputRect = { x: 0, y: 0, width: 0, height: 0 };
   private keyboardAvoidAreaCallback: ((data: window.AvoidAreaOptions) => void) | null = null;
+  // Fullscreen PC windows overlay a hover title/dock strip at the top edge; the
+  // session top bar must start below it (same rule RDP/VNC use).
+  @State moonlightSystemTopVp: number = 0;
   @State private keyboardCanvasOffsetY: number = 0;
   private keyboardAvoidanceInitial: boolean = true;
   private keyboardFocusBarrier: RemoteImeFocusBarrier = new RemoteImeFocusBarrier();
+  // Candidate (preview) text the IME is composing in the helper; 0 when nothing is pending.
+  private keyboardPreviewUnits: number = 0;
   private keyboardHardwareKeys: RemoteHardwareKeyLease = new RemoteHardwareKeyLease();
   private keyboardRetiredKeyOwner: string = '';
-  private textHelper: RemoteTextHelperRuntime | null = null;
-  private textHelperWatchTimer: number = -1;
-  private textHelperRetryAt: number = 0;
   private textHelperDesktopBinding: string = '';
   private textHelperEditable: boolean = true;
   private textHelperInputOwner: RemoteTextOwner | null = null;
   private textHelperHadExactFocus: boolean = false;
   private textHelperKnownNonEditable: boolean = false;
-  @State private textHelperStatus: string = 'unconfigured';
 
   @State private keyboardEditorEpoch: number = 1;
   private keyboardCanvasTransformPending: boolean = false;
@@ -605,6 +813,18 @@ struct MoonlightStreamPage {
   private physicalKeyboardProxyFocused: boolean = false;
   private customShortcutSequence: number = 0;
   private diagnosticsTimer: number = -1;
+  private controllerMenuComboUsed: boolean = false;
+  private controllerCapabilitiesLogged: boolean = false;
+  private padInputDeviceIds: Array<number> = [];
+  private lookedUpInputDeviceIds: Array<number> = [];
+  @State private pads: MoonlightPad[] = [];
+  @State private padSettings: MoonlightPadSettings = defaultMoonlightPadSettings();
+  private padRumble: MoonlightPadRumble = new MoonlightPadRumble();
+  private padsGeneration: number = 0;
+  private onPadChange: (() => void) | null = null;
+  private guideReleaseTimer: number = -1;
+  private padMenuKeysHeld: Array<number> = [];
+  private padMenuHoldTimer: number = -1;
   private diagnosticsPreviousSampleMs: number = 0;
   private diagnosticsPreviousPresentedFrames: number = 0;
   private diagnosticsPreviousVideoBytes: number = 0;
@@ -634,6 +854,7 @@ struct MoonlightStreamPage {
   private moonlightSystemBarsHidden: boolean = false;
   private moonlightSystemBarUpdate: Promise<void> = Promise.resolve();
   private moonlightSystemPointerVisible: boolean | null = null;
+  private moonlightSurfaceLeaveTimer: number = -1;
   private moonlightRemoteSurfaceHovered: boolean = false;
   private moonlightToolbarLocalPointerHovered: boolean = false;
   private moonlightMacCursorWakePending: boolean = false;
@@ -641,6 +862,9 @@ struct MoonlightStreamPage {
   @State private physicalKeyboardLayout: RemoteKeyboardLayout = RemoteKeyboardLayout.WINDOWS;
   @State private physicalKeyboardLayoutConfirmed: boolean = false;
   private physicalKeyboardLayoutPromptVisible: boolean = false;
+  @State private keyboardTypeCardVisible: boolean = false;
+  private keyboardTypeChoice: ((layout: RemoteKeyboardLayout) => void) | null = null;
+  private keyboardTypeDismissed: (() => void) | null = null;
   private surfaceLayoutReady: boolean = false;
   private rendererSurfaceWidthPx: number = 0;
   private rendererSurfaceHeightPx: number = 0;
@@ -679,6 +903,29 @@ struct MoonlightStreamPage {
   private trackpadPeakContactCount: number = 0;
   private trackpadGestureMoved: boolean = false;
   private trackpadDragActive: boolean = false;
+  /** Tap-then-drag: when/where the last one-finger tap lifted, and whether this press may turn into a drag. */
+  private trackpadLastTapUpMs: number = 0;
+  private trackpadLastTapLocalX: number = 0;
+  private trackpadLastTapLocalY: number = 0;
+  private trackpadStartLocalX: number = 0;
+  private trackpadStartLocalY: number = 0;
+  private trackpadTapDragArmed: boolean = false;
+  /** Single-finger hold & scroll state (mirrors RemoteDesktop.ets touchpad schemes). */
+  private trackpadHoldTimer: number = -1;
+  private trackpadHoldArmed: boolean = false;
+  private trackpadHoldScrolling: boolean = false;
+  private trackpadEdgeScrolling: boolean = false;
+  private trackpadGestureDone: boolean = false;
+  /** Three fingers: where they landed, and whether they have moved far enough to scroll (a still tap middle-clicks). */
+  private trackpadThreeStartX: number = 0;
+  private trackpadThreeStartY: number = 0;
+  private trackpadThreeScrollActive: boolean = false;
+  /** Release velocity of this gesture's scroll, and the momentum it started. */
+  private trackpadScrollVelocity: ScrollVelocityTracker = resetScrollVelocityTracker();
+  private trackpadScrolledThisGesture: boolean = false;
+  private trackpadScrollMomentum: ScrollMomentumState = idleScrollMomentum();
+  private trackpadScrollMomentumTimer: number = -1;
+  private trackpadScrollMomentumLastMs: number = 0;
   private trackpadScrollCentroidX: number = 0;
   private trackpadScrollCentroidY: number = 0;
   private trackpadScrollCentroidValid: boolean = false;
@@ -711,6 +958,7 @@ struct MoonlightStreamPage {
   private moonlightPhysicalPointerFollowX: number = 0;
   private moonlightPhysicalPointerFollowY: number = 0;
   private moonlightPhysicalMouseButtonDown: boolean = false;
+  private moonlightPhysicalMouseButtonsDown: Array<number> = [];
   private inputSuspended: boolean = false;
   private inputSuspensionAppliedOwnerToken: number = 0;
   private rendererHandle: number = -1;
@@ -734,10 +982,17 @@ struct MoonlightStreamPage {
   private audioPausedForBackground: boolean = false;
   private backgroundTaskStarted: boolean = false;
   private backgroundTaskGeneration: number = 0;
+  /** The member of the stream a reconnect replaced; kept until the new stream holds its own task. */
+  private retiredBackgroundSessionId: number = -1;
+  /**
+   * The native session the streaming snapshot already asked for a task. Snapshots arrive often; a
+   * refused or suspended task is the coordinator's to retry (foreground return), not every snapshot's.
+   */
+  private snapshotTaskSessionId: number = -1;
   private liveViewStarted: boolean = false;
   private pipPrepareInFlight: boolean = false;
   private pipTransferInProgress: boolean = false;
-  private renderPreservedInPip: boolean = false;
+  @State private renderPreservedInPip: boolean = false;
   private pipLifecycleGeneration: number = 0;
   private foregroundRestoreInProgress: boolean = false;
   private pipRestoreTimer: number = -1;
@@ -755,6 +1010,11 @@ struct MoonlightStreamPage {
   private presentationReleaseActive: boolean = false;
   private contextualGuideRetryTimer: number = -1;
   private reconnectWindow: MoonlightReconnectWindow | null = null;
+  // A user-requested quality restart must reconnect even when automatic
+  // reconnect is switched off in settings.
+  private qualityRestartReconnect: boolean = false;
+  /** Settings for the one automatic codec step down (AV1 -> HEVC -> H.264); '' when none is armed. */
+  private codecFallbackEncoded: string = '';
   private reconnectTimer: number = -1;
   private reconnectGeneration: number = 0;
   private reconnectInFlight: boolean = false;
@@ -769,51 +1029,19 @@ struct MoonlightStreamPage {
     (): void => { this.onMoonlightNetworkUnavailable(); };
 
   private pal(): Palette {
-    return this.theme === 'light' ? buildLight(this.accentColor) : buildDark(this.accentColor);
+    return themePalette(this.theme, this.accentColor);
   }
 
   /**
-   * The connection gate belongs to the stream route, but it must render as a
-   * native Sheet rather than as a centered child over the video surface.
-   * Keep the Sheet binding derived from both the initial handshake state and
-   * transient surface recovery so neither path can expose a false "connected"
-   * session underneath it.
+   * The connection stage is drawn by the page itself, above everything but the session bar. A panel that is up when
+   * it begins goes away, so nothing can be operated over a picture that is not there.
    */
-  private syncConnectStageSheet(): void {
-    // Rotation and PIP foreground restore are presentation handoffs, not new
-    // connection attempts. Reusing the connection Sheet during those handoffs
-    // leaves its dark mask above a healthy renderer and can flash stale errors.
-    // Once route teardown begins, every terminal native snapshot is expected.
-    // Never remount the connection/failure Sheet above an intentional exit.
-    const gateNeeded: boolean = this.showConnectStage && !this.routeTerminated;
-    if (!gateNeeded) {
-      this.pendingConnectStageSheet = false;
-      if (this.sheetMode === 'connect') {
-        this.sheetReopenGeneration += 1;
-        this.cancelSheetReopen();
-        this.showSessionSheet = false;
-      }
-      return;
-    }
-    if (!moonlightConnectSheetMountReady(gateNeeded, this.surfaceLayoutReady)) {
-      this.pendingConnectStageSheet = true;
-      return;
-    }
-    // Connection progress and session controls deliberately share one native
-    // Sheet host. Two BindSheet hosts on the rotating stream page can leave
-    // an invisible SheetPage above the XComponent after first frame.
-    if (this.showSessionSheet && this.sheetMode !== 'connect') {
-      this.pendingConnectStageSheet = true;
-      this.pendingSheetMode = 'none';
-      this.sheetReopenGeneration += 1;
-      this.cancelSheetReopen();
-      this.showSessionSheet = false;
-      return;
-    }
-    this.pendingConnectStageSheet = false;
+  private syncConnectStage(): void {
+    if (!this.connectStageGateActive() || this.routeTerminated || !this.showSessionSheet) { return; }
     this.pendingSheetMode = 'none';
-    this.sheetMode = 'connect';
-    this.showSessionSheet = true;
+    this.sheetReopenGeneration += 1;
+    this.cancelSheetReopen();
+    this.showSessionSheet = false;
   }
 
   private connectStageGateActive(): boolean {
@@ -822,7 +1050,7 @@ struct MoonlightStreamPage {
 
   private setConnectStageVisible(visible: boolean): void {
     this.showConnectStage = visible;
-    this.syncConnectStageSheet();
+    this.syncConnectStage();
   }
 
   private setSurfaceRecovering(recovering: boolean): void {
@@ -864,7 +1092,7 @@ struct MoonlightStreamPage {
       const ready: boolean = this.pageActive && !this.routeTerminated &&
         this.phase === 'streaming' && this.firstFrameSeen;
       if (shouldRetrySessionContextualGuide(
-        ready, alreadyShown, this.guideAlwaysVisible,
+        ready, alreadyShown, guideVisibility.isAlwaysVisible(),
         shownInRuntimeSession) && !this.appInBackground) {
         // Keep only one retry alive while a transient Sheet, keyboard or
         // recovery overlay owns the visible session.
@@ -888,7 +1116,7 @@ struct MoonlightStreamPage {
     if (!shouldShowSessionContextualGuide(
       this.pageActive && !this.appInBackground && !this.routeTerminated &&
         this.phase === 'streaming' && this.firstFrameSeen, alreadyShown,
-      blockingOverlayVisible, this.guideAlwaysVisible,
+      blockingOverlayVisible, guideVisibility.isAlwaysVisible(),
       shownInRuntimeSession)) {
       return;
     }
@@ -913,10 +1141,117 @@ struct MoonlightStreamPage {
     return moonlightRemoteInputSurfaceWidth(this.surfaceWidthVp);
   }
 
+  private railItems(): Array<SessionRailItem> {
+    const keyboardUp: boolean = this.keyboardOpen || this.keyboardImeActive || this.showModifierPanel ||
+      this.showShortcutPanel;
+    const items: Array<SessionRailItem> = [
+      { id: 'panel', label: t('moonlight.moonlightstreampage.35cad0', undefined, '面板', this.i18nRevision), symbol: $r('sys.symbol.slider_horizontal_2'), danger: false,
+        dotColor: this.firstFrameSeen ? '#30A46C' : '#E5A000' },
+      { id: 'keyboard', label: t('moonlight.moonlightstreampage.e2766f', undefined, '键盘', this.i18nRevision), symbol: $r('sys.symbol.keyboard'), danger: false,
+        dotColor: keyboardUp ? this.accentColor : '' },
+      { id: 'control', label: this.toolbarControlModeLabel(), symbol: $r('sys.symbol.arrow_up_left'),
+        danger: false, dotColor: '' },
+      { id: 'controller', label: t('moonlight.moonlightstreampage.c1f191', undefined, '手柄', this.i18nRevision), symbol: $r('sys.symbol.gamecontroller_fill'), danger: false, dotColor: '' },
+      { id: 'resolution', label: t('moonlight.moonlightcontrolcenter.cde9b5', undefined, '分辨率', this.i18nRevision), symbol: $r('sys.symbol.display'), danger: false, dotColor: '' }
+    ];
+    items.push({
+      id: 'disconnect',
+      label: this.terminationBusy ? t('moonlight.moonlightsessiontoolbar.abf8ad', undefined, '退出中', this.i18nRevision) : t('moonlight.moonlightsessiontoolbar.feecb1', undefined, '退出', this.i18nRevision),
+      symbol: $r('sys.symbol.xmark_circle_fill'),
+      danger: true,
+      dotColor: ''
+    });
+    const arranged: Array<SessionRailItem> =
+      arrangeSessionToolbarItems<SessionRailItem>('moonlight', 'rail', items, this.sessionToolbarButtons);
+    return arranged;
+  }
+
+  /** The edge the phone/Pad rail is on, as 会话工具栏 says. */
+  private sessionRailEdgeNow(): string {
+    return sessionRailEdge(normalizeSessionRailSide(this.sessionRailSideSetting), this.sessionRailDraggedSide);
+  }
+
+  /** 跟随拖动: a rail dragged far enough across goes to the other edge, and stays there next time. */
+  private onSessionRailDrag(offsetX: number): void {
+    const edge: string = this.sessionRailEdgeNow();
+    const next: string = sessionRailEdgeAfterDrag(normalizeSessionRailSide(this.sessionRailSideSetting), edge, offsetX);
+    if (next !== edge) {
+      SessionToolbarSettingsStore.getInstance().write(getContext(this) as common.Context,
+        SESSION_RAIL_DRAGGED_SIDE_KEY, next);
+    }
+  }
+
+  private runRailItem(id: string): void {
+    this.railKeyboardMenuOpen = false;
+    this.railControlTabsOpen = false;
+    if (id === 'panel') {
+      this.toolbarAction('more');
+    } else if (id === 'keyboard') {
+      this.railKeyboardMenuOpen = true;
+    } else if (id === 'control') {
+      this.railControlTabsOpen = true;
+    } else if (id === 'controller') {
+      this.toolbarAction('controller');
+    } else if (id === 'resolution') {
+      this.toolbarAction('resolution');
+    } else if (id === 'disconnect') {
+      this.toolbarAction('disconnect');
+    }
+  }
+
+  private railKeyboardChoices(): Array<SessionMenuChoice> {
+    const choices: Array<SessionMenuChoice> = [
+      { id: 'system', title: t('moonlight.moonlightstreampage.c35a3f', undefined, '系统键盘'), detail: t('moonlight.moonlightstreampage.22f4ee', undefined, '输入法，适合打字和中文'), symbol: $r('sys.symbol.keyboard'),
+        separated: false },
+      { id: 'modifiers', title: t('moonlight.moonlightuipolicy.e86638', undefined, '组合键'), detail: t('moonlight.moonlightstreampage.a666f8', undefined, 'Ctrl+C、Alt+Tab、Win 等，一点即发'), symbol: $r('sys.symbol.bolt_fill'),
+        separated: false }
+    ];
+    if (this.keyboardOpen || this.keyboardImeActive || this.showModifierPanel || this.showShortcutPanel) {
+      choices.push({ id: 'close', title: t('moonlight.moonlightstreampage.0478ff', undefined, '收起键盘', this.i18nRevision), detail: t('moonlight.moonlightstreampage.c755b1', undefined, '关掉已打开的键盘和组合键', this.i18nRevision),
+        symbol: $r('sys.symbol.chevron_down'), separated: true });
+    }
+    return choices;
+  }
+
+  private chooseRailKeyboard(id: string): void {
+    this.railKeyboardMenuOpen = false;
+    if (id === 'close') {
+      this.closeMoonlightModifierSurfaces('rail-menu-close');
+      if (this.keyboardOpen || this.keyboardImeActive) { this.dismissMoonlightKeyboard(); }
+      return;
+    }
+    if (!this.inputReady) {
+      appToast(t('moonlight.moonlightstreampage.cd91e6', undefined, '键盘输入通道尚未就绪', this.i18nRevision), AppToastKind.ERROR);
+      return;
+    }
+    if (id === 'system') {
+      this.closeMoonlightModifierSurfaces('rail-menu-system');
+      if (!(this.keyboardOpen || this.keyboardImeActive)) { this.openMoonlightKeyboard(); }
+    } else if (!(this.showModifierPanel || this.showShortcutPanel)) {
+      this.toolbarAction('modifiers');
+    }
+  }
+
+  private railControlTabIndex(): number {
+    return this.controlMode === 'keyboardMouse' ? 1 : (this.controlMode === 'trackpad' ? 2 : 0);
+  }
+
+  private railControlDetail(): string {
+    if (this.controlMode === 'keyboardMouse') { return t('moonlight.moonlightstreampage.00ca3f', undefined, '用外接键盘和鼠标操作，按键直接发到主机', this.i18nRevision); }
+    if (this.controlMode === 'trackpad') { return t('moonlight.moonlightstreampage.2c73fe', undefined, '手指移动指针，轻点即点击，适合精确操作', this.i18nRevision); }
+    return t('moonlight.moonlightstreampage.d264bc', undefined, '触屏时直接点，接上鼠标后自动改用鼠标', this.i18nRevision);
+  }
+
+  private chooseRailControl(index: number): void {
+    const mode: MoonlightInputControlMode = index === 1 ? 'keyboardMouse' : (index === 2 ? 'trackpad' : 'adaptive');
+    // Tapping 键鼠 again asks for the remote keyboard type again, as in the control center.
+    if (mode !== this.controlMode || mode === 'keyboardMouse') { this.applyMoonlightControlMode(mode); }
+  }
+
   private toolbarControlModeLabel(): string {
-    if (this.controlMode === 'keyboardMouse') { return '键鼠'; }
-    if (this.controlMode === 'trackpad') { return '触控板'; }
-    return '自适应';
+    if (this.controlMode === 'keyboardMouse') { return t('moonlight.moonlightcontrolcenter.f0ec6f', undefined, '键鼠', this.i18nRevision); }
+    if (this.controlMode === 'trackpad') { return t('moonlight.moonlightsessiontoolbar.d19ab1', undefined, '触控板', this.i18nRevision); }
+    return t('moonlight.moonlightcontrolcenter.2484f5', undefined, '自适应', this.i18nRevision);
   }
 
   private applyConfiguredKeyboardTarget(target: MoonlightKeyboardTarget | undefined): void {
@@ -926,7 +1261,8 @@ struct MoonlightStreamPage {
       this.physicalKeyboardLayout === RemoteKeyboardLayout.MACOS;
     // The durable setting is only the default highlighted/fallback mapping.
     // A host can change operating systems while the Moonlight record remains
-    // the same, so every new key/mouse session must explicitly confirm it.
+    // the same, so every new key/mouse session must explicitly confirm it,
+    // unless this host keeps its own choice (applyMoonlightHostKeyboardTarget).
     this.physicalKeyboardLayoutConfirmed = false;
     this.physicalKeyboardLayoutPromptVisible = false;
   }
@@ -938,8 +1274,19 @@ struct MoonlightStreamPage {
     if (this.showModifierPanel) { flags.push('showModifierPanel'); }
     if (this.showShortcutPanel) { flags.push('showShortcutPanel'); }
     if (this.physicalKeyboardLayoutPromptVisible) { flags.push('physicalKeyboardLayoutPromptVisible'); }
+    if (this.connectStageGateActive()) { flags.push('connectStage'); }
     this.sessionInputOwner.setFlags(flags);
     return this.sessionInputOwner.blocked();
+  }
+
+  /** The key panels float beside the picture: a latched Ctrl combines with a click or the wheel. */
+  private moonlightModalBlocksPointer(): boolean {
+    if (!this.moonlightModalOwnsInput()) { return false; }
+    const panels: Array<string> = [];
+    if (this.showModifierPanel) { panels.push('modifierPanelVisible'); }
+    if (this.showShortcutPanel) { panels.push('shortcutPanelVisible'); }
+    if (this.showSessionSheet || this.showController || this.physicalKeyboardLayoutPromptVisible) { panels.push('modal'); }
+    return !remotePointerPassesFloatingPanels(panels, this.sessionInputOwner.overlaysActive(), 'mouse');
   }
 
   private moonlightPointerInteractionBlocked(): boolean {
@@ -953,14 +1300,7 @@ struct MoonlightStreamPage {
       this.resolvedMoonlightControlMode() === 'keyboardMouse',
       this.moonlightRemoteSurfaceHovered,
       this.moonlightPointerInteractionBlocked(),
-      this.moonlightToolbarLocalPointerHovered,
-      // The PC input plane sits above XComponent so physical mice work on
-      // HarmonyOS desktop. That transparent plane can publish a synthetic
-      // hover=false while the pointer is still inside the stream, briefly
-      // restoring HarmonyOS' cursor over Sunshine's embedded host cursor.
-      // Keep the foreground PC session as the stable remote owner; explicit
-      // local controls/background/teardown still release the system pointer.
-      this.isDesktopDevice || this.sessionWindowId.length > 0);
+      this.moonlightToolbarLocalPointerHovered);
   }
 
   private setMoonlightSystemPointerVisible(visible: boolean, reason: string,
@@ -988,21 +1328,50 @@ struct MoonlightStreamPage {
   }
 
   private handleMoonlightRemoteSurfaceHover = (hovered: boolean): void => {
-    const changed: boolean = this.moonlightRemoteSurfaceHovered !== hovered;
-    this.moonlightRemoteSurfaceHovered = hovered;
-    if (!hovered) { this.clearMoonlightPhysicalPointerFollow(true); }
-    if (hovered) { this.moonlightToolbarLocalPointerHovered = false; }
+    if (!hovered) {
+      this.clearMoonlightPhysicalPointerFollow(true);
+      // The input plane can report a leave while the mouse is still on the picture; the next mouse move cancels this.
+      // A real leave must show the pointer again: hiding it applies to every window of the app.
+      if (this.moonlightSurfaceLeaveTimer >= 0) { return; }
+      this.moonlightSurfaceLeaveTimer = setTimeout((): void => {
+        this.moonlightSurfaceLeaveTimer = -1;
+        this.releaseMoonlightSurfacePointer('surface-leave');
+      }, MOONLIGHT_SURFACE_LEAVE_DELAY_MS);
+      return;
+    }
+    this.cancelMoonlightSurfaceLeave();
+    const changed: boolean = !this.moonlightRemoteSurfaceHovered;
+    this.moonlightRemoteSurfaceHovered = true;
+    this.moonlightToolbarLocalPointerHovered = false;
+    // The local pointer goes away here, so make sure a Mac that hid its own cursor (someone typed there) shows it.
+    if (changed && this.physicalKeyboardLayout === RemoteKeyboardLayout.MACOS) { this.moonlightMacCursorWakePending = true; }
     this.syncMoonlightSystemPointer('surface-hover', changed);
   };
+
+  private cancelMoonlightSurfaceLeave(): void {
+    if (this.moonlightSurfaceLeaveTimer < 0) { return; }
+    clearTimeout(this.moonlightSurfaceLeaveTimer);
+    this.moonlightSurfaceLeaveTimer = -1;
+  }
+
+  private releaseMoonlightSurfacePointer(reason: string): void {
+    this.cancelMoonlightSurfaceLeave();
+    this.moonlightRemoteSurfaceHovered = false;
+    this.syncMoonlightSystemPointer(reason, true);
+  }
 
   private handleMoonlightToolbarPointerRegion = (
     inside: boolean, expanded: boolean
   ): void => {
     this.moonlightToolbarLocalPointerHovered = inside && expanded;
-    if (inside && !expanded) {
-      // The collapsed handle is part of the remote-cursor experience. Keep
-      // Sunshine's authoritative cursor active until the rail is expanded.
+    if (inside && !expanded && !(this.isDesktopDevice || this.sessionWindowId.length > 0)) {
+      // The collapsed handle is part of the remote-cursor experience on touch
+      // devices. On PC the handle is a real click target: show the system
+      // pointer over it so it does not look unclickable.
       this.moonlightRemoteSurfaceHovered = true;
+    }
+    if (inside && (this.isDesktopDevice || this.sessionWindowId.length > 0)) {
+      this.moonlightToolbarLocalPointerHovered = true;
     }
     this.syncMoonlightSystemPointer(
       expanded ? 'expanded-toolbar-hover' : 'collapsed-toolbar-hover', true);
@@ -1027,8 +1396,9 @@ struct MoonlightStreamPage {
     }
   }
 
+  /** `keep`: the user chose it, so it is kept for this host. */
   private commitMoonlightControlMode(mode: MoonlightInputControlMode,
-    countAsSessionChange: boolean = true): void {
+    keep: boolean = true): void {
     if (mode === this.controlMode) {
       this.syncMoonlightSystemPointer('control-mode-unchanged');
       return;
@@ -1041,23 +1411,25 @@ struct MoonlightStreamPage {
     }
     this.setNativeTouchMode(this.resolvedMoonlightControlMode());
     this.clampAndPublishTrackpadCursor();
-    if (countAsSessionChange) { this.sessionChanges += 1; }
+    if (keep) { this.setMoonlightHostSetting(MOONLIGHT_HS_CONTROL_MODE, mode); }
     this.physicalKeyboardProxyFocused = false;
     this.scheduleMoonlightPhysicalKeyboardFocus('control-mode-change');
     this.syncMoonlightSystemPointer('control-mode-change', true);
   }
 
-  private applyMoonlightControlMode(mode: MoonlightInputControlMode,
-    countAsSessionChange: boolean = true): void {
+  private applyMoonlightControlMode(mode: MoonlightInputControlMode): void {
     if (mode === 'keyboardMouse') {
       this.promptPhysicalKeyboardLayout((layout: RemoteKeyboardLayout): void => {
         this.physicalKeyboardLayout = layout;
         this.physicalKeyboardLayoutConfirmed = true;
-        this.commitMoonlightControlMode(mode, countAsSessionChange);
+        this.commitMoonlightControlMode(mode);
+      }, (): void => {
+        // No layout picked: the mode stays, so the control center's slider goes back to it.
+        this.controlModeRefusals += 1;
       });
       return;
     }
-    this.commitMoonlightControlMode(mode, countAsSessionChange);
+    this.commitMoonlightControlMode(mode);
   }
 
   private nextMoonlightControlMode(): MoonlightInputControlMode {
@@ -1140,11 +1512,193 @@ struct MoonlightStreamPage {
     void RemoteSessionWindowCoordinator.getInstance().toggleFullscreen(
       this.sessionWindowId).then((changed: boolean): void => {
       if (!changed) {
-        promptAction.showToast({ message: '窗口全屏切换暂不可用', duration: 1800 });
+        appToast(t('moonlight.moonlightstreampage.9ab7b2', undefined, '窗口全屏切换暂不可用', this.i18nRevision), AppToastKind.ERROR);
       }
     }).catch((_err: Error): void => {
-      promptAction.showToast({ message: '窗口全屏切换失败', duration: 1800 });
+      appToast(t('moonlight.moonlightstreampage.179ffc', undefined, '窗口全屏切换失败', this.i18nRevision), AppToastKind.ERROR);
     });
+  }
+
+  private setMoonlightTouchpadSpeed(speed: number): void {
+    const next: number = normalizeTouchpadSpeed(speed);
+    this.moonlightTouchpadSpeed = next;
+    this.setMoonlightHostSetting(MOONLIGHT_HS_TOUCHPAD_SPEED, next);
+  }
+
+  // ---------- 会话设置跟随主机 (Moonlight, plan 2026-12-09 M6) ----------
+
+  private hostSessionStore(): HostSessionOverrideStore {
+    return hostSessionOverrides(getContext(this) as common.UIAbilityContext);
+  }
+
+  private hostSessionDeviceScope(): HostSessionDeviceScope { return currentHostSessionDeviceScope(); }
+
+  /**
+   * What this host uses for everything the running page can change. The launch snapshot already holds most of it, but
+   * a page that takes over a running stream may carry an older one.
+   */
+  private applyMoonlightHostSettings(): void {
+    const values: Map<string, HostSessionResolution> =
+      this.hostSessionStore().resolveAll('moonlight', this.hostId, this.hostSessionDeviceScope());
+    this.controlMode = moonlightInputControlMode(
+      this.moonlightHostText(values, MOONLIGHT_HS_CONTROL_MODE, this.controlMode));
+    this.moonlightTouchpadSpeed = this.moonlightHostSpeed(values);
+    this.moonlightPortraitDisplayMode =
+      this.moonlightHostText(values, MOONLIGHT_HS_PORTRAIT_MODE, 'default') === 'portrait' ? 'portrait' : 'default';
+    this.diagnosticsVisible = values.get(MOONLIGHT_HS_DIAGNOSTICS)?.value === true;
+    this.takeMoonlightHostInput(values);
+    this.applyMoonlightHostKeyboardTarget(values);
+    this.refreshMoonlightHostScope();
+  }
+
+  /** 滚轮, 手势缩放, 触控板单指手势 and 自定义组合键 as this host uses them. */
+  private takeMoonlightHostInput(values: Map<string, HostSessionResolution>): void {
+    this.moonlightReverseWheel = values.get(MOONLIGHT_HS_REVERSE_WHEEL)?.value === true;
+    const speed: HostSessionValue | undefined = values.get(MOONLIGHT_HS_WHEEL_SPEED)?.value;
+    this.moonlightWheelSpeed = normalizeRemoteWheelSpeed(typeof speed === 'number' ? speed as number : 100);
+    this.moonlightPinchZoomEnabled = values.get(MOONLIGHT_HS_PINCH_ZOOM)?.value === true;
+    this.touchpadGestureSchemeValue =
+      normalizeTouchpadGestureScheme(this.moonlightHostText(values, HS_TOUCHPAD_GESTURE, 'hold-drag'));
+    this.remoteCustomShortcuts = decodeRemoteCustomShortcuts(this.moonlightHostText(values, HS_CUSTOM_SHORTCUTS, ''));
+  }
+
+  private moonlightHostText(values: Map<string, HostSessionResolution>, key: string, fallback: string): string {
+    const value: HostSessionValue | undefined = values.get(key)?.value;
+    return typeof value === 'string' ? value as string : fallback;
+  }
+
+  private moonlightHostSpeed(values: Map<string, HostSessionResolution>): number {
+    const value: HostSessionValue | undefined = values.get(MOONLIGHT_HS_TOUCHPAD_SPEED)?.value;
+    return normalizeTouchpadSpeed(typeof value === 'number' ? value as number : 1);
+  }
+
+  /** The remote keyboard type; one this host keeps for itself is not asked again when a session starts. */
+  private applyMoonlightHostKeyboardTarget(values: Map<string, HostSessionResolution>): void {
+    const resolution: HostSessionResolution | undefined = values.get(MOONLIGHT_HS_KEYBOARD_TARGET);
+    const target: string = this.moonlightHostText(values, MOONLIGHT_HS_KEYBOARD_TARGET, 'ask');
+    this.applyConfiguredKeyboardTarget(target as MoonlightKeyboardTarget);
+    if (resolution !== undefined && resolution.overridden && target !== 'ask') { this.physicalKeyboardLayoutConfirmed = true; }
+  }
+
+  /** The user picked the remote keyboard type: kept for this host. */
+  private keepMoonlightKeyboardLayout(layout: RemoteKeyboardLayout): void {
+    this.setMoonlightHostSetting(MOONLIGHT_HS_KEYBOARD_TARGET, layout === RemoteKeyboardLayout.MACOS ? 'macos' : 'windows');
+  }
+
+  /** Keeps one value for this host; the caller has already applied it to the running stream (or says when it will). */
+  private setMoonlightHostSetting(key: string, value: HostSessionValue): boolean {
+    const saved: boolean = this.hostSessionStore().set('moonlight', this.hostId, key, this.hostSessionDeviceScope(), value);
+    if (!saved) {
+      hilog.warn(0x0014, 'MoonlightStreamUi', 'host setting not saved key=%{public}s', key);
+      appToast(t('rdp.hostscope.save_failed', undefined, '没能保存到这台主机，只在这次连接中生效', this.i18nRevision), AppToastKind.ERROR);
+    }
+    this.refreshMoonlightHostScope();
+    return saved;
+  }
+
+  private refreshMoonlightHostScope(): void {
+    const store: HostSessionOverrideStore = this.hostSessionStore();
+    this.moonlightHostScopeExtra = store.summaryOnlyKeys('moonlight', this.hostId, this.hostSessionDeviceScope()).length > 0;
+    this.moonlightHostScopeOverridden = store.overriddenKeys('moonlight', this.hostId, this.hostSessionDeviceScope());
+  }
+
+  /** After a reset or 应用到所有主机: do what changing these live does. The stream's own picture waits for the next start. */
+  private reloadMoonlightHostKeys(keys: string[]): void {
+    const values: Map<string, HostSessionResolution> =
+      this.hostSessionStore().resolveAll('moonlight', this.hostId, this.hostSessionDeviceScope());
+    const has = (key: string): boolean => keys.indexOf(key) >= 0;
+    if (has(MOONLIGHT_HS_CONTROL_MODE)) {
+      this.commitMoonlightControlMode(moonlightInputControlMode(
+        this.moonlightHostText(values, MOONLIGHT_HS_CONTROL_MODE, this.controlMode)), false);
+    }
+    if (has(MOONLIGHT_HS_KEYBOARD_TARGET)) {
+      const target: string = this.moonlightHostText(values, MOONLIGHT_HS_KEYBOARD_TARGET, 'ask');
+      if (target !== 'ask') {
+        // A running session keeps a confirmed type; 待选择 is asked again when the next one starts.
+        this.flushInput('keyboard-target-host-scope');
+        this.physicalKeyboardLayout = target === 'macos' ? RemoteKeyboardLayout.MACOS : RemoteKeyboardLayout.WINDOWS;
+        this.moonlightMacCursorWakePending = target === 'macos';
+        this.syncMoonlightSystemPointer('keyboard-target-host-scope', true);
+      }
+    }
+    if (has(MOONLIGHT_HS_TOUCHPAD_SPEED)) { this.moonlightTouchpadSpeed = this.moonlightHostSpeed(values); }
+    this.takeMoonlightHostInput(values);
+    if (has(HS_WINDOW_CHROME) && this.isDesktopDevice) {
+      this.loadSessionChromeMode();
+      this.applySessionChromeMode(this.chromeMode, this.chromeModeHostOwn);
+    }
+    if (has(MOONLIGHT_HS_DIAGNOSTICS)) { this.showDiagnosticsHud(values.get(MOONLIGHT_HS_DIAGNOSTICS)?.value === true); }
+    if (has(MOONLIGHT_HS_PORTRAIT_MODE)) {
+      const mode: string = this.moonlightHostText(values, MOONLIGHT_HS_PORTRAIT_MODE, 'default');
+      if (mode !== this.moonlightPortraitDisplayMode) {
+        this.moonlightPortraitDisplayMode = mode;
+        this.onMoonlightPortraitDisplayPreferenceChange();
+      }
+    }
+    if (has(MOONLIGHT_HS_DESKTOP_FLIP)) {
+      this.cancelActiveMoonlightTouches();
+      this.clearMoonlightPhysicalPointerFollow(true);
+      this.adoptMoonlightDesktopFlipMode(effectiveMoonlightDesktopFlipMode(
+        this.desktopFlipStore.load(getContext(this) as common.Context, this.routeOwnerScopeFingerprint, this.hostId),
+        this.isDesktopDevice, this.sessionWindowId), 'host-scope', true);
+    }
+    this.refreshMoonlightHostScope();
+  }
+
+  /** 恢复跟随全局 for these items of this host. */
+  private followGlobalMoonlightSettings(keys: string[]): void {
+    if (keys.length === 0) { return; }
+    const store: HostSessionOverrideStore = this.hostSessionStore();
+    let ok: boolean = true;
+    keys.forEach((key: string): void => {
+      if (!store.resetKey('moonlight', this.hostId, key, this.hostSessionDeviceScope())) { ok = false; }
+    });
+    this.reloadMoonlightHostKeys(keys);
+    appToast(ok ? (moonlightHostScopeNeedsReconnect(keys) ?
+      t('rdp.hostscope.followed_global_next', undefined, '已恢复跟随全局设置，下次连接生效', this.i18nRevision) :
+      t('rdp.hostscope.followed_global', undefined, '已恢复跟随全局设置', this.i18nRevision)) :
+      t('rdp.hostscope.follow_failed', undefined, '有设置没能恢复跟随全局，请重试', this.i18nRevision),
+      ok ? AppToastKind.SUCCESS : AppToastKind.ERROR);
+  }
+
+  /** 应用到所有主机: this host's value becomes the default; this host follows it again (§8). */
+  private applyMoonlightSettingsToAllHosts(keys: string[]): void {
+    const store: HostSessionOverrideStore = this.hostSessionStore();
+    const applicable: string[] = moonlightHostScopeApplicable(store, keys);
+    if (applicable.length === 0) { return; }
+    let ok: boolean = true;
+    applicable.forEach((key: string): void => {
+      if (!store.applyToAll('moonlight', this.hostId, key, this.hostSessionDeviceScope())) { ok = false; }
+    });
+    this.reloadMoonlightHostKeys(applicable);
+    appToast(ok ? t('rdp.hostscope.applied_all', undefined, '已设为所有主机的默认设置；单独设置过的主机不受影响', this.i18nRevision) :
+      t('rdp.hostscope.apply_failed', undefined, '有设置没能应用到所有主机，请重试', this.i18nRevision),
+      ok ? AppToastKind.SUCCESS : AppToastKind.ERROR);
+  }
+
+  private moonlightHostScopeSummary(): HostScopeSummaryEntry[] {
+    return moonlightHostScopeEntries(this.hostSessionStore(), this.hostId, this.hostSessionDeviceScope(),
+      this.moonlightHostScopeOverridden, this.i18nRevision);
+  }
+
+  @Builder private hostScopeSheet() {
+    Column() {
+      HostScopeSummarySheet({
+        hostName: this.streamHostLabel, entries: this.moonlightHostScopeSummary(),
+        dark: this.theme === 'dark', accentColor: this.accentColor,
+        onFollowGlobal: (key: string): void => { this.followGlobalMoonlightSettings([key]); },
+        onApplyAll: (key: string): void => { this.applyMoonlightSettingsToAllHosts([key]); },
+        onFollowGlobalAll: (): void => { this.followGlobalMoonlightSettings(this.moonlightHostScopeOverridden.slice()); }
+      })
+    }.width('100%').height(this.screenshotSheetHeight())
+  }
+
+  private setMoonlightTouchpadGestureScheme(scheme: TouchpadGestureScheme): void {
+    const next: TouchpadGestureScheme = normalizeTouchpadGestureScheme(scheme);
+    // Tapping the choice already in force is not a choice of this host's own.
+    if (next === this.touchpadGestureScheme()) { return; }
+    this.touchpadGestureSchemeValue = next;
+    this.setMoonlightHostSetting(HS_TOUCHPAD_GESTURE, next);
   }
 
   private restoreMoonlightControlBarVisibilityPreference(): void {
@@ -1186,7 +1740,137 @@ struct MoonlightStreamPage {
       this.remoteSessionQuickExitDisabled);
   }
 
+  private sessionChromeForm(): SessionChromeForm {
+    return sessionChromeFormWithMode(true, this.chromeCustomTitle, this.sessionWindowId.length > 0,
+      this.chromeCustomTitle, sessionChromeFormForMode(this.chromeMode, this.chromeFullscreen));
+  }
+
+  private sessionChromeInset(): number { return sessionChromeTopInset(this.sessionChromeForm()); }
+
+  /** The windowed bar spans the window; the fullscreen capsule is narrower and centred. */
+  private sessionChromeBarWidth(): number {
+    return this.sessionChromeForm() === 'floating' ? Math.min(1180, this.surfaceWidthVp * 0.92) : this.surfaceWidthVp;
+  }
+
+  /** Every way a picture can arrive: a first connection, a reconnect, a rebuilt surface. */
+  private onFirstFrameSeenChange(): void {
+    if (!this.firstFrameSeen) { return; }
+    if (this.streamStartedAtMs === 0) { this.streamStartedAtMs = Date.now(); }
+    this.enableSessionChrome();
+    // The window can still refuse while it settles; until it accepts, the page shows the old toolbar.
+    setTimeout((): void => {
+      if (this.pageActive && !this.routeTerminated && this.firstFrameSeen) { this.enableSessionChrome(); }
+    }, 600);
+  }
+
+  /** PC, once the stream is up: the session bar takes the window's title bar. */
+  private enableSessionChrome(): void {
+    if (this.sessionChrome.customTitle || !this.isDesktopDevice || this.sessionWindowId.length === 0) { return; }
+    // The host's chosen mode decides; a hidden control bar in settings only seeds the default.
+    this.loadSessionChromeMode();
+    this.sessionChrome.enable(this.sessionWindowId, this.chromeMode);
+  }
+
+  private sessionChromeScope(): SessionWindowChromeScope {
+    return {
+      owner: AccountSessionCoordinator.getInstance().currentScope().ownerScopeId || 'device-local',
+      hostId: this.hostId,
+      protocol: 'moonlight'
+    };
+  }
+
+  private loadSessionChromeMode(): void {
+    const context: common.Context = getContext(this) as common.Context;
+    const store: SessionWindowChromeModeStore = SessionWindowChromeModeStore.getInstance();
+    const own: SessionWindowChromeMode | null = store.readHost(context, this.sessionChromeScope());
+    const hidden: boolean = protectRemoteSessionControlBarVisibility({
+      rdpHidden: false, rustDeskHidden: false, vncHidden: false, moonlightHidden: this.sessionControlBarHiddenMoonlight
+    }, this.remoteSessionQuickExitDisabled).moonlightHidden;
+    this.chromeMode = resolveSessionWindowChromeMode(own, store.readDefault(context), hidden);
+    this.chromeModeHostOwn = own !== null;
+  }
+
+  private applySessionChromeMode(mode: SessionWindowChromeMode, hostOwn: boolean): void {
+    this.chromeMode = mode;
+    this.chromeModeHostOwn = hostOwn;
+    if (!this.chromeCustomTitle) { return; }
+    this.sessionChrome.setMode(mode);
+    hilog.info(0x0014, 'MoonlightStreamUi', 'session-chrome mode=%{public}s/%{public}s own=%{public}d',
+      mode.windowed, mode.fullscreen, hostOwn ? 1 : 0);
+  }
+
+  /** A choice from 窗口与会话栏: kept for this host and applied without reconnecting. */
+  private chooseSessionChromeMode(mode: SessionWindowChromeMode): void {
+    if (!SessionWindowChromeModeStore.getInstance().writeHost(getContext(this) as common.Context,
+      this.sessionChromeScope(), mode)) {
+      appToast(t('common.session_window_chrome.save_failed', undefined, '没能保存这台主机的显示方式，本次连接仍会使用',
+        this.i18nRevision), AppToastKind.ERROR);
+    }
+    this.applySessionChromeMode(mode, true);
+    this.refreshMoonlightHostScope();
+  }
+
+  private followDefaultSessionChromeMode(): void {
+    SessionWindowChromeModeStore.getInstance().writeHost(getContext(this) as common.Context,
+      this.sessionChromeScope(), null);
+    this.loadSessionChromeMode();
+    this.applySessionChromeMode(this.chromeMode, false);
+    this.refreshMoonlightHostScope();
+  }
+
+  private onSessionChromeDefaultChange(): void {
+    if (this.chromeModeHostOwn || !this.chromeCustomTitle) { return; }
+    this.loadSessionChromeMode();
+    this.applySessionChromeMode(this.chromeMode, false);
+  }
+
+  /** 仅系统三键 while windowed: the corner brings out the system's buttons, unless the user turned it off. */
+  private syncSessionChromeCorner(): void {
+    const active: boolean = this.chromeCustomTitle && sessionChromeButtonsBackdrop(this.chromeMode, this.chromeFullscreen) &&
+      SessionWindowChromeModeStore.getInstance().readCornerButtonsEnabled(getContext(this) as common.Context);
+    this.chromeCorner.configure(this.sessionWindowId, active);
+  }
+
+  private toggleSessionChromePicker(): void {
+    if (!this.chromeCustomTitle) { return; }
+    this.chromePickerOpen = !this.chromePickerOpen;
+  }
+
+  private sessionChromeActions(): Array<SessionBarAction> {
+    const actions: Array<SessionBarAction> = [
+      { id: 'keyboard', label: t('moonlight.moonlightstreampage.e2766f', undefined, '键盘'), symbol: $r('sys.symbol.keyboard'),
+        active: this.keyboardOpen || this.keyboardImeActive },
+      { id: 'modifiers', label: t('moonlight.moonlightstreampage.31e331', undefined, '快捷键'), symbol: $r('sys.symbol.bolt_fill'),
+        active: this.showModifierPanel || this.showShortcutPanel },
+      { id: 'controller', label: t('moonlight.moonlightstreampage.c1f191', undefined, '手柄'), symbol: $r('sys.symbol.gamecontroller_fill'),
+        active: this.showSessionSheet && this.sheetMode === 'controller' },
+      { id: 'resolution', label: t('moonlight.moonlightcontrolcenter.cde9b5', undefined, '分辨率', this.i18nRevision), symbol: $r('sys.symbol.display'),
+        active: this.showSessionSheet && this.sheetMode === 'resolution' },
+      // The window is wide: what the old toolbar had within reach stays within reach; the rest goes under 更多.
+      { id: 'diagnostics', label: t('moonlight.moonlightuipolicy.cb1df6', undefined, '性能'), symbol: $r('sys.symbol.performance'), active: this.diagnosticsVisible }
+    ];
+    if (this.moonlightCanvasTransformModified) {
+      actions.push({ id: 'resetCanvas', label: t('moonlight.moonlightsessiontoolbar.52a5c3', undefined, '复位', this.i18nRevision), symbol: $r('sys.symbol.rectangle_rotate'), active: false });
+    }
+    if (this.pipAvailable()) {
+      actions.push({ id: 'pip', label: t('moonlight.moonlightcontrolcenter.d2a731', undefined, '画中画', this.i18nRevision), symbol: $r('sys.symbol.rectangle_on_rectangle'), active: false });
+    }
+    const arranged: Array<SessionBarAction> =
+      arrangeSessionToolbarItems<SessionBarAction>('moonlight', 'bar', actions, this.sessionToolbarButtons);
+    return arranged;
+  }
+
+  private runSessionChromeAction(id: string): void {
+    if (id === 'pip') {
+      void this.moveMoonlightToPip();
+    } else {
+      this.toolbarAction(id as MoonlightToolbarAction);
+    }
+  }
+
   private moonlightSessionControlBarHidden(): boolean {
+    // A PC window whose chrome the page holds follows the host's chosen mode instead.
+    if (this.chromeCustomTitle) { return false; }
     return protectRemoteSessionControlBarVisibility({
       rdpHidden: false,
       rustDeskHidden: false,
@@ -1234,20 +1918,13 @@ struct MoonlightStreamPage {
 
   private toggleMoonlightPortraitDisplay(): void {
     if (!this.moonlightPortraitDisplayActionVisible()) { return; }
-    const context = this.getUIContext().getHostContext();
-    if (!context) {
-      promptAction.showToast({ message: '无法读取当前窗口设置，请稍后重试', duration: 1600 });
-      return;
-    }
     const nextMode: RemotePortraitDisplayMode = this.moonlightPortraitDisplayActive() ?
       'default' : 'portrait';
-    const saved: boolean = RemotePortraitDisplayStore.getInstance().setProtocolMode(
-      context, 'moonlight', nextMode);
-    if (!saved) {
-      promptAction.showToast({ message: '竖屏显示状态保存失败，请重试', duration: 1800 });
-      return;
-    }
-    promptAction.showToast({ message: nextMode === 'portrait' ? '竖屏显示已开启' : '竖屏显示已关闭，恢复横屏', duration: 1400 });
+    const saved: boolean = this.setMoonlightHostSetting(MOONLIGHT_HS_PORTRAIT_MODE, nextMode);
+    this.moonlightPortraitDisplayMode = nextMode;
+    this.onMoonlightPortraitDisplayPreferenceChange();
+    if (!saved) { return; }
+    appToast(nextMode === 'portrait' ? t('moonlight.moonlightstreampage.adc188', undefined, '竖屏显示已开启', this.i18nRevision) : t('moonlight.moonlightstreampage.202716', undefined, '竖屏显示已关闭，恢复横屏', this.i18nRevision), AppToastKind.SUCCESS);
   }
 
   private onMoonlightPortraitDisplayPreferenceChange(): void {
@@ -1264,7 +1941,9 @@ struct MoonlightStreamPage {
   }
 
   private applyMoonlightPortraitOrientationPolicy(reason: string): void {
-    if (this.isDesktopDevice || this.isPadDevice || this.sessionWindowId.length > 0) {
+    if (!moonlightRequestsOrientation(this.isDesktopDevice, this.isPadDevice, this.sessionWindowId)) {
+      // Nothing is requested here, so no completion would open the surface gate in build().
+      this.orientationApplied = true;
       return;
     }
     void this.setMoonlightPreferredOrientation(
@@ -1389,11 +2068,11 @@ struct MoonlightStreamPage {
   }
 
   aboutToAppear(): void {
+    SessionToolbarSettingsStore.getInstance().ensureLoaded(getContext(this) as common.Context);
     this.sessionViewVisible = true;
     this.presentationRepairAttempts = 0;
     void HarmonySystemKeyCapture.getInstance().refreshInventory();
     this.sessionInputOwner.observe((): void => { this.onHarmonyShortcutInputOwnerChange(); });
-    this.startRemoteTextHelperWatch();
     RemotePortraitDisplayStore.getInstance().load(getContext(this) as common.Context);
     this.applyMoonlightPortraitOrientationPolicy('about-to-appear');
     this.restoreMoonlightControlBarVisibilityPreference();
@@ -1413,15 +2092,18 @@ struct MoonlightStreamPage {
       }
       return;
     }
+    this.streamHostLabel = '';
+    this.streamAppLabel = '';
     hilog.info(0x0014, 'MoonlightStreamUi', 'aboutToAppear begin');
     this.pageActive = true;
-    this.remoteCustomShortcuts = RemoteKeyboardSettingsService.getInstance()
-      .loadCustomShortcuts(getContext(this) as common.Context);
-    hilog.info(0x0014, 'MoonlightStreamUi', 'aboutToAppear keyboard-settings-ready');
     this.sheetReopenGeneration += 1;
-    const params: Record<string, Object> = router.getParams() as Record<string, Object>;
-    this.sessionWindowId = typeof params['sessionWindowId'] === 'string'
+    const params: Record<string, Object> = RemoteSessionWindowCoordinator.getInstance().paramsForWindowPage(
+      'pages/MoonlightStreamPage', this.getUIContext().getRouter().getParams(), this.getUIContext().getSharedLocalStorage());
+    const storageWindowId: string =
+      (this.getUIContext().getSharedLocalStorage()?.get<string>('sessionWindowId') ?? '').trim();
+    const paramWindowId: string = typeof params['sessionWindowId'] === 'string'
       ? (params['sessionWindowId'] as string).trim() : '';
+    this.sessionWindowId = storageWindowId.length > 0 ? storageWindowId : paramWindowId;
     this.independentWindowContext = this.getUIContext().getHostContext() as common.UIAbilityContext;
     if (this.sessionWindowId.length > 0 &&
         !RemoteSessionWindowCoordinator.getInstance().registerPageOwner(this.sessionWindowId, {
@@ -1469,6 +2151,7 @@ struct MoonlightStreamPage {
     this.adaptiveControlMode = moonlightInitialAdaptiveControlMode(
       this.isPadDevice, this.isDesktopDevice, this.sessionWindowId);
     this.diagnosticsVisible = this.effectiveSettings.diagnostics.showPerformanceHud;
+    this.applyMoonlightHostSettings();
     this.diagnosticsExpanded = false;
     this.diagnosticsSnapshot = EMPTY_MOONLIGHT_DIAGNOSTICS;
     this.diagnosticsSampleEpoch = 0;
@@ -1480,7 +2163,11 @@ struct MoonlightStreamPage {
       routeStreamWidth <= 32767 ? routeStreamWidth : 1920;
     this.streamHeight = Number.isSafeInteger(routeStreamHeight) && routeStreamHeight >= 2 &&
       routeStreamHeight <= 32767 ? routeStreamHeight : 1080;
-    this.requestedBitrateKbps = this.effectiveSettings.video.bitrateKbps;
+    // A bitrate this host keeps for itself is used as chosen, also when it equals the scalable default.
+    this.requestedBitrateKbps = this.moonlightHostScopeOverridden.indexOf(MOONLIGHT_HS_BITRATE) >= 0 ?
+      this.effectiveSettings.video.bitrateKbps : moonlightScaledDefaultBitrateKbps(
+        this.effectiveSettings.video.bitrateKbps, this.streamWidth, this.streamHeight,
+        this.effectiveSettings.video.fps);
     this.wifiReceiveLinkSpeedMbps = this.currentWifiReceiveLinkSpeedMbps();
     this.configuredBitrateKbps = moonlightNetworkSafeBitrateKbps(
       this.requestedBitrateKbps, this.wifiReceiveLinkSpeedMbps);
@@ -1512,6 +2199,7 @@ struct MoonlightStreamPage {
     this.phase = 'failed';
     this.errorCode = 'internal';
     this.degradationReasons = [];
+    this.streamStartedAtMs = 0;
     this.elapsedMs = 0;
     this.firstFrameSeen = false;
     this.inputReady = false;
@@ -1600,15 +2288,22 @@ struct MoonlightStreamPage {
       this.disposeLaunchOwner();
       return;
     }
+    const labels: MoonlightHostLocalView = this.localViewService.loadHost(this.hostId, Date.now());
+    if (labels.ok && labels.host !== null && labels.host.id === this.hostId &&
+        labels.host.serverUuid === this.serverUuid) {
+      this.streamHostLabel = labels.host.displayName;
+      this.streamAppLabel = labels.catalogItems.find((item: MoonlightCatalogItem): boolean =>
+        item.hostId === this.hostId && item.appId === this.appId)?.title ?? '';
+    }
     const recoveryLease: AccountSessionLease | null =
       CloudStore.getInstance().currentAccountLease();
     let recoveryContext: common.UIAbilityContext | null = null;
     try {
       recoveryContext = this.getUIContext().getHostContext() as common.UIAbilityContext;
     } catch (_error) {}
-    if (recoveryLease === null || recoveryContext === null ||
+    if ((recoveryLease === null || recoveryContext === null ||
         this.recoveryRuntime.bind(recoveryContext, recoveryLease,
-          this.recoverySessionId, this.hostId, this.appId) !== 'ready') {
+          this.recoverySessionId, this.hostId, this.appId) !== 'ready')) {
       this.phase = 'failed';
       this.errorCode = 'internal';
       this.routeTerminated = true;
@@ -1648,6 +2343,8 @@ struct MoonlightStreamPage {
         this.sessionCoordinator.bindScope(next.ownerScopeId, next.generation);
         this.bindSessionSnapshot(next);
         if (reservationChanged || routeOwnerChanged) {
+          this.streamHostLabel = '';
+          this.streamAppLabel = '';
           this.routeOwnerValidated = false;
           this.closeMoonlightRoute('owner-scope-changed');
         }
@@ -1667,7 +2364,10 @@ struct MoonlightStreamPage {
   }
 
   aboutToDisappear(): void {
+    this.sessionChrome.disable();
     if (this.windowPresentationRetired || this.windowPresentationRetiring) { return; }
+    this.cancelTrackpadScrollMomentum();
+    this.clearTrackpadHoldTimer();
     this.sessionViewVisible = false;
     this.sessionInputOwner.invalidate();
     this.stopRemoteTextHelperWatch();
@@ -1686,6 +2386,7 @@ struct MoonlightStreamPage {
   private finalizeMoonlightPageDisappear(): void {
     this.cancelPendingMoonlightDisappearDecision();
     this.pageActive = false;
+    this.unwatchMoonlightPads();
     this.unregisterHarmonyShortcutWindowListeners();
     HarmonySystemKeyCapture.getInstance().deactivate(this.harmonyShortcutCaptureOwner);
     this.harmonyShortcutCapture.deactivate(this.harmonyShortcutCaptureOwner);
@@ -1706,7 +2407,6 @@ struct MoonlightStreamPage {
     this.cancelSheetReopen();
     this.pendingSheetMode = 'none';
     this.showSessionSheet = false;
-    this.pendingConnectStageSheet = false;
     this.routeExitAfterSheetDisappear = false;
     this.showModifierPanel = false;
     this.showShortcutPanel = false;
@@ -1714,6 +2414,7 @@ struct MoonlightStreamPage {
     this.clearMoonlightPhysicalKeyboardFocusSchedule();
     this.physicalKeyboardProxyFocused = false;
     this.physicalKeyboardLayoutPromptVisible = false;
+    this.cancelMoonlightSurfaceLeave();
     this.moonlightRemoteSurfaceHovered = false;
     this.moonlightToolbarLocalPointerHovered = false;
     this.moonlightMacCursorWakePending = false;
@@ -1751,7 +2452,7 @@ struct MoonlightStreamPage {
         if (requestGeneration === this.orientationRequestGeneration &&
             orientation !== window.Orientation.UNSPECIFIED) {
           this.orientationApplied = true;
-          this.syncConnectStageSheet();
+          this.syncConnectStage();
         }
         hilog.warn(0x0014, 'MoonlightStreamUi',
           'setPreferredOrientation skipped label=' + label + ' reason=no-context');
@@ -1768,8 +2469,9 @@ struct MoonlightStreamPage {
           requestGeneration, false, Math.max(0, Date.now() - startedAt));
         return;
       }
-      this.orientationApplied = orientation !== window.Orientation.UNSPECIFIED;
-      this.syncConnectStageSheet();
+      this.orientationApplied = orientation !== window.Orientation.UNSPECIFIED ||
+        !moonlightRequestsOrientation(this.isDesktopDevice, this.isPadDevice, this.sessionWindowId);
+      this.syncConnectStage();
       if (orientation !== window.Orientation.UNSPECIFIED) {
         void this.setMoonlightSystemBarsHidden(true, 'orientation-' + label);
       }
@@ -1784,7 +2486,7 @@ struct MoonlightStreamPage {
         // Orientation control is best effort. Do not permanently withhold the
         // surface on a platform/window that declines the preference request.
         this.orientationApplied = true;
-        this.syncConnectStageSheet();
+        this.syncConnectStage();
       }
       hilog.warn(0x0014, 'MoonlightStreamUi',
         'setPreferredOrientation label=' + label + ' failed=' + JSON.stringify(error));
@@ -1996,21 +2698,21 @@ struct MoonlightStreamPage {
         this.moonlightControlFlipY, source, observation,
         this.moonlightVisualFlipX ? 1 : 0, this.moonlightVisualFlipY ? 1 : 0);
       if (observation > 0) {
-        promptAction.showToast({ message: recorded ? '画面状态已写入抓取日志' : '请先开启 Moonlight 日志抓取' });
+        appToast(recorded ? t('moonlight.moonlightstreampage.5b404d', undefined, '画面状态已写入抓取日志', this.i18nRevision) : t('moonlight.moonlightstreampage.2c1ee9', undefined, '请先开启 Moonlight 日志抓取', this.i18nRevision), recorded ? AppToastKind.SUCCESS : AppToastKind.ERROR);
       }
     } catch (_err) {}
   }
 
   private setMoonlightDesktopFlipMode(mode: MoonlightDesktopFlipMode): void {
     if (!this.isDesktopDevice && this.sessionWindowId.length === 0) {
-      promptAction.showToast({ message: '仅鸿蒙 PC Moonlight 会话支持画面翻转', duration: 1800 });
+      appToast(t('moonlight.moonlightstreampage.b784ff', undefined, '仅鸿蒙 PC Moonlight 会话支持画面翻转', this.i18nRevision), AppToastKind.INFO);
       return;
     }
     const normalized: MoonlightDesktopFlipMode = normalizeMoonlightDesktopFlipMode(mode);
     const previousMode: MoonlightDesktopFlipMode = this.moonlightDesktopFlipMode;
     if (!this.desktopFlipStore.save(getContext(this) as common.Context,
       this.routeOwnerScopeFingerprint, this.hostId, normalized)) {
-      promptAction.showToast({ message: '本机画面翻转设置保存失败，未应用更改', duration: 2200 });
+      appToast(t('moonlight.moonlightstreampage.6c066b', undefined, '本机画面翻转设置保存失败，未应用更改', this.i18nRevision), AppToastKind.ERROR);
       return;
     }
     this.cancelActiveMoonlightTouches();
@@ -2018,13 +2720,11 @@ struct MoonlightStreamPage {
     if (!this.adoptMoonlightDesktopFlipMode(normalized, 'user', true)) {
       this.desktopFlipStore.save(getContext(this) as common.Context,
         this.routeOwnerScopeFingerprint, this.hostId, previousMode);
-      promptAction.showToast({ message: '画面翻转提交失败，已保留原设置', duration: 2200 });
+      appToast(t('moonlight.moonlightstreampage.30f181', undefined, '画面翻转提交失败，已保留原设置', this.i18nRevision), AppToastKind.ERROR);
       return;
     }
-    promptAction.showToast({
-      message: normalized === 'reset' ? '画面与控制层已复位' : '翻转设置已保存',
-      duration: 1500
-    });
+    this.refreshMoonlightHostScope();
+    appToast(normalized === 'reset' ? t('moonlight.moonlightstreampage.023b7e', undefined, '画面与控制层已复位', this.i18nRevision) : t('moonlight.moonlightstreampage.b84a1c', undefined, '翻转设置已保存', this.i18nRevision), AppToastKind.SUCCESS);
   }
 
   private submitMoonlightCanvasTransform(): boolean {
@@ -2118,7 +2818,7 @@ struct MoonlightStreamPage {
       this.moonlightCanvasTransformInitialized = false;
       this.moonlightCanvasViewportSnapshot = null;
     }
-    promptAction.showToast({ message: 'Moonlight 画面已恢复适应窗口', duration: 1200 });
+    appToast(t('moonlight.moonlightstreampage.dc0f18', undefined, 'Moonlight 画面已恢复适应窗口', this.i18nRevision), AppToastKind.SUCCESS);
   }
 
   private pollMoonlightSurface(attempt: number): void {
@@ -2167,6 +2867,7 @@ struct MoonlightStreamPage {
       this.clampAndPublishTrackpadCursor();
       if (!this.appInBackground) {
         this.setNativeInputSuspended(false, 'surface_detached');
+        this.refreshNativeInputReadiness();
         void this.prepareMoonlightPipForForeground();
       }
       return;
@@ -2221,14 +2922,12 @@ struct MoonlightStreamPage {
         surfaceId.trim() === '') { return; }
     this.surfaceId = surfaceId;
     try {
-      if (!rdpnapi.setXComponentSurfaceId(
-          surfaceId, this.surfaceWidthPx, this.surfaceHeightPx)) {
+      if (!rdpnapi.setXComponentSurfaceId(surfaceId, this.surfaceWidthPx, this.surfaceHeightPx)) {
         this.recoverMoonlightPresentation('surface-bind-failed');
         return;
       }
       this.nativeSurfaceAttached = true;
-      this.rendererHandle = rdpnapi.initRenderer(
-        this.xcId, this.surfaceWidthPx, this.surfaceHeightPx);
+      this.rendererHandle = rdpnapi.initRenderer(this.xcId, this.surfaceWidthPx, this.surfaceHeightPx);
     } catch (_) {
       this.rendererHandle = -1;
     }
@@ -2240,6 +2939,7 @@ struct MoonlightStreamPage {
     this.rendererSurfaceWidthPx = this.surfaceWidthPx;
     this.rendererSurfaceHeightPx = this.surfaceHeightPx;
     this.bindMoonlightCanvasTransform(this.surfaceWidthPx, this.surfaceHeightPx, rebinding);
+    this.holdMoonlightFrameReveal(!rebinding && !this.firstFrameSeen);
     if (rebinding) {
       const rebound = this.sessionCoordinator.rebindSurfaceForRoute(
         this.hostId, this.appId, this.rendererHandle, surfaceId);
@@ -2262,7 +2962,7 @@ struct MoonlightStreamPage {
     if (!result.accepted) {
       this.phase = 'failed'; this.errorCode = 'internal';
       if (this.pageActive) {
-        promptAction.showToast({ message: '串流启动失败（' + result.code + '）', duration: 2200 });
+        appToast(t('moonlight.moonlightstreampage.d990f2', undefined, '串流启动失败（', this.i18nRevision) + result.code + t('common.punct.close_paren', undefined, '）', this.i18nRevision), AppToastKind.ERROR);
       }
       this.closeMoonlightRoute('stream-start-failed');
       return;
@@ -2273,6 +2973,31 @@ struct MoonlightStreamPage {
     this.sessionCoordinator.setReconnectEnabledForRoute(
       this.hostId, this.appId, this.effectiveSettings.network.autoReconnect &&
       this.effectiveSettings.network.reconnectBudgetMs > 0);
+    this.armCodecFallback();
+  }
+
+  /** An automatically chosen AV1/HEVC stream gets one retry on the next codec if the decoder fails before a frame. */
+  private armCodecFallback(): void {
+    this.codecFallbackEncoded = '';
+    const snapshot: MoonlightEffectiveSettings | null = decodeMoonlightEffectiveSettings(this.effectiveSettingsEncoded);
+    if (snapshot === null) { return; }
+    const fallback: MoonlightEffectiveSettings | null =
+      moonlightCodecFallbackSettings(snapshot, probeMoonlightHardwareDecoderCapabilities());
+    const encoded: string = fallback === null ? '' : encodeMoonlightEffectiveSettings(fallback);
+    if (encoded !== '' && this.sessionCoordinator.armCodecFallbackForRoute(this.hostId, this.appId)) {
+      this.codecFallbackEncoded = encoded;
+    }
+  }
+
+  /** The decoder failed before the first frame: resume once with the next codec. */
+  private applyCodecFallbackIfTriggered(): void {
+    if (!this.sessionCoordinator.takeCodecFallbackForRoute(this.hostId, this.appId)) { return; }
+    const fallback: MoonlightEffectiveSettings | null = decodeMoonlightEffectiveSettings(this.codecFallbackEncoded);
+    this.codecFallbackEncoded = '';
+    if (fallback === null) { return; }
+    this.effectiveSettingsEncoded = encodeMoonlightEffectiveSettings(fallback);
+    this.effectiveSettings = fallback.effective;
+    this.qualityRestartReconnect = true;
   }
 
   private resizeActiveMoonlightRenderer(width: number, height: number): void {
@@ -2316,7 +3041,7 @@ struct MoonlightStreamPage {
         this.surfaceWidthVp > this.surfaceHeightVp);
     const becameReady: boolean = layoutReady && !this.surfaceLayoutReady;
     this.surfaceLayoutReady = layoutReady;
-    this.syncConnectStageSheet();
+    this.syncConnectStage();
     if (!layoutReady) { return; }
     this.resizeActiveMoonlightRenderer(width, height);
     if (becameReady && (!this.streamStartAttempted || this.surfaceSuspended || this.reconnectWindow !== null)) {
@@ -2482,6 +3207,7 @@ struct MoonlightStreamPage {
     this.harmonyShortcutCapture.deactivate(this.harmonyShortcutCaptureOwner);
     if (this.routeTerminated) { return; }
     this.clearMoonlightPhysicalPointerFollow(true);
+    this.moonlightPhysicalMouseButtonsDown = [];
     this.moonlightPhysicalMouseButtonDown = false;
     if (this.recoveryBound) {
       const action: MoonlightSessionRecoveryTerminalAction =
@@ -2570,9 +3296,7 @@ struct MoonlightStreamPage {
         this.requestSessionSurfaceClose(sheetWasVisible);
       } else if (this.pageActive) {
         this.setConnectStageVisible(true);
-        promptAction.showToast({
-          message: '本地串流仍在安全收尾，请稍后再返回', duration: 2400
-        });
+        appToast(t('moonlight.moonlightstreampage.bc500a', undefined, '本地串流仍在安全收尾，请稍后再返回', this.i18nRevision), AppToastKind.INFO);
       }
       return;
     }
@@ -2588,9 +3312,7 @@ struct MoonlightStreamPage {
     if (!presentationStopped) {
       this.terminationBusy = false;
       if (this.pageActive) {
-        promptAction.showToast({
-          message: '系统画中画仍在安全收尾，请稍后重试', duration: 2200
-        });
+        appToast(t('moonlight.moonlightstreampage.717192', undefined, '系统画中画仍在安全收尾，请稍后重试', this.i18nRevision), AppToastKind.INFO);
       }
       return;
     }
@@ -2666,17 +3388,13 @@ struct MoonlightStreamPage {
       }
       if (this.pageActive) {
         if (!stopped) {
-          promptAction.showToast({
-            message: '本地串流仍在安全收尾，已保留恢复记录', duration: 2400
-          });
+          appToast(t('moonlight.moonlightstreampage.86981d', undefined, '本地串流仍在安全收尾，已保留恢复记录', this.i18nRevision), AppToastKind.INFO);
         } else if (action === 'quit' && !hostQuitConfirmed) {
-          promptAction.showToast({
-            message: '主机应用退出结果未确认' +
-              (hostQuitCode === '' ? '' : '（' + hostQuitCode + '）') +
-              '，已保留恢复记录', duration: 2800
-          });
+          appToast(t('moonlight.moonlightstreampage.5aba94', undefined, '主机应用退出结果未确认', this.i18nRevision) +
+              (hostQuitCode === '' ? '' : t('common.punct.open_paren', undefined, '（', this.i18nRevision) + hostQuitCode + t('common.punct.close_paren', undefined, '）', this.i18nRevision)) +
+              t('moonlight.moonlightstreampage.5c9007', undefined, '，已保留恢复记录', this.i18nRevision), AppToastKind.ERROR);
         } else if (action === 'quit') {
-          promptAction.showToast({ message: '主机应用已安全结束', duration: 1600 });
+          appToast(t('moonlight.moonlightstreampage.b0e77f', undefined, '主机应用已安全结束', this.i18nRevision), AppToastKind.SUCCESS);
         }
       }
       if (!stopped) {
@@ -2715,7 +3433,7 @@ struct MoonlightStreamPage {
     try {
       if (!this.routeTerminated) {
         this.requestedTerminalAction = 'disconnect';
-        this.recoveryRuntime.requestTerminal('disconnect', Date.now());
+        if (this.recoveryBound) { this.recoveryRuntime.requestTerminal('disconnect', Date.now()); }
         this.sessionCoordinator.setReconnectEnabledForRoute(
           this.hostId, this.appId, false);
         this.closeMoonlightRoute(reason);
@@ -2727,7 +3445,61 @@ struct MoonlightStreamPage {
     }
   }
 
+  private frameMotionEnabled(): boolean {
+    try {
+      const prefs = preferences.getPreferencesSync(getContext(this), { name: 'RemoteDesktopAppPrefs' });
+      return prefs.getSync(REMOTE_FRAME_MOTION_ENABLED_KEY, REMOTE_FRAME_MOTION_DEFAULT_ENABLED) as boolean;
+    } catch (_error) {
+      return REMOTE_FRAME_MOTION_DEFAULT_ENABLED;
+    }
+  }
+
+  private holdMoonlightFrameReveal(freshStream: boolean): void {
+    this.frameRevealHeldHandle = -1;
+    this.frameRevealWanted = false;
+    if (this.rendererHandle <= 0 ||
+      !remoteFrameMotionHoldsFirstFrame(this.frameMotionEnabled(), freshStream, this.renderPreservedInPip)) {
+      return;
+    }
+    this.frameRevealWanted = true;
+    this.tryHoldMoonlightFrameReveal();
+  }
+
+  /** The renderer takes the cover only once its session exists, which is after the page made it: tried until then. */
+  private tryHoldMoonlightFrameReveal(): void {
+    if (!this.frameRevealWanted || this.rendererHandle <= 0) { return; }
+    if (rdpnapi.holdRendererFrameReveal(this.rendererHandle)) {
+      this.frameRevealWanted = false;
+      this.frameRevealHeldHandle = this.rendererHandle;
+    }
+  }
+
+  private startMoonlightFrameReveal(): void {
+    const handle: number = this.frameRevealHeldHandle;
+    this.frameRevealHeldHandle = -1;
+    if (handle <= 0) {
+      return;
+    }
+    if (handle !== this.rendererHandle) {
+      rdpnapi.cancelRendererFrameMotion(handle);
+      return;
+    }
+    const origin: RemoteFrameMotionOrigin = remoteFrameMotionRandomOrigin(Math.random(), Math.random());
+    const started: boolean = rdpnapi.startRendererFrameReveal(handle, origin.x, origin.y, true);
+    hilog.info(0x0014, 'MoonlightStreamUi', 'frame-motion reveal origin=%{public}s started=%{public}s',
+      origin.x.toFixed(2) + ',' + origin.y.toFixed(2), started ? '1' : '0');
+  }
+
+  private cancelMoonlightFrameReveal(): void {
+    const handle: number = this.frameRevealHeldHandle;
+    this.frameRevealHeldHandle = -1;
+    if (handle > 0) {
+      rdpnapi.cancelRendererFrameMotion(handle);
+    }
+  }
+
   private destroyMoonlightRenderer(): void {
+    this.frameRevealHeldHandle = -1;
     this.clearMoonlightPhysicalPointerFollow(true);
     const handle: number = this.rendererHandle;
     this.rendererHandle = -1;
@@ -2840,6 +3612,7 @@ struct MoonlightStreamPage {
   private applyMoonlightAbilityBackground(isBackground: boolean): void {
     if (!isBackground && !this.sessionViewVisible) { return; }
     const changed: boolean = this.appInBackground !== isBackground;
+    if (isBackground && changed) { this.sessionViewVisibilityGeneration++; }
     this.appInBackground = isBackground;
     if (isBackground) {
       HarmonySystemKeyCapture.getInstance().deactivate(this.harmonyShortcutCaptureOwner);
@@ -2891,8 +3664,8 @@ struct MoonlightStreamPage {
   }
 
   private presentationLeaseCurrent(lease: RemoteSessionServiceLease): boolean {
-    return remoteSessionServiceLeaseEquals(this.presentationLease, lease) &&
-      this.routeLeaseValid() && !this.routeTerminated;
+    return remoteSessionServiceLeaseEquals(this.presentationLease, lease) && !this.routeTerminated &&
+      this.routeLeaseValid();
   }
 
   private moonlightBackgroundInfo(hasVideo: boolean): RemoteSessionBgInfo {
@@ -2979,6 +3752,7 @@ struct MoonlightStreamPage {
     this.renderPreservedInPip = pipPreserved;
     if (!pipPreserved) {
       await pipService.stop(presentationLease);
+      if (lifecycleGeneration !== this.pipLifecycleGeneration || !this.appInBackground || this.routeTerminated) { return; }
       if (!this.suspendMoonlightRendererForBackground('pip-unavailable')) {
         this.recoverMoonlightPresentation('background-surface-suspend-failed');
       }
@@ -3036,13 +3810,9 @@ struct MoonlightStreamPage {
     this.nativeSurfaceAttached = false;
 
     try {
-      if (!rdpnapi.setXComponentSurfaceId(
-          surface.surfaceId, surface.surfaceWidth, surface.surfaceHeight)) {
-        return false;
-      }
+      if (!rdpnapi.setXComponentSurfaceId(surface.surfaceId, surface.surfaceWidth, surface.surfaceHeight)) { return false; }
       this.nativeSurfaceAttached = true;
-      this.rendererHandle = rdpnapi.initRenderer(
-        this.xcId, surface.surfaceWidth, surface.surfaceHeight);
+      this.rendererHandle = rdpnapi.initRenderer(this.xcId, surface.surfaceWidth, surface.surfaceHeight);
     } catch (_) {
       this.rendererHandle = -1;
     }
@@ -3066,7 +3836,7 @@ struct MoonlightStreamPage {
     this.surfaceSuspended = false;
     const frameReady: boolean = await this.waitForMoonlightPipFrame(
       surface.surfaceId, operationGeneration, lifecycleGeneration, presentationLease);
-    if (!frameReady) {
+    if (!frameReady || !pipService.isOperationCurrent(operationGeneration, presentationLease)) {
       this.suspendMoonlightRendererForBackground('pip-first-frame-timeout');
       return false;
     }
@@ -3135,7 +3905,8 @@ struct MoonlightStreamPage {
     const lifecycleGeneration: number = ++this.pipLifecycleGeneration;
     this.foregroundRestoreInProgress = true;
     this.pipTransferInProgress = false;
-    await this.stopMoonlightBackgroundTask();
+    // Keep the connection task for the whole stream; in front only the audio mode is dropped.
+    void this.startMoonlightBackgroundTask(false);
     const pipStopped: boolean = await this.stopMoonlightBackgroundPresentation();
     if (lifecycleGeneration !== this.pipLifecycleGeneration || this.routeTerminated ||
         this.appInBackground) {
@@ -3147,8 +3918,6 @@ struct MoonlightStreamPage {
       this.scheduleMoonlightPipRestoreRetry();
       return;
     }
-    this.clearPipRestoreTimer();
-    this.pipRestoreAttempt = 0;
     if (this.renderPreservedInPip || this.pipSurfaceId !== '') {
       if (!this.suspendMoonlightRendererForBackground('foreground-pip-release')) {
         this.foregroundRestoreInProgress = false;
@@ -3159,6 +3928,8 @@ struct MoonlightStreamPage {
     this.renderPreservedInPip = false;
     this.pipSurfaceId = '';
     this.foregroundRestoreInProgress = false;
+    this.clearPipRestoreTimer();
+    this.pipRestoreAttempt = 0;
     if (this.audioPausedForBackground) {
       const resumed = this.sessionCoordinator.setAudioPausedForRoute(
         this.hostId, this.appId, false);
@@ -3187,7 +3958,7 @@ struct MoonlightStreamPage {
     this.pipRestoreAttempt += 1;
     if (this.pipRestoreAttempt > 6) {
       this.setSurfaceRecovering(true);
-      promptAction.showToast({ message: '画中画尚未释放，连接已保留；返回画面后可重试', duration: 2200 });
+      appToast(t('moonlight.moonlightstreampage.097282', undefined, '画中画尚未释放，连接已保留；返回画面后可重试', this.i18nRevision), AppToastKind.ERROR);
       return;
     }
     this.pipRestoreTimer = setTimeout((): void => {
@@ -3203,9 +3974,12 @@ struct MoonlightStreamPage {
     }
   }
 
-  private async startMoonlightBackgroundTask(hasVideo: boolean = false): Promise<void> {
-    if (!this.pageActive || !this.appInBackground || this.routeTerminated ||
-        this.nativeSessionId <= 0) {
+  /**
+   * The task is held for the whole stream and asked for in the foreground: a start first requested
+   * from the background can be refused and then the process is frozen with the stream in it.
+   */
+  private async startMoonlightBackgroundTask(hasVideo: boolean = false, fromSnapshot: boolean = false): Promise<void> {
+    if (!this.pageActive || this.routeTerminated || this.nativeSessionId <= 0) {
       return;
     }
     const generation: number = ++this.backgroundTaskGeneration;
@@ -3216,13 +3990,21 @@ struct MoonlightStreamPage {
     const info: RemoteSessionBgInfo = this.moonlightBackgroundInfo(hasVideo);
     const service: RemoteSessionBackgroundTaskService =
       RemoteSessionBackgroundTaskService.getInstance();
+    // The member is registered from here on; a refusal is the coordinator's to retry.
+    if (fromSnapshot) { this.snapshotTaskSessionId = info.sessionId; }
     const started: boolean = await service.startSessionTask(context, info);
-    if (generation !== this.backgroundTaskGeneration || !this.pageActive ||
-        !this.appInBackground || this.routeTerminated) {
-      // Foreground/close already removes the member synchronously. A late start must not remove a newer background registration.
+    if (generation !== this.backgroundTaskGeneration || !this.pageActive || this.routeTerminated) {
+      // Close already removes the member synchronously. A late start must not remove a newer registration.
+      if (fromSnapshot && this.snapshotTaskSessionId === info.sessionId) { this.snapshotTaskSessionId = -1; }
       return;
     }
     this.backgroundTaskStarted = started;
+    const retired: number = this.retiredBackgroundSessionId;
+    if (retired > 0 && retired !== info.sessionId) {
+      // The reconnected stream now holds its own member: the replaced stream's member can go.
+      this.retiredBackgroundSessionId = -1;
+      await service.stopSessionTask(context, retired, 'moonlight');
+    }
   }
 
   private async startMoonlightLiveView(hasVideo: boolean): Promise<void> {
@@ -3300,14 +4082,18 @@ struct MoonlightStreamPage {
       this.backgroundTaskStarted = false;
       return;
     }
+    const retired: number = this.retiredBackgroundSessionId;
+    this.retiredBackgroundSessionId = -1;
+    if (retired > 0 && retired !== this.nativeSessionId) {
+      await RemoteSessionBackgroundTaskService.getInstance().stopSessionTask(context, retired, 'moonlight');
+    }
     await RemoteSessionBackgroundTaskService.getInstance().stopSessionTask(context, this.nativeSessionId, 'moonlight');
     this.backgroundTaskStarted = false;
   }
 
   private async prepareMoonlightPipForForeground(): Promise<void> {
     if (this.pipPrepareInFlight || this.appInBackground || this.routeTerminated) { return; }
-    const presentationLease: RemoteSessionServiceLease | null =
-      this.currentMoonlightPresentationLease();
+    const presentationLease: RemoteSessionServiceLease | null = this.currentMoonlightPresentationLease();
     if (presentationLease === null) { return; }
     const pipService: RemoteSessionPipService = RemoteSessionPipService.getInstance();
     if (this.pipPrepared && pipService.isPrepared(presentationLease)) {
@@ -3350,7 +4136,7 @@ struct MoonlightStreamPage {
         },
         (surface: RemoteSessionPipSurface): void => {
           this.handleMoonlightPipSurfaceChanged(surface, presentationLease);
-        }, restoreTarget);
+        }, restoreTarget, null);
       if (lifecycleGeneration === this.pipLifecycleGeneration && !this.appInBackground &&
           !this.routeTerminated && this.presentationLeaseCurrent(presentationLease)) {
         this.pipPrepared = prepared;
@@ -3375,7 +4161,7 @@ struct MoonlightStreamPage {
     }
     if (!this.pipAvailable() || !this.pipPrepared ||
         this.appInBackground || this.routeTerminated) {
-      promptAction.showToast({ message: '当前设备未能准备画中画', duration: 1800 });
+      appToast(t('moonlight.moonlightstreampage.2135e6', undefined, '当前设备未能准备画中画', this.i18nRevision), AppToastKind.ERROR);
       return;
     }
     try {
@@ -3383,7 +4169,7 @@ struct MoonlightStreamPage {
         this.getUIContext().getHostContext() as common.UIAbilityContext;
       await context.moveAbilityToBackground();
     } catch (err) {
-      promptAction.showToast({ message: '进入画中画失败', duration: 1800 });
+      appToast(t('moonlight.moonlightstreampage.b8d499', undefined, '进入画中画失败', this.i18nRevision), AppToastKind.ERROR);
       hilog.warn(0x0014, 'MoonlightStreamUi',
         'moveAbilityToBackground failed: ' + JSON.stringify(err));
     }
@@ -3514,6 +4300,7 @@ struct MoonlightStreamPage {
 
   private beginReconnectFromSnapshot(): void {
     if (!this.pageActive || this.routeTerminated) { return; }
+    this.applyCodecFallbackIfTriggered();
     if (this.reconnectWindow !== null && !this.reconnectRuntimeLaunched &&
         (this.reconnectInFlight || this.reconnectTimer >= 0)) {
       return;
@@ -3522,8 +4309,11 @@ struct MoonlightStreamPage {
     this.setNativeInputSuspended(true, 'reconnect_started');
     this.presentationTeardown = this.stopMoonlightBackgroundPresentation()
       .catch((_error: Error): boolean => false);
-    // Release the old member before invalidating its exact native identity.
-    void this.stopMoonlightBackgroundTask();
+    // Keep the old member until the reconnected stream holds its own: releasing first would leave a
+    // stream reconnecting in the background with no task, and a new request there can be refused.
+    if (this.nativeSessionId > 0) { this.retiredBackgroundSessionId = this.nativeSessionId; }
+    this.backgroundTaskGeneration += 1;
+    this.backgroundTaskStarted = false;
     this.nativeSessionId = -1;
     this.surfaceRecoveryGeneration += 1;
     this.clearSurfaceRecoveryTimer();
@@ -3544,8 +4334,10 @@ struct MoonlightStreamPage {
 
     this.reconnectGeneration += 1;
     const window: MoonlightReconnectWindow = createMoonlightReconnectWindow(
-      this.effectiveSettings.network.autoReconnect,
-      this.effectiveSettings.network.reconnectBudgetMs,
+      this.effectiveSettings.network.autoReconnect || this.qualityRestartReconnect,
+      this.qualityRestartReconnect ?
+        Math.max(30000, this.effectiveSettings.network.reconnectBudgetMs) :
+        this.effectiveSettings.network.reconnectBudgetMs,
       Date.now(), this.reconnectGeneration);
     this.reconnectWindow = window;
     this.reconnectRuntimeLaunched = false;
@@ -3696,8 +4488,14 @@ struct MoonlightStreamPage {
       launchConfiguration = moonlightLaunchConfiguration(this.effectiveSettings, 0, 0,
         decoderCapability.maxWidth, decoderCapability.maxHeight);
     }
-    const result: MoonlightHostServiceResult = await this.hostService.resume(
+    let result: MoonlightHostServiceResult = await this.hostService.resume(
       context, this.numericAppId, launchConfiguration);
+    if (this.reconnectMayLaunch && result.code === 'action_rejected' && result.nativeResult !== null &&
+        result.nativeResult.preflightTruth === 'confirmed' && !result.nativeResult.mutationMayHaveBeenSent) {
+      // The host restarted and nothing runs there any more. Only a person asking to reconnect starts it again:
+      // automatic attempts must not reopen a game that was closed on the host.
+      result = await this.hostService.launch(context, this.numericAppId, launchConfiguration);
+    }
     if (!this.pageActive || this.routeTerminated ||
         !moonlightReconnectWindowIsCurrent(this.reconnectWindow, generation) ||
         !CloudStore.getInstance().isLeaseCurrent(lease) ||
@@ -3709,6 +4507,8 @@ struct MoonlightStreamPage {
       return;
     }
     if (!result.ok || result.nativeResult === null) {
+      hilog.warn(0x0014, 'MoonlightStreamUi', 'reconnect attempt=%{public}d code=%{public}s',
+        decision.attemptNumber, result.code);
       this.hostService.disposeOwner(ownerToken);
       this.reconnectInFlight = false;
       this.detachSurfaceAndDestroyMoonlightRenderer();
@@ -3754,6 +4554,8 @@ struct MoonlightStreamPage {
   }
 
   private finishReconnect(): void {
+    this.qualityRestartReconnect = false;
+    this.reconnectMayLaunch = false;
     this.reconnectWaiting = false;
     this.reconnectGeneration += 1;
     this.reconnectWindow = null;
@@ -3765,9 +4567,13 @@ struct MoonlightStreamPage {
     }
   }
 
-  private reconnectWaiting: boolean = false;
+  @State reconnectWaiting: boolean = false;
+  /** The user asked to reconnect, so an app that is no longer running on the host may be started again. */
+  private reconnectMayLaunch: boolean = false;
 
   private giveUpReconnect(generation: number, reason: string): void {
+    hilog.warn(0x0014, 'MoonlightStreamUi', 'reconnect gave up reason=%{public}s', reason);
+    this.qualityRestartReconnect = false;
     if (!moonlightReconnectWindowIsCurrent(this.reconnectWindow, generation)) { return; }
     if (reason === 'reconnect-owner-or-trust-changed') {
       this.closeMoonlightRoute(reason);
@@ -3781,7 +4587,7 @@ struct MoonlightStreamPage {
     this.errorCode = 'network_unreachable';
     this.setConnectStageVisible(true);
     if (this.pageActive) {
-      promptAction.showToast({ message: '连接恢复暂未成功，会话已保留；可重试或主动断开', duration: 2200 });
+      appToast(t('moonlight.moonlightstreampage.cd4313', undefined, '连接恢复暂未成功，会话已保留；可重试或主动断开', this.i18nRevision), AppToastKind.ERROR);
     }
   }
 
@@ -3806,6 +4612,11 @@ struct MoonlightStreamPage {
       this.controllerReady = this.inputReady && source.controllerReady;
       this.physicalControllerPathReady = this.inputReady &&
         source.physicalControllerReady;
+      if (this.physicalControllerPathReady && !this.controllerCapabilitiesLogged) {
+        this.controllerCapabilitiesLogged = true;
+        this.watchMoonlightPads();
+        logMoonlightControllerCapabilities();
+      }
       if (this.inputReady) {
         // A crash-recovery reset is a one-shot admission boundary. A later
         // same-process network reconnect gets a fresh common-c session but
@@ -3859,7 +4670,7 @@ struct MoonlightStreamPage {
     if (pressed && this.moonlightModalOwnsInput() && !this.sessionInputOwner.actionAllowed()) { return false; }
     if (!this.nativeInputAvailable() || !Number.isSafeInteger(keyCode) || keyCode < 0) { return false; }
     try {
-      return rdpnapi.moonlightSendKey({
+      const accepted: boolean = rdpnapi.moonlightSendKey({
         launchKey: {
           requestId: this.launchKey.requestId,
           generation: this.launchKey.generation,
@@ -3869,6 +4680,7 @@ struct MoonlightStreamPage {
         pressed: pressed,
         normalizedToUsLayout: true
       });
+      return accepted;
     } catch (_) { return false; }
   }
 
@@ -3894,13 +4706,14 @@ struct MoonlightStreamPage {
   }
 
   private openMoonlightKeyboard(automatic: boolean = false): void {
+    // A manual open must not inherit an isolated helper state.
     if (!automatic && !this.keyboardOpen) {
       this.textHelperEditable = !this.textHelperKnownNonEditable;
       if (this.remoteTextInput.snapshot()?.source !== 'hostHelper') { this.textHelperHadExactFocus = false; }
     }
     if (this.keyboardOpen || this.keyboardImeActive) { return; }
     if (!this.inputReady || this.routeTerminated) {
-      promptAction.showToast({ message: '键盘输入尚未就绪', duration: 1600 });
+      appToast(t('moonlight.moonlightstreampage.fd5c93', undefined, '键盘输入尚未就绪', this.i18nRevision), AppToastKind.ERROR);
       return;
     }
     this.closeMoonlightModifierSurfaces('open-keyboard');
@@ -3992,6 +4805,7 @@ struct MoonlightStreamPage {
     if (!this.keyboardFocusBarrier.replaying()) { this.keyboardFocusBarrier.cancel(); }
     this.keyboardRetiredKeyOwner = this.moonlightHardwareKeyOwner();
     this.keyboardEditorEpoch++;
+    this.keyboardPreviewUnits = 0;
     this.clearMoonlightVirtualKeyboardFocusSchedule();
     if (this.keyboardCommandPumpTimer >= 0) {
       clearTimeout(this.keyboardCommandPumpTimer);
@@ -4185,26 +4999,11 @@ struct MoonlightStreamPage {
     return remoteVirtualKeyboardIntent(this.remoteKeyboardInputIntent, false, false);
   }
 
-  private remoteTextHelperProfile(): RemoteTextHelperProfile | null {
-    const view = this.localViewService.loadHost(this.hostId, Date.now());
-    return view.host === null ? null : remoteTextMoonlightProfile(view.host, this.appId, this.appId);
-  }
-
   private moonlightTextInputWindowActive(): boolean {
     return this.harmonyShortcutWindowFocusKnown && this.harmonyShortcutWindowActive && !this.harmonyShortcutWindowMinimized;
   }
 
-  private remoteTextHelperOwner(): RemoteTextOwner | null {
-    return this.pageActive && this.moonlightTextInputWindowActive() && !this.appInBackground && !this.moonlightModalOwnsInput() && this.moonlightVirtualInputActive() && this.nativeInputAvailable() ? this.currentMoonlightTextOwner() : null;
-  }
-
-  private startRemoteTextHelperWatch(): void {
-    if (this.textHelperWatchTimer >= 0) { clearInterval(this.textHelperWatchTimer); }
-    this.textHelperWatchTimer = setInterval((): void => this.syncRemoteTextHelper(), 400);
-  }
-
   private stopRemoteTextHelperWatch(): void {
-    if (this.textHelperWatchTimer >= 0) { clearInterval(this.textHelperWatchTimer); this.textHelperWatchTimer = -1; }
     this.stopRemoteTextHelper();
   }
 
@@ -4226,7 +5025,6 @@ struct MoonlightStreamPage {
   }
 
   private stopRemoteTextHelper(): void {
-    const old = this.textHelper; this.textHelper = null; old?.close();
     this.isolateRemoteTextHelperInput();
     this.textHelperDesktopBinding = ''; this.remoteTextInput.bindDesktop('');
     this.textHelperKnownNonEditable = false;
@@ -4240,64 +5038,6 @@ struct MoonlightStreamPage {
       sameRemoteTextOwner(current, this.textHelperInputOwner)) { return true; }
     this.isolateRemoteTextHelperInput();
     return false;
-  }
-
-  private syncRemoteTextHelper(): void {
-    const owner = this.remoteTextHelperOwner();
-    if (owner === null || (this.remoteKeyboardAutoPolicy !== 'smart' && !this.keyboardOpen)) {
-      if (this.textHelper !== null) { this.stopRemoteTextHelper(); } return;
-    }
-    if (this.textHelper?.active() === true) { return; }
-    if (remoteTextNow() < this.textHelperRetryAt) { return; }
-    this.stopRemoteTextHelper();
-    const profile = this.remoteTextHelperProfile(); if (profile === null) { return; }
-    try {
-      const helper = new RemoteTextHelperRuntime(owner, profile,
-        (): RemoteTextOwner | null => this.remoteTextHelperOwner(),
-        (): RemoteTextHelperProfile | null => this.remoteTextHelperProfile(),
-        (binding: string): void => {
-          if (this.textHelper !== helper) { return; }
-          this.textHelperDesktopBinding = binding;
-          this.remoteTextInput.bindDesktop(binding);
-          const boundOwner = this.currentMoonlightTextOwner(); if (boundOwner !== null) { this.remoteTextInput.setOwner(boundOwner); }
-        }, (snapshot: RemoteTextHelperSnapshot): void => {
-          if (this.textHelper !== helper) { return; }
-          this.onRemoteTextHelperSnapshot(snapshot);
-        }, (reason: string): void => {
-          if (this.textHelper !== helper) { return; }
-          this.isolateRemoteTextHelperInput();
-          this.textHelperStatus = reason; this.textHelperRetryAt = remoteTextNow() + (reason === 'unconfigured' ? 10000 : 2000);
-          if (this.keyboardOpen) { this.submitMoonlightCanvasTransform(); }
-        }, (): number => this.remoteTextInput.generation());
-      this.textHelper = helper; this.textHelperStatus = 'connecting';
-      void helper.start(getContext(this) as common.Context);
-    } catch (_error) { this.textHelperRetryAt = remoteTextNow() + 2000; }
-  }
-
-  private onRemoteTextHelperSnapshot(snapshot: RemoteTextHelperSnapshot): void {
-    const prior = this.remoteTextInput.snapshot();
-    this.textHelperStatus = snapshot.reason;
-    this.textHelperKnownNonEditable = snapshot.available && snapshot.reason === 'no-editable-focus';
-    if (snapshot.target === null) {
-      this.isolateRemoteTextHelperInput();
-      if (this.keyboardOpen) { this.submitMoonlightCanvasTransform(); }
-      return;
-    }
-    this.textHelperEditable = true; this.textHelperHadExactFocus = true;
-    if (prior !== null && prior.source === 'hostHelper' && prior.focusToken !== snapshot.target.focusToken && this.keyboardImeActive) {
-      this.keyboardCommandQueue.clear();
-      void inputMethod.getController().stopInputSession().catch((): void => {});
-      this.dismissMoonlightKeyboard();
-      promptAction.showToast({ message: '远端输入焦点已变化，请重新打开键盘', duration: 1800 });
-    }
-    const current = this.currentMoonlightTextOwner();
-    if (current === null) { return; }
-    this.remoteTextInput.setOwner(current);
-    if (!this.remoteTextInput.acceptTarget(snapshot.target)) { return; }
-    this.textHelperInputOwner = this.remoteTextInput.snapshot()?.owner ?? null;
-    this.keyboardAvoidanceInitial = prior === null || prior.focusToken !== snapshot.target.focusToken;
-    if (this.keyboardOpen) { this.submitMoonlightCanvasTransform(); }
-    this.scheduleMoonlightKeyboardAutoOpen('verified-focus');
   }
 
   private currentMoonlightTextOwner(): RemoteTextOwner | null {
@@ -4375,7 +5115,8 @@ struct MoonlightStreamPage {
   }
 
   private drainMoonlightCommittedIme(): boolean {
-    if (!this.remoteTextHelperInputCurrent()) { return false; }
+    // Text for a helper target that is no longer current is dropped; the focus change itself may proceed.
+    if (!this.remoteTextHelperInputCurrent()) { this.keyboardCommandQueue.clear(); return true; }
     return this.keyboardCommandQueue.drainBeforeFocusChange(this.keyboardImeGeneration,
       this.nativeInputAvailable(), (command: RemoteImeCommand): boolean => {
         if (command.kind === RemoteImeCommandKind.TEXT) {
@@ -4409,7 +5150,9 @@ struct MoonlightStreamPage {
       const owner: RemoteTextOwner | null = this.currentMoonlightTextOwner();
       if (owner === null) { return false; }
       this.clearMoonlightKeyboardAutoOpen();
-      this.keyboardFocusBarrier.begin((): Promise<boolean> => inputMethod.getController().stopInputSession(),
+      const generation: number = this.remoteTextInput.generation();
+      this.keyboardFocusBarrier.begin((): Promise<boolean> =>
+        stopRemoteImeSession((): Promise<boolean> => inputMethod.getController().stopInputSession()),
         (): boolean => {
           const current: RemoteTextOwner | null = this.currentMoonlightTextOwner();
           return current !== null && sameRemoteTextOwner(owner, current) && this.pageActive && !this.appInBackground &&
@@ -4424,8 +5167,17 @@ struct MoonlightStreamPage {
           } else if (!success) {
             this.neutralizeMoonlightBarrierKeys();
             this.resetTrackpadGesture(false);
-            promptAction.showToast({ message: '输入法切换未完成，请确认候选后重试', duration: 1800 });
+            const reason: string = this.keyboardFocusBarrier.failureReason();
+            recordRemoteInputEvent('remote_text_focus', 'failed', reason, generation);
+            // Only a candidate still being composed blocks the tap; other failures are recorded, not announced.
+            if (reason === 'stop-failed') {
+              appToast(t('moonlight.moonlightstreampage.c87bfb', undefined, '输入法切换未完成，请确认候选后重试', this.i18nRevision), AppToastKind.ERROR);
+            }
           }
+        }, (): boolean => {
+          if (this.keyboardPreviewUnits > 0) { return false; }
+          recordRemoteInputEvent('remote_text_focus', 'skipped', 'stop-bypassed', generation);
+          return true;
         });
       return pointer;
     }
@@ -4504,7 +5256,7 @@ struct MoonlightStreamPage {
     }
     if (!accepted) {
       this.flushInput('ime-dispatch-failed');
-      promptAction.showToast({ message: '远端未接收输入，请重新打开键盘', duration: 1800 });
+      appToast(t('moonlight.moonlightstreampage.ea977b', undefined, '远端未接收输入，请重新打开键盘', this.i18nRevision), AppToastKind.ERROR);
       this.resetMoonlightImeSession('dispatch-failed');
       this.clearMoonlightKeyboardAutoOpen();
       this.restoreMoonlightKeyboardAvoidMode();
@@ -4520,16 +5272,29 @@ struct MoonlightStreamPage {
 
   private sendMoonlightImeKeyStroke(stroke: MoonlightImeKeyStroke): boolean {
     let accepted: boolean = true;
-    if (stroke.shift) {
+    // A Shift held on a physical keyboard already covers the stroke, and stays down after it.
+    const shiftHeld: boolean = this.keyboardHardwareKeys.heldModifiers(this.moonlightHardwareKeyOwner())
+      .some((code: number): boolean => code === KeyCode.KEYCODE_SHIFT_LEFT || code === KeyCode.KEYCODE_SHIFT_RIGHT);
+    const pressShift: boolean = stroke.shift && !shiftHeld;
+    if (pressShift) {
       accepted = this.sendMoonlightKey(MOONLIGHT_KEYCODE_SHIFT_LEFT, true) && accepted;
     }
     accepted = this.sendMoonlightKey(stroke.keyCode, true) && accepted;
     accepted = this.sendMoonlightKey(stroke.keyCode, false) && accepted;
-    if (stroke.shift) {
+    if (pressShift) {
       // Always attempt the release even if a preceding dispatch failed. The
       // native keyboard mapper then remains neutral for the recovery flush.
       accepted = this.sendMoonlightKey(MOONLIGHT_KEYCODE_SHIFT_LEFT, false) && accepted;
     }
+    return accepted;
+  }
+
+  /** Text is refused while a modifier is down (a Shift held for Chinese punctuation): lift it, send, press it again. */
+  private sendMoonlightTextBetweenModifiers(text: string): boolean {
+    const held: Array<number> = this.keyboardHardwareKeys.heldModifiers(this.moonlightHardwareKeyOwner());
+    for (let index: number = held.length - 1; index >= 0; index--) { this.sendMoonlightKey(held[index], false); }
+    const accepted: boolean = this.sendMoonlightText(text);
+    for (const code of held) { this.sendMoonlightKey(code, true); }
     return accepted;
   }
 
@@ -4547,14 +5312,14 @@ struct MoonlightStreamPage {
         continue;
       }
       if (utf8Fallback.length > 0) {
-        if (!this.sendMoonlightText(utf8Fallback)) { return false; }
+        if (!this.sendMoonlightTextBetweenModifiers(utf8Fallback)) { return false; }
         utf8Fallback = '';
       }
       if (!this.sendMoonlightImeKeyStroke(stroke)) { return false; }
       asciiStrokes += 1;
     }
     const accepted: boolean = utf8Fallback.length === 0 ||
-      this.sendMoonlightText(utf8Fallback);
+      this.sendMoonlightTextBetweenModifiers(utf8Fallback);
     hilog.debug(0x0014, 'MoonlightStreamUi',
       'ime route asciiStrokes=' + asciiStrokes.toString() +
       ' utf8Units=' + utf8Units.toString() +
@@ -4577,7 +5342,7 @@ struct MoonlightStreamPage {
     }
     if (!this.nativeInputAvailable()) { return false; }
     try {
-      return rdpnapi.moonlightSendPointer({
+      const accepted: boolean = rdpnapi.moonlightSendPointer({
         launchKey: {
           requestId: this.launchKey.requestId,
           generation: this.launchKey.generation,
@@ -4598,6 +5363,7 @@ struct MoonlightStreamPage {
         horizontal: request.horizontal,
         scrollAmount: request.scrollAmount
       });
+      return accepted;
     } catch (_) { return false; }
   }
 
@@ -4854,18 +5620,29 @@ struct MoonlightStreamPage {
    */
   private moonlightScrollUnits(units: number, horizontal: boolean, gesture: boolean): number {
     const state: RemoteScrollState = horizontal ? this.moonlightScrollStateH : this.moonlightScrollStateV;
-    const step: RemoteScrollStep = accumulateRemoteScroll(units, 'units', state, Date.now(), gesture);
+    // Sunshine on a Mac divides each event by 120 and drops the rest, so only whole notches may be sent to it.
+    const whole: boolean = this.moonlightMacHost();
+    const step: RemoteScrollStep = accumulateRemoteScroll(units, whole ? 'notches' : 'units', state, Date.now(), gesture);
     if (horizontal) { this.moonlightScrollStateH = step.state; } else { this.moonlightScrollStateV = step.state; }
     // The wire field is a signed 16-bit amount.
-    return Math.max(-32768, Math.min(32767, step.amount));
+    return Math.max(-32768, Math.min(32767, whole ? step.amount * MOONLIGHT_HIGH_RES_WHEEL_DETENT : step.amount));
+  }
+
+  private moonlightMacHost(): boolean {
+    return this.physicalKeyboardLayout === RemoteKeyboardLayout.MACOS;
   }
 
   private sendTrackpadScroll(deltaX: number, deltaY: number): boolean {
     this.flushPendingTrackpadPointer();
-    const horizontal: boolean = Math.abs(deltaX) > Math.abs(deltaY);
-    const raw: number = horizontal ? deltaX : deltaY;
+    // Both axes, as a diagonal swipe means them; a nearly straight one keeps only its own.
+    const axes: TouchpadAxes = filterTouchpadAxes(deltaX, deltaY);
+    const vertical: boolean = this.sendTrackpadScrollAxis(axes.y, false);
+    return this.sendTrackpadScrollAxis(axes.x, true) && vertical;
+  }
+
+  private sendTrackpadScrollAxis(raw: number, horizontal: boolean): boolean {
     if (!Number.isFinite(raw) || raw === 0) { return true; }
-    const units: number = -raw * MOONLIGHT_TOUCHPAD_WHEEL_GAIN *
+    const units: number = -raw * (this.moonlightMacHost() ? MOONLIGHT_MAC_TOUCHPAD_WHEEL_GAIN : MOONLIGHT_TOUCHPAD_WHEEL_GAIN) *
       normalizeRemoteWheelSpeed(this.moonlightWheelSpeed) / 100;
     const amount: number = this.moonlightScrollUnits(
       applyRemoteWheelDirection(units, this.moonlightReverseWheel), horizontal, true);
@@ -4995,18 +5772,18 @@ struct MoonlightStreamPage {
     if (this.setVirtualControllerMode(false, false)) {
       this.controllerEditing = false;
       this.showController = false;
-      promptAction.showToast({ message: '控制器输入拥塞，已安全复位', duration: 1800 });
+      appToast(t('moonlight.moonlightstreampage.ab3c36', undefined, '手柄输入拥塞，已安全复位', this.i18nRevision), AppToastKind.INFO);
       return;
     }
     this.setNativeInputSuspended(true, 'overlay_opened');
-    promptAction.showToast({ message: '控制器正在安全释放，请稍后重试', duration: 1800 });
+    appToast(t('moonlight.moonlightstreampage.bf9bf2', undefined, '手柄正在安全释放，请稍后重试', this.i18nRevision), AppToastKind.INFO);
   }
 
   private closeVirtualController(): void {
     this.flushInput('controller_close');
     if (!this.setVirtualControllerMode(false, false)) {
       this.setNativeInputSuspended(true, 'overlay_opened');
-      promptAction.showToast({ message: '控制器正在安全释放，请稍后重试', duration: 1800 });
+      appToast(t('moonlight.moonlightstreampage.bf9bf2', undefined, '手柄正在安全释放，请稍后重试', this.i18nRevision), AppToastKind.INFO);
       return;
     }
     this.controllerEditing = false;
@@ -5082,7 +5859,42 @@ struct MoonlightStreamPage {
     this.publishTrackpadCursor();
   }
 
+  private touchpadGestureScheme(): TouchpadGestureScheme {
+    return normalizeTouchpadGestureScheme(this.touchpadGestureSchemeValue);
+  }
+
+  private clearTrackpadHoldTimer(): void {
+    if (this.trackpadHoldTimer >= 0) {
+      clearTimeout(this.trackpadHoldTimer);
+      this.trackpadHoldTimer = -1;
+    }
+  }
+
+  private startTrackpadHoldTimer(): void {
+    this.clearTrackpadHoldTimer();
+    const scheme: TouchpadGestureScheme = this.touchpadGestureScheme();
+    this.trackpadHoldTimer = setTimeout((): void => {
+      this.trackpadHoldTimer = -1;
+      if (this.trackpadVisualTouches.size !== 1 || this.trackpadPeakContactCount >= 2 ||
+        this.trackpadDragActive || !this.inputReady || this.trackpadHoldArmed ||
+        this.trackpadEdgeScrolling ||
+        !touchpadHoldDue(scheme, Date.now() - this.trackpadGestureStartedAtMs, this.trackpadGestureMaximumTravel)) {
+        return;
+      }
+      this.trackpadHoldArmed = true;
+      this.trackpadTapDragArmed = false;
+      this.trackpadGestureDone = true;
+      if (scheme === 'hold-drag') {
+        this.flushPendingTrackpadPointer();
+        this.trackpadDragActive = this.sendTrackpadButton(1, true);
+        this.clampAndPublishTrackpadCursor();
+      }
+      playTouchHaptic('press');
+    }, touchpadHoldDelayMs(scheme));
+  }
+
   private resetTrackpadGesture(releaseDrag: boolean): void {
+    this.clearTrackpadHoldTimer();
     if (releaseDrag && this.trackpadDragActive) {
       this.sendTrackpadButton(1, false);
     }
@@ -5092,6 +5904,14 @@ struct MoonlightStreamPage {
     this.trackpadPeakContactCount = 0;
     this.trackpadGestureMoved = false;
     this.trackpadDragActive = false;
+    this.trackpadTapDragArmed = false;
+    this.trackpadHoldArmed = false;
+    this.trackpadHoldScrolling = false;
+    this.trackpadEdgeScrolling = false;
+    this.trackpadGestureDone = false;
+    this.trackpadThreeScrollActive = false;
+    this.trackpadScrolledThisGesture = false;
+    this.trackpadScrollVelocity = resetScrollVelocityTracker();
     this.trackpadScrollCentroidX = 0;
     this.trackpadScrollCentroidY = 0;
     this.trackpadScrollCentroidValid = false;
@@ -5255,10 +6075,53 @@ struct MoonlightStreamPage {
    * to Sunshine's optional direct-touch negotiation. Direct touch continues
    * to use moonlightSendTouch in `handleMoonlightTouch` below.
    */
+  /** A touch scroll sample: sent now, and remembered for the release momentum. */
+  private sendTrackpadTouchScroll(dx: number, dy: number): void {
+    this.trackpadScrolledThisGesture = true;
+    this.trackpadScrollVelocity = trackScrollVelocity(this.trackpadScrollVelocity, dx, dy, Date.now());
+    this.sendTrackpadScroll(dx, dy);
+  }
+
+  private startTrackpadScrollMomentum(): void {
+    const scrolled: boolean = this.trackpadScrolledThisGesture;
+    const tracker: ScrollVelocityTracker = this.trackpadScrollVelocity;
+    this.trackpadScrolledThisGesture = false;
+    this.trackpadScrollVelocity = resetScrollVelocityTracker();
+    if (!scrolled) { return; }
+    const momentum: ScrollMomentumState = startScrollMomentum(tracker, Date.now());
+    if (!momentum.active) { return; }
+    this.cancelTrackpadScrollMomentum();
+    this.trackpadScrollMomentum = momentum;
+    this.trackpadScrollMomentumLastMs = Date.now();
+    this.trackpadScrollMomentumTimer = setInterval((): void => {
+      if (!this.inputReady) {
+        this.cancelTrackpadScrollMomentum();
+        return;
+      }
+      const now: number = Date.now();
+      const frame = advanceScrollMomentum(this.trackpadScrollMomentum, now - this.trackpadScrollMomentumLastMs);
+      this.trackpadScrollMomentumLastMs = now;
+      this.trackpadScrollMomentum = frame.state;
+      this.sendTrackpadScroll(frame.dx, frame.dy);
+      if (!frame.state.active) {
+        this.cancelTrackpadScrollMomentum();
+      }
+    }, SCROLL_MOMENTUM_FRAME_MS);
+  }
+
+  private cancelTrackpadScrollMomentum(): void {
+    if (this.trackpadScrollMomentumTimer >= 0) {
+      clearInterval(this.trackpadScrollMomentumTimer);
+      this.trackpadScrollMomentumTimer = -1;
+    }
+    this.trackpadScrollMomentum = idleScrollMomentum();
+  }
+
   private handleMoonlightTrackpad(event: TouchEvent,
     phase: MoonlightTouchPhase): void {
     const points = event.changedTouches.length > 0 ? event.changedTouches : event.touches;
     if (phase === 'cancel') {
+      this.cancelTrackpadScrollMomentum();
       this.discardPendingTrackpadPointer();
       this.resetTrackpadGesture(true);
       this.clampAndPublishTrackpadCursor();
@@ -5267,8 +6130,27 @@ struct MoonlightStreamPage {
 
     if (phase === 'down') {
       if (this.trackpadVisualTouches.size === 0) {
+        // A finger landing stops a flicked scroll at once.
+        this.cancelTrackpadScrollMomentum();
         this.resetTrackpadGesture(false);
         this.trackpadGestureStartedAtMs = Date.now();
+        const firstX: number = points.length > 0 ? points[0].x : 0;
+        const firstY: number = points.length > 0 ? points[0].y : 0;
+        this.trackpadStartLocalX = firstX;
+        this.trackpadStartLocalY = firstY;
+        const fromLastTapVp: number = Math.hypot(firstX - this.trackpadLastTapLocalX,
+          firstY - this.trackpadLastTapLocalY);
+        this.trackpadTapDragArmed = isTouchpadTapDragPress(this.trackpadGestureStartedAtMs,
+          this.trackpadLastTapUpMs, fromLastTapVp);
+        this.trackpadLastTapUpMs = 0;
+        this.trackpadEdgeScrolling = points.length > 0 && isTouchpadEdgeScrollStart(
+          this.touchpadGestureScheme(), firstX, this.trackpadInputSurfaceWidth());
+        if (this.trackpadEdgeScrolling) {
+          this.trackpadTapDragArmed = false;
+          this.clearTrackpadHoldTimer();
+        } else {
+          this.startTrackpadHoldTimer();
+        }
       }
       for (let index: number = 0; index < points.length; index++) {
         const id: number = Math.max(1, Math.floor(points[index].id) + 1);
@@ -5277,17 +6159,30 @@ struct MoonlightStreamPage {
       }
       this.trackpadPeakContactCount = Math.max(
         this.trackpadPeakContactCount, this.trackpadVisualTouches.size);
+      if (this.trackpadVisualTouches.size >= 2) {
+        this.clearTrackpadHoldTimer();
+      }
       if (this.trackpadVisualTouches.size > 2) {
         this.finishMoonlightCanvasPinch();
         this.moonlightTwoFingerState = idleCanvasTwoFingerState();
         this.moonlightTwoFingerSuppressedUntilRelease = true;
-        this.trackpadGestureMoved = true;
         this.trackpadScrollCentroidValid = false;
+        const landed: MoonlightTouchPoint | null = this.trackpadCentroid();
+        if (landed !== null && !this.trackpadThreeScrollActive) {
+          this.trackpadThreeStartX = landed.x;
+          this.trackpadThreeStartY = landed.y;
+        }
         this.clampAndPublishTrackpadCursor();
         return;
       }
       const centroid: MoonlightTouchPoint | null = this.trackpadCentroid();
       if (centroid !== null && this.trackpadVisualTouches.size === 2) {
+        if (this.trackpadPeakContactCount === 2 && !this.trackpadDragActive) {
+          // The two-finger tap is judged from the second finger's landing, not from the first finger's aiming.
+          this.trackpadGestureStartedAtMs = Date.now();
+          this.trackpadGestureMaximumTravel = 0;
+          this.trackpadGestureMoved = false;
+        }
         this.trackpadScrollCentroidX = centroid.x;
         this.trackpadScrollCentroidY = centroid.y;
         this.trackpadScrollCentroidValid = true;
@@ -5320,14 +6215,40 @@ struct MoonlightStreamPage {
         this.trackpadPeakContactCount, this.trackpadVisualTouches.size);
       if (this.trackpadVisualTouches.size <= 1 && this.trackpadPeakContactCount <= 1) {
         const distance: number = Math.hypot(relativeX, relativeY);
-        if (!this.trackpadDragActive &&
-            Date.now() - this.trackpadGestureStartedAtMs >= 480 &&
-            this.trackpadGestureMaximumTravel <= 12) {
-          this.trackpadDragActive = this.sendTrackpadButton(1, true);
+        if (this.trackpadGestureMaximumTravel > TOUCH_TAP_MAX_TRAVEL_VP) {
+          this.clearTrackpadHoldTimer();
         }
-        if (distance >= 0.1) {
+        if (this.trackpadEdgeScrolling ||
+          (this.trackpadHoldArmed && this.touchpadGestureScheme() === 'one-finger')) {
+          if (!this.trackpadHoldScrolling && this.trackpadGestureMaximumTravel <= TOUCH_TAP_MAX_TRAVEL_VP) {
+            this.clampAndPublishTrackpadCursor();
+            return;
+          }
+          if (!this.trackpadHoldScrolling) {
+            this.trackpadHoldScrolling = true;
+            this.trackpadGestureDone = true;
+            this.clearTrackpadHoldTimer();
+          }
+          const scrollDx: number = this.trackpadEdgeScrolling ? 0 : relativeX;
+          if (Math.hypot(scrollDx, relativeY) >= 0.35) {
+            this.trackpadGestureMoved = true;
+            this.sendTrackpadTouchScroll(scrollDx, relativeY);
+          }
+          this.clampAndPublishTrackpadCursor();
+          return;
+        }
+        if (!this.trackpadDragActive && this.trackpadTapDragArmed &&
+            touchpadTapDragShouldStart(this.trackpadGestureMaximumTravel)) {
+          // Tap, then press and move: drag, as on a laptop touchpad.
+          this.trackpadTapDragArmed = false;
+          this.clearTrackpadHoldTimer();
+          this.flushPendingTrackpadPointer();
+          this.trackpadDragActive = this.sendTrackpadButton(1, true);
+          if (this.trackpadDragActive) { playTouchHaptic('press'); }
+        }
+        if ((this.trackpadDragActive || !this.trackpadGestureDone) && distance >= 0.1) {
           this.trackpadGestureMoved = this.trackpadGestureMoved ||
-            this.trackpadGestureMaximumTravel > 6;
+            this.trackpadGestureMaximumTravel > TOUCH_TAP_MAX_TRAVEL_VP;
           if (this.trackpadStepIsDiscontinuous(relativeX, relativeY)) {
             // A surface reparent/orientation change can switch the local
             // coordinate origin between two events. Re-anchor this event so a
@@ -5345,7 +6266,7 @@ struct MoonlightStreamPage {
             relativeX, relativeY, Date.now(), this.trackpadCurveState);
           this.trackpadCurveState = curve.state;
           const gain: number = this.trackpadReferenceScale() *
-            clampTouchpadEffectiveGain(curve.gain, 1);
+            clampTouchpadEffectiveGain(curve.gain, normalizeTouchpadSpeed(this.moonlightTouchpadSpeed));
           const projected: MoonlightDesktopRelativeInput =
             projectMoonlightDesktopRelativeInput(
               relativeX, relativeY, gain,
@@ -5361,12 +6282,18 @@ struct MoonlightStreamPage {
         // Three fingers scroll (two fingers zoom and pan the picture when zoom is on); the centroid is re-anchored
         // whenever a finger lands or lifts, so a count change never scrolls.
         const centroid: MoonlightTouchPoint | null = this.trackpadCentroid();
-        if (centroid !== null && this.trackpadScrollCentroidValid) {
+        if (centroid !== null && !this.trackpadThreeScrollActive &&
+          threeFingerScrollEngaged(centroid.x - this.trackpadThreeStartX, centroid.y - this.trackpadThreeStartY)) {
+          // Moved past the slop: from here three fingers scroll (re-anchored, so the slop is not sent).
+          this.trackpadThreeScrollActive = true;
+          this.trackpadScrollCentroidValid = false;
+        }
+        if (centroid !== null && this.trackpadThreeScrollActive && this.trackpadScrollCentroidValid) {
           const dx: number = centroid.x - this.trackpadScrollCentroidX;
           const dy: number = centroid.y - this.trackpadScrollCentroidY;
           if (Math.hypot(dx, dy) >= 0.35) {
             this.trackpadGestureMoved = true;
-            this.sendTrackpadScroll(dx, dy);
+            this.sendTrackpadTouchScroll(dx, dy);
           }
         }
         if (centroid !== null) {
@@ -5394,7 +6321,7 @@ struct MoonlightStreamPage {
             Math.hypot(dx, dy) >= 0.35) {
             this.trackpadGestureMoved = this.trackpadGestureMoved ||
               this.trackpadGestureMaximumTravel > 6;
-            this.sendTrackpadScroll(dx, dy);
+            this.sendTrackpadTouchScroll(dx, dy);
           }
         }
         if (centroid !== null) {
@@ -5427,27 +6354,52 @@ struct MoonlightStreamPage {
       this.clampAndPublishTrackpadCursor();
       return;
     }
+    this.clearTrackpadHoldTimer();
     const durationMs: number = this.trackpadGestureStartedAtMs > 0 ?
       Date.now() - this.trackpadGestureStartedAtMs : Number.MAX_SAFE_INTEGER;
-    const tap: boolean = !this.trackpadGestureMoved &&
-      this.trackpadGestureMaximumTravel <= 12 && durationMs <= 380;
+    // One finger: short and nearly still (a slow aiming nudge is no click). Two fingers keep a looser window.
+    const tap: boolean = this.trackpadPeakContactCount === 1 ?
+      isTouchpadTap(durationMs, this.trackpadGestureMaximumTravel) :
+      !this.trackpadGestureMoved && this.trackpadGestureMaximumTravel <= 12 && durationMs <= 380;
+    const holdSlid: boolean = this.trackpadHoldScrolling ||
+      this.trackpadGestureMaximumTravel > TOUCH_TAP_MAX_TRAVEL_VP;
+    const holdRelease: TouchpadHoldRelease = this.trackpadPeakContactCount === 1 ?
+      touchpadHoldRelease(this.touchpadGestureScheme(), this.trackpadHoldArmed, holdSlid) : 'none';
     this.flushPendingTrackpadPointer();
     if (this.trackpadDragActive) {
       this.sendTrackpadButton(1, false);
-    } else if (tap && this.trackpadPeakContactCount === 1) {
+      if (holdRelease === 'right-click') {
+        if (this.clickTrackpadButton(3)) { playTouchHaptic('click'); }
+      }
+    } else if (holdRelease === 'right-click') {
+      if (this.clickTrackpadButton(3)) { playTouchHaptic('click'); }
+    } else if (!this.trackpadGestureDone && tap && this.trackpadPeakContactCount === 1) {
       const clicked: boolean = this.clickTrackpadButton(1);
-      if (clicked) { this.scheduleMoonlightKeyboardAutoOpen('touchpad-left-click'); }
+      if (clicked) {
+        this.trackpadLastTapUpMs = Date.now();
+        this.trackpadLastTapLocalX = this.trackpadStartLocalX;
+        this.trackpadLastTapLocalY = this.trackpadStartLocalY;
+        this.scheduleMoonlightKeyboardAutoOpen('touchpad-left-click');
+      }
     } else if (tap && this.trackpadPeakContactCount === 2 &&
       shouldPreserveCanvasTwoFingerRightClick(this.moonlightTwoFingerState)) {
-      this.clickTrackpadButton(3);
+      if (this.clickTrackpadButton(3)) { playTouchHaptic('click'); }
+    } else if (this.trackpadPeakContactCount === 3 && !this.trackpadThreeScrollActive &&
+      isMultiFingerTap(durationMs, false)) {
+      // A still three-finger tap is a middle click.
+      if (this.clickTrackpadButton(2)) { playTouchHaptic('click'); }
     }
+    this.startTrackpadScrollMomentum();
     this.resetTrackpadGesture(false);
     this.clampAndPublishTrackpadCursor();
   }
 
+  /** Fingers that went down on an overlay registered with the touch shield (the session rail): never the stream's. */
+  private readonly overlayTouchShield: SessionTouchShieldTracker = new SessionTouchShieldTracker();
 
   private handleMoonlightTouch = (event: TouchEvent): void => {
     event.stopPropagation();
+    if (this.overlayTouchShield.shields(event)) { return; }
     this.observeMoonlightAdaptiveInput('touch');
     const phase: MoonlightTouchPhase = this.moonlightTouchPhase(event);
     if (phase === 'down' && this.trackpadVisualTouches.size === 0 && !this.prepareMoonlightFocusMutation(true)) { return; }
@@ -5460,6 +6412,7 @@ struct MoonlightStreamPage {
   }
 
   private handleMoonlightSurfaceTouch = (event: TouchEvent): void => {
+    if (this.overlayTouchShield.shields(event)) { return; }
     if (this.controlMode === 'keyboardMouse') {
       if (!this.moonlightPinchZoomEnabled || event.sourceTool !== SourceTool.Finger) {
         return;
@@ -5552,6 +6505,19 @@ struct MoonlightStreamPage {
     this.syncHarmonyShortcutCapture('input-owner-change');
   }
 
+  private syncMoonlightSystemTopInset(current: window.Window): void {
+    let top: number = 0;
+    try {
+      const area: window.AvoidArea = current.getWindowAvoidArea(window.AvoidAreaType.TYPE_SYSTEM);
+      if (area.visible && Number.isFinite(area.topRect.height)) {
+        top = Math.max(0, Math.min(96, this.getUIContext().px2vp(area.topRect.height)));
+      }
+    } catch (_error) {}
+    if (this.isDesktopDevice || this.sessionWindowId.length > 0) {
+      if (Math.abs(top - this.moonlightSystemTopVp) >= 0.5) { this.moonlightSystemTopVp = top; }
+    }
+  }
+
   private registerHarmonyShortcutWindowListeners(): void {
     if (this.harmonyShortcutWindow !== null &&
       this.harmonyShortcutWindowStatusCallback !== null &&
@@ -5565,13 +6531,19 @@ struct MoonlightStreamPage {
       this.harmonyShortcutWindow = current;
       const keyboardCallback = (data: window.AvoidAreaOptions): void => {
         if (generation !== this.harmonyShortcutWindowListenerGeneration ||
-          data.type !== window.AvoidAreaType.TYPE_KEYBOARD) { return; }
+          (data.type !== window.AvoidAreaType.TYPE_KEYBOARD &&
+          data.type !== window.AvoidAreaType.TYPE_SYSTEM)) { return; }
+        if (data.type === window.AvoidAreaType.TYPE_SYSTEM) {
+          this.syncMoonlightSystemTopInset(current);
+          return;
+        }
         this.keyboardWindowRect = { x: data.area.bottomRect.left, y: data.area.bottomRect.top,
           width: data.area.bottomRect.width, height: data.area.bottomRect.height };
         if (this.keyboardOpen && this.trackpadVisualTouches.size === 0 && !this.moonlightPhysicalMouseButtonDown) {
           this.submitMoonlightCanvasTransform();
         }
       };
+      this.syncMoonlightSystemTopInset(current);
       try {
         const area: window.AvoidArea = current.getWindowAvoidArea(window.AvoidAreaType.TYPE_KEYBOARD);
         this.keyboardWindowRect = { x: area.bottomRect.left, y: area.bottomRect.top,
@@ -5592,11 +6564,24 @@ struct MoonlightStreamPage {
         } else if (event === window.WindowEventType.WINDOW_DESTROYED) {
           eventName = 'destroyed';
         }
+        const wasActive: boolean = this.harmonyShortcutWindowActive;
         this.harmonyShortcutWindowActive = remoteInputWindowActiveAfterEvent(
           this.harmonyShortcutWindowActive, eventName);
         this.harmonyShortcutWindowFocusKnown = remoteInputWindowFocusKnownAfterEvent(
           this.harmonyShortcutWindowFocusKnown, eventName);
+        if (wasActive && !this.harmonyShortcutWindowActive) {
+          this.releaseMoonlightSurfacePointer('window-' + eventName);
+          this.releaseMoonlightKeysForWindowChange();
+        } else if (!wasActive && this.harmonyShortcutWindowActive) {
+          HarmonySystemKeyCapture.getInstance().resetFailure();
+          // What was reset meanwhile elsewhere (设置, another window, a sync) shows in the panel's dots.
+          this.refreshMoonlightHostScope();
+        }
         this.syncHarmonyShortcutCapture('window-event-' + eventName);
+        if (!wasActive && this.harmonyShortcutWindowActive) {
+          this.physicalKeyboardProxyFocused = false;
+          this.scheduleMoonlightPhysicalKeyboardFocus('window-active');
+        }
       };
       try {
         current.on('windowEvent', eventCallback);
@@ -5654,6 +6639,14 @@ struct MoonlightStreamPage {
     });
   }
 
+  /** Another window has the keyboard now: the key-ups go there, so lift what the host still holds. */
+  private releaseMoonlightKeysForWindowChange(): void {
+    this.clearMoonlightPhysicalKeyboardFocusSchedule();
+    this.physicalKeyboardProxyFocused = false;
+    this.sessionInputOwner.invalidate();
+    if (!this.routeTerminated && this.inputReady) { this.flushInput('window-inactive'); }
+  }
+
   private unregisterHarmonyShortcutWindowListeners(): void {
     this.harmonyShortcutWindowListenerGeneration += 1;
     const current: window.Window | null = this.harmonyShortcutWindow;
@@ -5681,7 +6674,7 @@ struct MoonlightStreamPage {
     this.harmonyShortcutCapture.deactivate(this.harmonyShortcutCaptureOwner);
   }
 
-  private nativeSystemKeyEligible(): boolean { return harmonyNativeKeyCaptureConfigured(this.harmonySystemKeyCaptureOptIn, this.harmonyShortcutBlockingActive()) && this.pageActive && !this.appInBackground && !this.routeTerminated && this.nativeInputAvailable() && !this.keyboardOpen && !this.keyboardImeActive && !this.moonlightModalOwnsInput() && this.moonlightTextInputWindowActive() && this.moonlightPhysicalKeyboardCaptureEnabled(); }
+  private nativeSystemKeyEligible(): boolean { return harmonyNativeKeyCaptureConfigured(this.harmonyShortcutBlockingActive()) && this.pageActive && !this.appInBackground && !this.routeTerminated && this.nativeInputAvailable() && !this.keyboardOpen && !this.keyboardImeActive && !this.moonlightModalOwnsInput() && this.moonlightTextInputWindowActive() && this.moonlightPhysicalKeyboardCaptureEnabled() && !this.shouldRequirePhysicalKeyboardLayout(); }
 
   private syncNativeSystemKeyCapture(): void {
     const capture: HarmonySystemKeyCapture = HarmonySystemKeyCapture.getInstance();
@@ -5694,14 +6687,31 @@ struct MoonlightStreamPage {
       (): boolean => this.nativeSystemKeyEligible() && session === this.nativeSessionId && generation === this.sessionGeneration,
       (code: number, down: boolean): boolean => {
         if (session !== this.nativeSessionId || generation !== this.sessionGeneration) { return false; }
-        return this.sendMoonlightKey(this.mapMoonlightPhysicalKeyCode(code), down);
+        // The interceptor also takes the volume buttons: unless they are sent to the remote, they stay local.
+        if (!this.harmonyVolumeKeyForward && harmonyVolumeOrMediaKeyCode(code)) {
+          if (down) { requestLocalVolumeKey(this.harmonyShortcutCaptureOwner, code); }
+          return true;
+        }
+        this.observeMoonlightAdaptiveInput('keyboard');
+        // The host repeats a held key itself, so a repeat (or a key it does not know) is refused here without
+        // being a reason to give the capture up.
+        this.sendMoonlightKey(this.mapMoonlightPhysicalKeyCode(code), down);
+        return true;
+      },
+      (code: number): void => {
+        // Pressed through ArkUI before the interceptor took over: without this its release would be lost.
+        if (session === this.nativeSessionId && generation === this.sessionGeneration &&
+          this.sessionInputOwner.allowsPhysical(code, false)) {
+          this.sendMoonlightKey(this.mapMoonlightPhysicalKeyCode(code), false);
+        }
       });
   }
 
   private syncHarmonyShortcutCapture(reason: string): void {
     this.syncNativeSystemKeyCapture();
+    // This channel carries only volume and media keys: it follows their own setting.
     const enabled: boolean = harmonyShortcutCaptureEligible({
-      configured: this.harmonyShortcutBlockingActive(),
+      configured: this.harmonyVolumeKeyForward,
       foreground: this.pageActive && !this.appInBackground,
       windowActive: this.harmonyShortcutWindowFocusKnown &&
         !this.harmonyShortcutWindowMinimized && this.harmonyShortcutWindowActive,
@@ -5750,6 +6760,13 @@ struct MoonlightStreamPage {
   }
 
   private moonlightShouldReserveSystemKey(event: KeyEvent): boolean {
+    // A key pressed on the host is released there, whatever was pressed since.
+    if (event.type === KeyType.Up && this.keyboardHardwareKeys.holds(this.moonlightHardwareKeyOwner(),
+      this.mapMoonlightPhysicalKeyCode(event.keyCode, event.deviceId === undefined ? -1 : event.deviceId))) {
+      return false;
+    }
+    if (!this.harmonyVolumeKeyForward && harmonyVolumeOrMediaKeyCode(event.keyCode) &&
+      (event.keyCode >= 2000 || isHarmonySystemKeyEvent(event.keyCode, event.keyText))) { return true; }
     // Adaptive mode is allowed to become key/mouse mode from the first
     // hardware key. Forward its system shortcuts too, otherwise a first Win
     // or Alt+Tab event is consumed locally before adaptive input can switch.
@@ -5802,52 +6819,63 @@ struct MoonlightStreamPage {
   }
 
   private promptPhysicalKeyboardLayout(
-    onSelected?: (layout: RemoteKeyboardLayout) => void
+    onSelected?: (layout: RemoteKeyboardLayout) => void,
+    onDismissed?: () => void
   ): void {
     if (this.physicalKeyboardLayoutPromptVisible || !this.pageActive ||
-        this.routeTerminated) { return; }
+        this.routeTerminated) {
+      if (onDismissed !== undefined) { onDismissed(); }
+      return;
+    }
     this.physicalKeyboardLayoutPromptVisible = true;
     this.syncHarmonyShortcutCapture('keyboard-layout-prompt-open');
     this.clearMoonlightPhysicalKeyboardFocusSchedule();
     this.physicalKeyboardProxyFocused = false;
     this.flushInput('keyboard-layout-prompt');
     this.restoreMoonlightSystemPointer('keyboard-layout-prompt');
-    withRemoteInputDialog(this.sessionInputOwner, () => promptAction.showDialog({
-      title: '选择远端键盘类型',
-      message: '此选择用于当前 Moonlight 连接。\n\nWindows：' +
-        remoteKeyboardLayoutDescription(RemoteKeyboardLayout.WINDOWS) + '\n\nmacOS：' +
-        remoteKeyboardLayoutDescription(RemoteKeyboardLayout.MACOS),
-      isModal: true,
-      buttons: [
-        { text: 'Windows', color: this.accentColor },
-        { text: 'macOS', color: this.accentColor }
-      ]
-    })).then((result: Object): void => {
-      this.physicalKeyboardLayoutPromptVisible = false;
-      this.syncHarmonyShortcutCapture('keyboard-layout-prompt-close');
-      if (!this.pageActive || this.routeTerminated) {
-        this.restoreMoonlightSystemPointer('keyboard-layout-stale');
-        return;
-      }
-      const response: Record<string, number> = result as Record<string, number>;
-      const layout: RemoteKeyboardLayout = response['index'] === 1 ?
-        RemoteKeyboardLayout.MACOS : RemoteKeyboardLayout.WINDOWS;
-      this.physicalKeyboardLayout = layout;
-      this.physicalKeyboardLayoutConfirmed = true;
-      this.moonlightMacCursorWakePending = layout === RemoteKeyboardLayout.MACOS;
-      if (onSelected !== undefined) { onSelected(layout); }
-      hilog.info(0x0014, 'MoonlightStreamUi',
-        'physical keyboard layout selected=' + layout);
-      this.syncMoonlightSystemPointer('keyboard-layout-selected', true);
-      this.scheduleMoonlightPhysicalKeyboardFocus('keyboard-layout-selected');
-    }).catch((error: Error): void => {
-      this.physicalKeyboardLayoutPromptVisible = false;
-      this.syncHarmonyShortcutCapture('keyboard-layout-prompt-dismiss');
+    this.keyboardTypeChoice = onSelected ?? null;
+    this.keyboardTypeDismissed = onDismissed ?? null;
+    this.keyboardTypeCardVisible = true;
+  }
+
+  /** `layout` null: the card went away without an answer. */
+  private finishKeyboardTypeCard(layout: RemoteKeyboardLayout | null): void {
+    if (!this.keyboardTypeCardVisible) { return; }
+    const choice = this.keyboardTypeChoice;
+    const dismissed = this.keyboardTypeDismissed;
+    this.keyboardTypeChoice = null;
+    this.keyboardTypeDismissed = null;
+    this.keyboardTypeCardVisible = false;
+    this.physicalKeyboardLayoutPromptVisible = false;
+    this.syncHarmonyShortcutCapture('keyboard-layout-prompt-close');
+    if (!this.pageActive || this.routeTerminated) {
+      this.restoreMoonlightSystemPointer('keyboard-layout-stale');
+      return;
+    }
+    if (layout === null) {
       this.syncMoonlightSystemPointer('keyboard-layout-dismissed', true);
       this.scheduleMoonlightPhysicalKeyboardFocus('keyboard-layout-dismissed');
-      hilog.warn(0x0014, 'MoonlightStreamUi',
-        'physical keyboard layout dismissed error=' + JSON.stringify(error));
-    });
+      dismissed?.();
+      return;
+    }
+    this.physicalKeyboardLayout = layout;
+    this.physicalKeyboardLayoutConfirmed = true;
+    this.keepMoonlightKeyboardLayout(layout);
+    this.moonlightMacCursorWakePending = layout === RemoteKeyboardLayout.MACOS;
+    choice?.(layout);
+    hilog.info(0x0014, 'MoonlightStreamUi', 'physical keyboard layout selected=' + layout);
+    this.syncMoonlightSystemPointer('keyboard-layout-selected', true);
+    this.scheduleMoonlightPhysicalKeyboardFocus('keyboard-layout-selected');
+  }
+
+  @Builder private keyboardTypePrompt() {
+    Stack() {
+      MoonlightKeyboardTypeCard({
+        onChoose: (layout: RemoteKeyboardLayout): void => { this.finishKeyboardTypeCard(layout); }
+      })
+    }.width('100%').height('100%').backgroundColor('rgba(0,0,0,0.30)')
+      .hitTestBehavior(HitTestMode.Default).position({ x: 0, y: 0 }).zIndex(510)
+      .transition(TransitionEffect.OPACITY.animation({ duration: 180 }))
   }
 
   /** Ctrl/Command follow the local keyboard (Apple or PC) and the host system together. */
@@ -5871,8 +6899,8 @@ struct MoonlightStreamPage {
   }
 
   private handleMoonlightPhysicalKeyPreIme = (event: KeyEvent): boolean => {
-    if (HarmonySystemKeyCapture.getInstance().activeFor(this.harmonyShortcutCaptureOwner)) { return true; }
-    if (this.keyboardFocusBarrier.stopping() || this.keyboardOpen) { return this.handleMoonlightKey(event); }
+    if (HarmonySystemKeyCapture.getInstance().holdsKey(this.harmonyShortcutCaptureOwner, event.keyCode)) { return true; }
+    if (this.isMoonlightPadKey(event) || this.keyboardFocusBarrier.stopping() || this.keyboardOpen) { return this.handleMoonlightKey(event); }
     if (!this.moonlightPhysicalKeyboardCaptureEnabled()) { return false; }
     if (this.moonlightShouldReserveSystemKey(event)) {
       return false;
@@ -5888,14 +6916,136 @@ struct MoonlightStreamPage {
     return accepted;
   };
 
+  /** Follows pads from the first moment the host takes input until the page goes. */
+  private watchMoonlightPads(): void {
+    if (this.onPadChange !== null) { return; }
+    this.onPadChange = (): void => { void this.refreshMoonlightPads(); };
+    try { inputDevice.on('change', this.onPadChange); } catch (_error) { this.onPadChange = null; }
+    void this.refreshMoonlightPads();
+  }
+
+  private unwatchMoonlightPads(): void {
+    this.padsGeneration += 1;
+    this.padRumble.stop();
+    if (this.onPadChange === null) { return; }
+    try { inputDevice.off('change', this.onPadChange); } catch (_error) { /* already off */ }
+    this.onPadChange = null;
+  }
+
+  private async refreshMoonlightPads(): Promise<void> {
+    this.padsGeneration += 1;
+    const generation: number = this.padsGeneration;
+    const pads: MoonlightPad[] = await connectedMoonlightPads();
+    const ids: Array<number> = await moonlightPadInputDeviceIds();
+    if (generation !== this.padsGeneration || !this.pageActive) { return; }
+    const before: string = this.pads.length > 0 ? this.pads[0].name : '';
+    this.pads = pads;
+    this.padInputDeviceIds = ids;
+    this.lookedUpInputDeviceIds = [];
+    if (pads.length === 0) {
+      this.padSettings = defaultMoonlightPadSettings();
+      this.padRumble.stop();
+      return;
+    }
+    this.padSettings = loadMoonlightPadSettings(getContext(this) as common.Context, pads[0]);
+    applyMoonlightPadSettings(this.padSettings);
+    this.padRumble.start(pads[0], this.padSettings);
+    if (pads[0].name !== before) {
+      appToast(t('moonlight.pad.connected', [{ key: 'name', value: moonlightPadTitle(pads[0], this.i18nRevision) }],
+        '已识别手柄：{name}', this.i18nRevision), AppToastKind.SUCCESS);
+    }
+  }
+
+  private changeMoonlightPadSettings(settings: MoonlightPadSettings): void {
+    if (this.pads.length === 0) { return; }
+    this.padSettings = settings;
+    applyMoonlightPadSettings(settings);
+    this.padRumble.start(this.pads[0], settings);
+    if (!saveMoonlightPadSettings(getContext(this) as common.Context, this.pads[0], settings)) {
+      appToast(t('moonlight.pad.save_failed', undefined, '手柄设置没能保存，只在这次串流中生效', this.i18nRevision), AppToastKind.ERROR);
+    }
+  }
+
+  /** A key from a pad, whichever of its input devices sent it. An unknown device is looked up for the next key. */
+  private isMoonlightPadKey(event: KeyEvent): boolean {
+    if (event.keySource === KeySource.JOYSTICK || this.padInputDeviceIds.includes(event.deviceId)) { return true; }
+    if (!this.lookedUpInputDeviceIds.includes(event.deviceId)) {
+      this.lookedUpInputDeviceIds.push(event.deviceId);
+      moonlightPadInputDeviceIds().then((ids: Array<number>): void => { this.padInputDeviceIds = ids; });
+    }
+    return false;
+  }
+
+  /** The Xbox/PS button, which the system gives only as a key. Let go by itself, as the key-up can go to another window. */
+  private sendMoonlightGuideButton(pressed: boolean): void {
+    if (this.guideReleaseTimer >= 0) {
+      if (pressed) { return; }
+      clearTimeout(this.guideReleaseTimer);
+      this.guideReleaseTimer = -1;
+    }
+    this.sendMoonlightKeyNow(KeyCode.KEYCODE_BUTTON_MODE, pressed);
+    if (pressed) {
+      this.guideReleaseTimer = setTimeout((): void => {
+        this.guideReleaseTimer = -1;
+        this.sendMoonlightKeyNow(KeyCode.KEYCODE_BUTTON_MODE, false);
+      }, 3000);
+    }
+  }
+
   private handleMoonlightKey = (event: KeyEvent): boolean => {
-    if (HarmonySystemKeyCapture.getInstance().activeFor(this.harmonyShortcutCaptureOwner)) { return true; }
+    // Not intercepted, so it is not a duplicate, unless the interceptor holds this very key.
+    if (HarmonySystemKeyCapture.getInstance().holdsKey(this.harmonyShortcutCaptureOwner, event.keyCode)) { return true; }
     if (this.moonlightModalOwnsInput()) { return false; }
+    // GameControllerKit already delivers the pad. Its dpad also arrives here as arrow keys, which the host would get twice.
+    if (this.physicalControllerPathReady && this.isMoonlightPadKey(event)) {
+      if (event.type === KeyType.Down) {
+        hilog.info(0x0014, 'MoonlightPad', 'pad key code=%{public}d source=%{public}d device=%{public}d',
+          event.keyCode, event.keySource as number, event.deviceId);
+      }
+      if (event.type === KeyType.Down || event.type === KeyType.Up) {
+        this.trackPadMenuKey(event.keyCode, event.type === KeyType.Down);
+      }
+      if (event.keyCode === KeyCode.KEYCODE_BUTTON_MODE && (event.type === KeyType.Down || event.type === KeyType.Up)) {
+        this.sendMoonlightGuideButton(event.type === KeyType.Down);
+      }
+      try { event.stopPropagation(); } catch (_err) {}
+      return true;
+    }
     if ((event.type === KeyType.Down || event.type === KeyType.Up) &&
         !this.sessionInputOwner.allowsPhysical(event.keyCode, event.type === KeyType.Down)) { return true; }
-    if (this.sessionWindowId.length > 0 && event.keyCode === KeyCode.KEYCODE_F11) {
+    // Esc closes 窗口与会话栏 while it is open.
+    if (this.chromePickerOpen && event.keyCode === SESSION_CHROME_PICKER_CLOSE_KEY_CODE) {
       try { event.stopPropagation(); } catch (_err) {}
-      if (event.type === KeyType.Down) { this.toggleIndependentWindowFullscreen(); }
+      if (event.type === KeyType.Down) { this.chromePickerOpen = false; }
+      return true;
+    }
+    // The 窗口与会话栏 shortcut (Ctrl+Alt+B unless 会话工具栏 says otherwise) opens the chooser on this screen; its key
+    // never reaches the host, down or up.
+    if (this.chromeCustomTitle &&
+      event.keyCode === sessionPickerKeyCode(normalizeSessionPickerShortcut(this.sessionPickerShortcutSetting)) &&
+      (this.chromePickerKeyHeld ||
+      sessionPickerChord(normalizeSessionPickerShortcut(this.sessionPickerShortcutSetting), event.keyCode,
+        this.moonlightModifierKeyPressed(event, 'Ctrl'), this.moonlightModifierKeyPressed(event, 'Alt'),
+        this.moonlightModifierKeyPressed(event, 'Shift'), event.metaKey === 1)) &&
+      !this.keyboardHardwareKeys.holds(this.moonlightHardwareKeyOwner(), event.keyCode)) {
+      try { event.stopPropagation(); } catch (_err) {}
+      if (event.type === KeyType.Up) {
+        this.chromePickerKeyHeld = false;
+      } else if (event.type === KeyType.Down && !this.chromePickerKeyHeld) {
+        this.chromePickerKeyHeld = true;
+        this.toggleSessionChromePicker();
+      }
+      return true;
+    }
+    if (this.sessionWindowId.length > 0 && event.keyCode === KeyCode.KEYCODE_F11 &&
+      !this.moonlightModifierKeyPressed(event, 'Ctrl') && !this.moonlightModifierKeyPressed(event, 'Alt') &&
+      !this.moonlightModifierKeyPressed(event, 'Shift') && event.metaKey !== 1 &&
+      !this.keyboardHardwareKeys.holds(this.moonlightHardwareKeyOwner(), KeyCode.KEYCODE_F11)) {
+      try { event.stopPropagation(); } catch (_err) {}
+      if (event.type === KeyType.Up) { this.localFullscreenKey.released(); }
+      else if (event.type === KeyType.Down && this.localFullscreenKey.pressed(Date.now())) {
+        this.toggleIndependentWindowFullscreen();
+      }
       return true;
     }
     if (this.moonlightShouldReserveSystemKey(event)) {
@@ -5929,14 +7079,19 @@ struct MoonlightStreamPage {
       ' layout=' + this.physicalKeyboardLayout +
       ' down=' + (pressed ? '1' : '0') +
       ' accepted=' + (accepted ? '1' : '0'));
-    return accepted;
+    // Ours either way: the host refuses a repeat of a held key, and the local input method must not type it.
+    return true;
   }
 
   private moonlightPointerButton(raw: number): number {
-    if (raw === MouseButton.Left || raw === 1) { return 1; }
-    if (raw === MouseButton.Middle || raw === 4) { return 2; }
-    if (raw === MouseButton.Right || raw === 2) { return 3; }
-    return 0;
+    return mapArkUiMouseButtonToMoonlight(
+      raw,
+      MouseButton.Left as number,
+      MouseButton.Middle as number,
+      MouseButton.Right as number,
+      MouseButton.Back as number,
+      MouseButton.Forward as number
+    );
   }
 
   private wakeEmbeddedMacRemoteCursorIfNeeded(pointerPress: boolean): void {
@@ -6024,11 +7179,17 @@ struct MoonlightStreamPage {
   }
 
   private handleMoonlightMouse = (event: MouseEvent): void => {
-    if (this.moonlightModalOwnsInput()) { return ; }
+    // Seen before anything turns the event away: the fullscreen session bar is the way out.
+    this.sessionChrome.notePointer(event.y as number);
+    this.chromeCorner.notePointer(event.x as number, event.y as number, this.surfaceWidthVp);
+    if (this.moonlightModalBlocksPointer()) { return ; }
+    // Over the session rail or the AI orb the mouse is local; a release still goes out, so no button sticks.
+    if (event.action !== MouseAction.Release && SessionTouchShield.covers(event.windowX, event.windowY)) { return; }
     // Match the proven RDP/VNC path: an event delivered through ArkUI's
     // onMouse boundary is forwardable even when a vendor HID reports an
     // unknown sourceTool. The old allow-list silently discarded both Pad mice
     // observed on the real device before coordinates reached native input.
+    this.cancelMoonlightSurfaceLeave();
     this.moonlightRemoteSurfaceHovered = true;
     this.moonlightToolbarLocalPointerHovered = false;
     this.observeMoonlightAdaptiveInput(
@@ -6068,12 +7229,33 @@ struct MoonlightStreamPage {
       return;
     }
     if (event.action === MouseAction.Press || event.action === MouseAction.Release) {
-      if (event.action === MouseAction.Press && !this.moonlightPhysicalMouseButtonDown &&
-        !this.prepareMoonlightFocusMutation(true)) { return; }
-      this.moonlightPhysicalMouseButtonDown = event.action === MouseAction.Press;
-      this.clearMoonlightPhysicalPointerFollow(false);
       const button: number = this.moonlightPointerButton(event.button as number);
+      if (event.action === MouseAction.Release && button <= 0) {
+        if (this.moonlightPhysicalMouseButtonsDown.length === 0) { return; }
+        const held: Array<number> = this.moonlightPhysicalMouseButtonsDown.slice();
+        this.moonlightPhysicalMouseButtonsDown = [];
+        this.moonlightPhysicalMouseButtonDown = false;
+        this.clearMoonlightPhysicalPointerFollow(false);
+        for (let i = held.length - 1; i >= 0; i--) {
+          this.sendAbsolutePointerButton(event.x as number, event.y as number, held[i], false);
+        }
+        this.physicalKeyboardProxyFocused = false;
+        this.scheduleMoonlightPhysicalKeyboardFocus('physical-mouse-ambiguous-release');
+        return;
+      }
       if (button <= 0) { return; }
+      if (event.action === MouseAction.Press && this.moonlightPhysicalMouseButtonsDown.length === 0 &&
+        !this.prepareMoonlightFocusMutation(true)) { return; }
+      if (event.action === MouseAction.Press) {
+        if (this.moonlightPhysicalMouseButtonsDown.indexOf(button) < 0) {
+          this.moonlightPhysicalMouseButtonsDown.push(button);
+        }
+      } else {
+        this.moonlightPhysicalMouseButtonsDown = this.moonlightPhysicalMouseButtonsDown
+          .filter((heldBtn: number): boolean => heldBtn !== button);
+      }
+      this.moonlightPhysicalMouseButtonDown = this.moonlightPhysicalMouseButtonsDown.length > 0;
+      this.clearMoonlightPhysicalPointerFollow(false);
       if (event.action === MouseAction.Press) {
         this.wakeEmbeddedMacRemoteCursorIfNeeded(true);
       }
@@ -6086,7 +7268,8 @@ struct MoonlightStreamPage {
         ' mapped=' + button.toString() +
         ' sourceTool=' + event.sourceTool.toString() +
         ' accepted=' + (accepted ? '1' : '0'));
-      if (event.action === MouseAction.Release) {
+      if (event.action === MouseAction.Release && !this.moonlightPhysicalMouseButtonDown) {
+        this.releaseOnceModifiers();
         this.physicalKeyboardProxyFocused = false;
         this.scheduleMoonlightPhysicalKeyboardFocus('physical-mouse-release');
         if (button === 1 && accepted) {
@@ -6097,8 +7280,9 @@ struct MoonlightStreamPage {
   }
 
   private handleMoonlightAxis = (event?: AxisEvent): void => {
-    if (this.moonlightModalOwnsInput()) { return ; }
+    if (this.moonlightModalBlocksPointer()) { return ; }
     if (!event || !this.nativeInputAvailable()) { return; }
+    if (SessionTouchShield.covers(event.windowX, event.windowY)) { return; }
     if (event.sourceTool === SourceTool.MOUSE || event.sourceTool === SourceTool.TOUCHPAD) {
       this.moonlightRemoteSurfaceHovered = true;
       this.moonlightToolbarLocalPointerHovered = false;
@@ -6108,20 +7292,37 @@ struct MoonlightStreamPage {
     }
     const vertical: number = event.getVerticalAxisValue();
     const horizontal: number = event.getHorizontalAxisValue();
-    const raw: number = Math.abs(vertical) >= Math.abs(horizontal) ? vertical : horizontal;
-    if (!Number.isFinite(raw) || raw === 0) { return; }
     const touchpad: boolean = event.sourceTool === SourceTool.TOUCHPAD;
     // A mouse wheel's END/CANCEL closes the gesture; it is not another notch.
     if (!touchpad && !axisEventCarriesWheelDetent(event.action)) { return; }
+    if (touchpad) {
+      // The same path as a swipe on the glass, with its glide after the fingers lift (an axis value has the other sign).
+      if (event.action === AxisAction.BEGIN) {
+        this.trackpadScrolledThisGesture = false;
+        this.trackpadScrollVelocity = resetScrollVelocityTracker();
+      }
+      if (vertical !== 0 || horizontal !== 0) {
+        this.cancelTrackpadScrollMomentum();
+        this.sendTrackpadTouchScroll(-horizontal, -vertical);
+      }
+      if (event.action === AxisAction.END) { this.startTrackpadScrollMomentum(); }
+      return;
+    }
+    // A mouse sends each axis it moved: a tilt wheel (or a diagonal notch) keeps its horizontal part.
+    this.cancelTrackpadScrollMomentum();
+    this.sendMoonlightAxisScroll(vertical, false);
+    this.sendMoonlightAxisScroll(horizontal, true);
+  }
+
+  private sendMoonlightAxisScroll(raw: number, horizontal: boolean): void {
+    if (!Number.isFinite(raw) || raw === 0) { return; }
     const speed: number = normalizeRemoteWheelSpeed(this.moonlightWheelSpeed);
-    // A mouse notch is one high-resolution detent (vendors report 1, 15 or 120 per notch); touchpad travel is linear.
-    const units: number = touchpad ? raw * MOONLIGHT_TOUCHPAD_WHEEL_GAIN * speed / 100 : mouseWheelUnits(raw, speed);
-    const amount: number = this.moonlightScrollUnits(applyRemoteWheelDirection(units, this.moonlightReverseWheel),
-      Math.abs(horizontal) > Math.abs(vertical), touchpad);
+    // A mouse notch is one high-resolution detent (vendors report 1, 15 or 120 per notch).
+    const amount: number = this.moonlightScrollUnits(
+      applyRemoteWheelDirection(mouseWheelUnits(raw, speed), this.moonlightReverseWheel), horizontal, false);
     if (amount === 0) { return; }
     const request: MoonlightPointerInputRequest = {
-      launchKey: this.launchKey, action: 'scroll',
-      horizontal: Math.abs(horizontal) > Math.abs(vertical), scrollAmount: amount
+      launchKey: this.launchKey, action: 'scroll', horizontal: horizontal, scrollAmount: amount
     };
     this.sendMoonlightPointer(request);
   }
@@ -6185,6 +7386,14 @@ struct MoonlightStreamPage {
     this.errorCode = snapshot.errorCode;
     this.degradationReasons = snapshot.degradationReasons.slice();
     this.firstFrameSeen = snapshot.firstFrameSeen;
+    if (terminal) {
+      this.cancelMoonlightFrameReveal();
+    } else if (snapshot.firstFrameSeen) {
+      this.frameRevealWanted = false;
+      this.startMoonlightFrameReveal();
+    } else {
+      this.tryHoldMoonlightFrameReveal();
+    }
     this.audioReady = snapshot.audioReady;
     if (snapshot.inputReady) {
       this.refreshNativeInputReadiness();
@@ -6252,6 +7461,9 @@ struct MoonlightStreamPage {
       }
       void this.startMoonlightBackgroundTask(this.renderPreservedInPip);
       void this.startMoonlightLiveView(this.renderPreservedInPip);
+    } else if (snapshot.phase === 'streaming' && this.snapshotTaskSessionId !== this.nativeSessionId &&
+        (!this.backgroundTaskStarted || this.retiredBackgroundSessionId > 0)) {
+      void this.startMoonlightBackgroundTask(false, true);
     } else if (snapshot.phase === 'failed' || snapshot.phase === 'disconnected') {
       void this.stopMoonlightBackgroundTask();
     }
@@ -6316,11 +7528,8 @@ struct MoonlightStreamPage {
   private scheduleTerminalRouteExit(errorCode: MoonlightSessionErrorCode,
     hadFirstFrame: boolean): void {
     if (this.terminalRouteExitTimer >= 0 || this.routeTerminated || !this.pageActive) { return; }
-    promptAction.showToast({
-      message: hadFirstFrame ? 'Moonlight 连接已结束，正在返回应用目录' :
-        'Moonlight 连接失败（' + errorCode + '），已返回应用目录',
-      duration: 1800
-    });
+    appToast(hadFirstFrame ? t('moonlight.moonlightstreampage.716ead', undefined, 'Moonlight 连接已结束，正在返回应用目录', this.i18nRevision) :
+        t('moonlight.moonlightstreampage.f1602d', undefined, 'Moonlight 连接失败，已返回应用目录（', this.i18nRevision) + errorCode + t('moonlight.moonlightstreampage.dcd631', undefined, '）', this.i18nRevision), hadFirstFrame ? AppToastKind.INFO : AppToastKind.ERROR);
     this.terminalRouteExitTimer = setTimeout((): void => {
       this.terminalRouteExitTimer = -1;
       if (!this.pageActive || this.routeTerminated) { return; }
@@ -6361,6 +7570,7 @@ struct MoonlightStreamPage {
   }
 
   private stopDiagnosticsPolling(): void {
+    this.clearPadMenuHold();
     if (this.diagnosticsTimer >= 0) {
       clearTimeout(this.diagnosticsTimer);
       this.diagnosticsTimer = -1;
@@ -6373,7 +7583,7 @@ struct MoonlightStreamPage {
     this.diagnosticsTimer = setTimeout((): void => {
       this.diagnosticsTimer = -1;
       this.refreshDiagnosticsSnapshot();
-    }, MOONLIGHT_DIAGNOSTICS_POLL_MS);
+    }, this.diagnosticsVisible ? MOONLIGHT_DIAGNOSTICS_POLL_MS : MOONLIGHT_DIAGNOSTICS_IDLE_POLL_MS);
   }
 
   private publishDiagnosticsSnapshot(
@@ -6385,6 +7595,50 @@ struct MoonlightStreamPage {
       this.diagnosticsSampleEpoch + 1);
   }
 
+  /** Holding the pad's Start and Select opens 控制中心, so a full-screen session can be left without a keyboard. */
+  private syncControllerMenuCombo(heldMs: number): void {
+    if (heldMs < MOONLIGHT_CONTROLLER_MENU_HOLD_MS) {
+      if (heldMs === 0) {
+        this.controllerMenuComboUsed = false;
+        if (this.padMenuHoldTimer >= 0) { this.clearPadMenuHold(); }
+      }
+      return;
+    }
+    if (!this.controllerMenuComboUsed) { this.openControllerMenu(); }
+  }
+
+  private openControllerMenu(): void {
+    this.controllerMenuComboUsed = true;
+    this.clearPadMenuHold();
+    if (!this.moonlightModalOwnsInput()) { this.openSheet('control'); }
+  }
+
+  private clearPadMenuHold(): void {
+    this.padMenuKeysHeld = [];
+    if (this.padMenuHoldTimer >= 0) {
+      clearTimeout(this.padMenuHoldTimer);
+      this.padMenuHoldTimer = -1;
+    }
+  }
+
+  /** The snapshot above is polled seconds apart, so the hold is timed from the keys; the poll covers a lost focus. */
+  private trackPadMenuKey(keyCode: number, pressed: boolean): void {
+    if (keyCode !== KeyCode.KEYCODE_BUTTON_SELECT && keyCode !== KeyCode.KEYCODE_BUTTON_START) { return; }
+    if (!pressed) { this.clearPadMenuHoldOf(keyCode); return; }
+    if (!this.padMenuKeysHeld.includes(keyCode)) { this.padMenuKeysHeld.push(keyCode); }
+    if (this.padMenuKeysHeld.length < 2 || this.padMenuHoldTimer >= 0) { return; }
+    this.padMenuHoldTimer = setTimeout((): void => {
+      this.padMenuHoldTimer = -1;
+      if (this.diagnosticsSessionActive()) { this.openControllerMenu(); }
+    }, MOONLIGHT_CONTROLLER_MENU_HOLD_MS);
+  }
+
+  private clearPadMenuHoldOf(keyCode: number): void {
+    const held: Array<number> = this.padMenuKeysHeld.filter((code: number): boolean => code !== keyCode);
+    this.clearPadMenuHold();
+    this.padMenuKeysHeld = held;
+  }
+
   private refreshDiagnosticsSnapshot(): void {
     if (!this.diagnosticsSessionActive()) { return; }
     try {
@@ -6393,6 +7647,8 @@ struct MoonlightStreamPage {
         generation: this.launchKey.generation,
         ownerToken: this.launchKey.ownerToken
       });
+      this.syncControllerMenuCombo(source.controllerMenuHeldMs ?? 0);
+      if (this.showSessionSheet && (this.sheetMode === 'control' || this.sheetMode === 'resolution')) { this.refreshStreamSeconds(); }
       const sampledAtMs: number = source.sampledAtMonotonicMs ?? 0;
       const presentedFrames: number = source.rendererPresentedFrames ?? 0;
       const videoBytes: number = source.acceptedVideoBytes ?? 0;
@@ -6494,11 +7750,16 @@ struct MoonlightStreamPage {
     if (codec === 'hevc') { return 'H.265 / HEVC · 8-bit 4:2:0'; }
     if (codec === 'av1') { return 'AV1 · 8-bit 4:2:0'; }
     if (codec === 'h264') { return 'H.264 · 8-bit 4:2:0'; }
-    return '未知';
+    return t('moonlight.moonlighthostaddflow.d9c32a', undefined, '未知', this.i18nRevision);
   }
 
   private toggleDiagnosticsHud(): void {
-    const opening: boolean = !this.diagnosticsVisible;
+    this.showDiagnosticsHud(!this.diagnosticsVisible);
+    this.setMoonlightHostSetting(MOONLIGHT_HS_DIAGNOSTICS, this.diagnosticsVisible);
+  }
+
+  private showDiagnosticsHud(opening: boolean): void {
+    if (opening === this.diagnosticsVisible) { return; }
     this.diagnosticsVisible = opening;
     this.diagnosticsExpanded = opening;
     if (opening) {
@@ -6533,9 +7794,9 @@ struct MoonlightStreamPage {
     try {
       const data = pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, text);
       pasteboard.getSystemPasteboard().setDataSync(data);
-      promptAction.showToast({ message: '已复制脱敏诊断', duration: 1400 });
+      appToast(t('moonlight.moonlightstreampage.0d5ff9', undefined, '已复制脱敏诊断', this.i18nRevision), AppToastKind.SUCCESS);
     } catch (_) {
-      promptAction.showToast({ message: '复制诊断失败', duration: 1400 });
+      appToast(t('moonlight.moonlightstreampage.ecf2b7', undefined, '复制诊断失败', this.i18nRevision), AppToastKind.ERROR);
     }
   }
 
@@ -6550,11 +7811,19 @@ struct MoonlightStreamPage {
     }
   }
 
+  onPageHide(): void {
+    this.sessionViewVisibilityGeneration++;
+  }
+
   onBackPress(): boolean {
+    if (this.keyboardTypeCardVisible) {
+      this.finishKeyboardTypeCard(null);
+      return true;
+    }
     if (this.terminationBusy) { return true; }
     if (shouldConsumeRemoteSessionBack(
       this.remoteSessionQuickExitDisabled, this.moonlightSessionActive())) {
-      promptAction.showToast({ message: '远程连接中，请使用断开按钮退出', duration: 1200 });
+      appToast(t('moonlight.moonlightstreampage.baefc8', undefined, '远程连接中，请使用断开按钮退出', this.i18nRevision), AppToastKind.INFO);
       return true;
     }
     this.disconnectMoonlightImmediately('system-back');
@@ -6569,11 +7838,11 @@ struct MoonlightStreamPage {
         RemoteSessionWindowCoordinator.getInstance().release(this.sessionWindowId);
         void context.terminateSelf();
       } catch (_err) {
-        router.back();
+        try { this.getUIContext().getRouter().back(); } catch (_routerErr) { /* The page stays. */ }
       }
       return;
     }
-    router.back();
+    try { this.getUIContext().getRouter().back(); } catch (_routerErr) { /* The page stays. */ }
   }
 
   /**
@@ -6595,6 +7864,9 @@ struct MoonlightStreamPage {
   private retryPreservedMoonlightConnection(): void {
     if (this.routeTerminated || !this.pageActive) { return; }
     this.reconnectWaiting = false; this.reconnectInFlight = false;
+    this.reconnectMayLaunch = true;
+    this.phase = 'reconnecting';
+    this.errorCode = 'none';
     this.reconnectGeneration++;
     this.reconnectWindow = createMoonlightReconnectWindow(true,
       this.effectiveSettings.network.reconnectBudgetMs, Date.now(), this.reconnectGeneration);
@@ -6611,7 +7883,7 @@ struct MoonlightStreamPage {
     if (!this.routeTerminated && this.reconnectWindow !== null) {
       this.retryPreservedMoonlightConnection(); return;
     }
-    promptAction.showToast({ message: '正在返回应用目录，请重新选择应用连接', duration: 1600 });
+    appToast(t('moonlight.moonlightstreampage.32b0bb', undefined, '正在返回应用目录，请重新选择应用连接', this.i18nRevision), AppToastKind.INFO);
     this.leaveTerminalConnectSheet('retry-from-catalog');
   }
 
@@ -6627,20 +7899,23 @@ struct MoonlightStreamPage {
     const wasSuspended: boolean = this.inputSuspended;
     if (!wasSuspended) { this.setNativeInputSuspended(true, 'overlay_opened'); }
     this.inputFlushCount += 1;
+    // The suspension releases every key on the host: the lease must not go on believing one is held.
+    this.keyboardHardwareKeys.forget();
     this.ctrlLatch = 'off'; this.altLatch = 'off'; this.shiftLatch = 'off'; this.winLatch = 'off';
     this.fnLayer = false;
     // Native suspension already performs the remote-neutral release. Only
     // discard the ArkTS gesture ledger here so a Sheet cannot inherit a drag.
     this.resetTrackpadGesture(false);
     this.publishTrackpadCursor();
-    if (!wasSuspended) { this.setNativeInputSuspended(false, 'overlay_opened'); }
+    if (!wasSuspended) {
+      this.setNativeInputSuspended(false, 'overlay_opened');
+    }
     hilog.info(0x0014, 'MoonlightStreamUi',
       'input local state cleared reason=' + reason + ' count=' + this.inputFlushCount.toString());
   }
 
   private pipAvailable(): boolean {
-    return this.liveViewEnabled &&
-      this.liveViewMode === LiveViewMode.AVSESSION && this.firstFrameSeen &&
+    return this.liveViewEnabled && this.liveViewMode === LiveViewMode.AVSESSION && this.firstFrameSeen &&
       !this.routeTerminated;
   }
 
@@ -6665,7 +7940,7 @@ struct MoonlightStreamPage {
   }
 
   private openSheet(mode: MoonlightSessionSheetMode): void {
-    if (this.showConnectStage || this.surfaceRecovering || this.pendingConnectStageSheet) {
+    if (this.showConnectStage || this.surfaceRecovering) {
       return;
     }
     this.flushInput('open_l5_' + mode);
@@ -6677,7 +7952,13 @@ struct MoonlightStreamPage {
       return;
     }
     this.sheetMode = mode;
+    this.refreshStreamSeconds();
     this.showSessionSheet = true;
+  }
+
+  private refreshStreamSeconds(): void {
+    this.streamSeconds = this.streamStartedAtMs > 0 ?
+      Math.max(0, Math.floor((Date.now() - this.streamStartedAtMs) / 1000)) : 0;
   }
 
   private closeSheet(): void {
@@ -6697,25 +7978,14 @@ struct MoonlightStreamPage {
   private onSheetDisappear(): void {
     if (this.routeExitAfterSheetDisappear) {
       this.routeExitAfterSheetDisappear = false;
-      this.pendingConnectStageSheet = false;
       this.pendingSheetMode = 'none';
       this.closeSessionSurface();
       return;
     }
-    if (this.pendingConnectStageSheet || this.showConnectStage) {
+    if (this.showConnectStage) {
       this.pendingSheetMode = 'none';
       this.cancelSheetReopen();
-      this.pendingConnectStageSheet = false;
-      this.sheetMode = 'connect';
-      this.setNativeInputSuspended(true, 'overlay_opened');
-      const generation: number = this.sheetReopenGeneration;
-      this.sheetReopenTimer = setTimeout((): void => {
-        this.sheetReopenTimer = -1;
-        if (this.pageActive && generation === this.sheetReopenGeneration &&
-            this.connectStageGateActive() && this.surfaceLayoutReady) {
-          this.showSessionSheet = true;
-        }
-      }, 0);
+      this.sheetMode = 'none';
       return;
     }
     if (this.pendingSheetMode !== 'none') {
@@ -6745,13 +8015,112 @@ struct MoonlightStreamPage {
     }
   }
 
+  /** The sheet scrolls inside, so it needs a height: 560/600 as before, but never taller than the stream view
+   * (a phone on its side is under 400vp tall). */
+  private screenshotSheetHeight(): number {
+    const preferred: number = this.breakpoint === 'sm' ? 560 : 600;
+    return Math.min(preferred, Math.max(320, this.surfaceHeightVp - AppSpace.huge - AppSpace.xl));
+  }
+
+  private moonlightQualityCaps(): MoonlightHardwareDecoderCapability {
+    return moonlightDecoderCapability(probeMoonlightHardwareDecoderCapabilities(),
+      this.effectiveSettings.video.codecPreference);
+  }
+
+  private moonlightQualityResolutionKey(): string {
+    const video = this.effectiveSettings.video;
+    if (video.adaptiveResolution === 'host' || video.adaptiveResolution === 'device') {
+      return video.adaptiveResolution;
+    }
+    return video.resolutionMode;
+  }
+
+  /**
+   * Bitrate, resolution and frame rate are fixed by the RTSP ANNOUNCE, so the
+   * change restarts the local stream through the normal resume/reconnect path.
+   */
+  private applyMoonlightQuality(bitrateKbps: number, resolution: string, fps: number): void {
+    if (this.terminationBusy || this.routeTerminated || this.phase !== 'streaming' ||
+        this.reconnectWindow !== null) {
+      appToast(t('moonlight.moonlightstreampage.d329f2', undefined, '当前状态无法调整画质', this.i18nRevision), AppToastKind.INFO);
+      return;
+    }
+    const snapshot: MoonlightEffectiveSettings | null =
+      decodeMoonlightEffectiveSettings(this.effectiveSettingsEncoded);
+    if (snapshot === null) {
+      appToast(t('moonlight.moonlightstreampage.f55424', undefined, '本次会话不支持调整画质', this.i18nRevision), AppToastKind.INFO);
+      return;
+    }
+    const custom: RegExpMatchArray | null = resolution.match(/^custom:(\d{3,4})x(\d{3,4})$/);
+    const previousKey: string = this.moonlightQualityResolutionKey();
+    // A custom size is named with its numbers, so the size already in force is not taken for a change.
+    const previousResolution: string = previousKey !== 'custom' ? previousKey :
+      'custom:' + this.effectiveSettings.video.customWidth.toString() + 'x' + this.effectiveSettings.video.customHeight.toString();
+    const caps: MoonlightHardwareDecoderCapability = this.moonlightQualityCaps();
+    const nextFps: number = caps.maxFps > 0 ? Math.min(fps, caps.maxFps) : fps;
+    const nextBitrate: number = Math.max(1000, Math.min(200000, bitrateKbps));
+    const patch = (target: MoonlightSettings): void => {
+      target.video.bitrateKbps = nextBitrate;
+      target.video.fps = nextFps;
+      if (resolution === previousResolution) { return; }
+      if (resolution === 'host' || resolution === 'device') {
+        target.video.adaptiveResolution = resolution;
+        target.video.resolutionMode = resolution === 'host' ? 'host' : 'custom';
+      } else if (custom !== null) {
+        target.video.adaptiveResolution = 'off';
+        target.video.resolutionMode = 'custom';
+        target.video.customWidth = Number(custom[1]);
+        target.video.customHeight = Number(custom[2]);
+      } else {
+        target.video.adaptiveResolution = 'off';
+        target.video.resolutionMode = resolution as MoonlightResolutionMode;
+      }
+    };
+    patch(snapshot.effective);
+    patch(snapshot.requested);
+    const encoded: string = encodeMoonlightEffectiveSettings(snapshot);
+    if (encoded === '') {
+      appToast(t('moonlight.moonlightstreampage.cbfbe5', undefined, '画质参数无效', this.i18nRevision), AppToastKind.ERROR);
+      return;
+    }
+    this.qualityRestartReconnect = true;
+    const restart = this.sessionCoordinator.restartForQualityChangeForRoute(this.hostId, this.appId);
+    if (!restart.accepted) {
+      this.qualityRestartReconnect = false;
+      appToast(t('moonlight.moonlightstreampage.dccbcb', undefined, '无法重启串流（', this.i18nRevision) + restart.code + t('common.punct.close_paren', undefined, '）', this.i18nRevision), AppToastKind.ERROR);
+      return;
+    }
+    this.keepMoonlightQuality(this.effectiveSettings, snapshot, resolution !== previousResolution);
+    this.effectiveSettingsEncoded = encoded;
+    this.effectiveSettings = snapshot.effective;
+    this.requestedBitrateKbps = nextBitrate;
+    this.configuredBitrateKbps = moonlightNetworkSafeBitrateKbps(
+      nextBitrate, this.wifiReceiveLinkSpeedMbps);
+    this.closeSheet();
+    appToast(t('moonlight.moonlightstreampage.e8a2ee', undefined, '正在应用画质，约需几秒重连', this.i18nRevision), AppToastKind.INFO);
+  }
+
+  /** Keeps for this host only what the user changed in 画质. */
+  private keepMoonlightQuality(before: MoonlightSettings, after: MoonlightEffectiveSettings, resolutionChanged: boolean): void {
+    if (after.effective.video.bitrateKbps !== before.video.bitrateKbps) {
+      this.setMoonlightHostSetting(MOONLIGHT_HS_BITRATE, after.requested.video.bitrateKbps);
+    }
+    if (after.effective.video.fps !== before.video.fps) {
+      this.setMoonlightHostSetting(MOONLIGHT_HS_FPS, after.requested.video.fps);
+    }
+    if (resolutionChanged) {
+      this.setMoonlightHostSetting(MOONLIGHT_HS_RESOLUTION, encodeMoonlightResolution(after.requested));
+    }
+  }
+
   private toolbarAction(action: MoonlightToolbarAction): void {
     if (action === 'more') { this.openSheet('control'); return; }
+    if (action === 'resolution') { this.openSheet('resolution'); return; }
     if (action === 'resetCanvas') { this.resetMoonlightCanvasTransformFromMenu(); return; }
     if (action === 'portrait') { this.toggleMoonlightPortraitDisplay(); return; }
     if (action === 'disconnect') {
       if (this.terminationBusy) {
-        promptAction.showToast({ message: '正在安全退出并释放连接', duration: 1400 });
+        appToast(t('moonlight.moonlightstreampage.5f7fd8', undefined, '正在安全退出并释放连接', this.i18nRevision), AppToastKind.INFO);
         return;
       }
       this.disconnectMoonlightImmediately('toolbar-disconnect');
@@ -6759,10 +8128,7 @@ struct MoonlightStreamPage {
     }
     if (action === 'diagnostics') {
       this.toggleDiagnosticsHud();
-      promptAction.showToast({
-        message: this.diagnosticsVisible ? '性能监控已开启' : '性能监控已关闭',
-        duration: 1200
-      });
+      appToast(this.diagnosticsVisible ? t('moonlight.moonlightstreampage.9df143', undefined, '性能监控已开启', this.i18nRevision) : t('moonlight.moonlightstreampage.6cbf8b', undefined, '性能监控已关闭', this.i18nRevision), AppToastKind.SUCCESS);
       return;
     }
     if (action === 'controller') {
@@ -6792,10 +8158,7 @@ struct MoonlightStreamPage {
       const next: MoonlightInputControlMode = this.nextMoonlightControlMode();
       this.applyMoonlightControlMode(next);
       if (next !== 'keyboardMouse') {
-        promptAction.showToast({
-          message: next === 'adaptive' ? '自适应模式已启用' : '虚拟触控板已启用',
-          duration: 1200
-        });
+        appToast(next === 'adaptive' ? t('moonlight.moonlightstreampage.5f284c', undefined, '自适应模式已启用', this.i18nRevision) : t('moonlight.moonlightstreampage.f00865', undefined, '虚拟触控板已启用', this.i18nRevision), AppToastKind.SUCCESS);
       }
       return;
     }
@@ -6812,42 +8175,13 @@ struct MoonlightStreamPage {
     this.syncMoonlightSystemPointer('modifier-surfaces-close-' + reason, true);
   }
 
-  private saveRemoteCustomShortcut(id: string, keyCodes: Array<number>): boolean {
-    this.customShortcutSequence++;
-    const effectiveId: string = id.trim().length > 0 ? id :
-      'moonlight-shortcut-' + Date.now().toString() + '-' +
-        this.customShortcutSequence.toString();
-    const update: RemoteCustomShortcutUpdate = upsertRemoteCustomShortcut(
-      this.remoteCustomShortcuts, effectiveId, keyCodes);
-    if (!update.accepted) {
-      promptAction.showToast({ message: update.reason, duration: 1800 });
-      return false;
-    }
-    if (!RemoteKeyboardSettingsService.getInstance().saveCustomShortcuts(
-      update.shortcuts, getContext(this) as common.Context)) {
-      promptAction.showToast({ message: '组合键保存失败', duration: 2000 });
-      return false;
-    }
-    this.remoteCustomShortcuts = update.shortcuts;
-    return true;
+  private modifierLatched(keyCode: number): boolean {
+    return (keyCode === 2072 && this.ctrlLatch !== 'off') || (keyCode === 2045 && this.altLatch !== 'off') ||
+      (keyCode === 2047 && this.shiftLatch !== 'off') || (keyCode === 2076 && this.winLatch !== 'off');
   }
 
-  private deleteRemoteCustomShortcut(id: string): void {
-    const next: Array<RemoteCustomShortcut> = removeRemoteCustomShortcut(
-      this.remoteCustomShortcuts, id);
-    if (RemoteKeyboardSettingsService.getInstance().saveCustomShortcuts(
-      next, getContext(this) as common.Context)) {
-      this.remoteCustomShortcuts = next;
-    }
-  }
-
-  private modifierNext(current: string): string {
-    if (current === 'off') { return 'once'; }
-    if (current === 'once') { return 'locked'; }
-    return 'off';
-  }
-
-  private toggleModifier(mod: string): void {
+  /** A tap: off ↔ once (and locked → off). A long press or a double tap locks. */
+  private toggleModifier(mod: string, lock: boolean = false): void {
     let current: string = 'off';
     let keyCode: number = 0;
     if (mod === 'ctrl') { current = this.ctrlLatch; keyCode = 2072; }
@@ -6855,7 +8189,7 @@ struct MoonlightStreamPage {
     else if (mod === 'shift') { current = this.shiftLatch; keyCode = 2047; }
     else if (mod === 'win') { current = this.winLatch; keyCode = 2076; }
     if (keyCode === 0) { return; }
-    const next: string = this.modifierNext(current);
+    const next: string = lock ? 'locked' : (current === 'off' ? 'once' : 'off');
     if (current === 'off') { this.sendMoonlightKey(keyCode, true); }
     else if (next === 'off') { this.sendMoonlightKey(keyCode, false); }
     if (mod === 'ctrl') { this.ctrlLatch = next; }
@@ -6873,11 +8207,12 @@ struct MoonlightStreamPage {
 
   @Builder private controlCenterSheet() {
     MoonlightControlCenter({
-      hostName: this.hostId || '未绑定主机', appName: this.appId || 'Moonlight UI',
-      durationLabel: Math.floor(this.elapsedMs / 1000).toString() + ' 秒',
+      hostName: this.streamHostLabel || t('moonlight.moonlighthostdetailpage.8e1e19', undefined, 'Moonlight 主机', this.i18nRevision),
+      appName: this.streamAppLabel || 'Moonlight',
+      durationLabel: moonlightDurationLabel(this.streamSeconds),
       negotiatedSummary: this.firstFrameSeen ?
-        this.streamWidth.toString() + '×' + this.streamHeight.toString() : '正在协商串流',
-      controlMode: this.controlMode, sessionChangeCount: this.sessionChanges,
+        this.streamWidth.toString() + '×' + this.streamHeight.toString() : t('moonlight.moonlightstreampage.4085b8', undefined, '正在建立串流', this.i18nRevision),
+      controlMode: this.controlMode, controlModeRefusals: this.controlModeRefusals,
       audioAvailable: this.effectiveSettings.audio.enabled && this.audioReady,
       pipAvailable: this.pipAvailable(),
       controllerAvailable: this.controllerReady,
@@ -6897,6 +8232,20 @@ struct MoonlightStreamPage {
       },
       onOpenController: (): void => { this.openSheet('controller'); },
       onEnterPip: (): void => { this.closeSheet(); void this.moveMoonlightToPip(); },
+      qualityBitrateKbps: this.effectiveSettings.video.bitrateKbps,
+      qualityOnly: this.sheetMode === 'resolution',
+      qualityResolution: this.moonlightQualityResolutionKey(),
+      qualityCustomWidth: this.effectiveSettings.video.customWidth,
+      qualityCustomHeight: this.effectiveSettings.video.customHeight,
+      qualityFps: this.effectiveSettings.video.fps,
+      qualityMaxFps: this.moonlightQualityCaps().maxFps,
+      qualityMaxWidth: this.moonlightQualityCaps().maxWidth,
+      qualityMaxHeight: this.moonlightQualityCaps().maxHeight,
+      qualityAvailable: this.phase === 'streaming' && this.firstFrameSeen &&
+        this.reconnectWindow === null && !this.terminationBusy,
+      onApplyQuality: (bitrateKbps: number, resolution: string, fps: number): void => {
+        this.applyMoonlightQuality(bitrateKbps, resolution, fps);
+      },
       onToggleDiagnostics: (): void => { this.toggleDiagnosticsHud(); },
       onResetCanvas: (): void => { this.resetMoonlightCanvasTransformFromMenu(); },
       onObserveVideoOrientation: (orientation: number): void => {
@@ -6908,7 +8257,38 @@ struct MoonlightStreamPage {
       onControlMode: (mode: MoonlightControlMode): void => {
         this.applyMoonlightControlMode(mode);
       },
-      onDisconnect: (): void => { this.openSheet('stop'); }
+      touchpadSpeed: normalizeTouchpadSpeed(this.moonlightTouchpadSpeed),
+      onTouchpadSpeed: (speed: number): void => { this.setMoonlightTouchpadSpeed(speed); },
+      pinchZoomEnabled: this.moonlightPinchZoomEnabled,
+      onPinchZoom: (on: boolean): void => {
+        this.moonlightPinchZoomEnabled = on;
+        this.setMoonlightHostSetting(MOONLIGHT_HS_PINCH_ZOOM, on);
+      },
+      reverseWheel: this.moonlightReverseWheel,
+      onReverseWheel: (on: boolean): void => {
+        this.moonlightReverseWheel = on;
+        this.setMoonlightHostSetting(MOONLIGHT_HS_REVERSE_WHEEL, on);
+      },
+      wheelSpeed: this.moonlightWheelSpeed,
+      onWheelSpeed: (speed: number): void => {
+        const value: number = normalizeRemoteWheelSpeed(speed, 'moonlight');
+        this.moonlightWheelSpeed = value;
+        this.setMoonlightHostSetting(MOONLIGHT_HS_WHEEL_SPEED, value);
+      },
+      touchpadGestureScheme: this.touchpadGestureScheme(),
+      onTouchpadGestureScheme: (scheme: TouchpadGestureScheme): void => {
+        this.setMoonlightTouchpadGestureScheme(scheme);
+      },
+      railExtras: this.toolbarLayout().edgeRail || this.sessionChromeForm() !== 'legacy',
+      portraitEnabled: this.moonlightPortraitDisplayActionVisible(),
+      portraitActive: this.moonlightPortraitDisplayActive(),
+      onTogglePortrait: (): void => { this.toolbarAction('portrait'); },
+      onDisconnect: (): void => { this.openSheet('stop'); },
+      scopeOverridden: this.moonlightHostScopeOverridden,
+      scopeSummaryExtra: this.moonlightHostScopeExtra,
+      onScopeApplyAll: (keys: string[]): void => { this.applyMoonlightSettingsToAllHosts(keys); },
+      onScopeFollowGlobal: (keys: string[]): void => { this.followGlobalMoonlightSettings(keys); },
+      onScopeSummary: (): void => { this.openSheet('hostScope'); }
     })
   }
 
@@ -6921,22 +8301,23 @@ struct MoonlightStreamPage {
       this.restoreMoonlightSystemPointer('virtual-controller-open');
       return;
     }
-    promptAction.showToast({ message: '虚拟手柄输入尚未就绪', duration: 1600 });
+    appToast(t('moonlight.moonlightstreampage.4025a4', undefined, '虚拟手柄输入尚未就绪', this.i18nRevision), AppToastKind.ERROR);
   }
 
   @Builder private physicalControllerSheet() {
-    MoonlightPhysicalControllerSheet({
-      inputReady: this.inputReady,
+    MoonlightPadPanel({
+      pads: this.pads,
+      settings: this.padSettings,
+      motor: moonlightPadMotor(this.pads.length > 0 ? this.pads[0] : null),
       controllerReady: this.controllerReady,
-      physicalListenerReady: this.physicalControllerPathReady,
-      rumbleEnabled: this.effectiveSettings.input.enableRumble,
+      bodyMaxHeight: Math.max(240, this.surfaceHeightVp * 0.84 - 80),
+      onChange: (settings: MoonlightPadSettings): void => { this.changeMoonlightPadSettings(settings); },
+      onTestVibration: (): void => {
+        if (this.pads.length > 0) { this.padRumble.test(this.pads[0], this.padSettings.vibrationStrength); }
+      },
       onRefresh: (): void => {
         this.refreshNativeInputReadiness();
-        promptAction.showToast({
-          message: this.physicalControllerPathReady ?
-            '实体手柄监听已就绪' : '暂未检测到可用的系统手柄监听',
-          duration: 1600
-        });
+        void this.refreshMoonlightPads();
       },
       onOpenVirtualController: (): void => { this.openMoonlightVirtualController(); },
       onClose: (): void => { this.closeSheet(); }
@@ -6945,55 +8326,78 @@ struct MoonlightStreamPage {
 
   @Builder private stopSheet() {
     Column() {
-      Text('结束 Moonlight 串流？').fontSize(20).fontWeight(FontWeight.Bold).fontColor(this.pal().text)
-      Text('可仅断开本地串流，也可在本地输入完全释放后结束主机端应用。')
-        .fontSize(12).fontColor(this.pal().text3).lineHeight(18).margin({ top: 8 })
-      Button('仅断开并保留主机应用').height(46).width('100%').borderRadius(13).fontSize(13)
-        .backgroundColor(this.pal().surface).fontColor(this.pal().text).margin({ top: 20 })
-        .border({ width: 1, color: this.pal().cardBorder })
-        .onClick((): void => {
-          void this.terminateMoonlightSession('disconnect');
-        })
-        .enabled(!this.terminationBusy).opacity(this.terminationBusy ? 0.55 : 1)
-      Button(this.terminationBusy ? '正在安全结束…' : '结束主机应用并断开')
-        .height(46).width('100%').borderRadius(13).fontSize(13)
-        .backgroundColor('#D94B4B').fontColor(Color.White).margin({ top: 9 })
-        .onClick((): void => { void this.terminateMoonlightSession('quit'); })
-        .enabled(!this.terminationBusy).opacity(this.terminationBusy ? 0.55 : 1)
-      Button('取消').height(42).width('100%').borderRadius(12).fontSize(13)
-        .backgroundColor(this.pal().surface).fontColor(this.pal().text2).margin({ top: 9 })
-        .onClick((): void => { this.closeSheet(); })
-        .enabled(!this.terminationBusy).opacity(this.terminationBusy ? 0.55 : 1)
-    }.width('100%').padding(22).backgroundColor(this.pal().sheetBg)
-      .borderRadius({ topLeft: 24, topRight: 24, bottomLeft: 0, bottomRight: 0 })
-      .border({ width: 0.5, color: this.pal().cardBorder })
+      Text(t('moonlight.moonlightstreampage.e7ed1a', undefined, '结束 Moonlight 串流？', this.i18nRevision)).fontSize(AppType.title3.size).lineHeight(AppType.title3.lineHeight)
+        .fontWeight(AppWeight.bold).fontColor(this.gt().ink).width('100%')
+        .maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis }).accessibilityLevel('yes')
+      Text(t('moonlight.moonlightstreampage.50ddc7', undefined, '可仅断开本地串流，也可在本地输入完全释放后结束主机端应用。', this.i18nRevision))
+        .fontSize(AppType.footnote.size).fontColor(this.gt().ink2).width('100%')
+        .lineHeight(AppType.footnote.lineHeight + 2).margin({ top: AppSpace.sm })
+      // Leaving the host app running is what people mean most of the time, so it is the loud button.
+      // While a stop runs, the quit button shows its spinner and the other two are disabled.
+      AppButton({
+        label: t('moonlight.moonlightstreampage.77f6b5', undefined, '仅断开并保留主机应用', this.i18nRevision), kind: AppButtonKind.PRIMARY, buttonSize: AppButtonSize.MD, stretch: true,
+        isEnabled: !this.terminationBusy,
+        onTap: (): void => { void this.terminateMoonlightSession('disconnect'); }
+      }).width('100%').margin({ top: AppSpace.xxl })
+      AppButton({
+        label: this.terminationBusy ? t('moonlight.moonlightstreampage.b517f4', undefined, '正在安全结束…', this.i18nRevision) : t('moonlight.moonlightstreampage.c1bb4f', undefined, '结束主机应用并断开', this.i18nRevision), kind: AppButtonKind.DANGER,
+        buttonSize: AppButtonSize.MD, stretch: true, loading: this.terminationBusy,
+        onTap: (): void => { void this.terminateMoonlightSession('quit'); }
+      }).width('100%').margin({ top: AppSpace.md })
+      AppButton({
+        label: t('moonlight.moonlightconnectstageoverlay.4d0b46', undefined, '取消', this.i18nRevision), kind: AppButtonKind.TEXT, buttonSize: AppButtonSize.MD, stretch: true,
+        isEnabled: !this.terminationBusy,
+        onTap: (): void => { this.closeSheet(); }
+      }).width('100%').margin({ top: AppSpace.xs })
+    }.width('100%').padding(AppSpace.xxl)
       .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.BOTTOM])
   }
 
+  // A CENTER sheet defaults to 480vp, narrower than the 560/620vp control
+  // center, which clipped buttons and text at its right edge.
+  private moonlightSessionSheetWidth(): Dimension {
+    if ((this.sheetMode !== 'control' && this.sheetMode !== 'resolution') || this.breakpoint === 'sm') { return 480; }
+    const width: string = moonlightControlCenterLayout(this.isDesktopDevice, this.breakpoint,
+      this.isPadDevice, this.surfaceWidthVp, this.surfaceHeightVp).width;
+    const parsed: number = parseInt(width);
+    return width.endsWith('vp') && parsed > 0 ? parsed : Math.max(320, this.surfaceWidthVp - 48);
+  }
+
+  /** The session bar drops in from above: the app's quick fade and standard spring; none under reduced motion. */
+  /** The capsule grows out of the top-edge handle and shrinks back into it; the windowed bar drops in. */
+  private moonlightSessionBarTransition(): TransitionEffect {
+    if (AppMotion.reduced()) { return TransitionEffect.OPACITY.animation({ duration: 0 }); }
+    return this.sessionChromeForm() === 'floating' ? sessionBarFromHandleTransition() : this.moonlightTitleBarTransition();
+  }
+
+  private moonlightTitleBarTransition(): TransitionEffect {
+    if (AppMotion.reduced()) { return TransitionEffect.OPACITY.animation({ duration: 0 }); }
+    return TransitionEffect.OPACITY.animation({ duration: AppMotion.quick, curve: AppMotion.easeEnter })
+      .combine(TransitionEffect.translate({ y: -16 }).animation({ curve: AppMotion.springStandard() }));
+  }
+
+  /** Every panel of the session is session glass, like the rail and the bar. */
+  private sessionGlassSheet(): boolean { return true; }
+
   @Builder private sessionSheet() {
-    if (this.sheetMode === 'connect') { this.connectStageSheet() }
-    else if (this.sheetMode === 'control') { this.controlCenterSheet() }
+    if (this.sheetMode === 'control' || this.sheetMode === 'resolution') { this.controlCenterSheet() }
     else if (this.sheetMode === 'controller') { this.physicalControllerSheet() }
     else if (this.sheetMode === 'stop') { this.stopSheet() }
+    else if (this.sheetMode === 'hostScope') { this.hostScopeSheet() }
     else { Column().width('100%').height(1) }
   }
 
-  @Builder private connectStageSheet() {
+  @Builder private connectStage() {
     MoonlightConnectStageOverlay({
-      inSheet: true,
-      sheetBackgroundColor: this.theme === 'dark' ? this.pal().sheetBg : 'rgba(14,18,28,0.90)',
+      retryable: this.reconnectWaiting,
       phase: this.surfaceRecovering && this.presentationRepairAttempts < 3 ? 'reconnecting' : this.phase,
       elapsedMs: this.elapsedMs,
-      firstFrameSeen: this.surfaceRecovering ? false : this.firstFrameSeen,
       errorCode: this.errorCode,
       degradationReasons: this.degradationReasons,
       onCancel: (): void => {
         if (this.pageActive && this.showConnectStage) { this.cancelConnection(); }
       },
       onRetry: (): void => {
-        if (this.pageActive && this.showConnectStage) { this.retryConnection(); }
-      },
-      onDowngradeRetry: (): void => {
         if (this.pageActive && this.showConnectStage) { this.retryConnection(); }
       },
       onOpenDiagnostics: (): void => {
@@ -7013,6 +8417,7 @@ struct MoonlightStreamPage {
 
   build() {
     Stack({ alignContent: Alignment.Center }) {
+      LocalVolumeKeyBridge({ owner: this.harmonyShortcutCaptureOwner })
       if (this.isDesktopDevice || this.sessionWindowId.length > 0 ||
           this.orientationApplied) {
         Stack() {
@@ -7069,47 +8474,175 @@ struct MoonlightStreamPage {
           .onAxisEvent(this.handleMoonlightAxis)
           .onHover(this.handleMoonlightRemoteSurfaceHover)
           .zIndex(40)
-        }.width('100%').height('100%').zIndex(0)
+        }.width('100%')
+        // The windowed session bar takes the top of the page; the fullscreen one floats over the picture.
+        .height(this.sessionChromeInset() > 0 ? 'calc(100% - ' + this.sessionChromeInset().toString() + 'vp)' : '100%')
+        .margin({ top: this.sessionChromeInset() })
+        .zIndex(0)
       } else {
         Column().width('100%').height('100%').backgroundColor('#000000')
       }
 
       RemoteCursorOverlay({ cursor: this.trackpadCursorOverlayState })
+        .height(this.sessionChromeInset() > 0 ? 'calc(100% - ' + this.sessionChromeInset().toString() + 'vp)' : '100%')
+        .margin({ top: this.sessionChromeInset() })
         .zIndex(120)
         .hitTestBehavior(HitTestMode.None)
 
+      if (this.railKeyboardMenuOpen || this.railControlTabsOpen) {
+        // Beside the rail. A tap outside closes the card instead of reaching the stream.
+        Column() {
+          if (this.railKeyboardMenuOpen) {
+            SessionMenuCard({
+              choices: this.railKeyboardChoices(),
+              onChoose: (id: string): void => { this.chooseRailKeyboard(id); }
+            })
+          } else {
+            SessionTabsCard({
+              title: t('moonlight.moonlightstreampage.b577f7', undefined, '操控方式', this.i18nRevision),
+              tabs: [t('moonlight.moonlightcontrolcenter.2484f5', undefined, '自适应', this.i18nRevision), t('moonlight.moonlightcontrolcenter.f0ec6f', undefined, '键鼠', this.i18nRevision), t('moonlight.moonlightsessiontoolbar.d19ab1', undefined, '触控板', this.i18nRevision)],
+              selected: this.railControlTabIndex(),
+              detail: this.railControlDetail(),
+              onSelect: (index: number): void => { this.chooseRailControl(index); }
+            })
+          }
+        }
+        .width('100%').height('100%').justifyContent(FlexAlign.Center)
+        .alignItems(this.sessionRailEdgeNow() === 'left' ? HorizontalAlign.Start : HorizontalAlign.End)
+        .padding(this.sessionRailEdgeNow() === 'left' ? { left: 76 } : { right: 76 })
+        .hitTestBehavior(HitTestMode.BLOCK_HIERARCHY).zIndex(239)
+        .onClick((): void => {
+          this.railKeyboardMenuOpen = false;
+          this.railControlTabsOpen = false;
+        })
+        .transition(AppMotion.fadeScaleTransition())
+      }
+
+      if (this.sessionChromeForm() === 'title' ||
+        (this.sessionChromeForm() === 'floating' && (this.chromeShown || this.chromePinned))) {
+        Column() {
+          SessionTitleBar({
+            hostLabel: this.streamAppLabel || this.streamHostLabel || 'Moonlight',
+            qualityText: this.firstFrameSeen ? t('moonlight.moonlightstreampage.697c90', undefined, '串流中', this.i18nRevision) : t('moonlight.moonlightstreampage.699ade', undefined, '连接中', this.i18nRevision),
+            qualityTone: this.firstFrameSeen ? 'good' : 'warn',
+            floating: this.sessionChromeForm() === 'floating',
+            inFullscreen: this.chromeFullscreen,
+            chromeModeEntry: true,
+            onChromeMode: (): void => { this.toggleSessionChromePicker(); },
+            buttonsInset: this.chromeButtonsInset,
+            barWidth: this.sessionChromeBarWidth(),
+            segmentLabels: [],
+            segmentIndex: -1,
+            actions: this.sessionChromeActions(),
+            inspectorOpen: this.showSessionSheet && this.sheetMode === 'control',
+            pinned: this.chromePinned,
+            onAction: (id: string): void => { this.runSessionChromeAction(id); },
+            onQuality: (): void => { this.toolbarAction('more'); },
+            onInspector: (): void => { this.toolbarAction('more'); },
+            onFullscreen: (): void => { this.toggleIndependentWindowFullscreen(); },
+            onPin: (): void => {
+              this.sessionChrome.togglePin();
+              if (this.chromeFullscreen) {
+                // Pinning the fullscreen bar is the host's 常显 choice, kept like any other.
+                this.chooseSessionChromeMode(sessionChromeModeAfterPin(this.chromeMode, this.sessionChrome.pinned));
+              }
+            },
+            onMinimize: (): void => { this.sessionChrome.minimize(); },
+            onClose: (): void => { this.toolbarAction('disconnect'); },
+            onDragWindow: (): void => { this.sessionChrome.startMoving(); },
+            onHoverChange: (hovered: boolean): void => {
+              this.sessionChrome.setBarHovered(hovered);
+              // The local pointer shows while it is on the bar, as it did over the old toolbar.
+              this.handleMoonlightToolbarPointerRegion(hovered, true);
+            }
+          })
+        }
+        .width(this.sessionChromeBarWidth())
+        .position({
+          x: (this.surfaceWidthVp - this.sessionChromeBarWidth()) / 2,
+          y: this.sessionChromeForm() === 'floating' ? 8 : 0
+        })
+        .hitTestBehavior(HitTestMode.BLOCK_HIERARCHY)
+        .zIndex(236)
+        .transition(this.moonlightSessionBarTransition())
+      }
+
+      if (this.sessionChromeForm() === 'floating' && !this.chromeShown && !this.chromePinned &&
+        normalizeSessionPcHandle(this.sessionPcHandleSetting) !== 'hidden') {
+        // 顶部小白条: where the put-away bar is; bright on arrival and at the edge, an immersive grey at rest.
+        SessionEdgeHandle({
+          wakeToken: this.chromeHandleWake,
+          onHoverChange: (hovered: boolean): void => { if (hovered) { this.sessionChrome.reveal(); } },
+          onTap: (): void => { this.sessionChrome.reveal(); }
+        })
+          .position({ x: Math.max(0, (this.surfaceWidthVp - SESSION_EDGE_HANDLE_WIDTH) / 2), y: 0 })
+          .hitTestBehavior(HitTestMode.BLOCK_HIERARCHY)
+          .zIndex(235)
+          .transition(AppMotion.reduced() ? TransitionEffect.OPACITY.animation({ duration: 0 }) :
+            sessionEdgeHandleTransition())
+      }
+
+      if (this.chromeCornerShown) {
+        // 仅系统三键: the system's buttons came out of the top-right corner, on glass, with 暂时隐藏 beside them.
+        SessionCornerButtonsPane({
+          buttonsWidth: this.chromeCornerButtonsWidth,
+          onSnooze: (): void => {
+            this.chromeCorner.snooze();
+            afterSessionCornerSnooze(getContext(this) as common.Context, this.getUIContext(), this.sessionInputOwner);
+          },
+          onHoverChange: (hovered: boolean): void => { this.chromeCorner.setHovered(hovered); }
+        })
+          .position({ x: Math.max(0, this.surfaceWidthVp - this.chromeCornerButtonsWidth -
+            SESSION_CORNER_SNOOZE_BUTTON_WIDTH), y: 0 })
+          .zIndex(234)
+          .transition(this.moonlightTitleBarTransition())
+      }
+
+      if (this.chromePickerOpen && this.chromeCustomTitle) {
+        // 窗口与会话栏: a click beside the panel closes it and does not reach the stream.
+        Stack({ alignContent: Alignment.Top }) {
+          Column()
+            .width('100%').height('100%')
+            .onClick((): void => { this.chromePickerOpen = false; })
+            .onMouse((event: MouseEvent): void => { event.stopPropagation(); })
+          SessionChromeModePanel({
+            hostLabel: this.streamAppLabel || this.streamHostLabel || 'Moonlight',
+            mode: this.chromeMode,
+            hostOwn: this.chromeModeHostOwn,
+            defaultMode: SessionWindowChromeModeStore.getInstance().readDefault(getContext(this) as common.Context),
+            onChange: (mode: SessionWindowChromeMode): void => { this.chooseSessionChromeMode(mode); },
+            onFollowDefault: (): void => { this.followDefaultSessionChromeMode(); },
+            onClose: (): void => { this.chromePickerOpen = false; }
+          })
+            .margin({ top: this.sessionChrome.panelTop() + 12 })
+        }
+        .width('100%').height('100%')
+        .position({ x: 0, y: 0 })
+        .zIndex(240)
+        .transition(this.moonlightTitleBarTransition())
+      }
 
       if (!this.moonlightSessionControlBarHidden()) {
         if (this.toolbarLayout().edgeRail) {
-          Stack({ alignContent: Alignment.End }) {
-            MoonlightSessionToolbar({
-            audioAvailable: this.effectiveSettings.audio.enabled && this.audioReady,
-            controllerAvailable: this.controllerReady,
-            pipAvailable: this.pipAvailable(),
-            keyboardAvailable: this.inputReady,
-            controlModeLabel: this.toolbarControlModeLabel(),
-            portraitDisplayEnabled: this.moonlightPortraitDisplayActionVisible(),
-            portraitDisplayActive: this.moonlightPortraitDisplayActive(),
-            diagnosticsVisible: this.diagnosticsVisible,
-            canvasResetAvailable: this.moonlightCanvasTransformModified,
-            terminationBusy: this.terminationBusy,
-            keyboardOpen: this.keyboardOpen || this.keyboardImeActive,
-            modifiersOpen: this.showModifierPanel || this.showShortcutPanel,
-            menuOpen: this.showSessionSheet || this.keyboardOpen || this.keyboardImeActive ||
-              this.showModifierPanel || this.showShortcutPanel,
-            qualityColor: this.firstFrameSeen ? '#66DD7A' : '#FFCF70',
-            qualityLabel: this.firstFrameSeen ? '串流中' : '连接中',
-            viewportWidth: this.surfaceWidthVp,
-            availableHeight: this.moonlightToolbarAvailableHeight(),
-            onAction: (action: MoonlightToolbarAction): void => {
-              this.toolbarAction(action);
-            },
-            onUnavailable: (reason: string): void => {
-              promptAction.showToast({ message: reason, duration: 1800 });
-            },
-            onPointerRegionChange: (inside: boolean, expanded: boolean): void => {
-              this.handleMoonlightToolbarPointerRegion(inside, expanded);
-            }
+          Stack({ alignContent: this.sessionRailEdgeNow() === 'left' ? Alignment.Start : Alignment.End }) {
+            // The shared glass rail; what the old Moonlight rail carried besides is in the control centre.
+            SessionRail({
+              items: this.railItems(),
+              // A short screen (a folded phone on its side) gets shorter items; only with too little room even
+              // for those does it stay the bar.
+              collapsed: this.railCollapsed ||
+                !sessionRailItemsFit(this.railItems(), this.moonlightToolbarAvailableHeight()),
+              side: this.sessionRailEdgeNow(),
+              holdOpen: this.railKeyboardMenuOpen || this.railControlTabsOpen || this.showSessionSheet ||
+                this.keyboardOpen,
+              onDrag: (offsetX: number, _offsetY: number): void => { this.onSessionRailDrag(offsetX); },
+              sessionWord: 'Moonlight',
+              onItem: (id: string): void => { this.runRailItem(id); },
+              onExpand: (): void => { this.railCollapsed = false; },
+              onCollapse: (): void => { this.railCollapsed = true; },
+              onPointerOver: (inside: boolean): void => {
+                this.handleMoonlightToolbarPointerRegion(inside, !this.railCollapsed);
+              }
             })
           }
           // Anchor to the actual ArkUI session viewport. Surface geometry can
@@ -7118,7 +8651,7 @@ struct MoonlightStreamPage {
           .width('100%').height('100%')
           .hitTestBehavior(HitTestMode.Transparent)
           .zIndex(220)
-        } else {
+        } else if (this.sessionChromeForm() === 'legacy') {
           Stack({ alignContent: Alignment.Top }) {
             MoonlightSessionToolbar({
             audioAvailable: this.effectiveSettings.audio.enabled && this.audioReady,
@@ -7128,7 +8661,7 @@ struct MoonlightStreamPage {
             controlModeLabel: this.toolbarControlModeLabel(),
             portraitDisplayEnabled: this.moonlightPortraitDisplayActionVisible(),
             portraitDisplayActive: this.moonlightPortraitDisplayActive(),
-            diagnosticsVisible: this.diagnosticsVisible,
+                  diagnosticsVisible: this.diagnosticsVisible,
             canvasResetAvailable: this.moonlightCanvasTransformModified,
             terminationBusy: this.terminationBusy,
             keyboardOpen: this.keyboardOpen || this.keyboardImeActive,
@@ -7136,14 +8669,14 @@ struct MoonlightStreamPage {
             menuOpen: this.showSessionSheet || this.keyboardOpen || this.keyboardImeActive ||
               this.showModifierPanel || this.showShortcutPanel,
             qualityColor: this.firstFrameSeen ? '#66DD7A' : '#FFCF70',
-            qualityLabel: this.firstFrameSeen ? '串流中' : '连接中',
+            qualityLabel: this.firstFrameSeen ? t('moonlight.moonlightstreampage.697c90', undefined, '串流中', this.i18nRevision) : t('moonlight.moonlightstreampage.699ade', undefined, '连接中', this.i18nRevision),
             viewportWidth: this.surfaceWidthVp,
             availableHeight: this.moonlightToolbarAvailableHeight(),
             onAction: (action: MoonlightToolbarAction): void => {
               this.toolbarAction(action);
             },
             onUnavailable: (reason: string): void => {
-              promptAction.showToast({ message: reason, duration: 1800 });
+              appToast(reason, AppToastKind.INFO);
             },
             onPointerRegionChange: (inside: boolean, expanded: boolean): void => {
               this.handleMoonlightToolbarPointerRegion(inside, expanded);
@@ -7151,7 +8684,7 @@ struct MoonlightStreamPage {
             })
           }
           .width('100%').height(80)
-          .position({ x: 0, y: 0 })
+          .position({ x: 0, y: this.moonlightSystemTopVp })
           .hitTestBehavior(HitTestMode.Transparent)
           .zIndex(220)
         }
@@ -7167,8 +8700,6 @@ struct MoonlightStreamPage {
           emphasisColor: '#5B8FF9',
           shortcutPlatformOverride: this.physicalKeyboardLayout ===
             RemoteKeyboardLayout.MACOS ? 'macos' : 'windows',
-          customizationEnabled: true,
-          customShortcuts: this.remoteCustomShortcuts,
           onClose: (): void => {
             this.flushInput('close_modifier');
             this.showModifierPanel = false;
@@ -7180,7 +8711,7 @@ struct MoonlightStreamPage {
             this.syncMoonlightSystemPointer('shortcut-panel-close', true);
           },
           onToggleModifier: (mod: string): void => { this.toggleModifier(mod); },
-          onLockModifier: (mod: string): void => { this.toggleModifier(mod); this.toggleModifier(mod); },
+          onLockModifier: (mod: string): void => { this.toggleModifier(mod, true); },
           onToggleFnLayer: (): void => { this.fnLayer = !this.fnLayer; },
           onKeyTap: (keyCode: number, _label: string): void => {
             this.sendMoonlightKey(keyCode, true);
@@ -7188,22 +8719,22 @@ struct MoonlightStreamPage {
             this.releaseOnceModifiers();
           },
           onShortcutTap: (keyCodes: number[], _label: string): void => {
-            for (let index: number = 0; index < keyCodes.length; index++) {
-              this.sendMoonlightKey(keyCodes[index], true);
+            // A latched modifier is already down on the host and stays down.
+            const keys: number[] = keyCodes.filter((code: number): boolean => !this.modifierLatched(code));
+            for (let index: number = 0; index < keys.length; index++) {
+              this.sendMoonlightKey(keys[index], true);
             }
-            for (let index: number = keyCodes.length - 1; index >= 0; index--) {
-              this.sendMoonlightKey(keyCodes[index], false);
+            for (let index: number = keys.length - 1; index >= 0; index--) {
+              this.sendMoonlightKey(keys[index], false);
             }
             this.releaseOnceModifiers();
           },
-          onSaveCustomShortcut: (id: string, keyCodes: Array<number>): boolean =>
-            this.saveRemoteCustomShortcut(id, keyCodes),
-          onDeleteCustomShortcut: (id: string): void => { this.deleteRemoteCustomShortcut(id); },
           onShortcutPlatformChange: (platform: RemoteShortcutPlatform): void => {
             this.flushInput('shortcut-platform-change');
             this.physicalKeyboardLayout = platform === 'macos' ?
               RemoteKeyboardLayout.MACOS : RemoteKeyboardLayout.WINDOWS;
             this.physicalKeyboardLayoutConfirmed = true;
+            this.keepMoonlightKeyboardLayout(this.physicalKeyboardLayout);
             this.syncMoonlightSystemPointer('shortcut-platform-change', true);
           },
           onPanelPositionChange: (x: number, y: number): void => {
@@ -7244,24 +8775,28 @@ struct MoonlightStreamPage {
       }
 
       if (this.diagnosticsVisible && !this.routeTerminated) {
-        MoonlightDiagnosticsHud({
-          snapshot: this.diagnosticsSnapshot,
-          sampleEpoch: this.diagnosticsSampleEpoch,
-          expanded: this.diagnosticsExpanded,
-          x: this.diagnosticsX,
-          y: this.diagnosticsY,
-          viewportWidth: this.surfaceWidthVp,
-          viewportHeight: this.surfaceHeightVp,
-          onToggle: (): void => {
-            this.diagnosticsExpanded = !this.diagnosticsExpanded;
-            this.startDiagnosticsPolling();
-          },
-          onPositionChange: (x: number, y: number): void => {
-            this.diagnosticsX = x;
-            this.diagnosticsY = y;
-          },
-          onCopySanitized: (): void => { this.copySanitizedDiagnostics(); }
-        }).zIndex(260).hitTestBehavior(HitTestMode.Transparent)
+        // Below the session bar, which covers the top of the page.
+        Stack({ alignContent: Alignment.TopStart }) {
+          MoonlightDiagnosticsHud({
+            snapshot: this.diagnosticsSnapshot,
+            sampleEpoch: this.diagnosticsSampleEpoch,
+            expanded: this.diagnosticsExpanded,
+            x: this.diagnosticsX,
+            y: this.diagnosticsY,
+            viewportWidth: this.surfaceWidthVp,
+            viewportHeight: this.surfaceHeightVp,
+            onToggle: (): void => {
+              this.diagnosticsExpanded = !this.diagnosticsExpanded;
+              this.startDiagnosticsPolling();
+            },
+            onPositionChange: (x: number, y: number): void => {
+              this.diagnosticsX = x;
+              this.diagnosticsY = y;
+            },
+            onCopySanitized: (): void => { this.copySanitizedDiagnostics(); }
+          }).hitTestBehavior(HitTestMode.Transparent)
+        }.width('100%').height('100%').padding({ top: this.sessionChromeInset() })
+          .zIndex(260).hitTestBehavior(HitTestMode.Transparent)
       }
 
       ForEach([this.keyboardEditorEpoch], (editorEpoch: number): void => {
@@ -7315,6 +8850,7 @@ struct MoonlightStreamPage {
         .onChange((value: string, previewText?: PreviewText): void => {
           if (editorEpoch !== this.keyboardEditorEpoch) { return; }
           const previewUnits: number = previewText ? previewText.value.length : 0;
+          this.keyboardPreviewUnits = previewUnits;
           if (this.textHelperEditable && shouldAcceptRemoteImeTextChange(this.keyboardImeActive, previewUnits)) {
             this.keyboardText = value;
           }
@@ -7328,37 +8864,41 @@ struct MoonlightStreamPage {
           this.scheduleMoonlightImeCommandPump();
         })
       }, (editorEpoch: number): string => editorEpoch.toString())
+
+      if (this.connectStageGateActive() && !this.routeTerminated) {
+        Stack() { this.connectStage() }
+          .width('100%').height('100%').backgroundColor('rgba(0,0,0,0.30)')
+          // Default, not Block: Block would keep the card's own buttons from being pressed too.
+          .hitTestBehavior(HitTestMode.Default)
+          .zIndex(230)
+          .transition(TransitionEffect.OPACITY.animation({ duration: 180 }))
+      }
+      if (this.keyboardTypeCardVisible) {
+        this.keyboardTypePrompt()
+      }
     }.id('MoonlightStreamPageRoot')
       .width('100%').height('100%').backgroundColor('#000000')
       .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])
       .bindSheet($$this.showSessionSheet, this.sessionSheet(), {
-          onWillAppear: (): void => { this.sessionInputOwner.appeared('MoonlightStreamPage:Sheet:showSessionSheet'); },
+          onWillAppear: (): void => {
+            this.sessionInputOwner.appeared('MoonlightStreamPage:Sheet:showSessionSheet');
+          },
         height: SheetSize.FIT_CONTENT,
+        width: this.moonlightSessionSheetWidth(),
         preferType: this.breakpoint === 'sm' ? SheetType.BOTTOM : SheetType.CENTER,
-        dragBar: false, showClose: false,
-        backgroundColor: this.theme === 'dark' ? this.pal().sheetBg :
-          (this.sheetMode === 'connect' ? '#0E121C' : this.pal().sheetBg),
-        blurStyle: BlurStyle.NONE,
-        maskColor: this.sheetMode === 'connect' ? 'rgba(0,0,0,0.62)' : 'rgba(0,0,0,0.36)',
+        dragBar: false, showClose: this.sheetMode === 'hostScope',
+        // 控制中心 and 实体手柄 are session glass like the rail; the other sheets keep the app's own surface.
+        backgroundColor: this.sessionGlassSheet() ? this.gt().sheetFill : (this.theme === 'dark' ? this.pal().sheetBg :
+          this.pal().sheetBg),
+        blurStyle: this.sessionGlassSheet() ? BlurStyle.COMPONENT_THICK : BlurStyle.NONE,
+        maskColor: 'rgba(0,0,0,0.12)',
         onWillDismiss: (action: DismissSheetAction): void => {
-          if (this.sheetMode === 'connect') {
-            const plan: MoonlightConnectSheetExitPlan = moonlightConnectSheetExitPlan(
-              'interactive', this.remoteSessionQuickExitDisabled,
-              this.moonlightSessionActive(), this.showSessionSheet);
-            if (plan.blocked) {
-              promptAction.showToast({
-                message: '远程连接中，请使用取消或断开按钮退出', duration: 1200
-              });
-              return;
-            }
-            if (plan.disconnect) {
-              this.disconnectMoonlightImmediately(
-                'system-sheet-back', plan.waitForDisappear);
-            }
-          }
           action.dismiss();
         },
-        onDisappear: (): void => { this.sessionInputOwner.disappeared('MoonlightStreamPage:Sheet:showSessionSheet');  this.onSheetDisappear(); }
+        onDisappear: (): void => {
+          this.sessionInputOwner.disappeared('MoonlightStreamPage:Sheet:showSessionSheet');
+          this.onSheetDisappear();
+        }
       })
   }
 }

@@ -36,7 +36,9 @@ export class RustDeskProPeer {
 
   static fromJSON(json: Record<string, Object>): RustDeskProPeer {
     const peer = new RustDeskProPeer();
-    peer.id = typeof json['id'] === 'string' ? json['id'] as string : '';
+    // Third-party panels may send a numeric RustDesk ID.
+    peer.id = typeof json['id'] === 'string' ? (json['id'] as string).trim() :
+      (typeof json['id'] === 'number' && Number.isSafeInteger(json['id'] as number) ? (json['id'] as number).toString() : '');
     peer.alias = typeof json['alias'] === 'string' ? json['alias'] as string : '';
     peer.username = typeof json['username'] === 'string' ? json['username'] as string : '';
     peer.hostname = typeof json['hostname'] === 'string' ? json['hostname'] as string : '';
@@ -62,6 +64,8 @@ export class RustDeskProAddressBook {
   updatedAt: number = 0;
   peers: RustDeskProPeer[] = [];
   tags: string[] = [];
+  /** Rows dropped for a missing, invalid or repeated ID. */
+  skippedPeers: number = 0;
 
   static fromResponse(payload: Object): RustDeskProAddressBook {
     const result = new RustDeskProAddressBook();
@@ -77,10 +81,19 @@ export class RustDeskProAddressBook {
     const body = data as Record<string, Object>;
     const rawPeers: Object | undefined = Array.isArray(data) ? data : body['peers'];
     if (Array.isArray(rawPeers)) {
+      // A row without a usable ID, or a repeated ID (some panels list a device once per tag or group), is
+      // skipped instead of failing the whole book; the first occurrence wins.
       const values: Object[] = rawPeers as Object[];
+      const seen: Set<string> = new Set<string>();
       for (let i = 0; i < values.length; i++) {
-        if (values[i] && typeof values[i] === 'object') {
-          result.peers.push(RustDeskProPeer.fromJSON(values[i] as Record<string, Object>));
+        if (values[i] && typeof values[i] === 'object' && !Array.isArray(values[i])) {
+          const peer: RustDeskProPeer = RustDeskProPeer.fromJSON(values[i] as Record<string, Object>);
+          if (peer.id === '' || /[\u0000-\u001f\u007f]/.test(peer.id) || seen.has(peer.id)) {
+            result.skippedPeers++;
+            continue;
+          }
+          seen.add(peer.id);
+          result.peers.push(peer);
         }
       }
     }
@@ -95,7 +108,12 @@ export class RustDeskProAddressBook {
   }
 }
 
-export interface RustDeskProAccountState {
+export interface RustDeskProHttpIdentity {
+  serverUrl: string
+  accessToken: string
+}
+
+export interface RustDeskProAccountState extends RustDeskProHttpIdentity {
   id: string
   relayId: string
   serverUrl: string

@@ -3,14 +3,17 @@ import { AccountSessionLease } from '../main/ets/services/AccountScopePolicy';
 import {
   CryptoCommittedState,
   CryptoLifecycleDurableState,
+  CryptoLifecyclePhase,
   cryptoLifecycleCanConfigure,
   cryptoLifecycleCanDisable,
   cryptoLifecycleCanReset,
   cryptoLifecycleMemoryStateChanged,
   cryptoLifecycleOperationCommitted,
   cryptoLifecycleOperationFailed,
+  cryptoLifecycleOperationRolledBack,
   cryptoLifecycleOperationStarted,
   cryptoLifecycleSensitiveWriteAllowed,
+  cryptoLifecycleVerifiedUnlock,
   newCryptoLifecycleDurableState,
   recoverCryptoLifecycleDurableState
 } from '../main/ets/services/CryptoLifecyclePolicy';
@@ -116,6 +119,41 @@ export default function cryptoLifecyclePolicyTest(): void {
       expect(cryptoLifecycleSensitiveWriteAllowed(
         failed, true, true)).assertFalse();
       });
+
+    it('rolled_back_operation_returns_to_its_prior_phase', 0, (): void => {
+      const initial: CryptoLifecycleDurableState =
+        newCryptoLifecycleDurableState(lease(), committed('active', true), 1);
+      initial.phase = 'active_unlocked';
+      const migrating: CryptoLifecycleDurableState =
+        cryptoLifecycleOperationStarted(initial, 'migrating', 'tx-1', 2);
+      expect(cryptoLifecycleOperationRolledBack(
+        migrating, 'tx-old', 'x', 'active_unlocked', 3).phase).assertEqual('migrating');
+      const rolledBack: CryptoLifecycleDurableState =
+        cryptoLifecycleOperationRolledBack(
+          migrating, 'tx-1', 'row', 'active_unlocked', 3);
+      expect(rolledBack.phase).assertEqual('active_unlocked');
+      expect(rolledBack.transactionId).assertEqual('');
+      expect(rolledBack.lastFailure).assertEqual('row');
+      expect(cryptoLifecycleSensitiveWriteAllowed(
+        rolledBack, true, true)).assertTrue();
+    });
+
+    it('verified_unlock_recovers_every_settled_phase_but_not_a_running_operation', 0, (): void => {
+      const active: CryptoCommittedState = committed('active', true);
+      const settled: CryptoLifecyclePhase[] =
+        ['active_locked', 'recovery_required', 'disabled', 'reset_committed', 'blocked'];
+      for (let i = 0; i < settled.length; i++) {
+        const state: CryptoLifecycleDurableState =
+          newCryptoLifecycleDurableState(lease(), active, 1);
+        state.phase = settled[i];
+        expect(cryptoLifecycleVerifiedUnlock(state, active, 2).phase)
+          .assertEqual('active_unlocked');
+      }
+      const running: CryptoLifecycleDurableState =
+        newCryptoLifecycleDurableState(lease(), active, 1);
+      running.phase = 'disabling';
+      expect(cryptoLifecycleVerifiedUnlock(running, active, 2)).assertEqual(running);
+    });
 
     it('treats_unknown_persisted_phases_as_recovery_required', 0, (): void => {
       const invalid: CryptoLifecycleDurableState =

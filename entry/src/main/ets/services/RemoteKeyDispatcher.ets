@@ -8,6 +8,8 @@ import { ExtensionLoader } from './ExtensionLoader';
 import { promptAction } from '@kit.ArkUI';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { keyCodeForLog } from './HarmonySystemKeyPolicy';
+import { RemoteSessionInputOwner, withRemoteInputDialog } from './RemoteSessionInputOwner';
+import { t } from './i18n/I18nService';
 
 const TAG = 'KeyDispatcher';
 const DOMAIN = 0x0014;
@@ -30,6 +32,11 @@ type RemoteDownGetter = (mod: string) => boolean;
 type RemoteDownSetter = (mod: string, down: boolean, wireCode?: number) => void;
 type SourceSpaceFn = (x: number, y: number) => Record<string, number>;
 type KeyCodeMapper = (keyCode: number) => number;
+
+/** Locked, or held by a finger on the soft keyboard: stays down across keys until released. */
+function persistentLatch(latch: string): boolean {
+  return latch === 'locked' || latch === 'held';
+}
 
 export class RemoteKeyDispatcher {
 
@@ -85,13 +92,13 @@ export class RemoteKeyDispatcher {
       const transientWireCodes: Array<number> = [];
       for (let i = 0; i < mods.length; i++) {
         const modName: string = this.modifierName(mods[i]);
-        if (getLatch(modName) === 'locked' && isRemoteDown && isRemoteDown(modName)) {
+        if (persistentLatch(getLatch(modName)) && isRemoteDown && isRemoteDown(modName)) {
           continue;
         }
         const wireModifierCode: number = this.transportCode(mods[i], mapKeyCode);
         eventCodes.push(wireModifierCode);
         eventPressed.push(true);
-        if (getLatch(modName) === 'locked') {
+        if (persistentLatch(getLatch(modName))) {
           newlyLockedMods.push(modName);
         } else {
           onceMods.push(modName);
@@ -153,7 +160,7 @@ export class RemoteKeyDispatcher {
       for (let i = 0; i < keyCodes.length; i++) {
         const modName: string = this.modifierName(keyCodes[i]);
         const isLockedModifier: boolean = modName.length > 0 &&
-          getLatch !== null && getLatch(modName) === 'locked';
+          getLatch !== null && persistentLatch(getLatch(modName));
         if (isLockedModifier) {
           if (isRemoteDown === null || !isRemoteDown(modName)) {
             const wireModifierCode: number = this.transportCode(keyCodes[i], mapKeyCode);
@@ -196,23 +203,33 @@ export class RemoteKeyDispatcher {
     isRemoteDown: RemoteDownGetter | null = null,
     setRemoteDown: RemoteDownSetter | null = null,
     rdpSession: boolean = false,
-    rustDeskSession: boolean = false): void {
-    promptAction.showDialog({
+    rustDeskSession: boolean = false,
+    rustDeskPrompt: string = '',
+    rustDeskSentToast: string = '',
+    dialogOwner: RemoteSessionInputOwner | null = null): void {
+    // RustDesk passes a prompt built from what the peer reported (RustDeskServiceModePolicy), so an installed
+    // service is not told it is missing.
+    // Leased: the dialog's own Enter and Esc must not be typed into the remote.
+    const open = (): Promise<promptAction.ShowDialogSuccessResponse> => promptAction.showDialog({
       title: 'Ctrl+Alt+Del',
       message: rdpSession ?
-        'RDP 会把该操作按远程安全键 Ctrl+Alt+End 提交给 Windows。是否继续？' :
-        '这是 Windows 安全序列（锁屏、登录界面会用到），需要远端 RustDesk 以服务方式运行。是否发送？',
+        t('common.remotekeydispatcher.9a7717', undefined, 'RDP 会把该操作按远程安全键 Ctrl+Alt+End 提交给 Windows。是否继续？') :
+        (rustDeskSession && rustDeskPrompt !== '' ? rustDeskPrompt :
+          t('common.remotekeydispatcher.680c27', undefined, '这是 Windows 安全序列（锁屏、登录界面会用到），需要远端 RustDesk 以服务方式运行。是否发送？')),
       buttons: [
-        { text: '取消', color: 'rgba(255,255,255,0.6)' },
-        { text: '尝试发送', color: accentColor }
+        { text: t('common.action.cancel', undefined, '取消'), color: 'rgba(255,255,255,0.6)' },
+        { text: t('common.remotekeydispatcher.5b1d02', undefined, '尝试发送'), color: accentColor }
       ]
-    }).then((result: Object): void => {
-      const r: Record<string, number> = result as Record<string, number>;
-      if (r['index'] === 1) {
+    });
+    const shown: Promise<promptAction.ShowDialogSuccessResponse> = dialogOwner === null ? open() :
+      withRemoteInputDialog(dialogOwner, open);
+    shown.then((result: promptAction.ShowDialogSuccessResponse): void => {
+      if (result.index === 1) {
         // RustDesk: the official request (ControlKey::CtrlAltDel) makes the peer's service
         // raise the real SAS; three injected key presses never reach Winlogon.
         if (rustDeskSession && loader.sendRustDeskCtrlAltDel(sessionId)) {
-          promptAction.showToast({ message: '已发送 Ctrl+Alt+Del 安全请求；若无效，请确认远端 RustDesk 已安装并以服务运行',
+          promptAction.showToast({ message: rustDeskSentToast !== '' ? rustDeskSentToast :
+            t('common.remotekeydispatcher.9f2816', undefined, '已发送 Ctrl+Alt+Del 安全请求；若无效，请确认远端 RustDesk 已安装并以服务运行'),
             duration: 3000 });
           return;
         }
@@ -221,8 +238,8 @@ export class RemoteKeyDispatcher {
             rdpSession ? KEYCODE_MOVE_END : KEYCODE_FORWARD_DEL], 'Ctrl+Alt+Del',
           getLatch, isRemoteDown, setRemoteDown);
         promptAction.showToast({
-          message: rdpSession ? '已发送 RDP 远程安全键 Ctrl+Alt+End' :
-            '已尝试发送；若无效，请确认远端服务权限',
+          message: rdpSession ? t('common.remotekeydispatcher.32f2f4', undefined, '已发送 RDP 远程安全键 Ctrl+Alt+End') :
+            t('common.remotekeydispatcher.d00d3e', undefined, '已尝试发送；若无效，请确认远端服务权限'),
           duration: 3000
         });
       }

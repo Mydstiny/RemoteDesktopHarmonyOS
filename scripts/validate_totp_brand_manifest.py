@@ -17,13 +17,15 @@ from generate_totp_brand_manifest import (
     REGISTRY_ETS_PATH,
     load_manifest,
     render_manifest_ets,
+    render_runtime,
+    RUNTIME_PATH,
     render_official_registry_ets,
     render_registry_ets,
 )
 
 
 ROOT = Path(__file__).resolve().parents[1]
-MANIFEST_PATH = ROOT / "entry/src/main/resources/rawfile/totp_brand_manifest.json"
+MANIFEST_PATH = ROOT / "docs/compliance/totp_brand_manifest.json"
 ASSET_ROOT = ROOT / "entry/src/main/resources/rawfile"
 NOTICE_PATH = ROOT / "THIRD_PARTY_NOTICES.md"
 SBOM_PATH = ROOT / "docs/compliance/SBOM.spdx.json"
@@ -224,8 +226,10 @@ def validate_compliance_records(manifest: dict, errors: list[str]) -> bool:
         for entry in all_entries
     }
     expected_hash_lines.add(
-        f"{hashlib.sha256(MANIFEST_PATH.read_bytes()).hexdigest()} *{ASSET_PREFIX}totp_brand_manifest.json"
+        f"{hashlib.sha256(MANIFEST_PATH.read_bytes()).hexdigest()} *{MANIFEST_PATH.relative_to(ROOT).as_posix()}"
     )
+    if RUNTIME_PATH.is_file():
+        expected_hash_lines.add(f"{hashlib.sha256(RUNTIME_PATH.read_bytes()).hexdigest()} *{RUNTIME_PATH.relative_to(ROOT).as_posix()}")
     if not expected_hash_lines.issubset(hash_lines):
         errors.append("compliance artifact hash file is missing a manifest/asset hash")
         synchronized = False
@@ -473,6 +477,9 @@ def main() -> int:
     expected_manifest_ets = render_manifest_ets(manifest)
     expected_registry_ets = render_registry_ets(manifest)
     expected_official_registry_ets = render_official_registry_ets(manifest)
+    if not RUNTIME_PATH.is_file() or RUNTIME_PATH.read_text(encoding="utf-8") != render_runtime(manifest):
+        generated_artifacts_synchronized = False
+        errors.append("runtime brand index does not match reviewed source")
     if not MANIFEST_ETS_PATH.is_file() or MANIFEST_ETS_PATH.read_text(encoding="utf-8") != expected_manifest_ets:
         generated_artifacts_synchronized = False
         errors.append("TotpBrandManifest.ets is not generated from the JSON manifest")

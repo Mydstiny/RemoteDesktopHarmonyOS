@@ -11,9 +11,26 @@ binary/source components from FreeRDP, OpenSSL, FFmpeg, libssh2, Mbed TLS,
 Opus, the platform zlib library, Huawei/OpenHarmony SDK packages, and Rust crates including the Apache-2.0 Alacritty terminal core. No project license
 statement removes or replaces their upstream notices.
 
-Debug builds additionally include libfido2 1.17.0 and libcbor 0.14.0 for the
-explicitly authorized USB capability probe. Their source archives, local
-custom-I/O patch, per-ABI manifests and full upstream notices are identified
-in docs/compliance/FIDO2_OHOS_PROVENANCE.md and libs/fido2-ohos/. They are
-excluded from Release native linking.
+The ARM64 FreeRDP audio DSP reuses the packaged Opus 1.5.2 library under BSD-3-Clause.
 
+ARM64 SSH and SFTP use libssh2 1.11.1 with an OpenSSL ECDSA ownership backport.
+The original BSD 3-Clause notice is in libs/libssh2/install/share/doc/libssh2/COPYING.
+Build inputs and artifact hashes are recorded in docs/compliance/LIBSSH2_OHOS_PROVENANCE.md.
+
+The ARM64 FFmpeg 8.1.2 build additionally enables its native LGPL H.264/HEVC
+decoders and parsers. GPL and non-free components remain disabled. The source
+archive identities, retained ABI profiles and build details are recorded in
+docs/compliance/FFMPEG_OHOS_PROVENANCE.md and each rebuilt ABI's BUILD_METADATA.json.
+
+VNC Tight/JPEG uses libjpeg-turbo 3.2.1 and its pinned libspng/private zlib
+components. This software is based in part on the work of the Independent JPEG
+Group. Complete original licenses and copyright notices are distributed in
+entry/src/main/resources/rawfile/vnc-jpeg-notices.txt and libs/jpeg-turbo-ohos/*/licenses/.
+The signed unmodified source archive, build inputs and exact output identities
+are described in docs/compliance/VNC_JPEG_PROVENANCE.md.
+
+RustDesk WebSocket transport additionally uses tokio-tungstenite, tungstenite,
+Rustls, ring and their locked Rust dependencies. Complete upstream license
+files for the added registry packages, archive hashes and build boundaries
+are in docs/compliance/RUSTDESK_WEBSOCKET_LICENSE_NOTICES.txt,
+RUSTDESK_WEBSOCKET_DEPENDENCIES.lock.json and RUSTDESK_WEBSOCKET_PROVENANCE.md.

@@ -55,6 +55,7 @@ const VNC_KEYCODE_SLASH: number = 2064;
 const VNC_KEYCODE_AT: number = 2065;
 const VNC_KEYCODE_PLUS: number = 2066;
 const VNC_KEYCODE_F1: number = 2090;
+const VNC_KEYCODE_NUM_LOCK: number = 2102;
 const VNC_KEYCODE_NUMPAD_0: number = 2103;
 const VNC_KEYCODE_NUMPAD_DIVIDE: number = 2113;
 const VNC_KEYCODE_NUMPAD_MULTIPLY: number = 2114;
@@ -242,6 +243,7 @@ function normalizeAndroidKeyCode(keyCode: number): number {
     case 140: return VNC_KEYCODE_F1 + 9;
     case 141: return VNC_KEYCODE_F1 + 10;
     case 142: return VNC_KEYCODE_F1 + 11;
+    case 143: return VNC_KEYCODE_NUM_LOCK;
     case 144: return VNC_KEYCODE_NUMPAD_0;
     case 145: return VNC_KEYCODE_NUMPAD_0 + 1;
     case 146: return VNC_KEYCODE_NUMPAD_0 + 2;
@@ -346,6 +348,7 @@ function namedVncPhysicalKeyCode(keyText: string): number {
     case 'FORWARDDEL':
     case 'FORWARDDELETE': return VNC_KEYCODE_DELETE;
     case 'CAPSLOCK': return VNC_KEYCODE_CAPS_LOCK;
+    case 'NUMLOCK': return VNC_KEYCODE_NUM_LOCK;
     case 'SCROLLLOCK': return VNC_KEYCODE_SCROLL_LOCK;
     case 'ESC':
     case 'ESCAPE': return VNC_KEYCODE_ESCAPE;

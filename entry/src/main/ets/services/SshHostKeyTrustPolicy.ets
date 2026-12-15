@@ -7,6 +7,13 @@ import {
   parseEndpointFields
 } from './EndpointAddressPolicy';
 import { SshProxyRuntimePlan } from './SshProxyRuntimePolicy';
+import {
+  RustDeskTunnelControlParts,
+  RustDeskTunnelRouteCheck,
+  isRustDeskTunnelRouteType,
+  parseRustDeskTunnelControlId,
+  validateRustDeskTunnelRoute
+} from './rustdesktunnel/RustDeskTunnelRoutePolicy';
 
 export const SSH_HOST_KEY_ROUTE_IDENTITY_VERSION: number = 1;
 
@@ -96,6 +103,18 @@ export function sshHostKeyRouteBinding(
       identity += '|hop-' + index.toString() + '=' + field(hopEndpoint.identity) +
         field(hop.username) + field(hop.authMethod);
     }
+  } else if (isRustDeskTunnelRouteType(plan.route.type)) {
+    // Appended to the existing v1 format, so existing pins keep their identity. The device (its relay or 'direct',
+    // and its id) and the real target are part of the identity, the placeholder address and every per-connection
+    // value (descriptors, leases, connection ids) are not. A direct device's address is not either: DHCP must
+    // not make a user confirm the same server again and again.
+    const check: RustDeskTunnelRouteCheck = validateRustDeskTunnelRoute(plan.route);
+    const part = plan.route.rustdesk;
+    if (!check.valid || part === undefined) { return invalidBinding('E-SSH-HOSTKEY-RUSTDESK'); }
+    const control: RustDeskTunnelControlParts = parseRustDeskTunnelControlId(plan.route.controlId || '');
+    if (!control.ok) { return invalidBinding('E-SSH-HOSTKEY-RUSTDESK'); }
+    identity += '|rd-source=' + field(control.source) + '|rd-peer=' + field(control.peer) +
+      '|rd-target=' + field(part.targetHost + ':' + part.targetPort.toString());
   } else if (plan.route.type !== 'direct') {
     return invalidBinding('E-SSH-HOSTKEY-ROUTE-TYPE');
   }

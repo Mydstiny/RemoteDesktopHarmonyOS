@@ -5,10 +5,13 @@
  * receives the opaque window id, preventing credentials from entering mission
  * metadata, logs, or system persistence.
  */
+import { guardSessionWindowFocus } from './SessionWindowFocusGuard';
 import { util } from '@kit.ArkTS';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { common } from '@kit.AbilityKit';
-import { ExtensionLoader } from './ExtensionLoader';
+import { ExtensionLoader, NativeDisconnectIdentity, NativeDisconnectSubmission } from './ExtensionLoader';
+import { nativeDisconnectStateIsSuccessful } from './RemoteSessionTerminationPolicy';
+import { AccountSessionCoordinator } from './AccountSessionCoordinator';
 import { RemoteSessionTransitionGate } from './RemoteSessionTransitionGate';
 import {
   ActiveRemoteSessionRecord,
@@ -19,7 +22,6 @@ import {
 import { SshTerminalTabStore } from './SshTerminalTabStore';
 import { SshTerminalTranscriptStore } from './SshTerminalTranscriptStore';
 import { TerminalCoreRegistry } from './TerminalCoreRegistry';
-import { SshTerminalRendererRegistry } from './SshTerminalRendererRegistry';
 import { SshSessionStore } from './SshSessionStore';
 import {
   SshSessionHandle,
@@ -41,10 +43,17 @@ import {
   remoteSessionWindowRequestIsValid
 } from './RemoteSessionWindowPolicy';
 import { RemoteSessionWindowFrameController } from './RemoteSessionWindowFrameController';
+import { SessionWindowChromeMode, sessionWindowDecor } from './SessionWindowChromeMode';
 import { RemoteSessionWindowReadinessBarrier } from './RemoteSessionWindowReadiness';
+import { RustDeskTerminalLaunchTarget } from './rustdeskterminal/RustDeskTerminalLaunch';
 
 export type RemoteSessionWindowState =
   'pending' | 'active' | 'page_ready' | 'content_ready' | 'closing';
+
+export interface RemoteSessionWindowNativeCloser {
+  close: () => boolean;
+  release: () => void;
+}
 
 /** Structural contract shared by the legacy singleton and a window-local registry. */
 export interface RemoteSessionRecordRegistry {
@@ -69,6 +78,10 @@ export interface RemoteSessionRecordRegistry {
     ActiveRemoteSessionTermination | null;
   isTerminationCurrent(termination: ActiveRemoteSessionTermination | null): boolean;
   completeTermination(termination: ActiveRemoteSessionTermination | null): boolean;
+  /** Ends a failed teardown's claim on the slot so the next connect is not fenced. */
+  releaseFailedTermination(termination: ActiveRemoteSessionTermination | null, reason: string): boolean;
+  /** Drops a restore adoption that its page abandoned before it attached. */
+  abandonRestoreAdoption(adoption: ActiveRemoteSessionRestoreAdoption | null): boolean;
   markRenderDetached(adoption?: ActiveRemoteSessionRestoreAdoption | null): boolean;
   markRenderAttached(surfaceId: string,
     adoption?: ActiveRemoteSessionRestoreAdoption | null): boolean;
@@ -289,6 +302,21 @@ class WindowRemoteSessionRecordRegistry implements RemoteSessionRecordRegistry {
     return true;
   }
 
+  releaseFailedTermination(termination: ActiveRemoteSessionTermination | null,
+    _reason: string): boolean {
+    if (!this.isTerminationCurrent(termination)) { return false; }
+    this.clear('termination-failed');
+    return true;
+  }
+
+  abandonRestoreAdoption(adoption: ActiveRemoteSessionRestoreAdoption | null): boolean {
+    if (this.restoreAdoption === null || !this.adoptionEquals(this.restoreAdoption, adoption)) {
+      return false;
+    }
+    this.restoreAdoption = null;
+    return true;
+  }
+
   markRenderDetached(
     adoption: ActiveRemoteSessionRestoreAdoption | null = null
   ): boolean {
@@ -383,7 +411,7 @@ class WindowRemoteSessionRecordRegistry implements RemoteSessionRecordRegistry {
   }
 
   private cloneRecord(record: ActiveRemoteSessionRecord, updatedAtMs: number): ActiveRemoteSessionRecord {
-    return {
+    const copy: ActiveRemoteSessionRecord = {
       ownerScopeId: record.ownerScopeId,
       accountGeneration: record.accountGeneration,
       sessionId: record.sessionId,
@@ -397,6 +425,7 @@ class WindowRemoteSessionRecordRegistry implements RemoteSessionRecordRegistry {
       createdAtMs: record.createdAtMs,
       updatedAtMs
     };
+    return copy;
   }
 }
 
@@ -451,8 +480,6 @@ export class RemoteSessionWindowRuntime {
   readonly sshTabStore: SshTerminalTabStore = new SshTerminalTabStore();
   readonly sshTranscriptStore: SshTerminalTranscriptStore = new SshTerminalTranscriptStore();
   readonly terminalCoreRegistry: TerminalCoreRegistry = new TerminalCoreRegistry();
-  readonly sshTerminalRendererRegistry: SshTerminalRendererRegistry =
-    new SshTerminalRendererRegistry();
   readonly sshSessionStore: SshSessionStore = new SshSessionStore();
   readonly sshNativeFacade: SshNativeFacade;
   readonly sshForwardingController: SshForwardingController;
@@ -477,6 +504,78 @@ export class RemoteSessionWindowRuntime {
       ActiveRemoteSessionRegistry.getInstance().clearIfMatches(closing.ownerScopeId, closing.accountGeneration,
         closing.sessionId, closing.protocol);
     }
+  }
+
+  /** Freeze native generations before an asynchronous page retirement can outlive its session. */
+  captureNativeCloser(): RemoteSessionWindowNativeCloser {
+    const closing = this.activeSessionRegistry.getActive();
+    const foreground = this.loader.captureDisconnectIdentity();
+    const sessions: NativeDisconnectIdentity[] = [];
+    const ids = this.sshTabStore.sessionIds();
+    const foregroundId: number = this.loader.getSessionId();
+    if (foregroundId > 0 && !ids.includes(foregroundId)) {
+      ids.push(foregroundId);
+    }
+    let unresolved: boolean = false;
+    for (const id of ids) {
+      const identity = this.loader.captureExplicitDisconnectIdentity(id);
+      if (identity !== null) { sessions.push(identity); } else { unresolved = true; }
+    }
+    const observed: NativeDisconnectIdentity[] = foreground !== null && foreground.sessionId <= 0 ?
+      sessions.concat([foreground]) : sessions;
+    const observation = this.loader.observeDisconnectSubmissions(observed);
+    const submitted: Map<number, NativeDisconnectSubmission> = new Map<number, NativeDisconnectSubmission>();
+    const completed: Set<number> = new Set<number>();
+    const receiptComplete = (id: number, submission: NativeDisconnectSubmission): boolean => {
+      if (!submission.accepted) { return false; }
+      submitted.set(id, submission);
+      const done: boolean = submission.terminal ? submission.successful :
+        nativeDisconnectStateIsSuccessful(this.loader.getDisconnectState(submission.requestId));
+      if (done) { completed.add(id); }
+      return done;
+    };
+    const close = (): boolean => {
+      let done: boolean = !unresolved;
+      for (const identity of sessions) {
+        if (completed.has(identity.sessionId)) { continue; }
+        const pending: NativeDisconnectSubmission | undefined = submitted.get(identity.sessionId) ?? observation.get(identity) ?? undefined;
+        if (pending !== undefined) { if (!receiptComplete(identity.sessionId, pending)) { done = false; } continue; }
+        const current = this.loader.captureExplicitDisconnectIdentity(identity.sessionId);
+        if (current === null) { done = false; continue; }
+        if (current.generation !== identity.generation || current.ownerToken !== identity.ownerToken) {
+          // A replacement generation is never ours to disconnect.
+          completed.add(identity.sessionId);
+          continue;
+        }
+        let submission: NativeDisconnectSubmission;
+        if (this.loader.getSessionId() === identity.sessionId) {
+          const exact = this.loader.captureDisconnectIdentity(identity.sessionId);
+          if (exact === null) { done = false; continue; }
+          submission = this.loader.disconnectWithReceipt(exact);
+        } else { submission = this.loader.disconnectSshSessionWithReceipt(identity.sessionId, current); }
+        if (!receiptComplete(identity.sessionId, submission)) { done = false; }
+      }
+      if (foreground !== null && foreground.sessionId <= 0 && !completed.has(0)) {
+        const pending: NativeDisconnectSubmission | undefined = submitted.get(0) ?? observation.get(foreground) ?? undefined;
+        if (pending !== undefined) { if (!receiptComplete(0, pending)) { done = false; } }
+        else if (!this.loader.ownsDisconnectIdentity(foreground)) { completed.add(0); }
+        else if (!receiptComplete(0, this.loader.disconnectWithReceipt(foreground))) { done = false; }
+      }
+      if (!done) { return false; }
+      if (closing !== null) {
+        const original = sessions.find((identity: NativeDisconnectIdentity): boolean => identity.sessionId === closing.sessionId);
+        const current = this.loader.captureExplicitDisconnectIdentity(closing.sessionId);
+        if (original === undefined || current === null ||
+            (original.generation === current.generation && original.ownerToken === current.ownerToken)) {
+          this.activeSessionRegistry.clearIfMatches(closing.ownerScopeId, closing.accountGeneration,
+            closing.sessionId, closing.protocol);
+          ActiveRemoteSessionRegistry.getInstance().clearIfMatches(closing.ownerScopeId, closing.accountGeneration,
+            closing.sessionId, closing.protocol);
+        }
+      }
+      return true;
+    };
+    return { close, release: (): void => { observation.release(); } };
   }
 }
 
@@ -520,6 +619,8 @@ export class AppliedRemoteSessionWindowNativeHandoff extends RemoteSessionWindow
 export interface RemoteSessionWindowPageOwner {
   retireForRestore: () => Promise<boolean>;
   close: () => Promise<void>;
+  /** The user closes the window with the title-bar ×: the page may ask its question first (window restore). */
+  beforeUserClose?: () => Promise<boolean>;
 }
 
 export interface RemoteSessionWindowRecord {
@@ -527,6 +628,7 @@ export interface RemoteSessionWindowRecord {
   page: string;
   state: RemoteSessionWindowState;
   createdAtMs: number;
+  ownerScopeId: string;
   request: RemoteSessionWindowRequest;
   runtime: RemoteSessionWindowRuntime;
   frameController: RemoteSessionWindowFrameController;
@@ -535,10 +637,15 @@ export interface RemoteSessionWindowRecord {
   closeTarget: (() => void) | null;
   pageOwner: RemoteSessionWindowPageOwner | null;
   pageOwnerRetired: boolean;
+  rustDeskTerminalLaunch?: RustDeskTerminalLaunchTarget;
   closePromise: Promise<void> | null;
   restorePromise: Promise<boolean> | null;
+  /** A rejected or unfinished exact native close stays managed after the page/Ability is gone. */
+  pendingNativeClose: RemoteSessionWindowNativeCloser | null;
   /** The window's system window id once its stage exists; a notification tap brings it forward by this id. */
   nativeWindowId: number;
+  /** Why the launch rolled back before ready; the launcher reports it after the record is gone. */
+  rollbackReason: string;
 }
 
 export class RemoteSessionWindowCoordinator {
@@ -574,11 +681,13 @@ export class RemoteSessionWindowCoordinator {
       authorizationToken: request.authorizationToken.trim(),
       routeParams
     };
+    const ownerScopeId: string = AccountSessionCoordinator.getInstance().currentScope().ownerScopeId.trim();
     const record: RemoteSessionWindowRecord = {
       id,
       page: remoteSessionWindowPage(request.target),
       state: 'pending',
       createdAtMs: Date.now(),
+      ownerScopeId,
       request: storedRequest,
       runtime: new RemoteSessionWindowRuntime(),
       frameController: new RemoteSessionWindowFrameController(),
@@ -589,7 +698,9 @@ export class RemoteSessionWindowCoordinator {
       pageOwnerRetired: false,
       closePromise: null,
       restorePromise: null,
-      nativeWindowId: 0
+      pendingNativeClose: null,
+      nativeWindowId: 0,
+      rollbackReason: ''
     };
     if (nativeHandoff !== null && !this.applyNativeHandoff(record, nativeHandoff)) {
       return null;
@@ -608,7 +719,7 @@ export class RemoteSessionWindowCoordinator {
 
   registerTargetCloser(id: string, closeTarget: () => void): boolean {
     const record: RemoteSessionWindowRecord | undefined = this.records.get(id.trim());
-    if (record === undefined || record.state === 'closing') { return false; }
+    if (record === undefined || record.state === 'closing' || record.closeTarget !== null) { return false; }
     record.closeTarget = closeTarget;
     return true;
   }
@@ -650,17 +761,27 @@ export class RemoteSessionWindowCoordinator {
     if (pending !== null && pending !== undefined) { await pending; }
   }
 
+  /** Lets the window's page ask before a title-bar close. False keeps the window; an error lets it close. */
+  async beforeUserClose(id: string): Promise<boolean> {
+    const record: RemoteSessionWindowRecord | undefined = this.records.get(id.trim());
+    const ask: (() => Promise<boolean>) | undefined = record?.pageOwner?.beforeUserClose;
+    if (record === undefined || record.state === 'closing' || ask === undefined) { return true; }
+    try { return await ask(); } catch (_error) { return true; }
+  }
+
   async closeAndWait(id: string): Promise<boolean> {
     const record = this.records.get(id.trim());
     if (record === undefined) { return false; }
-    if (record.state !== 'closing') { this.release(id); }
+    this.release(id);
     if (record.closePromise !== null) { await record.closePromise; }
-    return true;
+    return this.records.get(id.trim()) !== record;
   }
 
-  registerNativeWindow(id: string, nativeWindowId: number): void {
+  registerNativeWindow(id: string, nativeWindowId: number, owner: () => void): boolean {
     const record: RemoteSessionWindowRecord | undefined = this.records.get(id.trim());
-    if (record !== undefined && record.state !== 'closing' && nativeWindowId > 0) { record.nativeWindowId = nativeWindowId; }
+    if (record === undefined || record.state === 'closing' || record.closeTarget !== owner) { return false; }
+    if (nativeWindowId > 0) { record.nativeWindowId = nativeWindowId; }
+    return true;
   }
 
   /** The system window id of an open session window, or 0. */
@@ -708,6 +829,25 @@ export class RemoteSessionWindowCoordinator {
     return this.records.get(id.trim()) ?? null;
   }
 
+  /** Direct window entries have no Router params. Read the authorized in-memory record for that exact page. */
+  paramsForWindowPage(page: string, routerParams: Object | undefined,
+    storage: LocalStorage | undefined): Record<string, Object> {
+    const supplied: Record<string, Object> = (routerParams as Record<string, Object>) || {};
+    if (storage === undefined || storage.get<boolean>('sessionWindowDirectLoad') !== true) { return supplied; }
+    const id: string = storage.get<string>('sessionWindowId')?.trim() ?? '';
+    const record: RemoteSessionWindowRecord | undefined = this.records.get(id);
+    if (record === undefined || record.state === 'closing') { return {}; }
+    if (record.page !== page) { return supplied; }
+    const owner: string = AccountSessionCoordinator.getInstance().currentScope().ownerScopeId.trim();
+    if (record.ownerScopeId !== owner) { return {}; }
+    const params: Record<string, Object> = {};
+    Object.keys(record.request.routeParams).forEach((key: string): void => {
+      params[key] = record.request.routeParams[key];
+    });
+    params['sessionWindowId'] = record.id;
+    return params;
+  }
+
   rollbackReservation(id: string): boolean {
     const normalized: string = id.trim();
     const record: RemoteSessionWindowRecord | undefined = this.records.get(normalized);
@@ -722,17 +862,26 @@ export class RemoteSessionWindowCoordinator {
     return this.rollbackBeforeReady(normalized, record, true, reason);
   }
 
-  /** Losing presentation is not an instruction to close an authenticated transport. */
-  detachPresentation(id: string, abilityDestroyed: boolean): void {
-    const record: RemoteSessionWindowRecord | undefined = this.records.get(id.trim());
-    if (record === undefined || record.state === 'closing') { return; }
+  /** The Ability may rebuild its stage and keep the same authenticated runtime. */
+  detachPresentation(id: string, owner: () => void): void {
+    const normalized: string = id.trim();
+    const record: RemoteSessionWindowRecord | undefined = this.records.get(normalized);
+    if (record === undefined || record.state === 'closing' || record.closeTarget !== owner) { return; }
     if (record.state !== 'content_ready') {
-      this.rollbackBeforeReady(id.trim(), record, false, 'presentation-lost-before-ready');
+      this.rollbackBeforeReady(normalized, record, false, 'presentation-lost-before-ready');
       return;
     }
     record.frameController.detach();
     record.nativeWindowId = 0;
-    if (abilityDestroyed) { record.closeTarget = null; }
+  }
+
+  /** A terminal Ability exit retires only the runtime it still owns. */
+  async closeDestroyedPresentation(id: string, owner: () => void): Promise<void> {
+    const normalized: string = id.trim();
+    const record: RemoteSessionWindowRecord | undefined = this.records.get(normalized);
+    if (record === undefined || record.closeTarget !== owner) { return; }
+    record.closeTarget = null;
+    await this.closeAndWait(normalized);
   }
 
   /** A surviving process can reopen a lost Ability using its existing runtime. */
@@ -756,7 +905,14 @@ export class RemoteSessionWindowCoordinator {
   release(id: string): boolean {
     const normalized: string = id.trim();
     const record: RemoteSessionWindowRecord | undefined = this.records.get(normalized);
-    if (record === undefined || record.state === 'closing') { return false; }
+    if (record === undefined) { return false; }
+    if (record.state === 'closing') {
+      if (record.pendingNativeClose === null || record.pendingNativeClose === undefined || record.closePromise !== null) {
+        return false;
+      }
+      record.closePromise = this.drainNativeClose(record).finally((): void => { record.closePromise = null; });
+      return true;
+    }
     if (record.state !== 'content_ready') {
       return this.rollbackBeforeReady(
         normalized, record, false, 'target-released-before-ready');
@@ -764,10 +920,10 @@ export class RemoteSessionWindowCoordinator {
     record.state = 'closing';
     record.readinessBarrier.fail();
     record.frameController.detach();
+    record.pendingNativeClose = record.runtime.captureNativeCloser();
     const owner = record.pageOwner;
     if (owner === null) {
-      record.runtime.closeNativeSessions();
-      this.records.delete(normalized);
+      record.closePromise = this.drainNativeClose(record).finally((): void => { record.closePromise = null; });
     } else {
       // close() sets page fences synchronously, before ArkUI can deliver disappear.
       const closePage = async (): Promise<void> => {
@@ -782,17 +938,15 @@ export class RemoteSessionWindowCoordinator {
           hilog.warn(0x0014, 'SessionWindow', 'page close timed out; closing native sessions directly');
         }
       };
-      // Whatever the page does (hangs, throws), the window's native sessions are
-      // closed and the record is dropped, so the promise never stays pending or
-      // rejects and later releases are not refused by a stuck 'closing' record.
+      // Whatever the page does (hangs, throws), keep its captured native owner
+      // managed until an exact receipt confirms successful teardown.
       record.closePromise = closePage().catch((error: Error): void => {
         hilog.warn(0x0014, 'SessionWindow', 'page close failed: ' + (error?.message ?? 'unknown'));
-      }).then((): void => {
-        if (this.records.get(normalized) !== record) { return; }
-        record.runtime.closeNativeSessions();
+      }).then(async (): Promise<void> => {
+        if (this.records.get(normalized) !== record) { record.pendingNativeClose?.release(); return; }
         record.pageOwner = null;
-        this.records.delete(normalized);
-      });
+        await this.drainNativeClose(record);
+      }).finally((): void => { record.closePromise = null; });
     }
     return true;
   }
@@ -815,6 +969,53 @@ export class RemoteSessionWindowCoordinator {
     return found;
   }
 
+  /**
+   * Find an already-open (non-closing) independent window for the same protocol
+   * and host within the current account scope so PC reconnects focus the live
+   * window instead of spawning a duplicate RemoteSessionAbility.
+   */
+  findOpenWindowIdForHost(protocol: string, hostId: string, ownerScopeId: string = ''): string {
+    const normalizedProtocol: string = protocol.trim();
+    const normalizedHostId: string = hostId.trim();
+    const normalizedOwner: string = ownerScopeId.trim();
+    if (normalizedProtocol.length === 0 || normalizedHostId.length === 0) { return ''; }
+    let matchedId: string = '';
+    this.records.forEach((record: RemoteSessionWindowRecord): void => {
+      if (matchedId.length > 0 || record.state === 'closing') { return; }
+      if (record.request.protocol !== normalizedProtocol ||
+        record.request.hostId !== normalizedHostId) {
+        return;
+      }
+      if (normalizedOwner.length > 0) {
+        const recordOwner: string = record.ownerScopeId.trim();
+        if (recordOwner !== normalizedOwner) { return; }
+        const routeOwner: string =
+          ((record.request.routeParams['rdpCredentialOwnerScopeId'] as string) ||
+            (record.request.routeParams['ownerScopeId'] as string) || '').trim();
+        if (routeOwner.length > 0 && routeOwner !== normalizedOwner) { return; }
+        const active: ActiveRemoteSessionRecord | null = record.runtime.activeSessionRegistry.getActive();
+        if (active !== null && active.ownerScopeId.trim().length > 0 &&
+          active.ownerScopeId.trim() !== normalizedOwner) {
+          return;
+        }
+      }
+      matchedId = record.id;
+    });
+    return matchedId;
+  }
+
+  /**
+   * True while an independent session window has been reserved or activated
+   * before its window stage has finished creating and registering with
+   * AppWindowSwitchService. Callers must not spawn a second window during this
+   * startup window.
+   */
+  isWindowPending(id: string): boolean {
+    const record: RemoteSessionWindowRecord | undefined = this.records.get(id.trim());
+    if (record === undefined || record.state === 'closing') { return false; }
+    return record.state === 'pending' || (record.state === 'active' && record.nativeWindowId <= 0);
+  }
+
   activeWindowCount(): number { return this.records.size; }
 
   nextPlacementSequence(): number { return this.launchSequence; }
@@ -825,10 +1026,72 @@ export class RemoteSessionWindowCoordinator {
     return await record.frameController.toggle();
   }
 
+  /** See RemoteSessionWindowFrameController.applyDecorTheme. */
+  applyDecorTheme(id: string): void {
+    const record: RemoteSessionWindowRecord | undefined = this.records.get(id.trim());
+    if (record !== undefined) { record.frameController.applyDecorTheme(); }
+  }
+
+  /** See RemoteSessionWindowFrameController.setCustomTitle. */
+  setCustomTitle(id: string, enabled: boolean): boolean {
+    const record: RemoteSessionWindowRecord | undefined = this.records.get(id.trim());
+    if (record === undefined || record.state === 'closing') { return false; }
+    return record.frameController.setCustomTitle(enabled);
+  }
+
+  /**
+   * Gives the window the system chrome the page's chosen mode keeps, windowed and fullscreen. Returns whether the
+   * page now holds the window's chrome; false leaves the system's own title bar in both states.
+   */
+  setChromeMode(id: string, mode: SessionWindowChromeMode): boolean {
+    const record: RemoteSessionWindowRecord | undefined = this.records.get(id.trim());
+    if (record === undefined || record.state === 'closing') { return false; }
+    return record.frameController.setChromeDecor(sessionWindowDecor(mode, false), sessionWindowDecor(mode, true));
+  }
+
+  /** See RemoteSessionWindowFrameController.setTitleButtonsRevealed. */
+  revealTitleButtons(id: string, revealed: boolean): void {
+    const record: RemoteSessionWindowRecord | undefined = this.records.get(id.trim());
+    if (record !== undefined) { record.frameController.setTitleButtonsRevealed(revealed); }
+  }
+
+  setChromeListener(id: string, listener: ((fullscreen: boolean) => void) | null): void {
+    const record: RemoteSessionWindowRecord | undefined = this.records.get(id.trim());
+    if (record !== undefined) { record.frameController.setChromeListener(listener); }
+  }
+
+  titleButtonsWidth(id: string): number {
+    const record: RemoteSessionWindowRecord | undefined = this.records.get(id.trim());
+    return record === undefined ? 0 : record.frameController.titleButtonsWidth();
+  }
+
+  startMovingWindow(id: string): void {
+    const record: RemoteSessionWindowRecord | undefined = this.records.get(id.trim());
+    if (record !== undefined) { record.frameController.startMoving(); }
+  }
+
+  minimizeWindow(id: string): void {
+    const record: RemoteSessionWindowRecord | undefined = this.records.get(id.trim());
+    if (record !== undefined) { record.frameController.minimize(); }
+  }
+
   async promoteTargetWindow(id: string): Promise<boolean> {
     const record: RemoteSessionWindowRecord | undefined = this.records.get(id.trim());
     if (record === undefined || record.state !== 'content_ready') { return false; }
     return await record.frameController.promoteInteractive();
+  }
+
+  /** BGW-19: re-promote the new window once, only if the closing source route actually takes activation back. */
+  guardTargetFocus(id: string): void {
+    const record: RemoteSessionWindowRecord | undefined = this.records.get(id.trim());
+    if (record === undefined || record.state !== 'content_ready') { return; }
+    const current = (): boolean => this.records.get(record.id) === record && record.state === 'content_ready';
+    guardSessionWindowFocus({
+      isFocused: (): boolean => !current() || record.frameController.isWindowFocused(),
+      watchActivation: (listener: (active: boolean) => void): (() => void) | null =>
+        record.frameController.watchActivation(listener),
+      promote: (): Promise<boolean> => current() ? record.frameController.promoteInteractive() : Promise.resolve(false)
+    });
   }
 
   resetForTest(): void {
@@ -844,13 +1107,14 @@ export class RemoteSessionWindowCoordinator {
     if (active.sessionId <= 0 || active.hostId !== record.request.hostId ||
       (active.protocol as string) !== record.request.protocol || sourceActive === null ||
       sourceActive.sessionId !== active.sessionId || sourceActive.hostId !== active.hostId ||
+      sourceActive.protocol !== active.protocol || !sourceActive.protocolConnected ||
       sourceActive.ownerScopeId !== active.ownerScopeId ||
       sourceActive.accountGeneration !== active.accountGeneration) {
       return false;
     }
     record.runtime.activeSessionRegistry.bindScope(
       active.ownerScopeId, active.accountGeneration);
-    if (!record.runtime.activeSessionRegistry.setActive(active)) { return false; }
+    if (!record.runtime.activeSessionRegistry.setActive(sourceActive)) { return false; }
     if (!handoff.sourceLoader.transferActiveSessionTo(
       record.runtime.loader, active.sessionId)) {
       record.runtime.activeSessionRegistry.clear('window-handoff-loader-rejected');
@@ -863,7 +1127,7 @@ export class RemoteSessionWindowCoordinator {
       return false;
     }
     record.nativeHandoff = new AppliedRemoteSessionWindowNativeHandoff(
-      handoff.sourceLoader, handoff.sourceRegistry, active, true);
+      handoff.sourceLoader, handoff.sourceRegistry, sourceActive, true);
     return true;
   }
 
@@ -871,41 +1135,94 @@ export class RemoteSessionWindowCoordinator {
     terminateTarget: boolean, reason: string): boolean {
     if (record.state === 'content_ready' || record.state === 'closing') { return false; }
     record.state = 'closing';
+    record.rollbackReason = reason;
     const closeTarget: (() => void) | null = record.closeTarget;
     const handoff: AppliedRemoteSessionWindowNativeHandoff | null = record.nativeHandoff;
+    const closeNative: RemoteSessionWindowNativeCloser = record.runtime.captureNativeCloser();
+    const handoffOwner: NativeDisconnectIdentity | null = handoff === null ? null :
+      record.runtime.loader.captureExplicitDisconnectIdentity(handoff.activeRecord.sessionId);
     record.readinessBarrier.fail();
     record.frameController.detach();
-    const finish = (): void => {
-      if (this.records.get(id) !== record) { return; }
-      if (handoff !== null && handoff.transferred) {
-        if (!this.restoreNativeHandoff(record, handoff, reason)) {
-          throw new Error('window native handoff rollback pending');
+    const finish = async (restoreSource: boolean): Promise<void> => {
+      if (this.records.get(id) !== record) { closeNative.release(); return; }
+      let restored: boolean = false;
+      try {
+        const currentOwner: NativeDisconnectIdentity | null = handoffOwner === null ? null :
+          record.runtime.loader.captureExplicitDisconnectIdentity(handoffOwner.sessionId, handoffOwner.generation);
+        if (restoreSource && handoff !== null && handoff.transferred && currentOwner !== null &&
+            currentOwner.ownerToken === handoffOwner?.ownerToken) {
+          restored = this.restoreNativeHandoff(record, handoff, reason);
+        } else {
+          if (handoff !== null) { handoff.transferred = false; }
         }
-      } else {
-        record.runtime.closeNativeSessions();
+      } catch (_error) {
+        // A failed source rollback never grants ownership to an unrelated source session.
+        if (handoff !== null) { handoff.transferred = false; }
+      } finally {
+        record.nativeHandoff = null;
+        record.pageOwner = null;
+        if (restored) { closeNative.release(); this.records.delete(id); }
+        else { record.pendingNativeClose = closeNative; }
+        record.closeTarget = null;
+        if (terminateTarget && closeTarget !== null) {
+          try { closeTarget(); } catch (_err) {}
+        }
       }
-      record.nativeHandoff = null;
-      record.pageOwner = null;
-      this.records.delete(id);
-      if (terminateTarget && closeTarget !== null) {
-        try { closeTarget(); } catch (_err) {}
-      }
+      if (!restored) { await this.drainNativeClose(record); }
     };
     const owner = record.pageOwner;
-    if (owner === null) { finish(); }
-    else if (handoff !== null && handoff.transferred) {
-      // Retire only presentation before giving the authenticated source its transport back.
-      record.closePromise = owner.retireForRestore().then((retired: boolean): void => {
-        if (!retired) { throw new Error('window rollback presentation still owned'); }
-        finish();
-      });
-    } else { record.closePromise = owner.close().then(finish); }
+    const rollback = async (): Promise<void> => {
+      if (owner === null) { await finish(true); }
+      else {
+        let retired: boolean = false;
+        if (handoff !== null && handoff.transferred) {
+          try {
+            // Do not transfer from a late retirement continuation after the timeout.
+            const retirement = owner.retireForRestore().then((value: boolean): void => { retired = value; });
+            const settled = await settleWithin(retirement, REMOTE_SESSION_PAGE_CLOSE_TIMEOUT_MS);
+            if (settled && retired) { await finish(true); return; }
+          } catch (_error) { /* close the exact target instead of returning its live presentation */ }
+        }
+        // close() synchronously fences reconnect/input, even if its async cleanup later stalls.
+        try { await settleWithin(owner.close(), REMOTE_SESSION_PAGE_CLOSE_TIMEOUT_MS); }
+        catch (_error) { /* exact native fallback below */ }
+        await finish(false);
+      }
+    };
+    record.closePromise = rollback().finally((): void => { record.closePromise = null; });
     return true;
+  }
+
+  /** Bounded automatic retries; an unfinished receipt keeps its exact owner quarantined for a later release. */
+  private async drainNativeClose(record: RemoteSessionWindowRecord): Promise<void> {
+    for (let attempt: number = 0; attempt < 32; attempt++) {
+      const closeNative: RemoteSessionWindowNativeCloser | null = record.pendingNativeClose;
+      if (closeNative === null) { return; }
+      if (this.records.get(record.id) !== record) { closeNative.release(); return; }
+      try {
+        if (closeNative.close()) {
+          closeNative.release();
+          record.pendingNativeClose = null;
+          this.records.delete(record.id);
+          return;
+        }
+      } catch (_error) { /* retry the same captured owner; never clear a rejected native close */ }
+      if (attempt < 31) {
+        await new Promise<void>((resolve: () => void): void => { setTimeout(resolve, 250); });
+      }
+    }
+    hilog.warn(0x0014, 'SessionWindow', 'native close remains quarantined for retry');
   }
 
   private restoreNativeHandoff(record: RemoteSessionWindowRecord,
     handoff: AppliedRemoteSessionWindowNativeHandoff, reason: string): boolean {
     const active: ActiveRemoteSessionRecord = handoff.activeRecord;
+    const scope = AccountSessionCoordinator.getInstance().currentScope();
+    if (scope.ownerScopeId !== active.ownerScopeId || scope.generation !== active.accountGeneration ||
+        handoff.sourceRegistry.getActive() !== null) {
+      handoff.transferred = false;
+      return false;
+    }
     const transferred: boolean = record.runtime.loader.transferActiveSessionTo(
       handoff.sourceLoader, active.sessionId);
     let registryRestored: boolean = false;
@@ -913,16 +1230,17 @@ export class RemoteSessionWindowCoordinator {
       handoff.sourceRegistry.bindScope(active.ownerScopeId, active.accountGeneration);
       registryRestored = handoff.sourceRegistry.setActive(active);
     }
-    record.runtime.activeSessionRegistry.clear(reason);
     handoff.transferred = false;
-    if (transferred && registryRestored) { return true; }
+    if (transferred && registryRestored) {
+      record.runtime.activeSessionRegistry.clear(reason);
+      return true;
+    }
     if (transferred) {
       // A registry refusal leaves the session with no safe source owner. Move
       // it back to the target runtime and close it there rather than leaking or
       // attaching it to an unrelated source-page generation.
       handoff.sourceLoader.transferActiveSessionTo(record.runtime.loader, active.sessionId);
     }
-    record.runtime.closeNativeSessions();
     return false;
   }
 }

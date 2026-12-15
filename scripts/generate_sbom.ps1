@@ -1,7 +1,9 @@
-param([string]$RepositoryRoot = (Join-Path $PSScriptRoot '..'))
+﻿param([string]$RepositoryRoot = (Join-Path $PSScriptRoot '..'))
 
 $ErrorActionPreference = 'Stop'
 $root = (Resolve-Path $RepositoryRoot).Path
+$appVersion = [string]((Get-Content -Raw (Join-Path $root 'AppScope/app.json5') | ConvertFrom-Json).app.versionName)
+if ($appVersion -notmatch '^\d+\.\d+\.\d+(\.\d+)?$') { throw 'Invalid application version in AppScope/app.json5.' }
 $metadataJson = & cargo metadata --format-version 1 --locked --filter-platform aarch64-unknown-linux-ohos `
   --manifest-path (Join-Path $root 'rustdesk_ffi/Cargo.toml')
 if ($LASTEXITCODE -ne 0) { throw 'cargo metadata failed.' }
@@ -42,7 +44,7 @@ $packages = [System.Collections.Generic.List[object]]::new()
 $packages.Add([ordered]@{
   name = 'RemoteDeskHarmonyOS'
   SPDXID = 'SPDXRef-Package-RemoteDeskHarmonyOS'
-  versionInfo = '1.2.0'
+  versionInfo = $appVersion
   downloadLocation = 'https://github.com/Mydstiny/RemoteDesktopHarmonyOS'
   filesAnalyzed = $false
   licenseConcluded = 'AGPL-3.0-or-later'
@@ -65,11 +67,13 @@ foreach ($package in ($metadata.packages | Sort-Object name, version)) {
     copyrightText = 'NOASSERTION'
   })
 }
+$cargoIds = [System.Collections.Generic.HashSet[string]]::new()
+foreach ($package in $packages) { [void]$cargoIds.Add($package.SPDXID) }
 $native = @(
   @('RustDesk-protocol','93d064a9b0eb58ab94db88ff727a877ef773c0d8','AGPL-3.0','https://github.com/rustdesk/rustdesk'),
-  @('FreeRDP-WinPR','dae8276ac7361b8d14f7b87d41163fe03dbb944e+tree.24a880d801892e3d6f1b8c78534e51eaeca8b0d8','Apache-2.0','https://github.com/Mydstiny/RemoteDesktopHarmonyOS'),
+  @('FreeRDP-WinPR','5a10d7b6b79a2fbc62e8eba77085cd356dc303a6+tree.35b8832f69e7a3d7a24ffcc8520a178bc9b9985c','Apache-2.0','https://github.com/Mydstiny/RemoteDesktopHarmonyOS'),
   @('OpenSSL','bundled-ohos','Apache-2.0','https://www.openssl.org/'),
-  @('FFmpeg','bundled-ohos','LGPL-2.1-or-later','https://ffmpeg.org/'),
+  @('FFmpeg','8.1.2','LGPL-2.1-or-later','https://github.com/FFmpeg/FFmpeg'),
   @('libssh2','1.11.1','BSD-3-Clause','https://www.libssh2.org/'),
   @('Mbed-TLS','bundled-ohos','Apache-2.0','https://github.com/Mbed-TLS/mbedtls'),
   @('Opus','bundled-ohos-fixed-point','BSD-3-Clause','https://opus-codec.org/'),
@@ -79,12 +83,16 @@ $native = @(
 )
 foreach ($item in $native) {
   $id = ($item[0] -replace '[^A-Za-z0-9.-]', '-')
-  $packages.Add([ordered]@{
+  $nativePackage = [ordered]@{
     name = $item[0]; SPDXID = "SPDXRef-Native-$id"; versionInfo = $item[1]
     downloadLocation = $item[3]; filesAnalyzed = $false
     licenseConcluded = $item[2]; licenseDeclared = $item[2]
     copyrightText = 'See THIRD_PARTY_NOTICES.md'
-  })
+  }
+  if ($item[0] -eq 'FFmpeg') {
+    $nativePackage.comment = 'ARM64 source commit 38b88335f99e76ed89ff3c93f877fdefce736c13 and archive SHA-256 2ae7e42343cfffb811d15cfe98b6d005f082595fcdf034d30a4ff90cfed9f9c6; retained x86_64 profile uses the original 8.1.2 release archive. Per-ABI profiles and identities: docs/compliance/FFMPEG_OHOS_PROVENANCE.md and BUILD_METADATA.json. Codec runtime/production acceptance is separate.'
+  }
+  $packages.Add($nativePackage)
 }
 foreach ($package in $preservedPackages) {
   $packages.Add($package)

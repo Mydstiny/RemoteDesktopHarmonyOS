@@ -19,12 +19,10 @@ export function shouldHideSystemPointerForVirtualTouchpad(connected: boolean,
  */
 export function shouldHideSystemPointerForEmbeddedRemoteCursor(
   connected: boolean, keyboardMouseMode: boolean, surfaceHovered: boolean,
-  interactionBlocked: boolean, localControlsHovered: boolean = false,
-  stableRemoteSurfaceOwner: boolean = false
+  interactionBlocked: boolean, localControlsHovered: boolean = false
 ): boolean {
   return connected && keyboardMouseMode &&
-    (surfaceHovered || stableRemoteSurfaceOwner) &&
-    !interactionBlocked && !localControlsHovered;
+    surfaceHovered && !interactionBlocked && !localControlsHovered;
 }
 
 /**

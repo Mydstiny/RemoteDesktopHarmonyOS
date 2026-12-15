@@ -1,6 +1,8 @@
 #ifndef REMOTEDESK_MOONLIGHT_SESSION_OWNER_H
 #define REMOTEDESK_MOONLIGHT_SESSION_OWNER_H
 
+#include "moonlight/core/MoonlightCoreSlot.h"
+
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -172,7 +174,7 @@ public:
         MoonlightLeaseKind kind_ = MoonlightLeaseKind::Callback;
     };
 
-    static MoonlightSessionOwner& process();
+    static MoonlightSessionOwner& process(MoonlightCoreSlot slot = MoonlightCoreSlot::Primary);
 
 #if defined(RDP_NATIVE_CALLBACK_TESTING)
     static std::unique_ptr<MoonlightSessionOwner> createForTesting();

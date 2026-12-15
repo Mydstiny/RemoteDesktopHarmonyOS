@@ -12,6 +12,8 @@ use super::rendezvous_proto::{
 use super::wire;
 use crate::crypto;
 use crate::net;
+use crate::peer_stream::PeerStream;
+use crate::websocket_stream::{is_websocket_endpoint, WsPeerStream};
 use protobuf::Message;
 use rand::RngCore;
 use std::io;
@@ -29,7 +31,7 @@ pub enum RdState {
 }
 
 pub struct RendezvousClient {
-    stream: Option<TcpStream>,
+    stream: Option<PeerStream>,
     state: RdState,
     secure_key: Option<[u8; 32]>,
     tx_seq: u64,
@@ -398,18 +400,20 @@ impl RendezvousClient {
         self.ensure_not_cancelled("rendezvous connect")?;
         let deadline = Instant::now() + timeout;
 
-        let stream = match self.connect_epoch {
+        let stream: PeerStream = if is_websocket_endpoint(host) {
+            WsPeerStream::connect(host, timeout, self.connect_epoch)?.into()
+        } else { match self.connect_epoch {
             Some(epoch) => {
                 net::connect_tcp_host_cancellable(host, port, "rendezvous", timeout, epoch)?
             }
             None => net::connect_tcp_host(host, port, "rendezvous", timeout)?,
-        };
+        }.into() };
 
         let remaining = remaining_timeout(deadline, "rendezvous handshake")?;
         stream.set_read_timeout(Some(remaining))?;
         stream.set_write_timeout(Some(remaining))?;
 
-        self.stream = Some(stream);
+        self.stream = Some(stream.into());
         if secure {
             self.secure_tcp(server_key)?;
         }
@@ -440,7 +444,7 @@ impl RendezvousClient {
         };
         stream.set_read_timeout(Some(timeout))?;
         stream.set_write_timeout(Some(timeout))?;
-        self.stream = Some(stream);
+        self.stream = Some(stream.into());
         Ok(())
     }
 
@@ -924,7 +928,7 @@ impl RendezvousClient {
         relay_fallback_port: u16,
         server_key: &str,
         conn_type: ConnType,
-    ) -> io::Result<TcpStream> {
+    ) -> io::Result<PeerStream> {
         self.create_relay_with_timeout(
             id,
             uuid,
@@ -945,10 +949,12 @@ impl RendezvousClient {
         server_key: &str,
         conn_type: ConnType,
         timeout: Duration,
-    ) -> io::Result<TcpStream> {
+    ) -> io::Result<PeerStream> {
         self.ensure_not_cancelled("relay connect")?;
         let deadline = Instant::now() + timeout;
-        let mut stream = match self.connect_epoch {
+        let mut stream: PeerStream = if is_websocket_endpoint(relay_server) {
+            WsPeerStream::connect(relay_server, timeout, self.connect_epoch)?.into()
+        } else { match self.connect_epoch {
             Some(epoch) => net::connect_tcp_endpoint_cancellable(
                 relay_server,
                 relay_fallback_port,
@@ -957,7 +963,7 @@ impl RendezvousClient {
                 epoch,
             )?,
             None => net::connect_tcp_endpoint(relay_server, relay_fallback_port, "relay", timeout)?,
-        };
+        }.into() };
         stream.set_read_timeout(Some(Duration::from_secs(30)))?;
         stream.set_write_timeout(Some(
             remaining_timeout(deadline, "relay request write")?.min(Duration::from_secs(10)),
@@ -1035,7 +1041,7 @@ impl RendezvousClient {
         Ok(())
     }
 
-    pub fn stream_mut(&mut self) -> Option<&mut TcpStream> {
+    pub fn stream_mut(&mut self) -> Option<&mut PeerStream> {
         self.stream.as_mut()
     }
 
@@ -1984,20 +1990,39 @@ mod tests {
     fn udp_nat_mapping_registration_is_bounded_and_refreshable() {
         let server = UdpSocket::bind("127.0.0.1:0").expect("bind UDP fixture");
         let address = server.local_addr().expect("UDP fixture address");
+        server.set_read_timeout(Some(Duration::from_millis(40))).unwrap();
+        let (done_tx, done_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let (seen_tx, seen_rx) = std::sync::mpsc::sync_channel::<()>(1);
         let server_thread = thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(3);
             let mut buffer = [0u8; 1500];
-            for mapped_port in [40123, 40124] {
-                let (length, source) = server.recv_from(&mut buffer).expect("receive NAT request");
-                let request = RendezvousMessage::parse_from_bytes(&buffer[..length])
-                    .expect("parse NAT request");
-                assert!(matches!(
-                    request.union,
-                    Some(RendezvousMessage_oneof_union::test_nat_request(_))
-                ));
-                server
-                    .send_to(&test_nat_response_message(mapped_port), source)
-                    .expect("send NAT response");
+            let mut seen = std::collections::HashSet::new();
+            while Instant::now() < deadline {
+                match done_rx.try_recv() {
+                    Ok(()) | Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                }
+                let (length, source) = match server.recv_from(&mut buffer) {
+                    Ok(packet) => packet,
+                    Err(error) if matches!(error.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => continue,
+                    Err(error) => panic!("NAT fixture receive failed: {error}"),
+                };
+                let request = RendezvousMessage::parse_from_bytes(&buffer[..length]).expect("parse NAT request");
+                let serial = match request.union {
+                    Some(RendezvousMessage_oneof_union::test_nat_request(request)) => request.get_serial(),
+                    other => panic!("unexpected NAT fixture request: {other:?}"),
+                };
+                assert!(serial == 7 || serial == 8);
+                // One mapping/reply per logical serial. The client intentionally
+                // sends duplicate datagrams; they must not advance this oracle.
+                // TestNatResponse has no serial, so redundant delayed replies
+                // cannot be used as proof of a fresh port observation.
+                if !seen.insert(serial) { continue; }
+                let mapped_port = if serial == 7 { 40123 } else { 40124 };
+                server.send_to(&test_nat_response_message(mapped_port), source).expect("send NAT response");
+                if serial == 8 { seen_tx.send(()).unwrap(); }
             }
+            assert!(seen.contains(&7) && seen.contains(&8), "both logical registrations must reach the server");
         });
 
         let mut lease =
@@ -2027,6 +2052,8 @@ mod tests {
             }
             other => panic!("expected remapped PunchHoleRequest, got: {other:?}"),
         }
+        seen_rx.recv_timeout(Duration::from_secs(1)).expect("heartbeat serial must actually reach the fixture");
+        done_tx.send(()).expect("stop NAT fixture after client completion");
         server_thread.join().expect("UDP fixture thread");
     }
 
@@ -2400,6 +2427,45 @@ mod tests {
             .connect("localhost", port, "", false)
             .expect("localhost should resolve and connect");
         accept_thread.join().expect("accept thread panicked");
+    }
+
+    #[test]
+    fn websocket_route_and_relay_preserve_token_key_uuid_and_connection_type() {
+        use tokio_tungstenite::tungstenite::{self, Message as WsMessage};
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap(); let port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            for is_route in [true, false] {
+                let (socket, _) = listener.accept().unwrap(); socket.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+                let mut ws = tungstenite::accept_hdr(socket, |request: &tungstenite::handshake::server::Request, response| {
+                    assert_eq!(request.uri().path(), if is_route { "/ID" } else { "/Relay" });
+                    Ok(response)
+                }).unwrap();
+                let bytes = ws.read().unwrap().into_data();
+                let message: RendezvousMessage = protobuf::parse_from_bytes(&bytes).unwrap();
+                if is_route {
+                    let request = message.get_punch_hole_request();
+                    assert_eq!(request.get_token(), "api-token"); assert_eq!(request.get_licence_key(), "shared-key");
+                    assert_eq!(request.get_id(), "remote-peer"); assert_eq!(request.get_conn_type(), ConnType::FILE_TRANSFER);
+                    let mut response = RelayResponse::new(); response.set_uuid("relay-ticket".into());
+                    response.set_relay_server(format!("WS://127.0.0.1:{port}/Relay"));
+                    let mut output = RendezvousMessage::new(); output.set_relay_response(response);
+                    ws.send(WsMessage::Binary(output.write_to_bytes().unwrap().into())).unwrap();
+                } else {
+                    let request = message.get_request_relay(); assert_eq!(request.get_uuid(), "relay-ticket");
+                    assert_eq!(request.get_licence_key(), "shared-key"); assert_eq!(request.get_conn_type(), ConnType::FILE_TRANSFER);
+                    ws.send(WsMessage::Binary(b"peer-session".to_vec().into())).unwrap();
+                }
+            }
+        });
+        let mut client = RendezvousClient::new();
+        client.connect(&format!("Ws://127.0.0.1:{port}/ID"), 1, "", false).unwrap();
+        let route = client.request_route_with_timeout("remote-peer", "shared-key", "api-token", ConnType::FILE_TRANSFER,
+            RendezvousRouteOptions::force_relay(), Duration::from_secs(2)).unwrap();
+        let mut peer = client.create_relay("remote-peer", route.relay_uuid.as_deref().unwrap(), &route.relay_server, 1,
+            "shared-key", ConnType::FILE_TRANSFER).unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        assert_eq!(wire::read_frame(&mut peer).unwrap(), b"peer-session");
+        server.join().unwrap();
     }
 
     #[test]

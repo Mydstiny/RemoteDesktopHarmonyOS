@@ -11,6 +11,8 @@ const GUIDE_PREFERENCES_NAME: string = 'RemoteDesktopAppPrefs';
 /** Persists automatic-guide choices locally; guide state never enters cloud sync. */
 export class GuideVisibilityService {
   private static instance: GuideVisibilityService | null = null;
+  private context: common.Context | null = null;
+  private preferenceLoaded: boolean = false;
   private runtimeSessionRegistry: AutomaticGuideRuntimeSessionRegistry =
     new AutomaticGuideRuntimeSessionRegistry();
 
@@ -21,7 +23,16 @@ export class GuideVisibilityService {
     return GuideVisibilityService.instance;
   }
 
-  init(context: common.Context): boolean {
+  init(context: common.Context, deferStorageLoad: boolean = false): boolean {
+    this.context = context;
+    if (deferStorageLoad) {
+      return AppStorage.get<boolean>(GUIDE_ALWAYS_VISIBLE_STORAGE_KEY) ?? false;
+    }
+    return this.loadPreference(context);
+  }
+
+  private loadPreference(context: common.Context): boolean {
+    this.preferenceLoaded = true;
     let alwaysVisible: boolean = false;
     try {
       const prefs = preferences.getPreferencesSync(context, { name: GUIDE_PREFERENCES_NAME });
@@ -34,6 +45,8 @@ export class GuideVisibilityService {
   }
 
   isAlwaysVisible(): boolean {
+    const context: common.Context | null = this.context;
+    if (!this.preferenceLoaded && context !== null) { return this.loadPreference(context); }
     return AppStorage.get<boolean>(GUIDE_ALWAYS_VISIBLE_STORAGE_KEY) ?? false;
   }
 
@@ -42,6 +55,7 @@ export class GuideVisibilityService {
       const prefs = preferences.getPreferencesSync(context, { name: GUIDE_PREFERENCES_NAME });
       prefs.putSync(GUIDE_ALWAYS_VISIBLE_STORAGE_KEY, value);
       prefs.flushSync();
+      this.preferenceLoaded = true;
       AppStorage.setOrCreate<boolean>(GUIDE_ALWAYS_VISIBLE_STORAGE_KEY, value);
       return true;
     } catch (_error) {

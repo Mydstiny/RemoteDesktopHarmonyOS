@@ -161,7 +161,9 @@ struct Worker {
 
 class Owner {
 public:
-    Owner() : thread_([this]() { run(); }) {}
+    Owner() {
+        thread_ = std::thread([this]() { run(); });
+    }
 
     void enqueue(std::thread thread, std::shared_ptr<void> keepAlive,
                  std::shared_ptr<std::atomic<bool>> done,
@@ -411,7 +413,8 @@ public:
     }
 
     RustDeskContinuityAction onTransportEvent(const RustDeskTransportEvent& event,
-                                              ActionAdmission admission = {}) {
+                                              ActionAdmission admission = {},
+                                              ActionAdmission terminalAdmission = {}) {
         RustDeskContinuityAction action;
         if (!isAdmitted(admission)) {
             return action;
@@ -427,7 +430,10 @@ public:
             }
             action = owner_.onTransportEvent(event);
         }
-        consumeVisibleAction(action, event.networkAvailable, admission);
+        // The terminal decision already closed retry. A pure network update
+        // cannot cancel its effects on the same carrier.
+        const auto& effectAdmission = action.terminal && terminalAdmission ? terminalAdmission : admission;
+        consumeVisibleAction(action, event.networkAvailable, effectAdmission, &event);
         return action;
     }
 
@@ -785,7 +791,8 @@ private:
     }
 
     void consumeVisibleAction(const RustDeskContinuityAction& action, bool networkAvailable,
-                              const ActionAdmission& admission) {
+                              const ActionAdmission& admission,
+                              const RustDeskTransportEvent* transportEvent = nullptr) {
         if (!isAdmitted(admission)) {
             return;
         }
@@ -825,7 +832,15 @@ private:
             if (state == RustDeskContinuityState::ReauthRequired) {
                 publish("REAUTH", admission);
             } else if (action.terminal) {
-                publish("FAILED", admission);
+                std::string failure = "FAILED";
+                if (transportEvent) {
+                    const auto code = RustDeskTerminalStreamCode(transportEvent->errorClass);
+                    if (!code.empty()) {
+                        failure += "|stage=stream|code=";
+                        failure += code;
+                    }
+                }
+                publish(failure.c_str(), admission);
             } else if (!networkAvailable) {
                 publish("WAITING_NETWORK", admission);
             } else {

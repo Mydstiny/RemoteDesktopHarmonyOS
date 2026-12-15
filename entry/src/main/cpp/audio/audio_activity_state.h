@@ -5,12 +5,18 @@
 #include <cstddef>
 #include <cstdint>
 
+constexpr bool AudioFocusAllowsPlayback(bool selected, bool focusRequired, bool anotherLiveSelection) {
+    return selected || (!focusRequired && !anotherLiveSelection);
+}
+
 class AudioActivityState {
 public:
     void recordPcmFrame(size_t bytes);
     void recordPcmFrame(size_t bytes, uint64_t nowMs);
     void setMuted(bool muted);
     bool isMuted() const;
+    void setVolume(float volume);
+    float volume() const;
     bool hasReceivedPcm() const;
     bool shouldDropIncomingPcm() const;
     uint64_t pcmFrameCount() const;
@@ -22,6 +28,7 @@ public:
 
 private:
     std::atomic<bool> muted_ {false};
+    std::atomic<float> volume_ {1.0f};
     std::atomic<bool> receivedPcm_ {false};
     std::atomic<uint64_t> pcmFrames_ {0};
     std::atomic<uint64_t> lastPcmAtMs_ {0};

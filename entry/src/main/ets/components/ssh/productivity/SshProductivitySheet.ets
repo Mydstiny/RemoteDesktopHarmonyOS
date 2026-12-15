@@ -1,5 +1,15 @@
+import { LengthMetrics } from '@kit.ArkUI';
+import { appUiLayer } from '../../../common/AppUiColorPolicy';
+import { AppRadius, AppSize, AppSpace, AppType, AppWeight } from '../../../common/AppTokens';
+import { AppMotion, Palette, themePalette } from '../../../common/Theme';
+import { AppSettingsSwitchRow } from '../../AppSettingsSwitchRow';
+import { SlidingSegment } from '../../SlidingSegment';
+import { AppButton, AppButtonKind, AppButtonSize } from '../../ui/AppButton';
+import { AppFormField } from '../../ui/AppFormField';
+import { AppGroup, AppGroupDivider } from '../../ui/AppGroup';
+import { AppIconButton } from '../../ui/AppIconButton';
+import { SshSheetEmpty, SshSheetHeader, SshSheetSearch } from '../SshSheetParts';
 import { util } from '@kit.ArkTS';
-import { appUiTint } from '../../../common/AppUiColorPolicy';
 import {
   buildSshQuickCommandSnippet,
   renderSshSnippet,
@@ -12,6 +22,7 @@ import {
   SshSnippetValue,
   sshSnippetEditableAsQuickCommand
 } from '../../../services/ssh/productivity/SshProductivityPolicy';
+import { t, I18N_STORAGE_REVISION_KEY } from '../../../services/i18n/I18nService';
 
 /**
  * Local-only SSH productivity surface. It emits semantic insert actions; it
@@ -19,8 +30,9 @@ import {
  */
 @Component
 export struct SshProductivitySheet {
+  @StorageProp('currentTheme') theme: string = 'light';
+  @StorageProp(I18N_STORAGE_REVISION_KEY) i18nRevision: number = 0;
   @StorageProp('accentColor') accentColor: string = '#007DFF';
-  @Prop sheetBackgroundColor: string = '#171D25';
   @Prop maxBodyHeightVp: number = 600;
   @Prop document: SshProductivityDocumentV1;
   @Prop ready: boolean = false;
@@ -60,11 +72,10 @@ export struct SshProductivitySheet {
   @State quickEditorHostOnly: boolean = false;
   @State quickEditorError: string = '';
   @State quickRemoveConfirmId: string = '';
+  @State private hoveredId: string = '';
   private quickCommandSequence: number = 0;
 
-  aboutToAppear(): void {
-    this.selectFirstSnippet();
-  }
+  private pal(): Palette { return themePalette(this.theme, this.accentColor); }
 
   aboutToDisappear(): void {
     this.clearQuickCommandDraft();
@@ -72,16 +83,6 @@ export struct SshProductivitySheet {
     this.variableValues = [];
     this.startupOverrideId = '';
     this.startupOverrideValue = false;
-  }
-
-  private selectFirstSnippet(): void {
-    const snippets: Array<SshSnippetV1> = this.visibleSnippets();
-    if (snippets.length > 0) {
-      this.selectSnippet(snippets[0]);
-    } else {
-      this.selectedSnippetId = '';
-      this.variableValues = [];
-    }
   }
 
   private visibleSnippets(): Array<SshSnippetV1> {
@@ -118,6 +119,15 @@ export struct SshProductivitySheet {
       }
     }
     return null;
+  }
+
+  private toggleSnippet(snippet: SshSnippetV1): void {
+    if (this.selectedSnippetId === snippet.id) {
+      this.selectedSnippetId = '';
+      this.quickRemoveConfirmId = '';
+      return;
+    }
+    this.selectSnippet(snippet);
   }
 
   private selectSnippet(snippet: SshSnippetV1): void {
@@ -162,7 +172,7 @@ export struct SshProductivitySheet {
 
   private saveQuickCommand(): void {
     if (!this.ready) {
-      this.quickEditorError = '本地存储尚未就绪';
+      this.quickEditorError = t('ssh.sshproductivitysheet.9ed42e', undefined, '本地存储尚未就绪', this.i18nRevision);
       return;
     }
     const snippet: SshSnippetV1 | null = buildSshQuickCommandSnippet({
@@ -175,13 +185,13 @@ export struct SshProductivitySheet {
     }, Date.now(), ++this.quickCommandSequence);
     if (snippet === null) {
       this.quickEditorError = this.quickEditorHostOnly && this.hostId.trim().length === 0 ?
-        '当前没有可绑定的 SSH 主机' : '请填写名称和单行命令（不支持控制字符）';
+        t('ssh.sshproductivitysheet.793ca8', undefined, '当前没有可选的 SSH 主机', this.i18nRevision) : t('ssh.sshproductivitysheet.2e1b3b', undefined, '请填写名称和单行命令（不支持控制字符）', this.i18nRevision);
       return;
     }
     if (!this.onUpsertSnippet(snippet)) {
       this.quickEditorError = this.document.snippets.length >= 200 ?
-        '常用命令已达到 200 条上限，请先删除不再使用的命令' :
-        '保存失败，请检查本地存储；若已启用加密，请先解锁';
+        t('ssh.sshproductivitysheet.e187f6', undefined, '常用命令已达到 200 条上限，请先删除不再使用的命令', this.i18nRevision) :
+        t('ssh.sshproductivitysheet.aa4873', undefined, '保存失败，请检查本地存储；若已启用加密，请先解锁', this.i18nRevision);
       return;
     }
     this.selectedSnippetId = snippet.id;
@@ -229,273 +239,272 @@ export struct SshProductivitySheet {
     return false;
   }
 
-  @Builder
-  private SettingsRow(label: string, detail: string, enabled: boolean,
-    onChange: (value: boolean) => void) {
-    Row() {
-      Column() {
-        Text(label).fontSize(12).fontColor('#F2F4F7')
-        Text(detail).fontSize(10).fontColor('rgba(242,244,247,0.48)').margin({ top: 3 })
-      }.alignItems(HorizontalAlign.Start).layoutWeight(1)
-      Toggle({ type: ToggleType.Switch, isOn: enabled })
-        .selectedColor(this.accentColor)
-        .onChange(onChange)
-    }
-    .width('100%').constraintSize({ minHeight: 48 })
-    .padding({ left: 12, right: 8, top: 6, bottom: 6 })
-    .borderRadius(10).backgroundColor('rgba(255,255,255,0.055)')
+  private scopeLabel(snippet: SshSnippetV1): string {
+    if (snippet.scope === 'host') { return t('ssh.sshproductivitysheet.50938d', undefined, '仅当前主机', this.i18nRevision); }
+    if (snippet.scope === 'group') { return t('ssh.ui.scope_group', undefined, '同分组主机', this.i18nRevision); }
+    return t('ssh.sshproductivitysheet.1f822f', undefined, '全部 SSH 主机', this.i18nRevision);
   }
 
   @Builder
   private QuickCommandEditor() {
-    Column({ space: 10 }) {
-      Row() {
-        Text(this.quickEditorId.length > 0 ? '编辑常用命令' : '新建常用命令')
-          .fontSize(13).fontWeight(FontWeight.Medium).fontColor('#F2F4F7')
-          .layoutWeight(1)
-        Button('取消').height(32).fontSize(10).padding({ left: 10, right: 10 })
-          .backgroundColor('rgba(255,255,255,0.08)')
-          .onClick((): void => { this.cancelQuickCommandEdit(); })
-      }.width('100%')
-      TextInput({ text: this.quickEditorTitle, placeholder: '名称，例如：查看磁盘占用' })
-        .height(42).fontSize(12).fontColor('#F2F4F7')
-        .placeholderColor('rgba(242,244,247,0.40)')
-        .backgroundColor('rgba(255,255,255,0.07)').borderRadius(8)
-        .enableAutoFill(false)
-        .onChange((value: string): void => {
+    Column({ space: AppSpace.xl }) {
+      AppFormField({ label: t('ssh.ui.command_name', undefined, '名称', this.i18nRevision),
+        value: this.quickEditorTitle, maxLength: 120,
+        placeholder: t('ssh.sshproductivitysheet.8883ab', undefined, '例如：查看磁盘占用', this.i18nRevision),
+        onChange: (value: string): void => {
           this.quickEditorTitle = value.slice(0, 120);
           this.quickEditorError = '';
-        })
-      TextArea({ text: this.quickEditorCommand, placeholder: '输入一条常用命令' })
-        .height(86).fontSize(12).fontFamily('monospace').fontColor('#F2F4F7')
-        .placeholderColor('rgba(242,244,247,0.40)')
-        .backgroundColor('rgba(255,255,255,0.07)').borderRadius(8)
-        .enableAutoFill(false)
-        .onChange((value: string): void => {
-          this.quickEditorCommand = value.slice(0, 4096);
-          this.quickEditorError = '';
-        })
-      Text('使用范围').fontSize(10).fontColor('rgba(242,244,247,0.52)').width('100%')
-      Row({ space: 8 }) {
-        Button('全部 SSH 主机').height(36).fontSize(10).layoutWeight(1)
-          .backgroundColor(!this.quickEditorHostOnly ? this.accentColor :
-            'rgba(255,255,255,0.08)')
-          .onClick((): void => { this.quickEditorHostOnly = false; })
-        Button('仅当前主机').height(36).fontSize(10).layoutWeight(1)
-          .backgroundColor(this.quickEditorHostOnly ? this.accentColor :
-            'rgba(255,255,255,0.08)')
-          .enabled(this.hostId.trim().length > 0)
-          .onClick((): void => { this.quickEditorHostOnly = true; })
+        } })
+      Column({ space: AppSpace.sm }) {
+        Text(t('ssh.ui.command_text', undefined, '命令', this.i18nRevision)).fontSize(AppType.footnote.size)
+          .fontWeight(AppWeight.medium).fontColor(this.pal().text2).width('100%')
+        TextArea({ text: this.quickEditorCommand,
+          placeholder: t('ssh.sshproductivitysheet.a02016', undefined, '输入一条命令', this.i18nRevision) })
+          .constraintSize({ minHeight: 88, maxHeight: 180 }).fontSize(AppType.body.size).fontFamily('monospace')
+          .fontColor(this.pal().text).placeholderColor(this.pal().text3).caretColor(this.accentColor)
+          .backgroundColor(this.pal().surface).borderRadius(AppRadius.md).padding(AppSpace.lg)
+          .enableAutoFill(false)
+          .onChange((value: string): void => {
+            this.quickEditorCommand = value.slice(0, 4096);
+            this.quickEditorError = '';
+          })
+        Text(t('ssh.sshproductivitysheet.dc41ca', undefined, '使用时只插入到终端，不会自动执行', this.i18nRevision))
+          .fontSize(AppType.caption.size).lineHeight(AppType.caption.lineHeight).fontColor(this.pal().text3).width('100%')
       }.width('100%')
-      Text('调用时只插入到当前终端，不自动发送回车；你可以检查或补充参数后再执行。')
-        .fontSize(10).fontColor('rgba(242,244,247,0.52)').width('100%')
+      Column({ space: AppSpace.sm }) {
+        Text(t('ssh.sshproductivitysheet.f0225b', undefined, '使用范围', this.i18nRevision)).fontSize(AppType.footnote.size)
+          .fontWeight(AppWeight.medium).fontColor(this.pal().text2).width('100%')
+        SlidingSegment({
+          labels: [t('ssh.sshproductivitysheet.1f822f', undefined, '全部 SSH 主机', this.i18nRevision),
+            t('ssh.sshproductivitysheet.50938d', undefined, '仅当前主机', this.i18nRevision)],
+          selected: this.quickEditorHostOnly ? 1 : 0,
+          disabled: this.hostId.trim().length > 0 ? [] : [1],
+          itemHeight: 38, radius: 19,
+          onSelect: (index: number): void => { this.quickEditorHostOnly = index === 1; }
+        })
+      }.width('100%')
       if (this.quickEditorError.length > 0) {
-        Text(this.quickEditorError).fontSize(10).fontColor('#FF8A80').width('100%')
+        Text(this.quickEditorError).fontSize(AppType.caption.size).lineHeight(AppType.caption.lineHeight)
+          .fontColor(this.pal().danger).width('100%')
       }
-      Button('保存常用命令').height(42).fontSize(12).width('100%')
-        .backgroundColor(this.accentColor).fontColor('#FFFFFF')
-        .enabled(this.ready)
-        .onClick((): void => { this.saveQuickCommand(); })
-    }
-    .width('100%').padding(12).borderRadius(10)
-    .backgroundColor('rgba(255,255,255,0.055)')
+      Row({ space: AppSpace.lg }) {
+        AppButton({ label: t('ssh.sshconnectionpreflightsheet.4d0b46', undefined, '取消', this.i18nRevision),
+          kind: AppButtonKind.SECONDARY, buttonSize: AppButtonSize.LG, stretch: true,
+          onTap: (): void => { this.cancelQuickCommandEdit(); } }).layoutWeight(1)
+        AppButton({ label: t('ssh.sshproductivitysheet.7195b0', undefined, '保存', this.i18nRevision),
+          buttonSize: AppButtonSize.LG, stretch: true, isEnabled: this.ready,
+          onTap: (): void => { this.saveQuickCommand(); } }).layoutWeight(1)
+      }.width('100%')
+    }.width('100%')
   }
 
   @Builder
-  private SnippetList() {
-    Column({ space: 6 }) {
-      ForEach(this.visibleSnippets(), (snippet: SshSnippetV1): void => {
-        Row() {
-          Column() {
-            Text(snippet.title).fontSize(12).fontWeight(FontWeight.Medium)
-              .fontColor('#F2F4F7').maxLines(1)
-            Text(snippet.scope + (snippet.scopeId.length > 0 ? ' · ' + snippet.scopeId : ''))
-              .fontSize(9).fontColor('rgba(242,244,247,0.45)').margin({ top: 3 })
+  private SnippetRows() {
+    ForEach(this.visibleSnippets(), (snippet: SshSnippetV1, index: number): void => {
+      if (index > 0) { AppGroupDivider({ pal: this.pal() }) }
+      Column() {
+        Row({ space: AppSpace.md }) {
+          Column({ space: AppSpace.xxs }) {
+            Text(snippet.title).fontSize(AppType.body.size).fontWeight(AppWeight.medium)
+              .fontColor(this.pal().text).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+            Text(snippet.template).fontSize(AppType.caption.size).fontFamily('monospace').fontColor(this.pal().text2)
+              .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+            if (snippet.scope !== 'global') {
+              Text(this.scopeLabel(snippet)).fontSize(AppType.caption.size).fontColor(this.pal().text3).maxLines(1)
+            }
           }.alignItems(HorizontalAlign.Start).layoutWeight(1)
-          if (snippet.variables.some((item): boolean => item.secretRef.length > 0)) {
-            Text('secretRef').fontSize(9).fontColor('#FFCA72')
+          if (snippet.variables.length === 0) {
+            AppButton({ label: t('ssh.sshproductivitysheet.022bf3', undefined, '插入', this.i18nRevision),
+              kind: AppButtonKind.TONAL, buttonSize: AppButtonSize.SM, isEnabled: this.ready && this.connected,
+              a11yLabel: t('ssh.sshproductivitysheet.5b3dd7', undefined, '插入到终端', this.i18nRevision) + ' ' + snippet.title,
+              onTap: (): void => { this.onInsertSnippet(snippet, []); } })
           }
+          SymbolGlyph(this.selectedSnippetId === snippet.id ? $r('sys.symbol.chevron_up') : $r('sys.symbol.chevron_down'))
+            .fontSize(AppSize.iconSm).fontColor([this.pal().text3]).accessibilityLevel('no')
         }
-        .width('100%').constraintSize({ minHeight: 48 }).padding({ left: 10, right: 10 })
-        .borderRadius(9)
-        .backgroundColor(this.selectedSnippetId === snippet.id
-          ? appUiTint(this.accentColor, '38') : 'rgba(255,255,255,0.045)')
-        .onClick((): void => { this.selectSnippet(snippet); })
-        .accessibilityText('选择片段 ' + snippet.title)
-      }, (snippet: SshSnippetV1): string => snippet.id)
-      if (this.visibleSnippets().length === 0) {
-        Text(this.ready ? '暂无匹配的常用命令，点击“新建”添加' : '本地存储不可用；若已启用加密，请先解锁')
-          .fontSize(11).fontColor('rgba(242,244,247,0.48)').padding(12)
-      }
-    }.width('100%')
+        .width('100%').constraintSize({ minHeight: AppSize.settingsRowMinHeight })
+        .padding({ left: AppSpace.xl, right: AppSpace.lg, top: AppSpace.md, bottom: AppSpace.md })
+        .backgroundColor(this.hoveredId === snippet.id ? appUiLayer(this.pal().card, this.pal().hoverOverlay) :
+          Color.Transparent)
+        .onHover((hover: boolean): void => {
+          if (hover) { this.hoveredId = snippet.id; } else if (this.hoveredId === snippet.id) { this.hoveredId = ''; }
+        })
+        .focusable(true)
+        .onClick((): void => { this.toggleSnippet(snippet); })
+        .accessibilityRole(AccessibilityRoleType.BUTTON)
+        .accessibilityText(t('ssh.sshproductivitysheet.8ccefa', undefined, '展开命令 ', this.i18nRevision) + snippet.title)
+        if (this.selectedSnippetId === snippet.id) { this.SnippetEditor(snippet) }
+      }.width('100%')
+    }, (snippet: SshSnippetV1): string => snippet.id + ':' + snippet.title + ':' + snippet.template)
+    if (this.visibleSnippets().length === 0) {
+      SshSheetEmpty({ symbol: $r('sys.symbol.doc_text'),
+        message: !this.ready ? t('ssh.sshproductivitysheet.4972dc', undefined, '本地存储不可用；若已启用加密，请先解锁', this.i18nRevision) :
+          this.query.trim().length > 0 ? t('ssh.ui.no_match', undefined, '没有匹配的命令', this.i18nRevision) :
+          t('ssh.sshproductivitysheet.90c262', undefined, '还没有常用命令，点「新建」添加', this.i18nRevision) })
+    }
   }
 
   @Builder
   private SnippetEditor(snippet: SshSnippetV1) {
-    Column({ space: 8 }) {
-      Text(snippet.description.length > 0 ? snippet.description : '变量值只保留在当前编辑状态')
-        .fontSize(10).fontColor('rgba(242,244,247,0.52)').width('100%')
+    Column({ space: AppSpace.lg }) {
+      if (snippet.description.length > 0) {
+        Text(snippet.description).fontSize(AppType.footnote.size).lineHeight(AppType.footnote.lineHeight)
+          .fontColor(this.pal().text2).width('100%')
+      }
       ForEach(snippet.variables, (variable: SshSnippetVariableV1): void => {
-        TextInput({ text: this.variableValues.find((item: SshSnippetValue): boolean =>
-          item.name === variable.name)?.value ?? '', placeholder: variable.label })
-          .height(42).fontSize(12).fontColor('#F2F4F7')
-          .placeholderColor('rgba(242,244,247,0.40)')
-          .backgroundColor('rgba(255,255,255,0.07)').borderRadius(8)
-          .type(variable.secretRef.length > 0 ? InputType.Password : InputType.Normal)
-          .showPasswordIcon(variable.secretRef.length > 0)
-          .enableAutoFill(false)
-          .onChange((value: string): void => { this.updateVariable(variable.name, value); })
+        AppFormField({ label: variable.label, secure: variable.secretRef.length > 0,
+          value: this.variableValues.find((item: SshSnippetValue): boolean => item.name === variable.name)?.value ?? '',
+          onChange: (value: string): void => { this.updateVariable(variable.name, value); } })
       }, (variable: SshSnippetVariableV1): string => variable.name)
-      Text('预览（执行前可见，点击插入不会自动发送回车）')
-        .fontSize(10).fontColor('rgba(242,244,247,0.52)').width('100%')
-      Text(this.previewText().length > 0 ? this.previewText() : '缺少变量值')
-        .fontSize(11).fontFamily('monospace').fontColor('#F2F4F7')
-        .maxLines(4).textOverflow({ overflow: TextOverflow.Ellipsis })
-        .width('100%').padding(10).borderRadius(8)
-        .backgroundColor('rgba(0,0,0,0.25)')
-      Row({ space: 8 }) {
-        Button('插入到终端').height(44).layoutWeight(1).fontSize(12)
-          .backgroundColor(this.accentColor).fontColor('#FFFFFF')
-          .enabled(this.snippetCanInsert() && this.ready && this.connected)
-          .onClick((): void => { this.onInsertSnippet(snippet, this.variableValues); })
-        if (this.advancedEnabled && !snippet.insertOnly) {
-          Row() {
-            Text('连接后启动').fontSize(10).fontColor('#F2F4F7').layoutWeight(1)
-            Toggle({ type: ToggleType.Switch, isOn: this.startupEnabled(snippet) })
-              .selectedColor(this.accentColor)
-              .onChange((value: boolean): void => {
-                this.startupOverrideId = snippet.id;
-                this.startupOverrideValue = value;
-                if (!this.onSetStartup(snippet.id, value)) {
-                  this.startupOverrideId = '';
-                  this.startupOverrideValue = false;
-                }
-              })
-          }.width(118).height(44).padding({ left: 8, right: 5 })
-            .borderRadius(8).backgroundColor('rgba(255,255,255,0.07)')
+      if (snippet.variables.length > 0) {
+        Text(this.previewText().length > 0 ? this.previewText() :
+          t('ssh.sshproductivitysheet.e0c219', undefined, '填写上面的内容后在这里预览', this.i18nRevision))
+          .fontSize(AppType.footnote.size).fontFamily('monospace').fontColor(this.pal().text)
+          .maxLines(4).textOverflow({ overflow: TextOverflow.Ellipsis })
+          .width('100%').padding(AppSpace.lg).borderRadius(AppRadius.md).backgroundColor(this.pal().surface)
+      }
+      if (this.advancedEnabled && !snippet.insertOnly) {
+        AppSettingsSwitchRow({
+          title: t('ssh.sshproductivitysheet.187d9e', undefined, '连接后自动执行', this.i18nRevision),
+          isOn: this.startupEnabled(snippet),
+          onChange: (value: boolean): void => {
+            this.startupOverrideId = snippet.id;
+            this.startupOverrideValue = value;
+            if (!this.onSetStartup(snippet.id, value)) {
+              this.startupOverrideId = '';
+              this.startupOverrideValue = false;
+            }
+          } })
+      }
+      Flex({ wrap: FlexWrap.Wrap, space: { main: LengthMetrics.vp(AppSpace.md), cross: LengthMetrics.vp(AppSpace.md) } }) {
+        if (snippet.variables.length > 0) {
+          AppButton({ label: t('ssh.sshproductivitysheet.5b3dd7', undefined, '插入到终端', this.i18nRevision),
+            buttonSize: AppButtonSize.SM, isEnabled: this.snippetCanInsert() && this.ready && this.connected,
+            onTap: (): void => { this.onInsertSnippet(snippet, this.variableValues); } })
+        }
+        if (sshSnippetEditableAsQuickCommand(snippet)) {
+          AppButton({ label: t('ssh.sshforwardingsheet.a7f814', undefined, '编辑', this.i18nRevision),
+            kind: AppButtonKind.SECONDARY, buttonSize: AppButtonSize.SM,
+            onTap: (): void => { this.beginEditQuickCommand(snippet); } })
+          AppButton({ label: this.quickRemoveConfirmId === snippet.id ?
+            t('ssh.sshproductivitysheet.9ff9b2', undefined, '确认删除', this.i18nRevision) :
+            t('ssh.sshkeycard.3755f5', undefined, '删除', this.i18nRevision),
+            kind: AppButtonKind.DANGER, buttonSize: AppButtonSize.SM,
+            onTap: (): void => { this.requestRemoveQuickCommand(snippet); } })
         }
       }.width('100%')
       if (!this.connected) {
-        Text('当前会话未连接，可继续编辑；连接后即可插入。')
-          .fontSize(10).fontColor('rgba(242,244,247,0.48)').width('100%')
+        Text(t('ssh.sshproductivitysheet.23cd0f', undefined, '当前会话未连接，连接后即可插入', this.i18nRevision))
+          .fontSize(AppType.caption.size).fontColor(this.pal().text3).width('100%')
       }
-      if (sshSnippetEditableAsQuickCommand(snippet)) {
-        Row({ space: 8 }) {
-          Button('编辑').height(36).fontSize(10).layoutWeight(1)
-            .backgroundColor('rgba(255,255,255,0.08)')
-            .onClick((): void => { this.beginEditQuickCommand(snippet); })
-          Button(this.quickRemoveConfirmId === snippet.id ? '再次点击确认删除' : '删除')
-            .height(36).fontSize(10).layoutWeight(1)
-            .fontColor(this.quickRemoveConfirmId === snippet.id ? '#FFF3F0' : '#FFB4AB')
-            .backgroundColor(this.quickRemoveConfirmId === snippet.id ? '#7D2E2E' :
-              'rgba(255,255,255,0.08)')
-            .onClick((): void => { this.requestRemoveQuickCommand(snippet); })
-        }.width('100%')
-      }
-    }.width('100%').padding(10).borderRadius(10)
-      .backgroundColor('rgba(255,255,255,0.045)')
+    }
+    .width('100%').padding({ left: AppSpace.xl, right: AppSpace.xl, bottom: AppSpace.lg })
+    .transition(AppMotion.fadeTransition())
   }
 
   @Builder
-  private Editor() {
-    if (this.selectedSnippet() === null) {
-      Column() {
-        Text('选择一个 Snippet 或从历史中插入命令')
-          .fontSize(11).fontColor('rgba(242,244,247,0.48)')
-      }.width('100%').padding(10).borderRadius(10)
-        .backgroundColor('rgba(255,255,255,0.045)')
-    } else {
-      this.SnippetEditor(this.selectedSnippet() as SshSnippetV1)
+  private HistoryRows() {
+    ForEach(this.visibleHistory().slice(0, 12), (item: SshCommandHistoryV1, index: number): void => {
+      if (index > 0) { AppGroupDivider({ pal: this.pal() }) }
+      Row({ space: AppSpace.md }) {
+        Text(item.command).fontSize(AppType.footnote.size).fontFamily('monospace').fontColor(this.pal().text)
+          .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).layoutWeight(1)
+        AppIconButton({ symbol: $r('sys.symbol.arrow_down_to_line'),
+          label: t('ssh.sshproductivitysheet.022bf3', undefined, '插入', this.i18nRevision) + ' ' + item.command,
+          onTap: (): void => { this.onInsertHistory(item.command); } })
+      }.width('100%').constraintSize({ minHeight: AppSize.minTouchTarget })
+        .padding({ left: AppSpace.xl, right: AppSpace.sm })
+    }, (item: SshCommandHistoryV1): string => item.id)
+    if (this.visibleHistory().length === 0) {
+      Text(t('ssh.sshproductivitysheet.086b3e', undefined, '这台主机还没有历史命令', this.i18nRevision))
+        .fontSize(AppType.footnote.size).fontColor(this.pal().text3).padding(AppSpace.xl)
     }
   }
 
   @Builder
-  private HistoryList() {
-    Column({ space: 6 }) {
-      ForEach(this.visibleHistory().slice(0, 12), (item: SshCommandHistoryV1): void => {
-        Row() {
-          Text(item.command).fontSize(11).fontFamily('monospace').fontColor('#F2F4F7')
-            .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).layoutWeight(1)
-          Button('插入').height(32).fontSize(10).padding({ left: 9, right: 9 })
-            .backgroundColor('rgba(255,255,255,0.08)')
-            .onClick((): void => { this.onInsertHistory(item.command); })
-        }.width('100%').constraintSize({ minHeight: 42 }).padding({ left: 10, right: 7 })
-          .borderRadius(8).backgroundColor('rgba(255,255,255,0.035)')
-      }, (item: SshCommandHistoryV1): string => item.id)
-      if (this.visibleHistory().length === 0) {
-        Text('当前主机还没有可用历史').fontSize(10)
-          .fontColor('rgba(242,244,247,0.45)').padding(10)
-      }
-    }.width('100%')
+  private SettingRows() {
+    AppSettingsSwitchRow({ title: t('ssh.sshproductivitysheet.9f458e', undefined, '命令历史', this.i18nRevision),
+      detail: t('ssh.sshproductivitysheet.0629da', undefined, '输入密码时和已停用的主机不会记录', this.i18nRevision),
+      isOn: this.document.settings.historyEnabled, onChange: (value: boolean): void => { this.onToggleHistory(value); } })
+    AppGroupDivider({ pal: this.pal() })
+    AppSettingsSwitchRow({ title: t('ssh.sshproductivitysheet.818498', undefined, '本地补全', this.i18nRevision),
+      detail: t('ssh.sshproductivitysheet.b01eae', undefined, '只用本机保存的常用命令和历史', this.i18nRevision),
+      isOn: this.document.settings.completionEnabled, onChange: (value: boolean): void => { this.onToggleCompletion(value); } })
+    AppGroupDivider({ pal: this.pal() })
+    AppSettingsSwitchRow({ title: t('ssh.sshproductivitysheet.8db292', undefined, '命令完成提醒', this.i18nRevision),
+      detail: t('ssh.sshproductivitysheet.61c4bd', undefined, '需要通知权限；通知里不显示命令和主机信息', this.i18nRevision),
+      isOn: this.document.settings.completionNotificationEnabled,
+      onChange: (value: boolean): void => { this.onToggleCompletionNotification(value); } })
+    AppGroupDivider({ pal: this.pal() })
+    AppSettingsSwitchRow({ title: t('ssh.ui.shell_integration', undefined, 'Shell 集成', this.i18nRevision),
+      detail: t('ssh.sshproductivitysheet.1d677b', undefined, '识别远端 Shell 报告的命令开始与结束（OSC 133/633）', this.i18nRevision),
+      isOn: this.document.settings.shellIntegrationEnabled,
+      onChange: (value: boolean): void => { this.onToggleShellIntegration(value); } })
+  }
+
+  @Builder
+  private HeaderActions() {
+    if (!this.quickEditorVisible) {
+      AppButton({ label: t('ssh.sshforwardingsheet.0cda8d', undefined, '新建', this.i18nRevision), kind: AppButtonKind.SECONDARY,
+        buttonSize: AppButtonSize.SM, symbol: $r('sys.symbol.plus'), isEnabled: this.ready,
+        onTap: (): void => { this.beginNewQuickCommand(); } })
+    }
+  }
+
+  private title(): string {
+    if (!this.quickEditorVisible) { return t('ssh.sshproductivitysheet.abdc0c', undefined, '常用命令', this.i18nRevision); }
+    return this.quickEditorId.length > 0 ? t('ssh.sshproductivitysheet.ba4495', undefined, '编辑常用命令', this.i18nRevision) :
+      t('ssh.sshproductivitysheet.c4397f', undefined, '新建常用命令', this.i18nRevision);
   }
 
   build() {
-    Column() {
-      Row() {
-        Column() {
-          Text('SSH 常用命令').fontSize(18).fontWeight(FontWeight.Medium)
-            .fontColor('#F2F4F7')
-          Text((this.hostLabel.length > 0 ? this.hostLabel : '当前 SSH 会话') + ' · 本地保存')
-            .fontSize(10).fontColor('rgba(242,244,247,0.50)').margin({ top: 3 })
-        }.alignItems(HorizontalAlign.Start).layoutWeight(1)
-        if (!this.quickEditorVisible) {
-          Button('新建').height(36).fontSize(11).backgroundColor(this.accentColor)
-            .fontColor('#FFFFFF').margin({ right: 8 })
-            .enabled(this.ready)
-            .onClick((): void => { this.beginNewQuickCommand(); })
-        }
-        Button('关闭').height(36).fontSize(11).backgroundColor('rgba(255,255,255,0.08)')
-          .onClick((): void => { this.onClose(); })
-      }.width('100%').padding({ left: 16, right: 16, top: 14, bottom: 10 })
+    Column({ space: AppSpace.lg }) {
+      SshSheetHeader({
+        title: this.title(),
+        subtitle: this.quickEditorVisible ? '' : (this.hostLabel.length > 0 ? this.hostLabel :
+          t('ssh.sshproductivitysheet.5f9f9d', undefined, '当前 SSH 会话', this.i18nRevision)) +
+          t('ssh.sshproductivitysheet.105a94', undefined, ' · 本地保存', this.i18nRevision),
+        trailing: (): void => { this.HeaderActions() },
+        onClose: (): void => { this.onClose(); }
+      })
       if (!this.quickEditorVisible) {
-      TextInput({ text: this.query, placeholder: this.advancedEnabled ?
-        '搜索常用命令或当前主机历史' : '搜索常用命令' })
-        .height(42).fontSize(12).fontColor('#F2F4F7')
-        .placeholderColor('rgba(242,244,247,0.40)').backgroundColor('rgba(255,255,255,0.07)')
-        .borderRadius(9).margin({ left: 16, right: 16, bottom: 10 })
-        .enableAutoFill(false)
-        .onChange((value: string): void => { this.onSearchChange(value.slice(0, 256)); })
+        SshSheetSearch({ text: this.query,
+          placeholder: this.advancedEnabled ?
+            t('ssh.sshproductivitysheet.1c235b', undefined, '搜索常用命令和历史', this.i18nRevision) :
+            t('ssh.sshproductivitysheet.eefbe2', undefined, '搜索常用命令', this.i18nRevision),
+          onChange: (value: string): void => { this.onSearchChange(value); } })
       }
       Scroll() {
-        Column({ space: 10 }) {
+        Column({ space: AppSpace.xl }) {
           if (this.quickEditorVisible) {
             this.QuickCommandEditor()
           } else {
-          Text('常用命令').fontSize(12).fontWeight(FontWeight.Medium).fontColor('#F2F4F7')
-            .width('100%')
-          this.SnippetList()
-          this.Editor()
-          if (this.advancedEnabled) {
-            Text('历史与补全').fontSize(12).fontWeight(FontWeight.Medium).fontColor('#F2F4F7')
-              .width('100%')
-            this.HistoryList()
-            Text('设置').fontSize(12).fontWeight(FontWeight.Medium).fontColor('#F2F4F7')
-              .width('100%')
-            if (this.sessionLogsEnabled) {
-              Button('打开会话日志').height(40).fontSize(11).width('100%')
-                .backgroundColor('rgba(255,255,255,0.08)')
-                .onClick((): void => { this.onOpenSessionLog(); })
+            AppGroup() { this.SnippetRows() }
+            if (this.advancedEnabled) {
+              AppGroup({ title: t('ssh.sshproductivitysheet.5327dc', undefined, '历史', this.i18nRevision) }) { this.HistoryRows() }
+              if (this.sessionLogsEnabled || this.broadcastEnabled) {
+                Row({ space: AppSpace.lg }) {
+                  if (this.sessionLogsEnabled) {
+                    AppButton({ label: t('ssh.sshproductivitysheet.9c37ee', undefined, '会话日志', this.i18nRevision),
+                      kind: AppButtonKind.SECONDARY, symbol: $r('sys.symbol.doc_text'), stretch: true,
+                      onTap: (): void => { this.onOpenSessionLog(); } }).layoutWeight(1)
+                  }
+                  if (this.broadcastEnabled) {
+                    AppButton({ label: t('ssh.sshbroadcastsheet.83e31b', undefined, '广播输入', this.i18nRevision),
+                      kind: AppButtonKind.SECONDARY, symbol: $r('sys.symbol.rectangle_on_rectangle'), stretch: true,
+                      onTap: (): void => { this.onOpenBroadcast(); } }).layoutWeight(1)
+                  }
+                }.width('100%')
+              }
+              AppGroup({ title: t('ssh.sshproductivitysheet.7debf9', undefined, '设置', this.i18nRevision) }) { this.SettingRows() }
             }
-            if (this.broadcastEnabled) {
-              Button('安全广播输入').height(40).fontSize(11).width('100%')
-                .fontColor('#FFF3F0').backgroundColor('#7D2E2E')
-                .onClick((): void => { this.onOpenBroadcast(); })
-            }
-            this.SettingsRow('命令历史', '默认关闭；敏感模式和禁用主机始终不记录',
-              this.document.settings.historyEnabled, this.onToggleHistory)
-            this.SettingsRow('本地补全', '只使用本地 Snippet/历史，不猜测密码边界',
-              this.document.settings.completionEnabled, this.onToggleCompletion)
-            this.SettingsRow('命令完成提醒', '默认关闭；开启时请求系统通知权限，不显示命令或网络身份',
-              this.document.settings.completionNotificationEnabled,
-              this.onToggleCompletionNotification)
-            this.SettingsRow('Shell integration', '仅观察 OSC 133/633，不改变远端输出',
-              this.document.settings.shellIntegrationEnabled, this.onToggleShellIntegration)
           }
-          }
-        }.width('100%').padding({ left: 16, right: 16, bottom: 18 })
-      }.width('100%').constraintSize({ maxHeight: this.maxBodyHeightVp })
-        .scrollBar(BarState.Auto)
+        }.width('100%').padding({ bottom: AppSpace.xxl })
+      }
+      .width('100%').constraintSize({ maxHeight: Math.max(160, this.maxBodyHeightVp) }).align(Alignment.Top)
+      .scrollBar(BarState.Auto).edgeEffect(EdgeEffect.Spring, { alwaysEnabled: false })
     }
-    .width('100%').backgroundColor(this.sheetBackgroundColor)
+    .width('100%')
+    .padding({ left: AppSpace.sheetPadding, right: AppSpace.sheetPadding, top: AppSpace.md })
   }
 }

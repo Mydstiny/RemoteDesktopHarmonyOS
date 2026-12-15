@@ -58,7 +58,10 @@ export function hasPhysicalMouseScrollStep(scrollStep: number | undefined): bool
 /** Resolve source classification and lifecycle before any wheel delta math. */
 export function resolveVncPhysicalWheelRoute(sourceIsTouchpad: boolean,
   axisAction: number, scrollStep: number | undefined): VncPhysicalWheelRoute {
-  if (hasPhysicalMouseScrollStep(scrollStep)) {
+  // A HarmonyOS PC touchpad also carries the system scroll step (3) on its UPDATE events
+  // (2026-11-26); a TOUCHPAD source inside an axis lifecycle stays continuous whatever the step.
+  const touchpadLifecycle: boolean = sourceIsTouchpad && axisAction !== VNC_AXIS_ACTION_NONE;
+  if (hasPhysicalMouseScrollStep(scrollStep) && !touchpadLifecycle) {
     return {
       continuous: false,
       resetBefore: false,

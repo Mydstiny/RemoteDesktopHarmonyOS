@@ -21,6 +21,7 @@ export type RemoteSessionWindowAuthorizationKind =
   'ssh_preflight_complete' |
   'ssh_broker_handoff' |
   'ssh_authenticated' |
+  'rustdesk_terminal_prepared' |
   'moonlight_preflight_complete';
 
 export interface RemoteSessionWindowAuthorizationProof {
@@ -39,7 +40,7 @@ export function remoteSessionWindowAuthorizationMatches(
   kind: RemoteSessionWindowAuthorizationKind
 ): boolean {
   if (protocol === 'rdp') { return kind === 'rdp_authenticated'; }
-  if (protocol === 'rustdesk') { return kind === 'rustdesk_authenticated'; }
+  if (protocol === 'rustdesk') { return kind === 'rustdesk_authenticated' || kind === 'rustdesk_terminal_prepared'; }
   if (protocol === 'vnc') { return kind === 'vnc_authenticated'; }
   if (protocol === 'ssh') { return kind === 'ssh_authenticated'; }
   return protocol === 'moonlight' && kind === 'moonlight_preflight_complete';

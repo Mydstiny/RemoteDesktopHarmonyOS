@@ -1,3 +1,4 @@
+import { t } from './i18n/I18nService';
 /**
  * Protocol identity icons shared by settings, host add flows and relay cards.
  *
@@ -87,11 +88,11 @@ export function protocolIconLabel(key: ProtocolIconKey): string {
     case 'ssh': return 'SSH';
     case 'vnc': return 'VNC';
     case 'moonlight': return 'Moonlight';
-    case 'rustdesk_relay': return 'RustDesk 中继';
+    case 'rustdesk_relay': return t('nav_hosts.protocoliconpolicy.fa5cd5', undefined, 'RustDesk 中继');
     case 'vnc_gateway': return 'VNC Gateway';
-    case 'key_vault': return '密钥保险库';
+    case 'key_vault': return t('nav_hosts.protocoliconpolicy.093486', undefined, '密钥保险库');
     case 'totp': return '2FA';
-    case 'settings': return '设置';
-    default: return '协议';
+    case 'settings': return t('nav_hosts.protocoliconpolicy.7debf9', undefined, '设置');
+    default: return t('nav_hosts.protocoliconpolicy.b0c431', undefined, '协议');
   }
 }

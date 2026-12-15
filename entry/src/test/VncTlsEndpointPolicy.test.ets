@@ -7,6 +7,7 @@ import {
   VncTlsGatewayInput,
   VncTlsHostInput
 } from '../main/ets/services/VncTlsEndpointPolicy';
+import { vncPreflightNeedsPlaintextConfirmation } from '../main/ets/services/VncCertificatePreflightPolicy';
 
 function host(transport: 'direct_tcp' | 'ultravnc_repeater' = 'direct_tcp'): VncTlsHostInput {
   return {
@@ -74,12 +75,13 @@ export default function vncTlsEndpointPolicyTest(): void {
         .assertTrue();
     });
 
-    it('rejects_secure_only_without_host_tls', 0, (): void => {
+    it('allows_secure_only_without_host_tls_for_rsa_aes', 0, (): void => {
+      // 仅加密 without TLS resolves; the RFB engine then accepts only RSA-AES with a trusted key.
       const input: VncTlsHostInput = host();
       input.tls = false;
       const result = resolveVncTlsEndpoint(input, null);
-      expect(result.ok).assertFalse();
-      expect(result.errorCode).assertEqual('E-VNC-TLS-REQUIRED');
+      expect(result.ok).assertTrue();
+      expect(result.tlsRequired).assertFalse();
     });
 
     it('changes_binding_when_tls_mode_changes', 0, (): void => {
@@ -151,8 +153,7 @@ export default function vncTlsEndpointPolicyTest(): void {
         .assertEqual('E-VNC-ENDPOINT-OWNER');
       const noTlsGateway: VncTlsGatewayInput = gateway();
       noTlsGateway.tls = false;
-      expect(resolveVncTlsEndpoint(host('ultravnc_repeater'), noTlsGateway).errorCode)
-        .assertEqual('E-VNC-TLS-REQUIRED');
+      expect(resolveVncTlsEndpoint(host('ultravnc_repeater'), noTlsGateway).ok).assertTrue();
       const disabledGateway: VncTlsGatewayInput = gateway();
       disabledGateway.enabled = false;
       expect(resolveVncTlsEndpoint(host('ultravnc_repeater'), disabledGateway).errorCode)
@@ -238,6 +239,15 @@ export default function vncTlsEndpointPolicyTest(): void {
         expect(operation === null).assertTrue();
       }
       expect(nativeRequests).assertEqual(0);
+    });
+
+    it('asks_for_plaintext_confirmation_only_when_the_policy_allows_plaintext', 0, (): void => {
+      // 仅加密 without TLS runs RSA-AES or stops, so it never needs the plaintext prompt.
+      expect(vncPreflightNeedsPlaintextConfirmation(false, 'secure_only')).assertFalse();
+      expect(vncPreflightNeedsPlaintextConfirmation(false, 'trusted_lan')).assertTrue();
+      expect(vncPreflightNeedsPlaintextConfirmation(false, 'allow_plaintext')).assertTrue();
+      expect(vncPreflightNeedsPlaintextConfirmation(true, 'allow_plaintext')).assertFalse();
+      expect(vncPreflightNeedsPlaintextConfirmation(true, 'secure_only')).assertFalse();
     });
   });
 }

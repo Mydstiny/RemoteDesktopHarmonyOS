@@ -12,6 +12,7 @@ import {
   parseEndpointAuthority,
   parseEndpointPortText
 } from './EndpointAddressPolicy';
+import { t } from './i18n/I18nService';
 
 export type MoonlightHostAddStep = 1 | 2 | 3 | 4;
 export type MoonlightHostAddMode = 'automatic' | 'manual';
@@ -53,6 +54,8 @@ export interface MoonlightHostAddVerification {
   version: string;
   address: MoonlightAddress;
   candidateAddresses?: MoonlightAddress[];
+  /** serverinfo <ExternalIP> as a `wan` candidate, when it is a public address on the same control port. */
+  externalAddress?: MoonlightAddress;
   /** serverinfo/HttpsPort; absent only for legacy in-memory test/state data. */
   httpsPort?: number;
   paired: boolean;
@@ -168,6 +171,72 @@ export function moonlightMergeCandidateAddresses(
   return ordered;
 }
 
+function publicIpv4(octets: number[]): boolean {
+  const a: number = octets[0];
+  const b: number = octets[1];
+  return !(a === 0 || a === 10 || a === 127 || a >= 224 ||
+    (a === 100 && b >= 64 && b <= 127) || (a === 169 && b === 254) ||
+    (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) ||
+    (a === 192 && b === 0 && octets[2] === 0) || (a === 198 && (b === 18 || b === 19)) ||
+    (a === 192 && b === 0 && octets[2] === 2) || (a === 198 && b === 51 && octets[2] === 100) ||
+    (a === 203 && b === 0 && octets[2] === 113));
+}
+
+/**
+ * The host's public address from serverinfo <ExternalIP>/<ExternalPort> as a `wan` candidate, or null. Only a public
+ * IPv4 (no private, CGNAT, loopback, link-local, documentation or multicast range) or a global unicast IPv6 address
+ * qualifies. The native endpoint carries one control port for all of a host's addresses, so a WAN address on another
+ * external port is not kept (it could never be dialled on the right port).
+ */
+export function moonlightWanAddressFromServerInfo(externalIp: string, externalPort: string,
+  lanAddress: MoonlightAddress): MoonlightAddress | null {
+  const text: string = typeof externalIp === 'string' ? externalIp.trim() : '';
+  if (text === '' || text.length > 64 || !moonlightAddressIsValid(lanAddress)) { return null; }
+  const portText: string = typeof externalPort === 'string' ? externalPort.trim() : '';
+  if (portText !== '' && (!/^[0-9]{1,5}$/.test(portText) || Number(portText) !== lanAddress.port)) {
+    return null;
+  }
+  const family: MoonlightAddressFamily = text.indexOf(':') >= 0 ? 'ipv6' : 'ipv4';
+  const candidate: MoonlightAddress = canonicalMoonlightAddress({ host: text, family: family, port: lanAddress.port });
+  if (!moonlightAddressIsValid(candidate)) { return null; }
+  if (family === 'ipv4') {
+    const octets: number[] = candidate.host.split('.').map((part: string): number => Number(part));
+    if (octets.length !== 4 || !publicIpv4(octets)) { return null; }
+  } else {
+    const first: number = parseInt(candidate.host.split(':')[0], 16);
+    // Global unicast 2000::/3 only, and not the 2001:db8::/32 documentation prefix.
+    if (!Number.isFinite(first) || first < 0x2000 || first > 0x3fff ||
+        candidate.host.toLowerCase().startsWith('2001:db8:')) { return null; }
+  }
+  if (moonlightAddressKey(candidate) === moonlightAddressKey(lanAddress)) { return null; }
+  candidate.source = 'wan';
+  return candidate;
+}
+
+/**
+ * A host's durable address list after a verification: the verified address first, then the verified and previously
+ * saved candidates, and the current public address last, so a LAN address is always tried before it and the WAN
+ * one is the automatic fallback away from home. A newly reported public address replaces the previous `wan` entry
+ * (public addresses change); without a new report the saved one is kept.
+ */
+export function moonlightHostAddressesWithWan(primary: MoonlightAddress,
+  candidates: MoonlightAddress[] | undefined, current: MoonlightAddress[] | undefined,
+  external: MoonlightAddress | undefined): MoonlightAddress[] {
+  const saved: MoonlightAddress[] = current === undefined ? [] : current;
+  const lan: MoonlightAddress[] = (candidates === undefined ? [] : candidates)
+    .filter((item: MoonlightAddress): boolean => item.source !== 'wan')
+    .concat(saved.filter((item: MoonlightAddress): boolean => item.source !== 'wan'));
+  const wan: MoonlightAddress[] = external !== undefined ? [external] :
+    saved.filter((item: MoonlightAddress): boolean => item.source === 'wan');
+  const merged: MoonlightAddress[] = moonlightMergeCandidateAddresses(primary, lan.concat(wan));
+  // Family interleaving may have pulled the WAN entry ahead of a LAN address of the other family.
+  const lanOrdered: MoonlightAddress[] = merged.filter((item: MoonlightAddress, index: number): boolean =>
+    index === 0 || item.source !== 'wan');
+  const wanOrdered: MoonlightAddress[] = merged.filter((item: MoonlightAddress, index: number): boolean =>
+    index !== 0 && item.source === 'wan');
+  return lanOrdered.concat(wanOrdered);
+}
+
 export function moonlightHostAddNativeAddresses(
   selected: MoonlightAddress,
   candidates: MoonlightAddress[] | undefined
@@ -211,6 +280,8 @@ export class MoonlightHostAddState {
   temporaryIdentityCreated: boolean = false;
   pairingPin: string = '';
   pairingPinExpiresAt: number = 0;
+  // The PIN is no longer shown, but the host may already have accepted it.
+  pairingPinExpired: boolean = false;
   paired: boolean = false;
   trustState: MoonlightHostAddTrustState = 'unknown';
   catalog: MoonlightHostAddCatalogSummary | null = null;
@@ -240,10 +311,12 @@ function emptyMoonlightAddress(): MoonlightAddress {
 }
 
 function cloneAddress(value: MoonlightAddress): MoonlightAddress {
-  return {
+  const copy: MoonlightAddress = {
     host: value.host, family: value.family, port: value.port,
     scope: value.scope
   };
+  if (value.source === 'wan') { copy.source = 'wan'; }
+  return copy;
 }
 
 function cloneAddresses(values: MoonlightAddress[] | undefined): MoonlightAddress[] {
@@ -262,6 +335,7 @@ export function cloneMoonlightHostAddVerification(
     version: value.version,
     address: cloneAddress(value.address),
     candidateAddresses: cloneAddresses(value.candidateAddresses),
+    externalAddress: value.externalAddress === undefined ? undefined : cloneAddress(value.externalAddress),
     httpsPort: value.httpsPort,
     paired: value.paired,
     fingerprintSha256: value.fingerprintSha256,
@@ -311,6 +385,7 @@ export function cloneMoonlightHostAddState(
   result.temporaryIdentityCreated = value.temporaryIdentityCreated;
   result.pairingPin = value.pairingPin;
   result.pairingPinExpiresAt = value.pairingPinExpiresAt;
+  result.pairingPinExpired = value.pairingPinExpired;
   result.paired = value.paired;
   result.trustState = value.trustState;
   result.catalog = cloneCatalog(value.catalog);
@@ -342,15 +417,15 @@ export function parseMoonlightHostAddAddress(
   input: string,
   customPortText: string = MOONLIGHT_DEFAULT_CONTROL_PORT.toString()
 ): MoonlightHostAddAddressResult {
-  if (input === '') { return addressResult('请输入主机地址'); }
+  if (input === '') { return addressResult(t('moonlight.moonlighthostaddflowpolicy.35bade', undefined, '请输入主机地址')); }
   const defaultPort: number = parseEndpointPortText(customPortText);
-  if (defaultPort === 0) { return addressResult('端口必须在 1-65535 之间'); }
+  if (defaultPort === 0) { return addressResult(t('moonlight.moonlighthostaddflowpolicy.8f1a75', undefined, '端口必须在 1–65535 之间')); }
   const parsed: EndpointAddressResult = parseEndpointAuthority(input, defaultPort);
   if (!parsed.ok) {
-    if (parsed.error === 'invalid_port') { return addressResult('端口必须在 1-65535 之间'); }
-    if (parsed.error === 'invalid_ipv4') { return addressResult('IPv4 地址格式不正确'); }
-    if (parsed.error === 'invalid_ipv6') { return addressResult('IPv6 地址格式不正确'); }
-    return addressResult('请输入有效的域名、IPv4 或带方括号的 IPv6 地址');
+    if (parsed.error === 'invalid_port') { return addressResult(t('moonlight.moonlighthostaddflowpolicy.8f1a75', undefined, '端口必须在 1–65535 之间')); }
+    if (parsed.error === 'invalid_ipv4') { return addressResult(t('moonlight.moonlighthostaddflowpolicy.8ec8ed', undefined, 'IPv4 地址格式不正确')); }
+    if (parsed.error === 'invalid_ipv6') { return addressResult(t('moonlight.moonlighthostaddflowpolicy.c2f8c9', undefined, 'IPv6 地址格式不正确')); }
+    return addressResult(t('moonlight.moonlighthostaddflowpolicy.76d29e', undefined, '请输入有效的域名、IPv4 或带方括号的 IPv6 地址'));
   }
   const family: MoonlightAddressFamily = parsed.endpoint.family;
   return {
@@ -522,6 +597,7 @@ export function cancelMoonlightHostAddOperation(
   next.activeOperation = 'none';
   next.pairingPin = '';
   next.pairingPinExpiresAt = 0;
+  next.pairingPinExpired = false;
   next.errorText = '';
   return next;
 }
@@ -568,10 +644,13 @@ export function setMoonlightHostAddPairingPin(
   next.temporaryIdentityCreated = true;
   next.pairingPin = pin;
   next.pairingPinExpiresAt = expiresAt;
+  next.pairingPinExpired = false;
   next.errorText = '';
   return next;
 }
 
+// Only hides the PIN. The pairing stays current so that a host which accepted
+// the PIN in the last seconds can still finish; native bounds the wait.
 export function expireMoonlightHostAddPairingPin(
   state: MoonlightHostAddState,
   nowMs: number
@@ -580,11 +659,9 @@ export function expireMoonlightHostAddPairingPin(
     return cloneMoonlightHostAddState(state);
   }
   const next: MoonlightHostAddState = cloneMoonlightHostAddState(state);
-  next.generation += 1;
-  next.activeOperation = 'none';
   next.pairingPin = '';
   next.pairingPinExpiresAt = 0;
-  next.errorText = '配对码已失效，请重新生成';
+  next.pairingPinExpired = true;
   return next;
 }
 
@@ -592,24 +669,21 @@ export function completeMoonlightHostAddPairing(
   state: MoonlightHostAddState,
   key: MoonlightHostAddOperationKey,
   paired: boolean,
-  nowMs: number,
   errorText: string = ''
 ): MoonlightHostAddState {
   if (!moonlightHostAddOperationIsCurrent(state, key) || key.operation !== 'pair') {
     return cloneMoonlightHostAddState(state);
   }
-  if (state.pairingPin !== '' && nowMs >= state.pairingPinExpiresAt) {
-    return expireMoonlightHostAddPairingPin(state, nowMs);
-  }
   const next: MoonlightHostAddState = cloneMoonlightHostAddState(state);
   next.activeOperation = 'none';
   next.pairingPin = '';
   next.pairingPinExpiresAt = 0;
+  next.pairingPinExpired = false;
   next.paired = paired;
   next.trustState = next.verification !== null && next.verification.certificateChanged ?
     'changed' : (paired && next.verification !== null &&
       fingerprintIsValid(next.verification.fingerprintSha256) ? 'pending' : 'unknown');
-  next.errorText = paired ? '' : (errorText === '' ? '主机尚未确认配对' : errorText);
+  next.errorText = paired ? '' : (errorText === '' ? t('moonlight.moonlighthostaddflowpolicy.f3688b', undefined, '主机尚未确认配对') : errorText);
   return next;
 }
 
@@ -629,21 +703,21 @@ export function completeMoonlightHostAddTrust(
     next.pairingPin = '';
     next.pairingPinExpiresAt = 0;
     next.trustState = 'rejected';
-    next.errorText = '已拒绝该主机身份，请重新配对后再继续';
+    next.errorText = t('moonlight.moonlighthostaddflowpolicy.05d8f0', undefined, '已拒绝该主机身份，请重新配对后再继续');
     return next;
   }
   const trustEvidenceValid: boolean = next.paired && next.verification !== null &&
     !next.verification.certificateChanged &&
     fingerprintIsValid(next.verification.fingerprintSha256);
   next.trustState = trustEvidenceValid ? 'trusted' : 'unknown';
-  next.errorText = trustEvidenceValid ? '' : '主机证书指纹不可用，请重新验证';
+  next.errorText = trustEvidenceValid ? '' : t('moonlight.moonlighthostaddflowpolicy.c9fb35', undefined, '主机证书指纹不可用，请重新验证');
   return next;
 }
 
 export function failMoonlightHostAddTrust(
   state: MoonlightHostAddState,
   key: MoonlightHostAddOperationKey,
-  errorText: string = '无法保存主机信任，请重试'
+  errorText: string = t('moonlight.moonlighthostaddflow.e640d5', undefined, '无法保存主机信任，请重试')
 ): MoonlightHostAddState {
   if (!moonlightHostAddOperationIsCurrent(state, key) || key.operation !== 'trust') {
     return cloneMoonlightHostAddState(state);
@@ -686,7 +760,7 @@ export function completeMoonlightHostAddSave(
   next.savedLocally = localCommitted && commitState === 'committed';
   next.saveRecoveryRequired = commitState === 'partial' || commitState === 'uncertain';
   next.errorText = next.savedLocally ? errorText :
-    (errorText === '' ? '本地主机保存失败，请重试' : errorText);
+    (errorText === '' ? t('moonlight.moonlighthostaddflow.b41053', undefined, '本地主机保存失败，请重试') : errorText);
   return next;
 }
 
@@ -736,7 +810,7 @@ export function advanceMoonlightHostAddStep(
   if (state.step === 1) {
     if (state.mode === 'automatic') {
       if (state.selectedServerUuid === '' || state.selectedAddress.host === '') {
-        return transitionError(state, '请选择一台已发现的主机');
+        return transitionError(state, t('moonlight.moonlighthostaddflow.4cb4f1', undefined, '请选择一台已发现的主机'));
       }
     } else {
       const parsed: MoonlightHostAddAddressResult = parseMoonlightHostAddAddress(
@@ -751,38 +825,38 @@ export function advanceMoonlightHostAddStep(
   }
   if (state.step === 2) {
     if (state.verification === null) {
-      return transitionError(state, '请先完成主机验证');
+      return transitionError(state, t('moonlight.moonlighthostaddflowpolicy.5406c1', undefined, '请先完成主机验证'));
     }
     if (state.verification.duplicateHostId !== '') {
-      return transitionError(state, '这台主机已存在，请查看或更新已有主机');
+      return transitionError(state, t('moonlight.moonlighthostaddflowpolicy.142804', undefined, '这台主机已存在，请查看或更新已有主机'));
     }
     if (state.verification.certificateChanged || state.trustState === 'changed') {
-      return transitionError(state, '主机证书已变化，请先重新验证');
+      return transitionError(state, t('moonlight.moonlighthostaddflowpolicy.c756bc', undefined, '主机证书已变化，请先重新验证'));
     }
     if (state.displayName.trim() === '') {
-      return transitionError(state, '请输入主机显示名称');
+      return transitionError(state, t('moonlight.moonlighthostaddflowpolicy.963e79', undefined, '请输入主机显示名称'));
     }
     next.step = 3;
     next.errorText = '';
     return { ok: true, state: next, errorText: '' };
   }
   if (state.step === 3) {
-    if (!state.paired) { return transitionError(state, '请先完成主机配对'); }
+    if (!state.paired) { return transitionError(state, t('moonlight.moonlighthostaddflow.67aabf', undefined, '请先完成主机配对')); }
     if (state.trustState === 'changed') {
-      return transitionError(state, '主机证书已变化，请先重新验证');
+      return transitionError(state, t('moonlight.moonlighthostaddflowpolicy.c756bc', undefined, '主机证书已变化，请先重新验证'));
     }
     if (state.trustState !== 'trusted') {
-      return transitionError(state, '请确认并信任主机身份');
+      return transitionError(state, t('moonlight.moonlighthostaddflowpolicy.2a9c7c', undefined, '请确认并信任主机身份'));
     }
     if (state.verification === null ||
         !fingerprintIsValid(state.verification.fingerprintSha256)) {
-      return transitionError(state, '主机证书指纹不可用，请重新验证');
+      return transitionError(state, t('moonlight.moonlighthostaddflowpolicy.c9fb35', undefined, '主机证书指纹不可用，请重新验证'));
     }
     next.step = 4;
     next.errorText = '';
     return { ok: true, state: next, errorText: '' };
   }
-  return transitionError(state, '当前已是最后一步');
+  return transitionError(state, t('moonlight.moonlighthostaddflowpolicy.7eaea2', undefined, '当前已是最后一步'));
 }
 
 export function backMoonlightHostAddStep(

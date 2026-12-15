@@ -37,6 +37,13 @@ export interface MoonlightAppCachePort {
   ): boolean;
 }
 
+export interface MoonlightAppArtworkAttachResult {
+  ok: boolean;
+  code: MoonlightAppCacheCode;
+  /** The artwork path the row had before; '' when none. */
+  previousPath: string;
+}
+
 export interface MoonlightAppCacheEvictionPlan {
   retained: MoonlightAppCacheEntry[];
   evictedIds: string[];
@@ -149,6 +156,13 @@ export function moonlightApplyCatalogRefresh(
     const candidate: MoonlightAppCacheEntry =
       cloneMoonlightAppCacheEntry(incomingRows[i]);
     candidate.lastAccessedAt = Math.max(candidate.lastAccessedAt, nowMs);
+    // A catalog row carries no artwork; keep the one already downloaded for the same app.
+    const previous: MoonlightAppCacheEntry | undefined = byId.get(candidate.id);
+    if (previous !== undefined && candidate.artworkLocalPath === '' && previous.artworkLocalPath !== '') {
+      candidate.artworkLocalPath = previous.artworkLocalPath;
+      candidate.iconHashSha256 = previous.iconHashSha256;
+      candidate.sizeBytes = previous.sizeBytes;
+    }
     byId.set(candidate.id, candidate);
     incomingIds.push(candidate.id);
   }
@@ -302,6 +316,50 @@ export class MoonlightAppCacheService {
     }
     snapshot.sort(entryOrder);
     return result(true, 'ok', snapshot);
+  }
+
+  /**
+   * Records a downloaded artwork file on one app row of the host. The host's rows are read and committed back in
+   * one synchronous step, so no catalog refresh can interleave.
+   */
+  attachArtwork(lease: AccountSessionLease, hostId: string, entryId: string, path: string,
+    sizeBytes: number, sha256: string, nowMs: number): MoonlightAppArtworkAttachResult {
+    const captured: AccountSessionLease = cloneAccountSessionLease(lease);
+    if (!this.leaseIsCurrent(captured)) { return { ok: false, code: 'stale_lease', previousPath: '' }; }
+    const host: string = hostId.trim();
+    if (captured.ownerScopeId.trim() === '' || host === '') {
+      return { ok: false, code: 'invalid_owner', previousPath: '' };
+    }
+    const rows: MoonlightAppCacheEntry[] | null = this.port.loadMoonlightAppCacheEntries(captured, host);
+    if (rows === null || !this.leaseIsCurrent(captured)) {
+      return { ok: false, code: rows === null ? 'read_failed' : 'stale_lease', previousPath: '' };
+    }
+    const next: MoonlightAppCacheEntry[] = [];
+    let previousPath: string = '';
+    let found: boolean = false;
+    for (let i = 0; i < rows.length; i++) {
+      if (!moonlightAppCacheEntryIsValid(rows[i]) || rows[i].userId !== captured.ownerScopeId ||
+          rows[i].hostId !== host) {
+        return { ok: false, code: 'read_failed', previousPath: '' };
+      }
+      const row: MoonlightAppCacheEntry = cloneMoonlightAppCacheEntry(rows[i]);
+      if (row.id === entryId) {
+        found = true;
+        previousPath = row.artworkLocalPath;
+        row.artworkLocalPath = path;
+        row.sizeBytes = sizeBytes;
+        row.iconHashSha256 = sha256;
+        row.lastAccessedAt = Math.max(row.lastAccessedAt, nowMs);
+        if (!moonlightAppCacheEntryIsValid(row)) { return { ok: false, code: 'invalid_entry', previousPath: '' }; }
+      }
+      next.push(row);
+    }
+    if (!found) { return { ok: false, code: 'invalid_entry', previousPath: '' }; }
+    if (!this.port.commitMoonlightAppCacheRefresh(captured, host, next, []) || !this.leaseIsCurrent(captured)) {
+      return { ok: false, code: this.leaseIsCurrent(captured) ? 'write_failed' : 'stale_lease',
+        previousPath: '' };
+    }
+    return { ok: true, code: 'ok', previousPath: previousPath };
   }
 
   private leaseIsCurrent(lease: AccountSessionLease): boolean {

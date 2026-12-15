@@ -10,6 +10,7 @@
     "pages/MoonlightStreamPage",
     "pages/VncSettingsPage",
     "pages/RemoteDesktop",
-    "pages/SshTerminal"
+    "pages/SshTerminal",
+    "pages/RustDeskTerminal"
   ]
 }

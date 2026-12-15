@@ -11,6 +11,7 @@ import {
   RustDeskRelayKeyMode,
   resolveRustDeskRelayKey
 } from './RustDeskRelayKeyPolicy';
+import { t } from './i18n/I18nService';
 
 export type RustDeskRelaySaveRecovery =
   'none' | 'retry' | 'unlock' | 'wait_for_restore' | 'reload' |
@@ -89,10 +90,10 @@ export function rustDeskRelayCloudSyncMessage(
   state: RustDeskRelayCloudSyncState
 ): string {
   switch (state) {
-    case 'completed': return '云端上传已完成';
-    case 'pending': return '本地已保存，云端上传待处理；应用会按日志自动重试';
-    case 'failed': return '本地已保存，云端上传失败；可立即重试';
-    default: return '本地已保存；当前账号未配置此表的云同步';
+    case 'completed': return t('rustdesk.rustdeskrelaysavepolicy.48ed23', undefined, '云端上传已完成');
+    case 'pending': return t('rustdesk.rustdeskrelaysavepolicy.99d483', undefined, '本地已保存，云端上传待处理；应用会自动重试');
+    case 'failed': return t('rustdesk.rustdeskrelaysavepolicy.1da967', undefined, '本地已保存，云端上传失败；可立即重试');
+    default: return t('rustdesk.rustdeskrelaysavepolicy.e62a9e', undefined, '本地已保存；当前账号没有开启这类数据的云同步');
   }
 }
 
@@ -124,18 +125,18 @@ export function rustDeskRelaySaveMessage(
 ): string {
   if (detail.trim().length > 0) { return detail; }
   switch (code) {
-    case 'not_ready': return '本地数据库正在准备，请稍后重试。';
-    case 'unlock_required': return '加密数据已锁定，请先解锁后再保存。';
-    case 'crypto_lifecycle_blocked': return '加密数据生命周期尚未就绪，请先解锁或完成恢复。';
-    case 'restore_in_progress': return '数据恢复正在进行，草稿已保留，请稍后重试。';
-    case 'invalid_data': return '该中继属于其他账号，请切回原账号或重新添加。';
-    case 'metadata_write_failed': return '服务器已回滚：控制面配置写入失败，请重试。';
-    case 'journal_write_failed': return '服务器已回滚：本地同步日志写入失败，请重试。';
-    case 'readback_not_found': return '服务器已写入，但保存后回读不到记录；请重新载入后重试。';
-    case 'readback_mismatch': return '服务器已写入，但保存后校验不一致；请重新载入后重试。';
-    case 'local_write_failed': return '本地数据库写入失败，未保存该服务器。';
-    case 'not_found': return '要编辑的服务器已不存在，请重新载入列表。';
-    default: return code === 'ok' ? '' : '服务器保存未完成，请重试。';
+    case 'not_ready': return t('rustdesk.rustdeskrelaysavepolicy.ad6097', undefined, '本地数据库正在准备，请稍后重试。');
+    case 'unlock_required': return t('rustdesk.rustdeskrelaysavepolicy.7eb1d9', undefined, '加密数据已锁定，请先解锁后再保存。');
+    case 'crypto_lifecycle_blocked': return t('rustdesk.rustdeskrelaysavepolicy.23bf31', undefined, '加密数据还没准备好，请先解锁或完成恢复。');
+    case 'restore_in_progress': return t('rustdesk.rustdeskrelaysavepolicy.9ee1ee', undefined, '数据恢复正在进行，草稿已保留，请稍后重试。');
+    case 'invalid_data': return t('rustdesk.rustdeskrelaysavepolicy.21658b', undefined, '该中继属于其他账号，请切回原账号或重新添加。');
+    case 'metadata_write_failed': return t('rustdesk.rustdeskrelaysavepolicy.8c4de0', undefined, '保存已撤销：中继模式配置写入失败，请重试。');
+    case 'journal_write_failed': return t('rustdesk.rustdeskrelaysavepolicy.00203e', undefined, '保存已撤销：本机同步记录写入失败，请重试。');
+    case 'readback_not_found': return t('rustdesk.rustdeskrelaysavepolicy.4c0372', undefined, '服务器已保存，但读不到刚保存的记录；请重新载入后重试。');
+    case 'readback_mismatch': return t('rustdesk.rustdeskrelaysavepolicy.35fa14', undefined, '服务器已保存，但保存后核对不一致；请重新载入后重试。');
+    case 'local_write_failed': return t('rustdesk.rustdeskrelaysavepolicy.3e7c00', undefined, '本地数据库写入失败，未保存该服务器。');
+    case 'not_found': return t('rustdesk.rustdeskrelaysavepolicy.60635a', undefined, '要编辑的服务器已不存在，请重新载入列表。');
+    default: return code === 'ok' ? '' : t('rustdesk.rustdeskrelaysavepolicy.03a6ff', undefined, '服务器保存未完成，请重试。');
   }
 }
 

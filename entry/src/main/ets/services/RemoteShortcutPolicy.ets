@@ -10,6 +10,7 @@ import {
   RemoteShortcutKey,
   RemoteShortcutProtocol
 } from './RemoteShortcutCatalog';
+import { t } from './i18n/I18nService';
 
 export {
   RemoteKeyboardLayout,
@@ -185,11 +186,11 @@ function baseAction(id: RemoteShortcutId, label: string, kind: RemoteShortcutKin
 
 function connectionReason(context: RemoteShortcutContext): string {
   if (!context.connected || context.sessionId <= 0 || context.generation <= 0) {
-    return '会话已断开或输入代代号已过期';
+    return t('common.remoteshortcutpolicy.da0d38', undefined, '会话已断开或输入已失效');
   }
-  if (context.browseMode === true) { return '浏览模式已启用，远端输入已暂停'; }
-  if (context.viewOnly) { return '只读会话已禁用远端输入'; }
-  if (!context.canSendKeys) { return '当前会话不具备按键发送能力'; }
+  if (context.browseMode === true) { return t('common.remoteshortcutpolicy.98f573', undefined, '浏览模式已启用，远端输入已暂停'); }
+  if (context.viewOnly) { return t('common.remoteshortcutpolicy.aec9dc', undefined, '只读会话已禁用远端输入'); }
+  if (!context.canSendKeys) { return t('common.remoteshortcutpolicy.551896', undefined, '当前会话无法发送按键'); }
   return '';
 }
 
@@ -208,11 +209,11 @@ function localCopyEnabled(context: RemoteShortcutContext): boolean {
 
 function localPasteReason(context: RemoteShortcutContext): string {
   if (!canSendText(context)) {
-    return connectionReason(context) || '当前会话不具备终端文本发送能力';
+    return connectionReason(context) || t('common.remoteshortcutpolicy.d6858e', undefined, '当前会话无法发送终端文本');
   }
   const bytes: number = context.pasteTextBytes ?? 0;
-  if (bytes > SSH_PASTE_MAX_BYTES) { return '文本超过 256KB 上限'; }
-  if (!context.clipboardEnabled) { return '剪贴板能力未启用'; }
+  if (bytes > SSH_PASTE_MAX_BYTES) { return t('common.remoteshortcutpolicy.6dc11e', undefined, '文本超过 256KB 上限'); }
+  if (!context.clipboardEnabled) { return t('common.remoteshortcutpolicy.c60ba3', undefined, '剪贴板未启用'); }
   return '';
 }
 
@@ -234,19 +235,19 @@ function utilityActions(layout: RemoteKeyboardLayout,
   const enabled: boolean = canSendRemoteKeys(context);
   const reason: string = connectionReason(context);
   return [
-    baseAction('altTab', '窗口切换', 'remote-chord', 'ctrl', enabled, reason,
+    baseAction('altTab', t('common.remoteshortcutpolicy.ca73d8', undefined, '窗口切换'), 'remote-chord', 'ctrl', enabled, reason,
       null, -1, 'Alt+Tab', [2045, 2049]),
-    baseAction('altF4', '关闭窗口', 'remote-chord', 'ctrl', enabled, reason,
+    baseAction('altF4', t('common.remotesessionwindowbootstrap.51daef', undefined, '关闭窗口'), 'remote-chord', 'ctrl', enabled, reason,
       null, -1, 'Alt+F4', [2045, 2093]),
-    baseAction('winRun', '运行', 'remote-chord', 'ctrl', enabled, reason,
+    baseAction('winRun', t('common.remoteshortcutpolicy.0c3acd', undefined, '运行'), 'remote-chord', 'ctrl', enabled, reason,
       null, -1, 'Win+R', [2076, 2034]),
-    baseAction('winDesktop', '显示桌面', 'remote-chord', 'ctrl', enabled, reason,
+    baseAction('winDesktop', t('common.remoteshortcutpolicy.f58f73', undefined, '显示桌面'), 'remote-chord', 'ctrl', enabled, reason,
       null, -1, 'Win+D', [2076, 2020]),
-    baseAction('ctrlShiftEsc', '任务管理器', 'remote-chord', 'ctrl', enabled, reason,
+    baseAction('ctrlShiftEsc', t('common.remoteshortcutpolicy.b4b155', undefined, '任务管理器'), 'remote-chord', 'ctrl', enabled, reason,
       null, -1, 'Ctrl+Shift+Esc', [2072, 2047, 2070]),
-    baseAction('winExplorer', '文件资源管理器', 'remote-chord', 'ctrl', enabled, reason,
+    baseAction('winExplorer', t('common.remoteshortcutpolicy.9796bf', undefined, '文件资源管理器'), 'remote-chord', 'ctrl', enabled, reason,
       null, -1, 'Win+E', [2076, 2021]),
-    baseAction('ctrlAltDel', '安全序列', 'remote-chord', 'ctrl', enabled, reason,
+    baseAction('ctrlAltDel', t('common.remoteshortcutpolicy.de5f74', undefined, '安全序列'), 'remote-chord', 'ctrl', enabled, reason,
       null, -1, 'Ctrl+Alt+Del', [2072, 2045, 2071])
   ];
 }
@@ -258,24 +259,24 @@ export function remoteShortcutActionsForContext(context: RemoteShortcutContext):
     const terminalReason: string = terminalEnabled ? '' : connectionReason(context);
     const pasteReason: string = localPasteReason(context);
     return [
-      baseAction('terminalCtrlC', '中断', 'terminal-byte', 'ctrl', terminalEnabled, terminalReason,
+      baseAction('terminalCtrlC', t('common.remoteshortcutpolicy.44e681', undefined, '中断'), 'terminal-byte', 'ctrl', terminalEnabled, terminalReason,
         null, SSH_CTRL_C_BYTE, 'Ctrl+C · 0x03'),
-      baseAction('terminalCtrlV', '终端 Ctrl+V', 'terminal-byte', 'ctrl', terminalEnabled, terminalReason,
+      baseAction('terminalCtrlV', t('common.remoteshortcutpolicy.d68ac7', undefined, '终端 Ctrl+V'), 'terminal-byte', 'ctrl', terminalEnabled, terminalReason,
         null, SSH_CTRL_V_BYTE, 'Ctrl+V · 0x16'),
-      baseAction('terminalCtrlX', '终端 Ctrl+X', 'terminal-byte', 'ctrl', terminalEnabled, terminalReason,
+      baseAction('terminalCtrlX', t('common.remoteshortcutpolicy.069abc', undefined, '终端 Ctrl+X'), 'terminal-byte', 'ctrl', terminalEnabled, terminalReason,
         null, SSH_CTRL_X_BYTE, 'Ctrl+X · 0x18'),
-      baseAction('terminalCopySelection', '复制选区', 'local', 'ctrl', localCopyEnabled(context), '', null, -1, '本地剪贴板'),
-      baseAction('pasteLocalText', '粘贴本地文本', 'local-text', 'ctrl', pasteReason.length === 0, pasteReason,
+      baseAction('terminalCopySelection', t('common.remoteshortcutpolicy.49379e', undefined, '复制选区'), 'local', 'ctrl', localCopyEnabled(context), '', null, -1, t('common.remoteshortcutpolicy.f9ce78', undefined, '本地剪贴板')),
+      baseAction('pasteLocalText', t('common.remoteshortcutpolicy.d7cabc', undefined, '粘贴本地文本'), 'local-text', 'ctrl', pasteReason.length === 0, pasteReason,
         null, -1, context.bracketedPaste === true ? '≤256KB · bracketed paste' : '≤256KB')
     ];
   }
   const actions: Array<RemoteShortcutAction> = [
-    remoteAction('copy', '复制', layout, context),
-    remoteAction('cut', '剪切', layout, context),
-    remoteAction('pasteShortcut', '粘贴快捷键', layout, context)
+    remoteAction('copy', t('common.action.copy', undefined, '复制'), layout, context),
+    remoteAction('cut', t('common.remoteshortcutpolicy.29b653', undefined, '剪切'), layout, context),
+    remoteAction('pasteShortcut', t('common.remoteshortcutpolicy.effb5b', undefined, '粘贴快捷键'), layout, context)
   ];
   const pasteReason: string = localPasteReason(context);
-  actions.push(baseAction('pasteLocalText', '粘贴本地文本', 'local-text', layout,
+  actions.push(baseAction('pasteLocalText', t('common.remoteshortcutpolicy.d7cabc', undefined, '粘贴本地文本'), 'local-text', layout,
     pasteReason.length === 0, pasteReason, null, -1,
     context.bracketedPaste === true ? '≤256KB · bracketed paste' : '≤256KB'));
   const utilities: Array<RemoteShortcutAction> = utilityActions(layout, context);
@@ -292,8 +293,8 @@ export function resolveShortcutAction(id: string, context: RemoteShortcutContext
   }
   const fallbackContext: RemoteShortcutContext = context.protocol === 'ssh' ?
     context : defaultRemoteShortcutContext(context.protocol);
-  return baseAction('copy', '不可用快捷键', 'local', layoutForContext(fallbackContext), false,
-    '当前协议没有该语义动作');
+  return baseAction('copy', t('common.remoteshortcutpolicy.3e2e91', undefined, '不可用快捷键'), 'local', layoutForContext(fallbackContext), false,
+    t('common.remoteshortcutpolicy.db1698', undefined, '当前协议不支持这个操作'));
 }
 
 export function remoteShortcutKeyCodes(action: RemoteShortcutAction): Array<number> {

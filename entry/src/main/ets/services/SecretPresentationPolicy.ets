@@ -1,5 +1,6 @@
 import { common } from '@kit.AbilityKit';
 import { preferences } from '@kit.ArkData';
+import { t, tp } from './i18n/I18nService';
 
 export const SECRET_PRESENTATION_PREFERENCE_KEY: string =
   'secretPresentationPolicyV1';
@@ -108,9 +109,9 @@ export function withSecretPresentationHidden(policy: SecretPresentationPolicy,
 
 export function secretPresentationSummary(policy: SecretPresentationPolicy): string {
   const count: number = normalizeSecretPresentationPolicy(policy as Object).hiddenKinds.length;
-  if (count === 0) { return '未隐藏可编辑密码 · 仅本机'; }
-  if (count === EDITABLE_SECRET_KINDS.length) { return '全部可编辑密码已隐藏 · 仅本机'; }
-  return '已隐藏 ' + count.toString() + ' 类 · 仅本机';
+  if (count === 0) { return t('common.secretpresentationpolicy.c5d38e', undefined, '未隐藏可编辑密码 · 仅本机'); }
+  if (count === EDITABLE_SECRET_KINDS.length) { return t('common.secretpresentationpolicy.5762bd', undefined, '全部可编辑密码已隐藏 · 仅本机'); }
+  return t('common.secretpresentationpolicy.0bfda3', undefined, '已隐藏 ') + tp('common.secret_hidden_kinds', count, undefined, '{count} 类 · 仅本机');
 }
 
 /** Device-global store. This path never calls CloudStore or portable backup. */

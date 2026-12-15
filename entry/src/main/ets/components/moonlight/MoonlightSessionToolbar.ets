@@ -1,5 +1,7 @@
+import { SessionRailScroll } from '../SessionRailScroll';
 import { curves } from '@kit.ArkUI';
-import { Palette, buildDark } from '../../common/Theme';
+import { AppMotion, Palette, themePalette } from '../../common/Theme';
+import { AppRadius, AppSize, AppSpace, AppStroke, AppType } from '../../common/AppTokens';
 import {
   MoonlightToolbarAction,
   MoonlightToolbarItem,
@@ -22,9 +24,12 @@ import {
   remoteSessionRailDragOffset,
   remoteSessionRailShouldCollapse
 } from '../../services/RemoteSessionTopBarPolicy';
+import { appUiAccentInk } from '../../common/AppUiColorPolicy';
+import { t, I18N_STORAGE_REVISION_KEY } from '../../services/i18n/I18nService';
 
 @Component
 export struct MoonlightSessionToolbar {
+  @StorageProp(I18N_STORAGE_REVISION_KEY) i18nRevision: number = 0;
   @StorageLink('accentColor') accentColor: string = '#007DFF';
   @StorageProp('currentBreakpoint') @Watch('onBreakpointChange') breakpoint: string = 'sm';
   @StorageProp('isDesktopDevice') isDesktopDevice: boolean = false;
@@ -37,13 +42,13 @@ export struct MoonlightSessionToolbar {
   @Prop canvasResetAvailable: boolean = false;
   @Prop keyboardOpen: boolean = false;
   @Prop modifiersOpen: boolean = false;
-  @Prop controlModeLabel: string = '触控板';
+  @Prop controlModeLabel: string = t('moonlight.moonlightsessiontoolbar.d19ab1', undefined, '触控板');
   @Prop portraitDisplayEnabled: boolean = false;
   @Prop portraitDisplayActive: boolean = false;
   @Prop terminationBusy: boolean = false;
   @Prop @Watch('onMenuOpenChange') menuOpen: boolean = false;
   @Prop qualityColor: string = '#66DD7A';
-  @Prop qualityLabel: string = '良好';
+  @Prop qualityLabel: string = t('moonlight.moonlightsessiontoolbar.9d2c3d', undefined, '良好');
   @Prop viewportWidth: number = 0;
   @Prop @Watch('onAvailableHeightChange') availableHeight: number = 640;
   @State private expanded: boolean = false;
@@ -58,7 +63,7 @@ export struct MoonlightSessionToolbar {
   private pal(): Palette {
     // The stream canvas is intentionally dark even when the app shell is light;
     // accent/danger/surface tokens still follow the shared Theme system.
-    return buildDark(this.accentColor);
+    return themePalette('dark', this.accentColor);
   }
 
   private layout(): MoonlightToolbarLayout {
@@ -73,7 +78,7 @@ export struct MoonlightSessionToolbar {
       this.portraitDisplayEnabled, this.portraitDisplayActive);
     if (!this.canvasResetAvailable) { return items; }
     const resetItem: MoonlightToolbarItem = {
-      action: 'resetCanvas', label: '复位', dangerous: false,
+      action: 'resetCanvas', label: t('moonlight.moonlightsessiontoolbar.52a5c3', undefined, '复位', this.i18nRevision), dangerous: false,
       enabled: true, disabledReason: ''
     };
     // Keep the fixed PC top rail within its proven width. Performance remains
@@ -106,7 +111,7 @@ export struct MoonlightSessionToolbar {
       if (source[index].action === 'disconnect') { return source[index]; }
     }
     return {
-      action: 'disconnect', label: '退出', dangerous: true,
+      action: 'disconnect', label: t('moonlight.moonlightsessiontoolbar.feecb1', undefined, '退出', this.i18nRevision), dangerous: true,
       enabled: true, disabledReason: ''
     };
   }
@@ -121,7 +126,7 @@ export struct MoonlightSessionToolbar {
     if (action === 'resetCanvas') { return $r('sys.symbol.display'); }
     if (action === 'portrait') { return $r('sys.symbol.rectangle_rotate'); }
     if (action === 'diagnostics') { return $r('sys.symbol.info_circle'); }
-    if (action === 'more') { return $r('sys.symbol.ellipsis_bubble'); }
+    if (action === 'more') { return $r('sys.symbol.dot_grid_2x2'); }
     return $r('sys.symbol.xmark_circle_fill');
   }
 
@@ -130,7 +135,7 @@ export struct MoonlightSessionToolbar {
   }
 
   private resetRailSwipe(): void {
-    animateTo({ duration: 220, curve: curves.responsiveSpringMotion() }, (): void => {
+    this.getUIContext().animateTo(AppMotion.spring(curves.responsiveSpringMotion()), (): void => {
       this.railSwipeX = 0;
     });
   }
@@ -146,7 +151,7 @@ export struct MoonlightSessionToolbar {
     this.resetRailSwipe();
     if (!collapse) { return; }
     this.clearTimer();
-    animateTo({ duration: 180, curve: curves.responsiveSpringMotion() }, (): void => {
+    this.getUIContext().animateTo(AppMotion.spring(curves.responsiveSpringMotion()), (): void => {
       this.expanded = false;
       this.onPointerRegionChange(false, false);
     });
@@ -187,7 +192,7 @@ export struct MoonlightSessionToolbar {
 
   private invoke(item: MoonlightToolbarItem): void {
     if (item.action === 'disconnect' && this.terminationBusy) {
-      this.onUnavailable('Moonlight 正在安全退出并释放连接');
+      this.onUnavailable(t('moonlight.moonlightsessiontoolbar.a2d395', undefined, 'Moonlight 正在安全退出并释放连接', this.i18nRevision));
       return;
     }
     if (!item.enabled) {
@@ -216,26 +221,26 @@ export struct MoonlightSessionToolbar {
   private sessionDanger(): string { return '#FF8A80'; }
 
   private itemLabel(item: MoonlightToolbarItem): string {
-    if (item.action === 'disconnect' && this.terminationBusy) { return '退出中'; }
-    if (item.action === 'keyboard' && this.keyboardOpen) { return '收键盘'; }
-    if (item.action === 'modifiers' && this.modifiersOpen) { return '收组合键'; }
+    if (item.action === 'disconnect' && this.terminationBusy) { return t('moonlight.moonlightsessiontoolbar.abf8ad', undefined, '退出中', this.i18nRevision); }
+    if (item.action === 'keyboard' && this.keyboardOpen) { return t('moonlight.moonlightsessiontoolbar.0d1173', undefined, '收键盘', this.i18nRevision); }
+    if (item.action === 'modifiers' && this.modifiersOpen) { return t('moonlight.moonlightsessiontoolbar.55c706', undefined, '收组合键', this.i18nRevision); }
     return item.label;
   }
 
   private itemAccessibilityText(item: MoonlightToolbarItem): string {
     if (item.action === 'diagnostics') {
-      return '性能监控，' + (this.diagnosticsVisible ? '已开启' : '已关闭');
+      return t('moonlight.moonlightsessiontoolbar.b4ed2b', undefined, '性能监控，', this.i18nRevision) + (this.diagnosticsVisible ? t('moonlight.moonlightcontrolcenter.d78cde', undefined, '已开启', this.i18nRevision) : t('moonlight.moonlightcontrolcenter.f62876', undefined, '已关闭', this.i18nRevision));
     }
     if (item.action === 'keyboard') {
-      return this.keyboardOpen ? '关闭虚拟键盘' : '打开虚拟键盘';
+      return this.keyboardOpen ? t('moonlight.moonlightsessiontoolbar.c34855', undefined, '关闭软键盘', this.i18nRevision) : t('moonlight.moonlightsessiontoolbar.c35584', undefined, '打开软键盘', this.i18nRevision);
     }
     if (item.action === 'modifiers') {
-      return this.modifiersOpen ? '关闭组合键与功能键' : '打开组合键与功能键';
+      return this.modifiersOpen ? t('moonlight.moonlightsessiontoolbar.d69c7e', undefined, '关闭组合键与功能键', this.i18nRevision) : t('moonlight.moonlightsessiontoolbar.7efef4', undefined, '打开组合键与功能键', this.i18nRevision);
     }
     if (item.action === 'disconnect' && this.terminationBusy) {
-      return '正在安全退出 Moonlight 并释放连接';
+      return t('moonlight.moonlightsessiontoolbar.4fff85', undefined, '正在安全退出 Moonlight 并释放连接', this.i18nRevision);
     }
-    return item.enabled ? item.label : item.label + '，' + item.disabledReason;
+    return item.enabled ? item.label : item.label + t('common.punct.comma_sep', undefined, '，', this.i18nRevision) + item.disabledReason;
   }
 
   private itemRenderKey(item: MoonlightToolbarItem): string {
@@ -292,8 +297,7 @@ export struct MoonlightSessionToolbar {
       Math.max(0, this.railItems().length - 1) * layout.itemGap;
     // Two 40vp fixed buttons, two gaps, padding and border.
     const fixedHeight: number = 40 * 2 + layout.itemGap * 2 + 16;
-    return Math.max(1, Math.min(contentHeight, Math.max(1, layout.maxHeight - fixedHeight),
-      Math.max(1, this.availableHeight - fixedHeight)));
+    return Math.max(1, Math.min(contentHeight, Math.max(1, this.availableHeight - fixedHeight)));
   }
 
   private pcExpandedToolbarWidth(): number {
@@ -303,11 +307,13 @@ export struct MoonlightSessionToolbar {
   @Builder private toolItem(item: MoonlightToolbarItem, layout: MoonlightToolbarLayout) {
     Button() {
       Column({ space: 2 }) {
-        SymbolGlyph(this.icon(item.action)).fontSize(layout.edgeRail ? 18 : 20)
+        SymbolGlyph(this.icon(item.action)).fontSize(layout.edgeRail ? AppSize.iconMd - 2 : AppSize.iconMd)
           .fontColor([item.dangerous ? this.sessionDanger() :
             (this.itemActive(item) ? this.sessionPrimary() :
               (item.enabled ? this.pal().text : this.pal().text3))])
-        Text(this.itemLabel(item)).fontSize(layout.edgeRail ? 8 : 9)
+        // The micro step where it fits; a long label on the narrow rail shrinks back to 8 rather than being cut.
+        Text(this.itemLabel(item)).fontSize(AppType.micro.size).maxFontSize(AppType.micro.size).minFontSize(8)
+          .maxFontScale(AppType.denseMaxFontScale)
           .fontColor(item.dangerous ? this.sessionDanger() :
             (this.itemActive(item) ? this.sessionPrimary() :
               (item.enabled ? this.pal().text : this.pal().text3)))
@@ -321,7 +327,7 @@ export struct MoonlightSessionToolbar {
       .alignItems(HorizontalAlign.Center)
     }
     .width(layout.edgeRail ? layout.iconSize + 18 : 50)
-    .height(layout.edgeRail ? 40 : 50).padding(0).borderRadius(12)
+    .height(layout.edgeRail ? AppSize.controlMd : 50).padding(0).borderRadius(AppRadius.lg)
     .backgroundColor(item.dangerous ? 'rgba(255,92,92,0.16)' :
       (this.itemActive(item) ? 'rgba(91,143,249,0.24)' : this.pal().surface))
     .enabled(true)
@@ -329,30 +335,28 @@ export struct MoonlightSessionToolbar {
     .opacity(this.itemEnabled(item) ? 1 : 0.72)
     .accessibilityText(this.itemAccessibilityText(item))
     .onClick((): void => { this.invoke(item); })
-    // A long press is the same as a tap.
-    .gesture(LongPressGesture({ duration: 500 }).onAction((): void => {
-      this.invoke(item);
-    }))
+    // A long press is a tap.
+    .gesture(LongPressGesture({ duration: 500 }).onAction((): void => { this.invoke(item); }))
   }
 
   @Builder private pinItem(layout: MoonlightToolbarLayout) {
     Button() {
       SymbolGlyph(this.pinned ? $r('sys.symbol.pin_fill') : $r('sys.symbol.pin'))
-        .fontSize(17).fontColor([this.pinned ? this.accentColor : this.pal().text])
-    }.width(layout.edgeRail ? layout.iconSize + 18 : 44)
-      .height(layout.edgeRail ? 40 : 50).padding(0).borderRadius(12)
+        .fontSize(AppSize.iconSm + 1).fontColor([this.pinned ? appUiAccentInk(this.accentColor, this.pal().text) : this.pal().text])
+    }.width(layout.edgeRail ? layout.iconSize + 18 : AppSize.minTouchTarget)
+      .height(layout.edgeRail ? AppSize.controlMd : 50).padding(0).borderRadius(AppRadius.lg)
       .backgroundColor(this.pal().surface)
       .focusable(false).focusOnTouch(false)
       .onClick((): void => { this.pinned = !this.pinned; this.scheduleHide(); })
-      .accessibilityText(this.pinned ? '取消固定工具条' : '固定工具条')
+      .accessibilityText(this.pinned ? t('moonlight.moonlightsessiontoolbar.46e9a7', undefined, '取消固定工具条', this.i18nRevision) : t('moonlight.moonlightsessiontoolbar.7dbc5f', undefined, '固定工具条', this.i18nRevision))
   }
 
   @Builder private collapseItem(layout: MoonlightToolbarLayout) {
     Button() {
       SymbolGlyph(layout.edgeRail ? $r('sys.symbol.arrow_right') : $r('sys.symbol.chevron_up'))
-        .fontSize(17).fontColor([this.pal().text])
-    }.width(layout.edgeRail ? layout.iconSize + 18 : 44)
-      .height(layout.edgeRail ? 40 : 50).padding(0).borderRadius(12)
+        .fontSize(AppSize.iconSm + 1).fontColor([this.pal().text])
+    }.width(layout.edgeRail ? layout.iconSize + 18 : AppSize.minTouchTarget)
+      .height(layout.edgeRail ? AppSize.controlMd : 50).padding(0).borderRadius(AppRadius.lg)
       .backgroundColor(this.pal().surface)
       .focusable(false).focusOnTouch(false)
       .onClick((): void => {
@@ -360,7 +364,7 @@ export struct MoonlightSessionToolbar {
         this.expanded = false;
         this.onPointerRegionChange(false, false);
       })
-      .accessibilityText('收起串流控制工具栏')
+      .accessibilityText(t('moonlight.moonlightsessiontoolbar.e3110e', undefined, '收起串流控制工具栏', this.i18nRevision))
   }
 
   @Builder private trailingItem(layout: MoonlightToolbarLayout) {
@@ -375,7 +379,7 @@ export struct MoonlightSessionToolbar {
     if (layout.edgeRail) {
       Stack() {
         Row() {
-          SymbolGlyph($r('sys.symbol.chevron_left')).fontSize(15)
+          SymbolGlyph($r('sys.symbol.chevron_left')).fontSize(AppSize.iconXs + 1)
             .fontColor([REMOTE_SESSION_COLLAPSED_RAIL_ICON])
         }
         .width(REMOTE_SESSION_COLLAPSED_RAIL_WIDTH)
@@ -402,12 +406,12 @@ export struct MoonlightSessionToolbar {
       .onHover((hover: boolean): void => {
         this.handlePointerRegionHover(hover, false);
       })
-      .accessibilityText((this.keyboardOpen || this.modifiersOpen) ? '关闭键盘界面' :
-        '展开 Moonlight 会话贴边栏，连接质量' + this.qualityLabel)
+      .accessibilityText((this.keyboardOpen || this.modifiersOpen) ? t('moonlight.moonlightsessiontoolbar.07f976', undefined, '关闭键盘界面', this.i18nRevision) :
+        t('moonlight.moonlightsessiontoolbar.993181', undefined, '展开 Moonlight 会话贴边栏，连接质量', this.i18nRevision) + this.qualityLabel)
     } else {
       Stack() {
         Row() {
-          SymbolGlyph($r('sys.symbol.chevron_down')).fontSize(15)
+          SymbolGlyph($r('sys.symbol.chevron_down')).fontSize(AppSize.iconXs + 1)
             .fontColor([REMOTE_SESSION_COLLAPSED_RAIL_ICON])
         }
         .width(REMOTE_SESSION_COLLAPSED_TOP_WIDTH)
@@ -431,28 +435,30 @@ export struct MoonlightSessionToolbar {
       .onHover((hover: boolean): void => {
         this.handlePointerRegionHover(hover, false);
       })
-      .accessibilityText((this.keyboardOpen || this.modifiersOpen) ? '关闭键盘界面' :
-        '展开 Moonlight 会话顶栏，连接质量' + this.qualityLabel)
+      .accessibilityText((this.keyboardOpen || this.modifiersOpen) ? t('moonlight.moonlightsessiontoolbar.07f976', undefined, '关闭键盘界面', this.i18nRevision) :
+        t('moonlight.moonlightsessiontoolbar.79e0e5', undefined, '展开 Moonlight 会话顶栏，连接质量', this.i18nRevision) + this.qualityLabel)
     }
   }
 
   @Builder private expandedTools(layout: MoonlightToolbarLayout) {
     if (layout.edgeRail) {
       Column({ space: layout.itemGap }) {
-        Scroll() {
-          Column({ space: layout.itemGap }) {
-            ForEach(this.railItems(), (item: MoonlightToolbarItem): void => {
-              this.toolItem(item, layout);
-            }, (item: MoonlightToolbarItem): string => this.itemRenderKey(item))
+        Column() {
+          SessionRailScroll({ arrowColor: this.pal().text2,
+            maxHeight: this.railScrollMaxHeight(layout) }) {
+            Column({ space: layout.itemGap }) {
+              ForEach(this.railItems(), (item: MoonlightToolbarItem): void => {
+                this.toolItem(item, layout);
+              }, (item: MoonlightToolbarItem): string => this.itemRenderKey(item))
+            }
           }
         }.width(layout.iconSize + 18)
-          .constraintSize({ maxHeight: this.railScrollMaxHeight(layout) })
-          .scrollBar(BarState.Auto).edgeEffect(EdgeEffect.Spring)
         this.toolItem(this.disconnectItem(), layout)
         this.collapseItem(layout)
       }
-      .padding(7).backgroundColor(this.pal().floatBg).backdropBlur(18).borderRadius(18)
-      .border({ width: 1, color: this.pal().floatBorder })
+      .padding(AppSpace.sm + 1).backgroundColor(this.pal().floatBg).backdropBlur(18)
+      .borderRadius({ topLeft: AppRadius.xl + 2, bottomLeft: AppRadius.xl + 2, topRight: 0, bottomRight: 0 })
+      .border({ width: AppStroke.thin, color: this.pal().floatBorder })
       .shadow({ radius: 18, color: this.pal().fabShadow, offsetY: 5 })
       .translate({ x: this.railSwipeX })
       .parallelGesture(PanGesture({ fingers: 1, direction: PanDirection.Horizontal, distance: 5 })
@@ -470,8 +476,8 @@ export struct MoonlightSessionToolbar {
           }, (item: MoonlightToolbarItem): string => this.itemRenderKey(item))
           this.trailingItem(layout)
         }
-        .padding(8).backgroundColor(this.pal().floatBg).backdropBlur(18).borderRadius(18)
-        .border({ width: 1, color: this.pal().floatBorder })
+        .padding(AppSpace.md).backgroundColor(this.pal().floatBg).backdropBlur(18).borderRadius(AppRadius.xl + 2)
+        .border({ width: AppStroke.thin, color: this.pal().floatBorder })
         .shadow({ radius: 18, color: this.pal().fabShadow, offsetY: 5 })
       }
       .width(this.pcExpandedToolbarWidth())

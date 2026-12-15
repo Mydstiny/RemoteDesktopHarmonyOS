@@ -1,6 +1,7 @@
 import { DisplayConfig, DisplayConfigJSON, RemoteHost } from '../model/RemoteHost';
 import { VncHostValues, VncScalingMode } from './VncModelPolicy';
 import { normalizeRustDeskDesktopFlipMode } from './RustDeskDesktopFlipPolicy';
+import { normalizeSshFileChannelPreference } from './ssh/sftp/SshFileChannelPolicy';
 import { hasExplicitRustDeskPhoneChoice, restoreLocalRustDeskPhoneChoice } from './RustDeskExplicitPhonePolicy';
 
 /**
@@ -32,6 +33,10 @@ export function remoteHostLocalPersonalizationValues(host: RemoteHost): Record<s
   values['locallastlatency'] = host.lastLatency.toString();
   values['localrustdeskadaptiveorientation'] = host.rustdeskAdaptiveOrientation ? '1' : '0';
   values['localrustdeskdesktopflipmode'] = host.rustdeskDesktopFlipMode;
+  values['localsshfilechannel'] = host.sshFileChannel;
+  values['localsshlegacyalgorithms'] = host.sshLegacyAlgorithms ? '1' : '0';
+  values['localsshcompression'] = host.sshCompression ? '1' : '0';
+  values['localsshagentforwarding'] = host.sshAgentForwarding ? '1' : '0';
   if (hasExplicitRustDeskPhoneChoice(host)) {
     values['localrustdeskphonechoice'] = '1';
   }
@@ -82,6 +87,19 @@ export function applyRemoteHostLocalPersonalization(
     host.rustdeskDesktopFlipMode = normalizeRustDeskDesktopFlipMode(
       values['localrustdeskdesktopflipmode']);
   }
+  if (values['localsshfilechannel'] !== undefined) {
+    host.sshFileChannel = normalizeSshFileChannelPreference(values['localsshfilechannel']);
+  }
+  // Only an explicit '1' turns a switch on; anything else (missing, corrupt) leaves it off.
+  if (values['localsshlegacyalgorithms'] !== undefined) {
+    host.sshLegacyAlgorithms = values['localsshlegacyalgorithms'] === '1';
+  }
+  if (values['localsshcompression'] !== undefined) {
+    host.sshCompression = values['localsshcompression'] === '1';
+  }
+  if (values['localsshagentforwarding'] !== undefined) {
+    host.sshAgentForwarding = values['localsshagentforwarding'] === '1';
+  }
   if (values['localrustdeskprolastseenat'] !== undefined) {
     host.rustdeskProLastSeenAt = finiteNonNegative(
       values['localrustdeskprolastseenat'], host.rustdeskProLastSeenAt);
@@ -106,6 +124,10 @@ export function remoteHostCloudBaseSnapshot(host: RemoteHost): string {
   projected.lastLatency = 0;
   projected.rustdeskAdaptiveOrientation = false;
   projected.rustdeskDesktopFlipMode = 'reset';
+  projected.sshFileChannel = 'auto';
+  projected.sshLegacyAlgorithms = false;
+  projected.sshCompression = false;
+  projected.sshAgentForwarding = false;
   projected.rustdeskProLastSeenAt = 0;
   projected.rustdeskProSyncError = '';
   projected.sshKeyPassphrase = '';
@@ -144,6 +166,7 @@ export function remoteHostCloudBaseSnapshot(host: RemoteHost): string {
   projected.rdpGatewayCertificateAllowUntrustedRoot = false;
   projected.rdpGatewayCertificateAllowHostMismatch = false;
   projected.rdpGatewayCertificateRouteIdentity = '';
+  projected.meshProfileHint = '';
   return JSON.stringify(projected.toJSON());
 }
 
@@ -159,7 +182,7 @@ export interface VncHostLocalPersonalization {
   clipboardEnabled: boolean;
 }
 
-function copyVncHostValues(values: VncHostValues): VncHostValues {
+export function copyVncHostValues(values: VncHostValues): VncHostValues {
   return {
     label: values.label,
     host: values.host,
@@ -176,7 +199,20 @@ function copyVncHostValues(values: VncHostValues): VncHostValues {
     securityPolicy: values.securityPolicy,
     tls: values.tls,
     locked: values.locked,
-    lockType: values.lockType
+    lockType: values.lockType,
+    connectionMode: values.connectionMode === 'apple_hp' ? 'apple_hp' : 'standard',
+    appleHevc444: values.appleHevc444 === true,
+    appleAudioMuted: values.appleAudioMuted === true,
+    appleFixedResolution: values.appleFixedResolution === true,
+    meshLinkKind: values.meshLinkKind,
+    meshPeerId: values.meshPeerId,
+    meshAddress: values.meshAddress,
+    meshPeerName: values.meshPeerName,
+    meshRoutePreference: values.meshRoutePreference,
+    meshProfileHint: values.meshProfileHint,
+    meshTargetMode: values.meshTargetMode,
+    meshSubnetCidr: values.meshSubnetCidr,
+    proxyProfileId: values.proxyProfileId
   };
 }
 
@@ -192,6 +228,9 @@ export function vncHostLocalPersonalizationPayload(values: VncHostValues): strin
   payload['displayOverrideEnabled'] = values.displayOverrideEnabled;
   payload['scalingMode'] = values.scalingMode;
   payload['clipboardEnabled'] = values.clipboardEnabled;
+  if (values.meshProfileHint !== undefined && values.meshProfileHint !== '') {
+    payload['meshProfileHint'] = values.meshProfileHint;
+  }
   return JSON.stringify(payload);
 }
 
@@ -221,6 +260,7 @@ export function applyVncHostLocalPersonalization(
     if (typeof parsed['clipboardEnabled'] === 'boolean') {
       result.clipboardEnabled = parsed['clipboardEnabled'] as boolean;
     }
+    result.meshProfileHint = typeof parsed['meshProfileHint'] === 'string' ? parsed['meshProfileHint'] as string : '';
   } catch (_err) {
     // Legacy cloud values remain authoritative when local state is corrupt.
   }

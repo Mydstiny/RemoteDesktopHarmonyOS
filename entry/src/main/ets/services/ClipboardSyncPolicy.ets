@@ -1,3 +1,4 @@
+import { t } from './i18n/I18nService';
 /** Wire budget is UTF-8 bytes. Keep the legacy export for callers/tests. */
 export const MAX_CLIPBOARD_TEXT_BYTES: number = 65536;
 export const MAX_CLIPBOARD_TEXT_CHARS: number = MAX_CLIPBOARD_TEXT_BYTES;
@@ -65,14 +66,14 @@ export function resolveClipboardReadAccess(alreadyGranted: boolean,
       state: 'unavailable',
       granted: false,
       diagnosticCode: 'clipboard_read_permission_unavailable',
-      userMessage: '当前签名或系统不支持读取本机剪贴板'
+      userMessage: t('cloud_backup.clipboardsyncpolicy.dd2dc6', undefined, '当前安装包或系统不支持读取本机剪贴板')
     };
   }
   return {
     state: 'denied',
     granted: false,
     diagnosticCode: 'clipboard_read_permission_denied',
-    userMessage: '允许读取剪贴板后才能同步本机复制内容'
+    userMessage: t('cloud_backup.clipboardsyncpolicy.046936', undefined, '允许读取剪贴板后才能同步本机复制内容')
   };
 }
 
@@ -129,12 +130,17 @@ export function clipboardUtf8Bytes(text: string): number {
   return bytes;
 }
 
-export function validateClipboardText(text: string, allowEmpty: boolean = false): ClipboardValidation {
+export function clipboardTextLimitForProtocol(_protocol: ClipboardProtocol = ''): number {
+  return MAX_CLIPBOARD_TEXT_BYTES;
+}
+
+export function validateClipboardText(text: string, allowEmpty: boolean = false,
+  protocol: ClipboardProtocol = ''): ClipboardValidation {
   if (text.length === 0 && !allowEmpty) { return { ok: false, diagnosticCode: 'clipboard_empty' }; }
   if (text.indexOf('\u0000') >= 0) { return { ok: false, diagnosticCode: 'clipboard_embedded_nul' }; }
   const bytes: number = clipboardUtf8Bytes(text);
   if (bytes < 0) { return { ok: false, diagnosticCode: 'clipboard_invalid_unicode' }; }
-  if (bytes > MAX_CLIPBOARD_TEXT_BYTES) {
+  if (bytes > clipboardTextLimitForProtocol(protocol)) {
     return { ok: false, diagnosticCode: 'clipboard_text_too_large' };
   }
   return { ok: true, diagnosticCode: '' };

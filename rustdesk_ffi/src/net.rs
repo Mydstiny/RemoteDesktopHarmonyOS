@@ -5,8 +5,9 @@ use std::io;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6, TcpStream, ToSocketAddrs};
 use std::os::fd::{FromRawFd, RawFd};
 use std::str::FromStr;
+use std::os::raw::{c_char, c_int};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::mpsc;
+use std::sync::{mpsc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -212,6 +213,9 @@ fn connect_tcp_socket_addresses_inner_optional(
     );
     let endpoint_id = crate::safe_diagnostics::sensitive_id(&family_summary);
     let deadline = Instant::now() + timeout;
+    if local_address.is_none() && cancel_epoch.is_some() {
+        ensure_connect_active(cancel_epoch, race_cancel, stage, &endpoint_id)?;
+    }
     connect_candidates_happy_eyeballs(
         addresses.to_vec(),
         local_address,
@@ -935,6 +939,7 @@ where
         return Err(error);
     }
     post_restore();
+    apply_session_keepalive(winner.descriptor);
     if let Err(error) = ensure_connect_active(cancel_epoch, race_cancel, stage, endpoint_id) {
         unsafe { libc::close(winner.descriptor) };
         return Err(error);
@@ -943,6 +948,80 @@ where
     // active vector; TcpStream assumes that ownership exactly once.
     let stream = unsafe { TcpStream::from_raw_fd(winner.descriptor) };
     Ok(stream)
+}
+
+/// Idle time before the first keepalive probe on a connected TCP socket.
+pub(crate) const TCP_KEEPALIVE_IDLE_SECS: libc::c_int = 30;
+/// Interval between unanswered keepalive probes.
+pub(crate) const TCP_KEEPALIVE_INTERVAL_SECS: libc::c_int = 10;
+/// Unanswered probes before the kernel declares the connection dead.
+pub(crate) const TCP_KEEPALIVE_PROBES: libc::c_int = 3;
+/// Longest time transmitted data may stay unacknowledged (Linux/OHOS only).
+pub(crate) const TCP_USER_TIMEOUT_MS: libc::c_uint = 60_000;
+
+fn set_socket_int(
+    descriptor: RawFd,
+    level: libc::c_int,
+    name: libc::c_int,
+    value: libc::c_int,
+) -> io::Result<()> {
+    // SAFETY: the option pointer is valid for the declared integer size and
+    // the descriptor is owned by the caller for the duration of the call.
+    let status = unsafe {
+        libc::setsockopt(
+            descriptor,
+            level,
+            name,
+            &value as *const _ as *const libc::c_void,
+            std::mem::size_of_val(&value) as libc::socklen_t,
+        )
+    };
+    if status < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+fn keepalive_options(descriptor: RawFd) -> io::Result<()> {
+    set_socket_int(descriptor, libc::SOL_SOCKET, libc::SO_KEEPALIVE, 1)?;
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        set_socket_int(descriptor, libc::IPPROTO_TCP, libc::TCP_KEEPIDLE, TCP_KEEPALIVE_IDLE_SECS)?;
+    }
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    {
+        set_socket_int(descriptor, libc::IPPROTO_TCP, libc::TCP_KEEPALIVE, TCP_KEEPALIVE_IDLE_SECS)?;
+    }
+    set_socket_int(
+        descriptor,
+        libc::IPPROTO_TCP,
+        libc::TCP_KEEPINTVL,
+        TCP_KEEPALIVE_INTERVAL_SECS,
+    )?;
+    set_socket_int(descriptor, libc::IPPROTO_TCP, libc::TCP_KEEPCNT, TCP_KEEPALIVE_PROBES)?;
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        set_socket_int(
+            descriptor,
+            libc::IPPROTO_TCP,
+            libc::TCP_USER_TIMEOUT,
+            TCP_USER_TIMEOUT_MS as libc::c_int,
+        )?;
+    }
+    Ok(())
+}
+
+/// Arm TCP keepalive (30 s idle, 10 s interval, 3 probes) and, where the
+/// kernel supports it, TCP_USER_TIMEOUT (60 s) on every peer, relay,
+/// rendezvous and WebSocket TCP connection this crate opens. A half-open
+/// connection, or one whose path died while the OS froze the app, then fails
+/// with ETIMEDOUT from the kernel instead of looking connected forever.
+/// Best effort: a failure is logged and the connection is kept.
+pub(crate) fn apply_session_keepalive(descriptor: RawFd) {
+    if let Err(error) = keepalive_options(descriptor) {
+        eprintln!("[RustDesk-FFI] net: tcp keepalive setup failed: {}", error);
+    }
 }
 
 fn connect_candidates_happy_eyeballs(
@@ -1217,6 +1296,48 @@ mod tests {
     use super::*;
     use std::net::TcpListener;
     use std::sync::Arc;
+
+    fn get_socket_int(descriptor: RawFd, level: libc::c_int, name: libc::c_int) -> libc::c_int {
+        let mut value: libc::c_int = -1;
+        let mut length = std::mem::size_of_val(&value) as libc::socklen_t;
+        let status = unsafe {
+            libc::getsockopt(
+                descriptor,
+                level,
+                name,
+                &mut value as *mut _ as *mut libc::c_void,
+                &mut length,
+            )
+        };
+        assert_eq!(status, 0, "getsockopt failed: {}", io::Error::last_os_error());
+        value
+    }
+
+    #[test]
+    fn connected_tcp_stream_carries_session_keepalive() {
+        use std::os::fd::AsRawFd;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let stream =
+            connect_tcp_socket_addresses(&[address], "keepalive_test", Duration::from_secs(2))
+                .unwrap();
+        let fd = stream.as_raw_fd();
+        assert_ne!(get_socket_int(fd, libc::SOL_SOCKET, libc::SO_KEEPALIVE), 0);
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        assert_eq!(get_socket_int(fd, libc::IPPROTO_TCP, libc::TCP_KEEPIDLE), TCP_KEEPALIVE_IDLE_SECS);
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        assert_eq!(get_socket_int(fd, libc::IPPROTO_TCP, libc::TCP_KEEPALIVE), TCP_KEEPALIVE_IDLE_SECS);
+        assert_eq!(
+            get_socket_int(fd, libc::IPPROTO_TCP, libc::TCP_KEEPINTVL),
+            TCP_KEEPALIVE_INTERVAL_SECS
+        );
+        assert_eq!(get_socket_int(fd, libc::IPPROTO_TCP, libc::TCP_KEEPCNT), TCP_KEEPALIVE_PROBES);
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        assert_eq!(
+            get_socket_int(fd, libc::IPPROTO_TCP, libc::TCP_USER_TIMEOUT) as libc::c_uint,
+            TCP_USER_TIMEOUT_MS
+        );
+    }
 
     fn assert_socketpair_peer_closed(peer: RawFd) {
         let mut poll_fd = libc::pollfd {

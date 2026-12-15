@@ -19,6 +19,7 @@ function normalized(value: string): string {
 export function vncSecretBindingUnchanged(previous: VncHostValues,
   next: VncHostValues): boolean {
   return previous.transport === next.transport &&
+    normalized(previous.username) === normalized(next.username) &&
     normalized(previous.host) === normalized(next.host) &&
     previous.port === next.port &&
     normalized(previous.gatewayId) === normalized(next.gatewayId) &&

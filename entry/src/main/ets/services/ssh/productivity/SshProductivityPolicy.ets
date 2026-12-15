@@ -1,3 +1,4 @@
+import { t } from '../../i18n/I18nService';
 /** Pure policy for local SSH snippets, command history and shell markers. */
 
 export type SshSnippetScope = 'global' | 'group' | 'host';
@@ -183,7 +184,7 @@ export function buildSshQuickCommandSnippet(draft: SshQuickCommandDraft,
   return normalizeSshSnippet({
     id: existingId.length > 0 ? existingId : generatedId,
     title: draft.title,
-    description: '常用命令 · 点击后插入终端，不自动执行',
+    description: t('ssh.sshproductivitypolicy.cc7d58', undefined, '常用命令 · 点击后插入终端，不自动执行'),
     template: draft.command.trim(),
     scope: draft.scope,
     scopeId: draft.scope === 'host' ? draft.hostId.trim() : '',

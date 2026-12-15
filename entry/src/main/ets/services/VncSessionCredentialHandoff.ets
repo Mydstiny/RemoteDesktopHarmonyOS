@@ -125,6 +125,22 @@ export class VncSessionCredentialHandoff {
     return false;
   }
 
+  /** Revoke the particular transient credential held by one preflight. */
+  captureCleanup(userId: string, hostId: string): () => void {
+    this.removeExpired();
+    const user: string = userId.trim();
+    const host: string = hostId.trim();
+    const pending: PendingVncCredential | undefined = this.pending.find((item: PendingVncCredential): boolean =>
+      item.userId === user && item.hostId === host);
+    return (): void => {
+      if (pending === undefined) { return; }
+      const index: number = this.pending.indexOf(pending);
+      if (index < 0) { return; }
+      pending.password = '';
+      this.pending.splice(index, 1);
+    };
+  }
+
   clear(userId: string, hostId: string): void {
     const normalizedUserId: string = userId.trim();
     const normalizedHostId: string = hostId.trim();
@@ -134,6 +150,14 @@ export class VncSessionCredentialHandoff {
 
   clearAll(): void {
     this.pending = [];
+  }
+
+  /** Clears every pending credential except this host's (an RSA-AES trust retry still on its way to the host list). */
+  clearAllExcept(userId: string, hostId: string): void {
+    const normalizedUserId: string = userId.trim();
+    const normalizedHostId: string = hostId.trim();
+    this.pending = this.pending.filter((item: PendingVncCredential): boolean =>
+      item.userId === normalizedUserId && item.hostId === normalizedHostId);
   }
 
   private removeExpired(): void {

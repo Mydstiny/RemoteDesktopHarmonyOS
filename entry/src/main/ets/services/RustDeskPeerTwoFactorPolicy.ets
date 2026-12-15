@@ -1,5 +1,6 @@
 import { TotpAlgorithm, TotpCode, TotpEntry } from '../model/TotpEntry';
 import { TotpEngine } from './TotpEngine';
+import { t } from './i18n/I18nService';
 
 // RustDesk's official TOTP generator currently uses SHA-1, 30 seconds, and
 // six digits. Manual input also permits an explicit eight-digit custom Peer.
@@ -53,17 +54,17 @@ export function isRustDeskPeerTwoFactorAutoSubmitCompatible(entry: TotpEntry): b
 /** Returns a user-safe reason when an automatic submission must fall back to manual input. */
 export function rustDeskPeerTwoFactorAutoSubmitError(entry: TotpEntry, code: TotpCode): string {
   if (!isRustDeskPeerTwoFactorAutoSubmitCompatible(entry)) {
-    return '自动填写仅支持 RustDesk 官方默认的 SHA1、30 秒、6 位 TOTP，请手动输入验证码。';
+    return t('rustdesk.rustdeskpeertwofactorpolicy.e9fd98', undefined, '自动填写仅支持 RustDesk 官方默认的 SHA1、30 秒、6 位 TOTP，请手动输入验证码。');
   }
   if (code.code.length !== RUSTDESK_OFFICIAL_TOTP_DIGITS ||
     !isRustDeskPeerTwoFactorManualCode(code.code)) {
-    return '已绑定的 2FA 条目未生成有效验证码，请手动输入验证码。';
+    return t('rustdesk.rustdeskpeertwofactorpolicy.4df3bf', undefined, '已绑定的 2FA 条目未生成有效验证码，请手动输入验证码。');
   }
   if (!code.valid || code.validUntilMs <= Date.now()) {
-    return '验证码已更新，请重新获取后再提交。';
+    return t('rustdesk.rustdeskpeertwofactorpolicy.da3b2a', undefined, '验证码已更新，请重新获取后再提交。');
   }
   if (code.remaining < RUSTDESK_PEER_2FA_MIN_REMAINING_SECONDS) {
-    return '验证码即将更新。请等待下一组验证码后重试。';
+    return t('rustdesk.rustdeskpeertwofactorpolicy.985183', undefined, '验证码即将更新。请等待下一组验证码后重试。');
   }
   return '';
 }

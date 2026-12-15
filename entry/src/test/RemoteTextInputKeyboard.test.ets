@@ -7,11 +7,13 @@ import { RemoteImeCommand, RemoteImeCommandQueue } from '../main/ets/services/Re
 
 export default function remoteTextInputKeyboardTest(): void {
   describe('RemoteTextInputKeyboard', (): void => {
-    it('migrates_explicit_compatibility_and_virtual_intent', 0, (): void => {
-      expect(defaultRemoteKeyboardBehavior(true).autoOpenPolicy).assertEqual('compatibilityClick');
+    it('migrates_old_click_switch_to_smart_and_virtual_intent', 0, (): void => {
+      expect(defaultRemoteKeyboardBehavior(true).autoOpenPolicy).assertEqual('smart');
       expect(defaultRemoteKeyboardBehavior(false).autoOpenPolicy).assertEqual('off');
       expect(remoteVirtualKeyboardIntent('virtual', true, true)).assertTrue();
       expect(remoteVirtualKeyboardIntent('physical', false, false)).assertFalse();
+      expect(remoteVirtualKeyboardIntent('automatic', true, false)).assertFalse();
+      expect(remoteVirtualKeyboardIntent('automatic', false, true)).assertTrue();
     });
     it('fences_owner_and_preserves_confirmed_static_geometry', 0, (): void => {
       const owner: RemoteTextOwner = { protocol: 'rdp', sessionId: 3, generation: 5, geometryEpoch: 1,

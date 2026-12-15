@@ -13,10 +13,10 @@ import { settleWithin } from '../main/ets/services/RemoteSessionWindowCoordinato
 
 export default function sessionReviewFixesTest(): void {
   describe('SessionReviewFixes', (): void => {
-    it('full_key_capture_needs_its_own_opt_in', 0, (): void => {
-      expect(harmonyNativeKeyCaptureConfigured(false, true)).assertFalse();
-      expect(harmonyNativeKeyCaptureConfigured(true, false)).assertFalse();
-      expect(harmonyNativeKeyCaptureConfigured(true, true)).assertTrue();
+    it('keyboard_shortcut_capture_follows_the_device_protocol_matrix', 0, (): void => {
+      // The device × protocol matrix alone decides keyboard shortcut capture (2026-10-18).
+      expect(harmonyNativeKeyCaptureConfigured(false)).assertFalse();
+      expect(harmonyNativeKeyCaptureConfigured(true)).assertTrue();
     });
 
     it('overlapping_instances_keep_input_blocked_until_both_disappear', 0, (): void => {
@@ -41,7 +41,7 @@ export default function sessionReviewFixesTest(): void {
     });
 
     it('remote_input_events_are_cataloged_with_stable_reason_codes', 0, (): void => {
-      expect(DIAGNOSTIC_EVENT_CATALOG_VERSION).assertEqual(6);
+      expect(DIAGNOSTIC_EVENT_CATALOG_VERSION).assertEqual(13);
       REMOTE_INPUT_DIAGNOSTIC_EVENTS.forEach((event: RemoteInputDiagnosticEvent): void => {
         expect(diagnosticEventIsAllowed('core.app', event)).assertTrue();
       });

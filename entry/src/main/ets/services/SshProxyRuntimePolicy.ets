@@ -1,11 +1,17 @@
 import { RemoteHost } from '../model/RemoteHost';
 import { SshRoute, SshJumpHop } from '../types/rdpnapi';
 import {
+  cloneRustDeskRoutePart,
+  isRustDeskTunnelHostId,
+  isRustDeskTunnelRouteType
+} from './rustdesktunnel/RustDeskTunnelRoutePolicy';
+import {
   SshLegacyRemoteHostInput,
   SshProxyProfileV1,
   mapLegacyRemoteHostToSshProxyProfile,
   validateSshProxyProfile
 } from './SshProxyProfilePolicy';
+import { t } from './i18n/I18nService';
 
 export type SshProxyRuntimeSource = 'profile' | 'legacy';
 
@@ -48,6 +54,7 @@ function cloneRoute(route: SshRoute): SshRoute {
     connectTimeoutMs: route.connectTimeoutMs
   };
   if (route.controlId !== undefined) { result.controlId = route.controlId; }
+  if (route.rustdesk !== undefined) { result.rustdesk = cloneRustDeskRoutePart(route.rustdesk); }
   return result;
 }
 
@@ -81,6 +88,18 @@ function invalidPlan(host: RemoteHost, code: string, message: string,
  */
 export function resolveSshProxyRuntimePlan(host: RemoteHost,
   storedProfile: SshProxyProfileV1 | null): SshProxyRuntimePlan {
+  // A tunnel host has no legacy form: without its generated profile (locked, linked device removed, projection not
+  // loaded) the plan is invalid, never "legacy direct". The converse holds too: an ordinary host id can never
+  // carry a tunnel profile.
+  const tunnelHost: boolean = isRustDeskTunnelHostId(host.id);
+  if (tunnelHost && storedProfile === null) {
+    return invalidPlan(host, 'E-RDSSH-PROFILE-MISSING',
+      t('ssh.sshproxyruntimepolicy.98497d', undefined, 'RustDesk 设备信息暂不可用，没有发起连接'), 'profile');
+  }
+  if (!tunnelHost && storedProfile !== null && isRustDeskTunnelRouteType(storedProfile.route.type)) {
+    return invalidPlan(host, 'E-RDSSH-PROFILE-HOST',
+      t('ssh.sshproxyruntimepolicy.fced4d', undefined, 'RustDesk 连接方式只能用于经 RustDesk 的主机'), 'profile');
+  }
   const source: SshProxyRuntimeSource = storedProfile === null ? 'legacy' : 'profile';
   const legacyInput: SshLegacyRemoteHostInput = {
     id: host.id,
@@ -99,18 +118,18 @@ export function resolveSshProxyRuntimePlan(host: RemoteHost,
     ? mapLegacyRemoteHostToSshProxyProfile(legacyInput) : storedProfile;
   if (candidate === null) {
     return invalidPlan(host, 'E-SSH-PROXY-RUNTIME-PROFILE',
-      'SSH 连接方式无效，请重新保存主机', source);
+      t('ssh.sshproxyruntimepolicy.5c78b0', undefined, 'SSH 连接方式无效，请重新保存主机'), source);
   }
   const validation = validateSshProxyProfile(candidate);
   if (!validation.valid || validation.profile === null) {
     return invalidPlan(host, validation.code || 'E-SSH-PROXY-RUNTIME-PROFILE',
-      validation.message || 'SSH 连接方式无效', source);
+      validation.message || t('ssh.sshproxyruntimepolicy.13692c', undefined, 'SSH 连接方式无效'), source);
   }
   const profile: SshProxyProfileV1 = validation.profile;
   if (profile.hostId !== host.id || profile.route.endpointHost !== host.host.trim() ||
     profile.route.endpointPort !== host.port) {
     return invalidPlan(host, 'E-SSH-PROXY-RUNTIME-ENDPOINT',
-      'SSH 主机地址已变化，请重新保存连接方式', source);
+      t('ssh.sshproxyruntimepolicy.b75868', undefined, 'SSH 主机地址已变化，请重新保存连接方式'), source);
   }
   const hopKeyIds: string[] = profile.hopMetadata === undefined ? [] :
     profile.hopMetadata.map((item): string => item.keyId);
@@ -132,6 +151,9 @@ export function sshProxyRuntimeNeedsTerminalSecrets(plan: SshProxyRuntimePlan): 
   if (!plan.valid) { return false; }
   if ((plan.route.type === 'http_connect' || plan.route.type === 'socks5') &&
     plan.proxyAuthRequired) { return true; }
+  // A tunnel needs the RustDesk device password (and server key/token) beside the SSH credentials, unless the
+  // device is asked to approve instead. Missing secrets must not pass as "none needed".
+  if (isRustDeskTunnelRouteType(plan.route.type)) { return true; }
   if (plan.route.type !== 'ssh_jump') { return false; }
   for (let index: number = 0; index < plan.route.hops.length; index++) {
     if (plan.route.hops[index].authMethod === 'password' ||

@@ -1,3 +1,4 @@
+import { t } from './i18n/I18nService';
 export type RemoteCursorStyle = 'circle' | 'arrow';
 export type RemoteCursorRenderMode = 'none' | 'circle' | 'arrow';
 
@@ -9,6 +10,21 @@ export const REMOTE_CURSOR_MAX_EDGE_VP: number = 48;
 export const REMOTE_NATIVE_POINTER_SCALE: number = 1.5;
 export const REMOTE_NATIVE_POINTER_MAX_EDGE_PX: number = 64;
 
+/** The protocols with their own touchpad pointer choice. An RDP-like session that is neither of the others is RDP. */
+export type RemoteCursorProtocol = 'rdp' | 'rustdesk' | 'vnc' | 'moonlight';
+export const REMOTE_CURSOR_STYLE_KEY_LEGACY: string = 'virtualMouseStyle';
+export const REMOTE_CURSOR_STYLE_KEY_RDP: string = 'virtualMouseStyleRdp';
+export const REMOTE_CURSOR_STYLE_KEY_RUSTDESK: string = 'virtualMouseStyleRustDesk';
+export const REMOTE_CURSOR_STYLE_KEY_VNC: string = 'virtualMouseStyleVnc';
+export const REMOTE_CURSOR_STYLE_KEY_MOONLIGHT: string = 'virtualMouseStyleMoonlight';
+
+export function remoteCursorStyleKey(protocol: RemoteCursorProtocol): string {
+  if (protocol === 'rdp') { return REMOTE_CURSOR_STYLE_KEY_RDP; }
+  if (protocol === 'rustdesk') { return REMOTE_CURSOR_STYLE_KEY_RUSTDESK; }
+  if (protocol === 'vnc') { return REMOTE_CURSOR_STYLE_KEY_VNC; }
+  return REMOTE_CURSOR_STYLE_KEY_MOONLIGHT;
+}
+
 export function remoteCursorSnapshotChanged(previousX: number, previousY: number,
   previousReady: boolean, nextX: number, nextY: number, nextReady: boolean): boolean {
   return previousX !== nextX || previousY !== nextY || previousReady !== nextReady;
@@ -16,6 +32,36 @@ export function remoteCursorSnapshotChanged(previousX: number, previousY: number
 
 export function normalizeRemoteCursorStyle(value: string | undefined): RemoteCursorStyle {
   return value === 'arrow' ? 'arrow' : 'circle';
+}
+
+/**
+ * One line for the settings section: one word when every protocol agrees, as it does right after an update (each
+ * protocol starts from the single choice saved before).
+ */
+export function remoteCursorStylesSummary(rdp: string, rustDesk: string, vnc: string, moonlight: string): string {
+  const first: RemoteCursorStyle = normalizeRemoteCursorStyle(rdp);
+  const same: boolean = first === normalizeRemoteCursorStyle(rustDesk) &&
+    first === normalizeRemoteCursorStyle(vnc) && first === normalizeRemoteCursorStyle(moonlight);
+  if (!same) {
+    return t('common.remotecursorstylepolicy.d687fc', undefined, '按协议设置');
+  }
+  return first === 'arrow' ? t('common.remotecursorstylepolicy.1fd952', undefined, '真实鼠标') : t('common.remotecursorstylepolicy.83388d', undefined, '圆环');
+}
+
+/**
+ * VNC touchpad pointer. An explicit choice in the VNC settings wins. 自动 follows the VNC choice in 触控板鼠标样式 like
+ * every other protocol: a server's cursor shape used to override 圆环 here.
+ */
+export function resolveVncRemoteCursorStyle(localCursorMode: string, protocolStyle: string,
+  nativeCursorReady: boolean): RemoteCursorStyle {
+  if (localCursorMode === 'arrow') { return 'arrow'; }
+  if (localCursorMode === 'circle') { return 'circle'; }
+  if (localCursorMode === 'hidden') {
+    // Keep a protocol-owned server cursor when available. Otherwise use a
+    // safe VNC-only indicator so touchpad mode never loses all feedback.
+    return nativeCursorReady ? 'arrow' : 'circle';
+  }
+  return normalizeRemoteCursorStyle(protocolStyle);
 }
 
 /**
@@ -51,6 +97,19 @@ export function shouldRenderRemoteCursorArrow(style: RemoteCursorStyle, connecte
   hasPixelMap: boolean, fallbackShape: boolean): boolean {
   return shouldRenderArrowCursor(style, connected, touchpadMode, cursorReady) &&
     nativeVisible && hasPixelMap && !fallbackShape;
+}
+
+/**
+ * RustDesk with the arrow style but no drawable protocol shape (the shape PixelMap is missing, its load
+ * failed, or the bitmap was rejected) used to draw nothing at all: the protocol arrow needs a PixelMap and
+ * the circle only covers the bootstrap shape. Draw the controller-owned symbol arrow at the remote cursor
+ * position instead. The bootstrap shape keeps its circle; a real shape, once drawable, wins.
+ */
+export function shouldRenderRemoteCursorLocalArrowFallback(style: RemoteCursorStyle, connected: boolean,
+  touchpadMode: boolean, cursorReady: boolean, nativeVisible: boolean,
+  hasPixelMap: boolean, fallbackShape: boolean): boolean {
+  return shouldRenderArrowCursor(style, connected, touchpadMode, cursorReady) &&
+    !fallbackShape && !(nativeVisible && hasPixelMap);
 }
 
 /**

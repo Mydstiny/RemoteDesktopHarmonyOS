@@ -130,6 +130,20 @@ export function lanLocalExtensionMayEnterPortableBackup(table: string): boolean 
   return table !== DYNAMIC_LAN_HOST_EXTENSION_TABLE;
 }
 
+const RDP_RESTRICTED_ADMIN_SECRET_EXTENSION_TABLE: string = 'rdprestrictedadminsecrets';
+
+/**
+ * Whole-table rollbacks and backup restores replay snapshots taken under the
+ * portable rules above, so they never carry device-only hosts. Neither a cloud
+ * download nor a backup can change those rows, so the current ones are kept:
+ * the dynamic host itself and a Restricted Admin secret that belongs to it.
+ */
+export function lanLocalExtensionSurvivesRestore(table: string, recordId: string,
+  dynamicHostIds: Set<string>): boolean {
+  return table === DYNAMIC_LAN_HOST_EXTENSION_TABLE ||
+    (table === RDP_RESTRICTED_ADMIN_SECRET_EXTENSION_TABLE && dynamicHostIds.has(recordId));
+}
+
 /** Restricted Admin secrets may belong to either a cloud/static or local/dynamic host. */
 export function lanRestrictedAdminSecretOwnedByScope(
   remoteHostOwned: boolean,

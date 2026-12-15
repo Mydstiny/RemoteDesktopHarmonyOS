@@ -5,7 +5,7 @@ export type PlatformCloudIdentityProofState =
   'verified' | 'permission_denied' | 'not_logged_in' |
   'identity_unavailable' | 'identity_mismatch' |
   'permission_dialog_blocked' | 'permission_unavailable' |
-  'platform_error';
+  'permission_not_requested' | 'platform_error';
 
 export type PlatformCloudPermissionRequestDecision =
   'granted' | 'denied' | 'retryable_dialog' | 'retryable';

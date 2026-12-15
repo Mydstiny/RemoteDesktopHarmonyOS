@@ -2,7 +2,8 @@ import { cryptoFramework } from '@kit.CryptoArchitectureKit';
 import { util } from '@kit.ArkTS';
 import {
   CloudAccountBinding,
-  CloudAccountBindingState
+  CloudAccountBindingState,
+  CloudIdentityVerification
 } from './CloudLifecycleSafetyPolicy';
 import {
   PlatformCloudIdentityProof,
@@ -24,6 +25,11 @@ export interface AccountScopeToken {
   schemaRevision: number;
   selectionRevision: number;
   platformIdentityFingerprint: string;
+  /**
+   * Optional for tokens built before the account-kit mode existed; the helper
+   * below infers `platform` from a 64-character fingerprint.
+   */
+  identityVerification?: CloudIdentityVerification;
 }
 
 /**
@@ -38,7 +44,7 @@ export interface AccountSessionLease {
   storeInstanceId: number;
 }
 
-const DEVICE_LOCAL_OWNER_SCOPE_ID: string = 'device-local';
+export const DEVICE_LOCAL_OWNER_SCOPE_ID: string = 'device-local';
 const DEVICE_LOCAL_STORE_IDENTITY: string = 'remotedesktop_device_local.db';
 /**
  * Platform cloud binding requires the RDB store id (StoreConfig.name without
@@ -62,6 +68,8 @@ function sha256Hex(value: string): string {
   return hex;
 }
 
+const cryptoParamIdCache: Map<string, string> = new Map<string, string>();
+
 export function cryptoParamCloudRecordId(
   ownerScopeId: string,
   key: string
@@ -69,9 +77,16 @@ export function cryptoParamCloudRecordId(
   const owner: string = ownerScopeId.trim();
   const logicalKey: string = key.trim();
   if (owner.length === 0 || logicalKey.length === 0) { return ''; }
-  return sha256Hex(
+  // Pure in (owner, key) and read on every crypto-parameter lookup; hashing each time showed up at startup.
+  const cacheKey: string = owner + '\n' + logicalKey;
+  const cached: string | undefined = cryptoParamIdCache.get(cacheKey);
+  if (cached !== undefined) { return cached; }
+  const id: string = sha256Hex(
     'RemoteDeskHarmonyOS:cryptoparams:v2:' + owner + ':' + logicalKey)
     .slice(0, 32);
+  if (cryptoParamIdCache.size >= 64) { cryptoParamIdCache.clear(); }
+  cryptoParamIdCache.set(cacheKey, id);
+  return id;
 }
 
 export function legacyScopedCryptoParamRecordId(
@@ -115,6 +130,20 @@ export function accountStoreIdentity(ownerScopeId: string): string {
   return 'remotedesktop_' + normalized + '.db';
 }
 
+/**
+ * Dedicated D1 canonical-store archive name, intentionally distinct from
+ * 1.0.9/1.0.10 `accountStoreIdentity()` so `LegacySharedStoreMigrator` never
+ * mistakes a canonical handoff archive for a legacy account-scoped store.
+ */
+export function canonicalHandoffArchiveStoreIdentity(ownerScopeId: string): string {
+  const normalized: string = ownerScopeId.trim();
+  if (normalized === DEVICE_LOCAL_OWNER_SCOPE_ID) {
+    return 'remotedesktop_handoff_' + DEVICE_LOCAL_OWNER_SCOPE_ID + '.db';
+  }
+  if (normalized.length === 0 || normalized.indexOf('owner-') !== 0) { return ''; }
+  return 'remotedesktop_handoff_' + normalized + '.db';
+}
+
 /** The single cloud-capable physical store name (matches AGC database.name). */
 export function accountCloudStoreIdentity(): string {
   return ACCOUNT_CLOUD_STORE_IDENTITY;
@@ -130,8 +159,25 @@ export function deviceLocalScopeToken(generation: number): AccountScopeToken {
     storeIdentity: DEVICE_LOCAL_STORE_IDENTITY,
     schemaRevision: 0,
     selectionRevision: 0,
-    platformIdentityFingerprint: ''
+    platformIdentityFingerprint: '',
+    identityVerification: 'none'
   };
+}
+
+/**
+ * Resolve the identity verification carried by a token. A 64-character
+ * platform fingerprint is authoritative even when the token predates the
+ * explicit field; otherwise the recorded mode is used, and a token without
+ * either stays unverified.
+ */
+export function accountScopeIdentityVerification(
+  token: AccountScopeToken
+): CloudIdentityVerification {
+  if (token.platformIdentityFingerprint.trim().length === 64) {
+    return 'platform';
+  }
+  return token.identityVerification === undefined
+    ? 'none' : token.identityVerification;
 }
 
 export function accountScopeToken(
@@ -140,28 +186,36 @@ export function accountScopeToken(
   sessionState: AccountSessionState = 'bound',
   cloudBindingState: CloudAccountBindingState = 'validating',
   platformProof: PlatformCloudIdentityProof =
-    unavailablePlatformCloudIdentityProof()
+    unavailablePlatformCloudIdentityProof(),
+  onlineIdentityVerified: boolean = true
 ): AccountScopeToken | null {
   const ownerScopeId: string = ownerScopeIdForUnionId(unionId);
-  // Only an independently verified platform cloud identity may target the
-  // canonical cloud store. Any other account uses its local-only hashed store
-  // and stays fail-closed for cloud registration/transfer.
-  const storeIdentity: string =
-    platformCloudIdentityProofIsValid(platformProof)
-      ? ACCOUNT_CLOUD_STORE_IDENTITY
-      : accountStoreIdentity(ownerScopeId);
-  if (ownerScopeId.length === 0 || storeIdentity.length === 0) { return null; }
+  if (ownerScopeId.length === 0) { return null; }
+  // The caller passes the UnionID returned by the current Account Kit
+  // authorization, so the owner is verified even when the optional platform
+  // proof is unavailable. AGC's cloud schema binds to the canonical
+  // `remotedesktop` store id, so every verified account must open that store;
+  // a per-account hashed store can never register distributed cloud tables.
+  // The platform proof only upgrades the binding to the stronger mode.
+  //
+  // Offline restore reuses a cached UnionID. It still opens the canonical
+  // store so local data stays visible, but it deliberately records no verified
+  // cloud identity: registration waits for the next online silent login.
+  const platformVerified: boolean = onlineIdentityVerified &&
+    platformCloudIdentityProofIsValid(platformProof);
   return {
     kind: 'huawei_account',
     ownerScopeId,
     generation: Math.max(1, Math.floor(generation)),
     sessionState,
     cloudBindingState,
-    storeIdentity,
+    storeIdentity: ACCOUNT_CLOUD_STORE_IDENTITY,
     schemaRevision: 0,
     selectionRevision: 0,
     platformIdentityFingerprint:
-      platformProof.fingerprint.trim()
+      platformVerified ? platformProof.fingerprint.trim() : '',
+    identityVerification: !onlineIdentityVerified
+      ? 'none' : platformVerified ? 'platform' : 'account_kit'
   };
 }
 
@@ -195,18 +249,26 @@ export function accountLocalCompatibilityScopeToken(
     schemaRevision: 0,
     selectionRevision: requested.selectionRevision,
     platformIdentityFingerprint:
-      requested.platformIdentityFingerprint
+      requested.platformIdentityFingerprint,
+    identityVerification:
+      accountScopeIdentityVerification(requested)
   };
 }
 
 /**
  * Promotes an account scope to a cloud-capable binding only when the stable
  * UnionID returned by the current Account Kit authorization derives the exact
- * owner and physical store already carried by the scope token, and a fresh
- * independent platform distributed-account proof matches the token.
+ * owner and canonical physical store already carried by the scope token.
  *
- * The caller must pass both identities from current official API results,
- * never a cached preference or UI field. Device-local scopes can never become
+ * `account_kit` bindings are complete on their own: the owner/store/generation
+ * pin is what prevents a cloud callback from landing in another account, and
+ * the distributed-data permission is not required for `DISTRIBUTED_CLOUD`
+ * registration. `platform` bindings additionally require a fresh matching OS
+ * distributed-account proof. Any other combination stays locally usable with
+ * cloud transfer fail-closed.
+ *
+ * The caller must pass identities from current official API results, never a
+ * cached preference or UI field. Device-local scopes can never become
  * cloud-bound.
  */
 export function verifyAccountScopeCloudBinding(
@@ -218,26 +280,32 @@ export function verifyAccountScopeCloudBinding(
     ownerScopeIdForUnionId(verifiedUnionId);
   const verifiedStoreIdentity: string =
     accountCloudStoreIdentity();
+  const verification: CloudIdentityVerification =
+    accountScopeIdentityVerification(token);
+  const identityMatches: boolean =
+    verifiedOwnerScopeId.length > 0 &&
+    verifiedStoreIdentity.length > 0 &&
+    token.ownerScopeId === verifiedOwnerScopeId &&
+    token.generation > 0;
+  const canonicalStore: boolean =
+    token.storeIdentity === verifiedStoreIdentity;
   let cloudBindingState: CloudAccountBindingState = 'blocked';
   if (token.kind === 'device_local') {
     cloudBindingState = 'unbound';
-  } else if (verifiedOwnerScopeId.length > 0 &&
-    verifiedStoreIdentity.length > 0 &&
-    token.ownerScopeId === verifiedOwnerScopeId &&
-    token.storeIdentity === verifiedStoreIdentity &&
-    token.generation > 0 &&
+  } else if (identityMatches && canonicalStore &&
+    verification === 'account_kit') {
+    cloudBindingState = 'bound';
+  } else if (identityMatches && canonicalStore &&
+    verification === 'platform' &&
     platformCloudIdentityProofIsValid(platformProof) &&
     token.platformIdentityFingerprint ===
       platformProof.fingerprint) {
     cloudBindingState = 'bound';
-  } else if (verifiedOwnerScopeId.length > 0 &&
-    verifiedStoreIdentity.length > 0 &&
-    token.ownerScopeId === verifiedOwnerScopeId &&
-    (token.storeIdentity === verifiedStoreIdentity ||
-      token.storeIdentity === accountStoreIdentity(verifiedOwnerScopeId)) &&
-    token.generation > 0) {
-    // A hashed local-only store (or a canonical store without a valid proof)
-    // remains locally usable; only cloud transfer stays fail-closed.
+  } else if (identityMatches &&
+    (canonicalStore ||
+      token.storeIdentity === accountStoreIdentity(verifiedOwnerScopeId))) {
+    // A hashed local-only store (or a canonical store without a valid platform
+    // proof) remains locally usable; only cloud transfer stays fail-closed.
     cloudBindingState = 'validating';
   }
   return {
@@ -250,7 +318,8 @@ export function verifyAccountScopeCloudBinding(
     schemaRevision: token.schemaRevision,
     selectionRevision: token.selectionRevision,
     platformIdentityFingerprint:
-      token.platformIdentityFingerprint
+      token.platformIdentityFingerprint,
+    identityVerification: verification
   };
 }
 
@@ -269,6 +338,8 @@ export function accountScopeRebindSucceeded(
   if (requested.kind !== active.kind ||
     requested.ownerScopeId !== active.ownerScopeId ||
     requested.generation !== active.generation ||
+    accountScopeIdentityVerification(requested) !==
+      accountScopeIdentityVerification(active) ||
     requested.platformIdentityFingerprint !==
       active.platformIdentityFingerprint) {
     return false;
@@ -324,6 +395,8 @@ export function cloudAccountBindingForScope(token: AccountScopeToken): CloudAcco
     storeIdentity: token.storeIdentity,
     generation: token.generation,
     platformIdentityFingerprint:
-      token.platformIdentityFingerprint
+      token.platformIdentityFingerprint,
+    identityVerification:
+      accountScopeIdentityVerification(token)
   };
 }

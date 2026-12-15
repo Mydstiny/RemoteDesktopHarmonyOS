@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstring>
 
 const char* RdpGfxWireCodecName(uint32_t codecId) {
     switch (static_cast<RdpGfxWireCodecId>(codecId)) {
@@ -18,6 +19,10 @@ const char* RdpGfxWireCodecName(uint32_t codecId) {
         case RdpGfxWireCodecId::Avc444v2: return "avc444v2";
         default: return "unknown";
     }
+}
+
+bool RdpSurfaceBitsIsClassicRemoteFx(uint32_t codecId) {
+    return codecId == kRdpSurfaceBitsCodecRemoteFx || codecId == kRdpSurfaceBitsCodecImageRemoteFx;
 }
 
 bool RdpGfxCapsAllowAvc(uint32_t version, uint32_t flags) {
@@ -54,11 +59,38 @@ const char* RdpGfxCapsVersionName(uint32_t version) {
     }
 }
 
-RdpGfxWireEvidence::RdpGfxWireEvidence() {
-    for (auto& slot : codecCommands_) {
-        slot.store(0, std::memory_order_relaxed);
+void RdpGfxWireEvidence::AtomicCounters::clear() {
+    commands.store(0, std::memory_order_relaxed);
+    bytes.store(0, std::memory_order_relaxed);
+    decodeUs.store(0, std::memory_order_relaxed);
+    decodeMaxUs.store(0, std::memory_order_relaxed);
+    failures.store(0, std::memory_order_relaxed);
+}
+
+void RdpGfxWireEvidence::AtomicCounters::add(uint32_t payloadBytes, uint64_t elapsedUs, bool ok) {
+    commands.fetch_add(1, std::memory_order_relaxed);
+    bytes.fetch_add(payloadBytes, std::memory_order_relaxed);
+    decodeUs.fetch_add(elapsedUs, std::memory_order_relaxed);
+    uint64_t seen = decodeMaxUs.load(std::memory_order_relaxed);
+    while (elapsedUs > seen &&
+           !decodeMaxUs.compare_exchange_weak(seen, elapsedUs, std::memory_order_relaxed)) {
+    }
+    if (!ok) {
+        failures.fetch_add(1, std::memory_order_relaxed);
     }
 }
+
+RdpGfxCodecCounters RdpGfxWireEvidence::AtomicCounters::load() const {
+    RdpGfxCodecCounters result;
+    result.commands = commands.load(std::memory_order_relaxed);
+    result.bytes = bytes.load(std::memory_order_relaxed);
+    result.decodeUs = decodeUs.load(std::memory_order_relaxed);
+    result.decodeMaxUs = decodeMaxUs.load(std::memory_order_relaxed);
+    result.failures = failures.load(std::memory_order_relaxed);
+    return result;
+}
+
+RdpGfxWireEvidence::RdpGfxWireEvidence() = default;
 
 void RdpGfxWireEvidence::reset(const RdpGfxRequestedSettings& requested) {
     {
@@ -71,9 +103,11 @@ void RdpGfxWireEvidence::reset(const RdpGfxRequestedSettings& requested) {
     capsConfirmedVersion_.store(0, std::memory_order_relaxed);
     capsConfirmedFlags_.store(0, std::memory_order_relaxed);
     surfaceCommandBytes_.store(0, std::memory_order_relaxed);
-    unknownCodecCommands_.store(0, std::memory_order_relaxed);
-    for (auto& slot : codecCommands_) {
-        slot.store(0, std::memory_order_relaxed);
+    surfaceBitsOtherCommands_.store(0, std::memory_order_relaxed);
+    unknown_.clear();
+    classic_.clear();
+    for (auto& slot : codecs_) {
+        slot.clear();
     }
     capsConfirmed_.store(false, std::memory_order_release);
 }
@@ -90,12 +124,22 @@ void RdpGfxWireEvidence::recordCapsConfirm(uint32_t version, uint32_t flags) {
     capsConfirmed_.store(true, std::memory_order_release);
 }
 
-void RdpGfxWireEvidence::recordSurfaceCommand(uint32_t codecId, uint32_t payloadBytes) {
+void RdpGfxWireEvidence::recordSurfaceCommand(uint32_t codecId, uint32_t payloadBytes,
+                                              uint64_t decodeUs, bool ok) {
     surfaceCommandBytes_.fetch_add(payloadBytes, std::memory_order_relaxed);
     if (codecId < kRdpGfxCodecSlots) {
-        codecCommands_[codecId].fetch_add(1, std::memory_order_relaxed);
+        codecs_[codecId].add(payloadBytes, decodeUs, ok);
     } else {
-        unknownCodecCommands_.fetch_add(1, std::memory_order_relaxed);
+        unknown_.add(payloadBytes, decodeUs, ok);
+    }
+}
+
+void RdpGfxWireEvidence::recordSurfaceBits(bool remoteFx, uint32_t payloadBytes,
+                                           uint64_t decodeUs, bool ok) {
+    if (remoteFx) {
+        classic_.add(payloadBytes, decodeUs, ok);
+    } else {
+        surfaceBitsOtherCommands_.fetch_add(1, std::memory_order_relaxed);
     }
 }
 
@@ -114,26 +158,80 @@ RdpGfxWireEvidenceSnapshot RdpGfxWireEvidence::snapshot() const {
     result.capsAdvertisedCount = capsAdvertisedCount_.load(std::memory_order_relaxed);
     result.capsAdvertisedMaxVersion = capsAdvertisedMaxVersion_.load(std::memory_order_relaxed);
     result.surfaceCommandBytes = surfaceCommandBytes_.load(std::memory_order_relaxed);
-    result.unknownCodecCommands = unknownCodecCommands_.load(std::memory_order_relaxed);
-    result.surfaceCommands = result.unknownCodecCommands;
+    result.surfaceBitsOtherCommands = surfaceBitsOtherCommands_.load(std::memory_order_relaxed);
+
+    auto accumulate = [&result](const RdpGfxCodecCounters& counters) {
+        result.decodeUs += counters.decodeUs;
+        result.decodeFailures += counters.failures;
+        if (counters.decodeMaxUs > result.decodeMaxUs) {
+            result.decodeMaxUs = counters.decodeMaxUs;
+        }
+    };
+    // Ids without a catalog name and ids beyond the table share one "unknown"
+    // row, so exported names never repeat.
+    RdpGfxCodecEntry unknownEntry;
+    unknownEntry.counters = unknown_.load();
+    result.unknownCodecCommands = unknownEntry.counters.commands;
+    result.surfaceCommands = unknownEntry.counters.commands;
+    accumulate(unknownEntry.counters);
     for (uint32_t codec = 0; codec < kRdpGfxCodecSlots; ++codec) {
-        const uint64_t count = codecCommands_[codec].load(std::memory_order_relaxed);
-        if (count == 0) {
+        const RdpGfxCodecCounters counters = codecs_[codec].load();
+        if (counters.commands == 0) {
             continue;
         }
-        result.surfaceCommands += count;
+        result.surfaceCommands += counters.commands;
         result.codecMask |= (1u << codec);
+        accumulate(counters);
         if (codec == static_cast<uint32_t>(RdpGfxWireCodecId::Avc420) ||
             codec == static_cast<uint32_t>(RdpGfxWireCodecId::Avc444) ||
             codec == static_cast<uint32_t>(RdpGfxWireCodecId::Avc444v2)) {
-            result.avcSurfaceCommands += count;
+            result.avcSurfaceCommands += counters.commands;
         }
-        if (count > result.dominantCodecCommands) {
-            result.dominantCodecCommands = count;
+        if (codec == static_cast<uint32_t>(RdpGfxWireCodecId::CaProgressiveV2)) {
+            result.progressiveV2Commands = counters.commands;
+        }
+        if (counters.commands > result.dominantCodecCommands) {
+            result.dominantCodecCommands = counters.commands;
             result.dominantCodecId = codec;
         }
+        const char* name = RdpGfxWireCodecName(codec);
+        if (std::strcmp(name, "unknown") == 0) {
+            unknownEntry.counters.commands += counters.commands;
+            unknownEntry.counters.bytes += counters.bytes;
+            unknownEntry.counters.decodeUs += counters.decodeUs;
+            unknownEntry.counters.failures += counters.failures;
+            if (counters.decodeMaxUs > unknownEntry.counters.decodeMaxUs) {
+                unknownEntry.counters.decodeMaxUs = counters.decodeMaxUs;
+            }
+            continue;
+        }
+        RdpGfxCodecEntry entry;
+        entry.name = name;
+        entry.counters = counters;
+        result.codecs.push_back(entry);
+    }
+    if (unknownEntry.counters.commands > 0) {
+        result.codecs.push_back(unknownEntry);
+    }
+
+    result.classicRemoteFx = classic_.load();
+    if (result.classicRemoteFx.commands > 0) {
+        result.codecMask |= kRdpWireMaskClassicRemoteFx;
+        accumulate(result.classicRemoteFx);
+        RdpGfxCodecEntry entry;
+        entry.name = kRdpClassicRemoteFxName;
+        entry.counters = result.classicRemoteFx;
+        result.codecs.push_back(entry);
     }
     return result;
+}
+
+const char* RdpGfxDominantWireCodecName(const RdpGfxWireEvidenceSnapshot& snapshot) {
+    if (snapshot.classicRemoteFx.commands > snapshot.dominantCodecCommands) {
+        return kRdpClassicRemoteFxName;
+    }
+    return snapshot.dominantCodecId < kRdpGfxCodecSlots ?
+        RdpGfxWireCodecName(snapshot.dominantCodecId) : "none";
 }
 
 void RdpScopedGfxFallback::mark(const std::string& scope, const char* reason) {

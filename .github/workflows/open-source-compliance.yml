@@ -14,10 +14,18 @@ jobs:
   open-source-compliance:
     runs-on: windows-latest
     steps:
+      # Dependency provenance pins exact repository bytes, including source keys and wrapper files.
+      - name: Preserve Git blob bytes on the Windows runner
+        shell: pwsh
+        run: git config --global core.autocrlf false
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
           submodules: false
+      - name: Verify test registration and localizations
+        run: |
+          node scripts/tests/test_unit_test_registration.cjs --self-test
+          node scripts/i18n/check_i18n.mjs
       - name: Verify licenses, provenance, SBOM, and secrets
         shell: pwsh
         run: |

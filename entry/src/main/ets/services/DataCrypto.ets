@@ -29,7 +29,44 @@ import {
   classifyCryptoEnvelope,
   cryptoEnvelopeIsProtected
 } from './CryptoEnvelopePolicy';
+import {
+  CRYPTO_CHANGE_LOCKED_OUT,
+  CRYPTO_CONTRACT_WRONG_PASSWORD,
+  CRYPTO_MIGRATION_IDLE_WAIT_MS,
+  CRYPTO_REASON_ALREADY_CONFIGURED,
+  CRYPTO_REASON_LIFECYCLE,
+  CRYPTO_REASON_RECORDS_SKIPPED,
+  CRYPTO_REASON_SCOPE_CHANGED,
+  CRYPTO_REASON_STORE_UNAVAILABLE,
+  CRYPTO_REASON_SYNC_NOT_QUIET,
+  CRYPTO_REASON_TRANSACTION_ROLLED_BACK,
+  CRYPTO_REASON_UNKNOWN_ENVELOPE,
+  CRYPTO_UNLOCK_METHOD_DEVICE_KEY,
+  CRYPTO_UNLOCK_METHOD_PASSWORD,
+  CRYPTO_USER_OPERATION_QUIESCE_MS,
+  cryptoCodedError,
+  cryptoFailureReasonFromError,
+  recordCryptoOperation,
+  recordCryptoUnlock
+} from './CryptoDiagnosticEvents';
 import { masterPasswordValueAcceptable } from './MasterPasswordPolicy';
+import {
+  CRYPTO_UNLOCK_ATTEMPT_LIMIT, CRYPTO_UNLOCK_INITIAL_DELAY_MS, CryptoUnlockAttemptBudget,
+  CryptoUnlockAttemptPersistence, CryptoUnlockAttemptResult
+} from './CryptoUnlockAttemptBudget';
+import {
+  CRYPTO_KDF_ITERATIONS_INVALID,
+  CryptoUnlockOutcome,
+  CryptoUnlockStatus,
+  cryptoKdfIterations,
+  cryptoUnlockOutcome
+} from './CryptoUnlockPolicy';
+import {
+  cryptoContractParamsEqual,
+  CryptoPasswordRotation,
+  nextCryptoKeyVersion
+} from './CryptoContractPolicy';
+import { t } from './i18n/I18nService';
 
 const TAG = 'DataCrypto';
 const DOMAIN = 0x0011;
@@ -41,8 +78,14 @@ const DOMAIN = 0x0011;
 export interface CryptoCloudStore {
   readCryptoParam(key: string, lease: AccountSessionLease | null): string;
   beginExclusiveCryptoLifecycle(
-    lease: AccountSessionLease | null
+    lease: AccountSessionLease | null,
+    timeoutMs?: number
   ): Promise<boolean>;
+  waitForCloudSyncIdle(
+    lease: AccountSessionLease | null, timeoutMs: number
+  ): Promise<boolean>;
+  cryptoMigrationPending(lease: AccountSessionLease | null): boolean;
+  lastCryptoMigrationSkippedRecords(): number;
   endExclusiveCryptoLifecycle(
     lease: AccountSessionLease | null
   ): boolean;
@@ -68,6 +111,27 @@ export interface CryptoCloudStore {
   migrateAllDataToScopedV3(
     crypto: DataCrypto,
     lease: AccountSessionLease | null
+  ): number;
+  cryptoContractInConflict(): boolean;
+  cryptoContractConflictParams(): Record<string, string> | null;
+  adoptCloudCryptoContract(lease: AccountSessionLease | null, stageId?: string): boolean;
+  moveDataToCloudCryptoContract(
+    crypto: DataCrypto,
+    lease: AccountSessionLease | null,
+    clearUndecryptable: boolean,
+    newKey: Uint8Array,
+    installKey: () => void,
+    stageId?: string
+  ): number;
+  resyncCloudAfterCryptoContractChange(pushFirst: boolean): void;
+  changeMasterPasswordCryptoV3(
+    crypto: DataCrypto,
+    lease: AccountSessionLease | null,
+    rotation: CryptoPasswordRotation,
+    newKey: Uint8Array,
+    clearUndecryptable: boolean,
+    installKey: () => void,
+    stageId: string
   ): number;
 }
 
@@ -107,8 +171,8 @@ export class DataCrypto {
   readonly CURRENT_VERSION: number = 1;
   readonly ENCRYPTED_PREFIX: string = '1:';
   readonly VERIFY_CONTEXT: string = 'remotedesktop-verify-v1';
-  readonly MAX_ATTEMPTS: number = 5;
-  readonly LOCK_DURATION_MS: number = 30000;
+  readonly MAX_ATTEMPTS: number = CRYPTO_UNLOCK_ATTEMPT_LIMIT;
+  readonly LOCK_DURATION_MS: number = CRYPTO_UNLOCK_INITIAL_DELAY_MS;
   readonly LEGACY_VNC_CRYPTO_VERSION: number = 2;
   readonly LEGACY_VNC_ENVELOPE_VERSION: number = 2;
   readonly LEGACY_VNC_KEY_VERSION: number = 1;
@@ -124,12 +188,16 @@ export class DataCrypto {
 
   // 状态
   private dek: Uint8Array | null = null; // 内存中的 DEK
+  private importedDek: cryptoFramework.SymKey | null = null;
+  private static base64Helper: util.Base64Helper | null = null;
+  private static textEncoder: util.TextEncoder | null = null;
   private ready: boolean = false;
-  private attemptCount: number = 0;
-  private lockUntil: number = 0;
+  private installedVerifier: string = '';
+  private readonly unlockBudget: CryptoUnlockAttemptBudget = new CryptoUnlockAttemptBudget();
   private scopeLease: AccountSessionLease | null = null;
   private cryptoGeneration: number = 0;
   private pendingCryptoTasks: number = 0;
+  private kdfInFlight: boolean = false;
 
   // CloudStore 引用 (由 init 设置)
   private cloudStore: Object | null = null;
@@ -149,6 +217,21 @@ export class DataCrypto {
   // ============================================================
 
   /** DEK 是否已就绪 (已解锁) */
+  /** Separates a failing cipher from damaged data. */
+  cipherIsHealthy(): boolean {
+    try {
+      const probe: string = 'probe';
+      return this.decryptScoped('probe', 'probe', 'probe', 'probe',
+        this.encryptScoped('probe', 'probe', 'probe', 'probe', probe, 0), 0) === probe;
+    } catch (_e) {
+      return false;
+    }
+  }
+
+  keyInstalledForVerifier(verifier: string): boolean {
+    return this.ready && this.installedVerifier === verifier;
+  }
+
   isReady(): boolean {
     return this.ready && this.dek !== null;
   }
@@ -167,8 +250,9 @@ export class DataCrypto {
    * 初始化 — 注入 CloudStore 引用
    * @param cloudStore CloudStore 实例 (需要 getStore/setStore 方法)
    */
-  init(cloudStore: Object, lease?: AccountSessionLease): void {
+  init(cloudStore: Object, lease?: AccountSessionLease, attemptPersistence?: CryptoUnlockAttemptPersistence): void {
     this.cloudStore = cloudStore;
+    if (attemptPersistence !== undefined) { this.unlockBudget.setPersistence(attemptPersistence); }
     if (lease !== undefined) { this.bindScope(lease); }
   }
 
@@ -176,8 +260,7 @@ export class DataCrypto {
     if (accountSessionLeaseEquals(this.scopeLease, lease)) { return; }
     this.invalidateCryptoOperations();
     this.scopeLease = cloneAccountSessionLease(lease);
-    this.attemptCount = 0;
-    this.lockUntil = 0;
+    this.unlockBudget.bindOwner(lease.ownerScopeId);
   }
 
   async prepareScopeTransition(timeoutMs: number = 10000): Promise<boolean> {
@@ -205,15 +288,23 @@ export class DataCrypto {
    * transition invalidates every generation captured before it. */
   stateGeneration(): number { return this.cryptoGeneration; }
 
+  /** Rejects outstanding user-authorized derivations when their UI goes to the background. */
+  invalidatePendingCryptoOperations(): void {
+    this.cryptoGeneration++;
+  }
+
   /**
    * 设置主密码 (首次使用)
    * 生成随机盐, PBKDF2 派生 DEK, 计算验证器, 存储到 cloudPrefs
+   * @returns 已加密的记录数
    */
-  async setMasterPassword(password: string): Promise<void> {
+  async setMasterPassword(password: string): Promise<number> {
     if (!masterPasswordValueAcceptable(password)) {
-      throw new Error('[DataCrypto] 主密码不能为空');
+      throw new Error(t('keyvault_crypto.datacrypto.f0a960', undefined, '[DataCrypto] 主密码不能为空'));
     }
 
+    const startedAt: number = Date.now();
+    recordCryptoOperation('crypto_enable', 'started');
     const operationGeneration: number = this.beginCryptoOperation();
     const operationLease: AccountSessionLease | null = this.scopeLease === null
       ? null : cloneAccountSessionLease(this.scopeLease);
@@ -224,20 +315,21 @@ export class DataCrypto {
     const cryptoStore = this.cloudStore as CryptoCloudStore;
     try {
       if (!cryptoStore) {
-        throw new Error('[DataCrypto] 数据存储尚未初始化');
+        throw cryptoCodedError(CRYPTO_REASON_STORE_UNAVAILABLE, t('keyvault_crypto.datacrypto.7972f0', undefined, '[DataCrypto] 数据存储尚未初始化'));
       }
       exclusiveLifecycleAcquired =
-        await cryptoStore.beginExclusiveCryptoLifecycle(operationLease);
+        await cryptoStore.beginExclusiveCryptoLifecycle(
+          operationLease, CRYPTO_USER_OPERATION_QUIESCE_MS);
       if (!exclusiveLifecycleAcquired) {
-        throw new Error('[DataCrypto] 无法等待云同步进入安全静默状态');
+        throw cryptoCodedError(CRYPTO_REASON_SYNC_NOT_QUIET, t('keyvault_crypto.datacrypto.a6a9ab', undefined, '[DataCrypto] 无法等待云同步进入安全静默状态'));
       }
       if (this.isSetupComplete()) {
-        throw new Error('[DataCrypto] 加密已经配置，不能覆盖现有密钥');
+        throw cryptoCodedError(CRYPTO_REASON_ALREADY_CONFIGURED, t('keyvault_crypto.datacrypto.a62d18', undefined, '[DataCrypto] 加密已经配置，不能覆盖现有密钥'));
       }
       lifecycleTransactionId =
         cryptoStore.beginCryptoConfiguration(operationLease);
       if (lifecycleTransactionId === '') {
-        throw new Error('[DataCrypto] 加密生命周期不允许开始配置');
+        throw cryptoCodedError(CRYPTO_REASON_LIFECYCLE, t('keyvault_crypto.datacrypto.2fdee5', undefined, '[DataCrypto] 加密生命周期不允许开始配置'));
       }
       // 1. 生成随机盐
       const salt = this.generateRandomSync(this.SALT_LENGTH);
@@ -245,7 +337,7 @@ export class DataCrypto {
       // 2. PBKDF2 派生 DEK
       candidateDek = await this.deriveKey(password, salt);
       if (!this.cryptoOperationIsCurrent(operationGeneration, operationLease)) {
-        throw new Error('[DataCrypto] 账号作用域已变更');
+        throw cryptoCodedError(CRYPTO_REASON_SCOPE_CHANGED, t('keyvault_crypto.datacrypto.293d78', undefined, '[DataCrypto] 账号作用域已变更'));
       }
 
       // 3. HMAC 计算验证器
@@ -254,7 +346,7 @@ export class DataCrypto {
         this.verifierContext(
           this.VERIFIER_VERSION, this.SCOPED_KEY_VERSION));
       if (!this.cryptoOperationIsCurrent(operationGeneration, operationLease)) {
-        throw new Error('[DataCrypto] 账号作用域已变更');
+        throw cryptoCodedError(CRYPTO_REASON_SCOPE_CHANGED, t('keyvault_crypto.datacrypto.293d78', undefined, '[DataCrypto] 账号作用域已变更'));
       }
 
       // 4. 存储盐值和验证器 -> 云端 (通过 insertSync 触发云同步)
@@ -265,7 +357,8 @@ export class DataCrypto {
       // transaction. A failed transaction removes it again in the catch/finally
       // path, so encrypted rows can never commit without their matching KDF
       // metadata.
-      this.dek = candidateDek;
+      this.replaceDek(candidateDek);
+      this.installedVerifier = verifierB64;
       this.ready = true;
       const migrated: number =
         cryptoStore.configureCryptoV3(
@@ -280,25 +373,29 @@ export class DataCrypto {
           operationLease
         );
       if (migrated < 0) {
-        this.dek = null;
+        this.replaceDek(null);
         this.ready = false;
-        throw new Error('[DataCrypto] 加密参数与业务数据原子迁移失败');
+        throw cryptoCodedError(CRYPTO_REASON_TRANSACTION_ROLLED_BACK, t('keyvault_crypto.datacrypto.7a709f', undefined, '[DataCrypto] 加密参数与业务数据原子迁移失败'));
       }
       if (!this.cryptoOperationIsCurrent(operationGeneration, operationLease)) {
-        throw new Error('[DataCrypto] 账号作用域已变更');
+        throw cryptoCodedError(CRYPTO_REASON_SCOPE_CHANGED, t('keyvault_crypto.datacrypto.293d78', undefined, '[DataCrypto] 账号作用域已变更'));
       }
 
       // 5. 缓存 DEK
-      this.dek = candidateDek;
+      this.replaceDek(candidateDek);
+      this.installedVerifier = verifierB64;
       installed = true;
       this.ready = true;
-      this.attemptCount = 0;
+      this.unlockBudget.clear();
       this.notifyStateChange();
+      recordCryptoOperation('crypto_enable', 'succeeded', 0,
+        Date.now() - startedAt, migrated);
 
       hilog.info(DOMAIN, TAG, '主密码已设置, DEK 已派生');
+      return migrated;
     } catch (err) {
       if (!installed && this.dek === candidateDek) {
-        this.dek = null;
+        this.replaceDek(null);
         this.ready = false;
       }
       const detail: string = DataCrypto.errDetail(err);
@@ -306,8 +403,10 @@ export class DataCrypto {
         cryptoStore.abortCryptoLifecycle(
           lifecycleTransactionId, operationLease, detail);
       }
+      recordCryptoOperation('crypto_enable', 'failed',
+        cryptoFailureReasonFromError(err as Object), Date.now() - startedAt);
       hilog.error(DOMAIN, TAG, "[setMasterPassword] 失败: " + detail);
-      throw new Error('设置主密码失败: ' + detail);
+      throw new Error(t('keyvault_crypto.datacrypto.5f0a24', undefined, '设置主密码失败: ') + detail);
     } finally {
       if (!installed && candidateDek !== null) { candidateDek.fill(0); }
       if (exclusiveLifecycleAcquired &&
@@ -321,15 +420,28 @@ export class DataCrypto {
 
   /**
    * 解锁 (每次启动或恢复前台时调用)
-   * 从 cloudPrefs 读取盐值和验证器, PBKDF2 派生 DEK 并验证
-   * @returns true=解锁成功, false=密码错误
+   * @returns true=解锁成功；需要失败原因时用 unlockDetailed()
    */
   async unlock(password: string): Promise<boolean> {
-    // 检查是否被锁定
-    if (this.isLocked()) {
-      const remaining = Math.ceil((this.lockUntil - Date.now()) / 1000);
+    return (await this.unlockDetailed(password)).status === 'ok';
+  }
+
+  /**
+   * 从 cloudPrefs 读取盐值和验证器, PBKDF2 派生 DEK 并验证。
+   * 返回具体原因：密码错误、尝试过多、参数缺失与操作被作用域切换取消不再共用“密码错误”。
+   */
+  async unlockDetailed(password: string): Promise<CryptoUnlockOutcome> {
+    const startedAt: number = Date.now();
+    const outcome: CryptoUnlockOutcome = await this.unlockWithPassword(password);
+    recordCryptoUnlock(outcome.status, CRYPTO_UNLOCK_METHOD_PASSWORD, Date.now() - startedAt);
+    return outcome;
+  }
+
+  private async unlockWithPassword(password: string): Promise<CryptoUnlockOutcome> {
+    const remaining: number = this.unlockBudget.remainingSeconds();
+    if (remaining > 0) {
       hilog.warn(DOMAIN, TAG, "已锁定, 剩余 " + remaining.toString() + " 秒");
-      return false;
+      return cryptoUnlockOutcome('locked_out', 0, remaining, '');
     }
 
     const operationGeneration: number = this.beginCryptoOperation();
@@ -338,83 +450,486 @@ export class DataCrypto {
     let candidateDek: Uint8Array | null = null;
     let installed: boolean = false;
     try {
-      // 1. 读取盐值和验证器
       const params = this.getCryptoParams();
       if (!params) {
         hilog.error(DOMAIN, TAG, '未找到加密参数, 请先设置主密码');
-        return false;
+        return cryptoUnlockOutcome('params_missing', 0, 0, '');
       }
-
-      // 2. 解码
       const salt = this.base64Decode(params['salt'] as string);
-      const storedVerifier = this.base64Decode(params['verifier'] as string);
-
-      // 3. PBKDF2 派生候选 DEK
-      const storedIterations: number =
-        Number(params['kdfIterations'] || '');
-      const iterations: number =
-        Number.isFinite(storedIterations) && storedIterations >= 100000
-          ? Math.floor(storedIterations)
-          : this.LEGACY_PBKDF2_ITERATIONS;
+      const iterations: number = cryptoKdfIterations(
+        params['kdfIterations'] || '', this.LEGACY_PBKDF2_ITERATIONS, params['kdfVersion'] || '');
+      if (iterations === CRYPTO_KDF_ITERATIONS_INVALID) {
+        return cryptoUnlockOutcome('params_invalid', 0, 0, '');
+      }
       candidateDek = await this.deriveKey(password, salt, iterations);
       if (!this.cryptoOperationIsCurrent(operationGeneration, operationLease)) {
-        return false;
+        return cryptoUnlockOutcome('stale', 0, 0, '');
       }
-
-      // 4. 计算验证器
-      const storedVerifierVersion: number =
-        Number(params['verifierVersion'] || '');
-      const storedKeyVersion: number =
-        Number(params['keyVersion'] || '');
-      const verifierVersion: number =
-        Number.isFinite(storedVerifierVersion) &&
-        storedVerifierVersion >= this.VERIFIER_VERSION
-          ? Math.floor(storedVerifierVersion) : 1;
-      const keyVersion: number =
-        Number.isFinite(storedKeyVersion) && storedKeyVersion >= 1
-          ? Math.floor(storedKeyVersion) : 1;
-      const candidateVerifier = await this.computeVerifier(
-        candidateDek,
-        this.verifierContext(verifierVersion, keyVersion));
-      if (!this.cryptoOperationIsCurrent(operationGeneration, operationLease)) {
-        return false;
-      }
-
-      // 5. 常量时间比较
-      if (this.constantTimeEqual(candidateVerifier, storedVerifier)) {
-        // 成功
-        const cryptoStore = this.cloudStore as CryptoCloudStore;
-        if (!cryptoStore ||
-          !cryptoStore.markCryptoUnlocked(operationLease)) {
-          hilog.error(DOMAIN, TAG,
-            'DEK 验证成功但生命周期状态无法持久化，拒绝解锁');
-          return false;
-        }
-        this.dek = candidateDek;
+      const verified: CryptoUnlockStatus = await this.verifyAndInstall(
+        candidateDek, params, operationGeneration, operationLease);
+      if (verified === 'ok') {
         installed = true;
-        this.ready = true;
-        this.attemptCount = 0;
-        this.notifyStateChange();
-        hilog.info(DOMAIN, TAG, 'DEK 解锁成功');
-        return true;
-      } else {
-        // 失败
-        this.attemptCount++;
-        const remaining = this.MAX_ATTEMPTS - this.attemptCount;
-        hilog.warn(DOMAIN, TAG, "密码验证失败, 剩余尝试: " + remaining.toString());
-        if (this.attemptCount >= this.MAX_ATTEMPTS) {
-          this.lockUntil = Date.now() + this.LOCK_DURATION_MS;
-          hilog.error(DOMAIN, TAG, "已锁定 " + (this.LOCK_DURATION_MS / 1000).toString() + " 秒");
-        }
-        return false;
+        return cryptoUnlockOutcome('ok', 0, 0, '');
       }
+      if (verified !== 'wrong_password') {
+        return cryptoUnlockOutcome(verified, 0, 0, '');
+      }
+      if (!this.cryptoOperationIsCurrent(operationGeneration, operationLease)) {
+        return cryptoUnlockOutcome('stale', 0, 0, '');
+      }
+      const budget: CryptoUnlockAttemptResult = this.unlockBudget.failed();
+      hilog.warn(DOMAIN, TAG, "密码验证失败, 剩余尝试: " + budget.remainingAttempts.toString());
+      if (budget.remainingSeconds > 0) {
+        hilog.error(DOMAIN, TAG, "已锁定 " + budget.remainingSeconds.toString() + " 秒");
+        return cryptoUnlockOutcome('locked_out', 0, budget.remainingSeconds, '');
+      }
+      return cryptoUnlockOutcome('wrong_password', budget.remainingAttempts, 0, '');
     } catch (err) {
-      hilog.error(DOMAIN, TAG, "解锁失败: " + DataCrypto.errDetail(err));
-      return false;
+      const detail: string = DataCrypto.errDetail(err);
+      hilog.error(DOMAIN, TAG, "解锁失败: " + detail);
+      return cryptoUnlockOutcome('error', 0, 0, detail);
     } finally {
       if (!installed && candidateDek !== null) { candidateDek.fill(0); }
       this.endCryptoOperation();
     }
+  }
+
+  /**
+   * Resolves a parameter conflict with the cloud's password. moveLocalData
+   * reseals this device's secrets under the cloud's key, which needs the current
+   * key installed. Otherwise only the parameters change and local ciphertext
+   * reads as unreadable until the cloud's rows replace it.
+   * Returns the resealed count, -1 on failure, or a CRYPTO_CONTRACT_* /
+   * CRYPTO_DISABLE_NEEDS_CLEAR_CONSENT result; nothing has changed on any negative.
+   */
+  /**
+   * The key behind another contract's parameters (a backup, or the offline store), or null
+   * when the password does not open it. Nothing here touches this device's own state. The
+   * caller zeroes the key.
+   */
+  async openForeignContract(
+    password: string,
+    params: Record<string, string>,
+    sourceOwnerScopeId: string = ''
+  ): Promise<Uint8Array | null> {
+    const iterations: number = cryptoKdfIterations(
+      params['kdfIterations'] || '', this.LEGACY_PBKDF2_ITERATIONS, params['kdfVersion'] || '');
+    if (iterations === CRYPTO_KDF_ITERATIONS_INVALID) { return null; }
+    const operationGeneration: number = this.beginCryptoOperation();
+    const operationLease: AccountSessionLease | null = this.scopeLease === null
+      ? null : cloneAccountSessionLease(this.scopeLease);
+    let key: Uint8Array | null = null;
+    let released: boolean = false;
+    try {
+      key = await this.deriveKey(password, this.base64Decode(params['salt']), iterations);
+      if (!this.cryptoOperationIsCurrent(operationGeneration, operationLease)) { return null; }
+      const verifierVersionRaw: number = Number(params['verifierVersion'] || '');
+      const keyVersionRaw: number = Number(params['keyVersion'] || '');
+      const verifierVersion: number =
+        Number.isFinite(verifierVersionRaw) && verifierVersionRaw >= this.VERIFIER_VERSION
+          ? Math.floor(verifierVersionRaw) : 1;
+      const keyVersion: number =
+        Number.isFinite(keyVersionRaw) && keyVersionRaw >= 1 ? Math.floor(keyVersionRaw) : 1;
+      const expected: Uint8Array = this.base64Decode(params['verifier']);
+      const candidateScopes: string[] = [];
+      if (verifierVersion <= 1) {
+        candidateScopes.push('');
+      } else {
+        const scope: string = sourceOwnerScopeId.trim();
+        if (scope === '' || scope === 'device-local') {
+          candidateScopes.push('device-local', 'local');
+        } else {
+          candidateScopes.push(scope);
+        }
+      }
+      for (let i: number = 0; i < candidateScopes.length; i++) {
+        const verifier: Uint8Array = await this.computeVerifier(
+          key, this.verifierContextForScope(verifierVersion, keyVersion, candidateScopes[i]));
+        if (!this.cryptoOperationIsCurrent(operationGeneration, operationLease)) { return null; }
+        if (this.constantTimeEqual(verifier, expected)) {
+          released = true;
+          return key;
+        }
+      }
+      return null;
+    } finally {
+      if (!released && key !== null) { key.fill(0); }
+      this.endCryptoOperation();
+    }
+  }
+
+  /**
+   * Plaintext of a value under `key`. Scoped envelopes authenticate against their own
+   * header, since the file's account and epoch are not this device's; a non-empty
+   * expected identity must still match it, so a value moved within the file fails. No
+   * await in here: nothing else can run while the key is swapped in.
+   */
+  decryptWithForeignKey(key: Uint8Array, value: string,
+    table: string, recordId: string, fieldName: string): string {
+    return this.withTemporaryKey(key, (): string => {
+      const kind: CryptoEnvelopeKind = classifyCryptoEnvelope(value);
+      if (kind === 'legacy_v1') { return this.decrypt(value); }
+      if (kind !== 'scoped_v3') { throw new Error('unsupported envelope: ' + kind); }
+      const header: ScopedFieldEnvelopeHeader = this.parseScopedHeader(
+        this.uint8ArrayToString(this.base64Decode(value.split(':')[1])));
+      if ((table !== '' && header.table !== table) ||
+        (recordId !== '' && header.recordId !== recordId) ||
+        (fieldName !== '' && header.fieldName !== fieldName)) {
+        throw new Error('field identity mismatch');
+      }
+      return this.decryptScoped(
+        header.scope, header.table, header.recordId, header.fieldName, value, header.resetEpoch);
+    });
+  }
+
+  /** For stores that were closed to the state change itself and need to hear about it again. */
+  republishState(): void {
+    this.notifyStateChange();
+  }
+
+  /**
+   * Runs a purely synchronous closure with `key` temporarily installed, restoring the
+   * previous DEK and ready flag in `finally`. Used to prepare in-memory reseal plans
+   * under a target cloud key before opening a database transaction (P0-1 / I-01).
+   */
+  withTemporaryKey<T>(key: Uint8Array, work: () => T): T {
+    const previousKey: Uint8Array | null = this.dek;
+    const previousImported: cryptoFramework.SymKey | null = this.importedDek;
+    const previousReady: boolean = this.ready;
+    const generation: number = this.cryptoGeneration;
+    this.dek = key;
+    this.importedDek = null;
+    this.ready = true;
+    try {
+      return work();
+    } finally {
+      if (generation === this.cryptoGeneration && this.dek === key) {
+        const temporaryImported: cryptoFramework.SymKey | null = this.importedDek;
+        this.dek = previousKey;
+        this.importedDek = previousImported;
+        this.ready = previousReady;
+        this.clearImportedDek(temporaryImported);
+      } else {
+        // A synchronous lock or account switch inside work retires both keys.
+        this.clearImportedDek(previousImported);
+        if (previousKey !== null && previousKey !== this.dek) { previousKey.fill(0); }
+      }
+    }
+  }
+
+  async joinCloudCryptoContract(
+    password: string, moveLocalData: boolean, clearUndecryptable: boolean = false, stageId: string = ''
+  ): Promise<number> {
+    const cryptoStore = this.cloudStore as CryptoCloudStore;
+    if (!cryptoStore || (moveLocalData && !this.isReady())) { return -1; }
+    if (this.unlockBudget.remainingSeconds() > 0) { return CRYPTO_CONTRACT_WRONG_PASSWORD; }
+    const params: Record<string, string> | null = cryptoStore.cryptoContractConflictParams();
+    if (params === null) { return -1; }
+    const operationGeneration: number = this.beginCryptoOperation();
+    const operationLease: AccountSessionLease | null = this.scopeLease === null
+      ? null : cloneAccountSessionLease(this.scopeLease);
+    let candidateDek: Uint8Array | null = null;
+    let installed: boolean = false;
+    let exclusive: boolean = false;
+    try {
+      const iterations: number = cryptoKdfIterations(
+        params['kdfIterations'] || '', this.LEGACY_PBKDF2_ITERATIONS, params['kdfVersion'] || '');
+      if (iterations === CRYPTO_KDF_ITERATIONS_INVALID) { return -1; }
+      candidateDek = await this.deriveKey(password, this.base64Decode(params['salt']), iterations);
+      if (!this.cryptoOperationIsCurrent(operationGeneration, operationLease)) { return -1; }
+      const storedVerifierVersion: number = Number(params['verifierVersion'] || '');
+      const storedKeyVersion: number = Number(params['keyVersion'] || '');
+      const candidateVerifier = await this.computeVerifier(candidateDek, this.verifierContext(
+        Number.isFinite(storedVerifierVersion) && storedVerifierVersion >= this.VERIFIER_VERSION
+          ? Math.floor(storedVerifierVersion) : 1,
+        Number.isFinite(storedKeyVersion) && storedKeyVersion >= 1 ? Math.floor(storedKeyVersion) : 1));
+      if (!this.cryptoOperationIsCurrent(operationGeneration, operationLease)) { return -1; }
+      if (!this.constantTimeEqual(candidateVerifier, this.base64Decode(params['verifier']))) {
+        this.unlockBudget.failed();
+        return CRYPTO_CONTRACT_WRONG_PASSWORD;
+      }
+      exclusive = await cryptoStore.beginExclusiveCryptoLifecycle(
+        operationLease, CRYPTO_USER_OPERATION_QUIESCE_MS);
+      if (!exclusive || !this.cryptoOperationIsCurrent(operationGeneration, operationLease) ||
+        !cryptoContractParamsEqual(params, cryptoStore.cryptoContractConflictParams())) { return -1; }
+      const previousDek: Uint8Array | null = this.dek;
+      const previousVerifier: string = this.installedVerifier;
+      if (moveLocalData) {
+        const newKey: Uint8Array = candidateDek;
+        const count: number = cryptoStore.moveDataToCloudCryptoContract(
+          this, operationLease, clearUndecryptable, newKey, (): void => {
+            this.replaceDek(newKey);
+            this.installedVerifier = params['verifier'];
+          }, stageId);
+        if (count < 0) {
+          this.replaceDek(previousDek);
+          this.installedVerifier = previousVerifier;
+          return count;
+        }
+        installed = true;
+        if (previousDek !== null) { previousDek.fill(0); }
+        this.unlockBudget.clear();
+        this.notifyStateChange();
+        return count;
+      }
+      if (!cryptoStore.adoptCloudCryptoContract(operationLease, stageId)) { return -1; }
+      if (previousDek !== null) { previousDek.fill(0); }
+      this.replaceDek(null);
+      this.installedVerifier = '';
+      this.ready = false;
+      // Same check as any unlock. If only this step fails the parameters are in
+      // place and the cloud's password still unlocks the device.
+      installed = (await this.verifyAndInstall(candidateDek, params, operationGeneration, operationLease)) === 'ok';
+      if (!installed) { this.notifyStateChange(); }
+      return 0;
+    } catch (err) {
+      hilog.error(DOMAIN, TAG, '[joinCloudCryptoContract] 失败: ' + DataCrypto.errDetail(err));
+      return -1;
+    } finally {
+      if (exclusive && !cryptoStore.endExclusiveCryptoLifecycle(operationLease)) {
+        hilog.error(DOMAIN, TAG, '[joinCloudCryptoContract] 同步门闩恢复失败并保持关闭');
+      }
+      if (!installed && candidateDek !== null) { candidateDek.fill(0); }
+      this.endCryptoOperation();
+      if (cryptoStore && !cryptoStore.cryptoContractInConflict()) {
+        // Resealed rows are what the user chose to keep; adopted ones yield to the cloud.
+        cryptoStore.resyncCloudAfterCryptoContractChange(moveLocalData);
+      }
+    }
+  }
+
+  /**
+   * Changes the master password (DAT-08 / CONTRACT-12). The current password is checked against the
+   * committed verifier first (a wrong one counts against the unlock budget). A new salt and key are
+   * derived, every scoped v3/v2/v1 secret is opened with the current key and sealed with the new one in
+   * memory, and the new parameters (key version + 1, the previous verifier kept for other devices), the
+   * resealed rows, the SSH store receipt and the lifecycle state commit in one SQLite transaction inside
+   * the exclusive crypto lifecycle. The new key is installed only after that commit; on any failure the
+   * old parameters, ciphertext and installed key are untouched. No password, key or plaintext is written
+   * or logged. A process death mid-way leaves the transaction uncommitted: the old password still opens
+   * everything and the next start reports the interrupted change.
+   *
+   * Returns the resealed count (>= 0); CRYPTO_CONTRACT_WRONG_PASSWORD, CRYPTO_CHANGE_LOCKED_OUT,
+   * CRYPTO_DISABLE_NEEDS_CLEAR_CONSENT (retry with clearUndecryptable to drop records no key opens), or -1.
+   * stageId is the SSH stores' prepared 'rekey' stage (prepareSshStoresForKeyChange).
+   */
+  async changeMasterPassword(oldPassword: string, newPassword: string, stageId: string = '',
+    clearUndecryptable: boolean = false): Promise<number> {
+    const cryptoStore = this.cloudStore as CryptoCloudStore;
+    if (!cryptoStore || !masterPasswordValueAcceptable(oldPassword) ||
+      !masterPasswordValueAcceptable(newPassword) || oldPassword === newPassword ||
+      !this.isSetupComplete() || cryptoStore.cryptoContractInConflict()) {
+      return -1;
+    }
+    if (this.unlockBudget.remainingSeconds() > 0) { return CRYPTO_CHANGE_LOCKED_OUT; }
+    const params: Record<string, string> | null = this.getCryptoParams();
+    if (params === null) { return -1; }
+    const iterations: number = cryptoKdfIterations(
+      params['kdfIterations'] || '', this.LEGACY_PBKDF2_ITERATIONS, params['kdfVersion'] || '');
+    if (iterations === CRYPTO_KDF_ITERATIONS_INVALID) { return -1; }
+    const startedAt: number = Date.now();
+    recordCryptoOperation('crypto_migrate', 'started');
+    const operationGeneration: number = this.beginCryptoOperation();
+    const operationLease: AccountSessionLease | null = this.scopeLease === null
+      ? null : cloneAccountSessionLease(this.scopeLease);
+    let oldKey: Uint8Array | null = null;
+    let newKey: Uint8Array | null = null;
+    let installed: boolean = false;
+    let exclusive: boolean = false;
+    let result: number = -1;
+    try {
+      oldKey = await this.deriveKey(oldPassword, this.base64Decode(params['salt']), iterations);
+      if (!this.cryptoOperationIsCurrent(operationGeneration, operationLease)) { return -1; }
+      const storedVerifierVersion: number = Number(params['verifierVersion'] || '');
+      const storedKeyVersion: number = Number(params['keyVersion'] || '');
+      const oldVerifier: Uint8Array = await this.computeVerifier(oldKey, this.verifierContext(
+        Number.isFinite(storedVerifierVersion) && storedVerifierVersion >= this.VERIFIER_VERSION
+          ? Math.floor(storedVerifierVersion) : 1,
+        Number.isFinite(storedKeyVersion) && storedKeyVersion >= 1 ? Math.floor(storedKeyVersion) : 1));
+      if (!this.cryptoOperationIsCurrent(operationGeneration, operationLease)) { return -1; }
+      if (!this.constantTimeEqual(oldVerifier, this.base64Decode(params['verifier']))) {
+        const budget: CryptoUnlockAttemptResult = this.unlockBudget.failed();
+        result = budget.remainingSeconds > 0 ? CRYPTO_CHANGE_LOCKED_OUT : CRYPTO_CONTRACT_WRONG_PASSWORD;
+        return result;
+      }
+      // The reseal opens every secret with the installed key, so it must be the key just verified.
+      if (!this.keyInstalledForVerifier(params['verifier'])) {
+        const verified: CryptoUnlockStatus =
+          await this.verifyAndInstall(oldKey, params, operationGeneration, operationLease);
+        if (verified !== 'ok') { return -1; }
+        oldKey = null; // now owned as the installed key
+      }
+      const salt: Uint8Array = this.generateRandomSync(this.SALT_LENGTH);
+      newKey = await this.deriveKey(newPassword, salt, this.PBKDF2_ITERATIONS);
+      if (!this.cryptoOperationIsCurrent(operationGeneration, operationLease)) { return -1; }
+      const keyVersion: number = nextCryptoKeyVersion(params['keyVersion'] || '');
+      const verifierB64: string = this.base64Encode(await this.computeVerifier(
+        newKey, this.verifierContext(this.VERIFIER_VERSION, keyVersion)));
+      if (!this.cryptoOperationIsCurrent(operationGeneration, operationLease)) { return -1; }
+      exclusive = await cryptoStore.beginExclusiveCryptoLifecycle(operationLease, CRYPTO_USER_OPERATION_QUIESCE_MS);
+      // Deriving and waiting yield the thread: a pull, lock or other change may have happened meanwhile.
+      if (!exclusive || !this.cryptoOperationIsCurrent(operationGeneration, operationLease) ||
+        !cryptoContractParamsEqual(params, this.getCryptoParams()) || cryptoStore.cryptoContractInConflict() ||
+        !this.keyInstalledForVerifier(params['verifier'])) {
+        return -1;
+      }
+      const rotation: CryptoPasswordRotation = {
+        salt: this.base64Encode(salt),
+        verifier: verifierB64,
+        kdfVersion: this.KDF_VERSION,
+        kdfIterations: this.PBKDF2_ITERATIONS,
+        keyVersion: keyVersion,
+        verifierVersion: this.VERIFIER_VERSION,
+        envelopeVersion: this.SCOPED_ENVELOPE_VERSION,
+        previousVerifier: params['verifier']
+      };
+      const previousDek: Uint8Array | null = this.dek;
+      const targetKey: Uint8Array = newKey;
+      const count: number = cryptoStore.changeMasterPasswordCryptoV3(this, operationLease, rotation, targetKey,
+        clearUndecryptable, (): void => {
+          this.replaceDek(targetKey);
+          this.installedVerifier = verifierB64;
+          this.ready = true;
+        }, stageId);
+      if (count < 0) {
+        if (this.dek === targetKey) {
+          // Unreachable by contract (installKey runs only after the commit); never keep a key the disk does not know.
+          this.lock();
+        }
+        result = count;
+        return result;
+      }
+      installed = true;
+      if (previousDek !== null && previousDek !== targetKey) { previousDek.fill(0); }
+      this.unlockBudget.clear();
+      // Read back what committed. A mismatch keeps the data safe but the key must not stay in use.
+      const committed: Record<string, string> | null = this.getCryptoParams();
+      if (committed === null || committed['verifier'] !== verifierB64 || !this.cipherIsHealthy()) {
+        hilog.error(DOMAIN, TAG, '[changeMasterPassword] committed parameters did not read back; locked');
+        this.lock();
+      } else {
+        this.notifyStateChange();
+      }
+      recordCryptoOperation('crypto_migrate', 'succeeded', 0, Date.now() - startedAt, count);
+      hilog.info(DOMAIN, TAG, '[changeMasterPassword] 主密码已更换');
+      result = count;
+      return result;
+    } catch (err) {
+      hilog.error(DOMAIN, TAG, '[changeMasterPassword] 失败: ' + DataCrypto.errDetail(err));
+      result = -1;
+      return result;
+    } finally {
+      if (exclusive && !cryptoStore.endExclusiveCryptoLifecycle(operationLease)) {
+        hilog.error(DOMAIN, TAG, '[changeMasterPassword] 同步门闩恢复失败并保持关闭');
+      }
+      if (oldKey !== null && oldKey !== this.dek) { oldKey.fill(0); }
+      if (!installed && newKey !== null && newKey !== this.dek) { newKey.fill(0); }
+      this.endCryptoOperation();
+      if (result < 0 && result !== CRYPTO_CONTRACT_WRONG_PASSWORD && result !== CRYPTO_CHANGE_LOCKED_OUT) {
+        recordCryptoOperation('crypto_migrate', 'failed', CRYPTO_REASON_TRANSACTION_ROLLED_BACK, Date.now() - startedAt);
+      }
+      if (installed) {
+        // Parameters first, then every dependent table; other devices then see the change.
+        cryptoStore.resyncCloudAfterCryptoContractChange(true);
+      }
+    }
+  }
+
+  /**
+   * 用本机安全硬件（指纹/面容）解封出的 DEK 解锁。DEK 仍须通过云端同步的验证器校验，
+   * 所以主密码在其它设备被重置或更换后，旧的本机绑定只会得到 wrong_password，不会装入错误密钥。
+   * 调用方交出 dek 的所有权：无论成功与否都不应再使用它。
+   */
+  async unlockWithKey(dek: Uint8Array): Promise<CryptoUnlockOutcome> {
+    const startedAt: number = Date.now();
+    const outcome: CryptoUnlockOutcome = await this.unlockWithDeviceKey(dek);
+    recordCryptoUnlock(outcome.status, CRYPTO_UNLOCK_METHOD_DEVICE_KEY, Date.now() - startedAt);
+    return outcome;
+  }
+
+  private async unlockWithDeviceKey(dek: Uint8Array): Promise<CryptoUnlockOutcome> {
+    const operationGeneration: number = this.beginCryptoOperation();
+    const operationLease: AccountSessionLease | null = this.scopeLease === null
+      ? null : cloneAccountSessionLease(this.scopeLease);
+    let installed: boolean = false;
+    try {
+      if (dek.length !== this.KEY_SIZE) {
+        return cryptoUnlockOutcome('wrong_password', 0, 0, '');
+      }
+      const params = this.getCryptoParams();
+      if (!params) { return cryptoUnlockOutcome('params_missing', 0, 0, ''); }
+      const verified: CryptoUnlockStatus = await this.verifyAndInstall(
+        dek, params, operationGeneration, operationLease);
+      installed = verified === 'ok';
+      return cryptoUnlockOutcome(verified, 0, 0, '');
+    } catch (err) {
+      const detail: string = DataCrypto.errDetail(err);
+      hilog.error(DOMAIN, TAG, "快捷解锁失败: " + detail);
+      return cryptoUnlockOutcome('error', 0, 0, detail);
+    } finally {
+      if (!installed) { dek.fill(0); }
+      this.endCryptoOperation();
+    }
+  }
+
+  /**
+   * 已解锁时返回 DEK 的副本，只用于在本机安全硬件中包裹（指纹/面容快捷解锁）。
+   * 调用方用完必须 fill(0)；副本绝不能持久化明文或进入云同步/备份。
+   */
+  copyKeyForDeviceWrap(): Uint8Array | null {
+    if (!this.ready || this.dek === null) { return null; }
+    return new Uint8Array(this.dek);
+  }
+
+  /** Account scope the current DEK and verifier belong to; '' when unbound. */
+  currentOwnerScopeId(): string {
+    return this.scopeLease === null ? '' : this.scopeLease.ownerScopeId;
+  }
+
+  private async verifyAndInstall(candidateDek: Uint8Array,
+    params: Record<string, string>, operationGeneration: number,
+    operationLease: AccountSessionLease | null): Promise<CryptoUnlockStatus> {
+    const storedVerifier = this.base64Decode(params['verifier'] as string);
+    const storedVerifierVersion: number =
+      Number(params['verifierVersion'] || '');
+    const storedKeyVersion: number =
+      Number(params['keyVersion'] || '');
+    const verifierVersion: number =
+      Number.isFinite(storedVerifierVersion) &&
+      storedVerifierVersion >= this.VERIFIER_VERSION
+        ? Math.floor(storedVerifierVersion) : 1;
+    const keyVersion: number =
+      Number.isFinite(storedKeyVersion) && storedKeyVersion >= 1
+        ? Math.floor(storedKeyVersion) : 1;
+    const candidateVerifier = await this.computeVerifier(
+      candidateDek,
+      this.verifierContext(verifierVersion, keyVersion));
+    if (!this.cryptoOperationIsCurrent(operationGeneration, operationLease)) {
+      return 'stale';
+    }
+    // 常量时间比较
+    if (!this.constantTimeEqual(candidateVerifier, storedVerifier)) {
+      return 'wrong_password';
+    }
+    // Key derivation yields the thread: a cloud download may have replaced the parameters.
+    if (!cryptoContractParamsEqual(params, this.getCryptoParams())) {
+      return 'stale';
+    }
+    const cryptoStore = this.cloudStore as CryptoCloudStore;
+    if (!cryptoStore ||
+      !cryptoStore.markCryptoUnlocked(operationLease)) {
+      hilog.error(DOMAIN, TAG,
+        'DEK 验证成功但生命周期状态无法持久化，拒绝解锁');
+      return 'persist_failed';
+    }
+    if (this.dek !== null && this.dek !== candidateDek) { this.dek.fill(0); }
+    this.replaceDek(candidateDek);
+    this.installedVerifier = params['verifier'] as string;
+    this.ready = true;
+    this.unlockBudget.clear();
+    this.notifyStateChange();
+    hilog.info(DOMAIN, TAG, 'DEK 解锁成功');
+    return 'ok';
   }
 
   /**
@@ -429,7 +944,7 @@ export class DataCrypto {
    */
   encrypt(plaintext: string): string {
     if (!this.ready || !this.dek) {
-      throw new Error('[DataCrypto] encrypt: DEK 未就绪，请先解锁');
+      throw new Error(t('keyvault_crypto.datacrypto.63cb1d', undefined, '[DataCrypto] encrypt: DEK 未就绪，请先解锁'));
     }
     if (!plaintext || plaintext.length === 0) {
       return plaintext;
@@ -453,8 +968,7 @@ export class DataCrypto {
 
       // 4. 初始化 + 加密
       cipher.initSync(cryptoFramework.CryptoMode.ENCRYPT_MODE, symKey, gcmParams);
-      const plainData: cryptoFramework.DataBlob = { data: this.stringToUint8Array(plaintext) };
-      const encryptData = cipher.doFinalSync(plainData);
+      const encryptData = this.encryptTextBuffer(cipher, plaintext);
 
       // 5. GCM doFinalSync 输出已经是 ciphertext + authTag。
       const ctWithTag = new Uint8Array(encryptData.data);
@@ -465,7 +979,7 @@ export class DataCrypto {
     } catch (err) {
       const errMsg: string = err instanceof Error ? err.message : DataCrypto.errDetail(err);
       hilog.error(DOMAIN, TAG, "[encrypt] 加密失败: " + errMsg);
-      throw new Error("[DataCrypto] encrypt: 加密失败 — " + errMsg);
+      throw new Error(t('keyvault_crypto.datacrypto.f60a5f', undefined, '[DataCrypto] encrypt: 加密失败 — ') + errMsg);
     }
   }
 
@@ -487,28 +1001,28 @@ export class DataCrypto {
       return wrapped;
     }
     if (kind !== 'legacy_v1') {
-      throw new Error('[DataCrypto] decrypt: 需要字段上下文或密文版本未知');
+      throw new Error(t('keyvault_crypto.datacrypto.806019', undefined, '[DataCrypto] decrypt: 需要字段上下文或密文版本未知'));
     }
 
     if (!this.ready || !this.dek) {
-      throw new Error('[DataCrypto] decrypt: DEK 未就绪，请先解锁');
+      throw new Error(t('keyvault_crypto.datacrypto.e123a4', undefined, '[DataCrypto] decrypt: DEK 未就绪，请先解锁'));
     }
 
     try {
       // 1. 解析格式: "1:base64(iv):base64(ct+tag)"
       const parts = wrapped.substring(2).split(':');
       if (parts.length !== 2) {
-        throw new Error("[DataCrypto] decrypt: 密文格式错误 parts=" + parts.length.toString());
+        throw new Error(t('keyvault_crypto.datacrypto.c7b568', undefined, '[DataCrypto] decrypt: 密文格式错误 parts=') + parts.length.toString());
       }
 
       const iv = this.base64Decode(parts[0]);
       let ctWithTag = this.base64Decode(parts[1]);
 
       if (iv.length !== this.IV_LENGTH) {
-        throw new Error("[DataCrypto] decrypt: IV 长度错误 len=" + iv.length.toString() + " exp=" + this.IV_LENGTH.toString());
+        throw new Error(t('keyvault_crypto.datacrypto.3563c1', undefined, '[DataCrypto] decrypt: IV 长度错误 len=') + iv.length.toString() + " exp=" + this.IV_LENGTH.toString());
       }
       if (ctWithTag.length < this.TAG_LENGTH) {
-        throw new Error("[DataCrypto] decrypt: 密文太短 len=" + ctWithTag.length.toString() + " min=" + this.TAG_LENGTH.toString());
+        throw new Error(t('keyvault_crypto.datacrypto.425281', undefined, '[DataCrypto] decrypt: 密文太短 len=') + ctWithTag.length.toString() + " min=" + this.TAG_LENGTH.toString());
       }
 
       // 2. 解密。先按新格式尝试；失败后再兼容早期错误格式:
@@ -524,11 +1038,11 @@ export class DataCrypto {
         }
       }
 
-      return this.uint8ArrayToString(decryptData.data);
+      return this.decodeDecryptedText(decryptData.data);
     } catch (err) {
       const errMsg: string = err instanceof Error ? err.message : DataCrypto.errDetail(err);
       hilog.error(DOMAIN, TAG, "[decrypt] 解密失败: " + errMsg);
-      throw new Error("[DataCrypto] decrypt: 解密失败 (密钥不匹配或数据损坏) — " + errMsg);
+      throw new Error(t('keyvault_crypto.datacrypto.652b7a', undefined, '[DataCrypto] decrypt: 解密失败 (密钥不匹配或数据损坏) — ') + errMsg);
     }
   }
 
@@ -548,13 +1062,13 @@ export class DataCrypto {
     keyVersion: number = this.SCOPED_KEY_VERSION,
     aadVersion: number = this.SCOPED_AAD_VERSION): string {
     if (!this.ready || !this.dek) {
-      throw new Error('[DataCrypto] encryptScoped: DEK 未就绪，请先解锁');
+      throw new Error(t('keyvault_crypto.datacrypto.2d8118', undefined, '[DataCrypto] encryptScoped: DEK 未就绪，请先解锁'));
     }
     if (plaintext.length === 0) { return plaintext; }
     this.validateFieldContext(
       scope, table, recordId, fieldName, schemaVersion, keyVersion, aadVersion);
     if (!Number.isFinite(resetEpoch) || resetEpoch < 0) {
-      throw new Error('[DataCrypto] encryptScoped: reset epoch 无效');
+      throw new Error(t('keyvault_crypto.datacrypto.b64810', undefined, '[DataCrypto] encryptScoped: reset epoch 无效'));
     }
     try {
       const header: ScopedFieldEnvelopeHeader = {
@@ -580,15 +1094,13 @@ export class DataCrypto {
         this.importDekAsSymKey(),
         gcmParams
       );
-      const encrypted = cipher.doFinalSync({
-        data: this.stringToUint8Array(plaintext)
-      });
+      const encrypted = this.encryptTextBuffer(cipher, plaintext);
       return this.SCOPED_ENVELOPE_VERSION.toString() + ':' +
         this.base64Encode(this.stringToUint8Array(headerJson)) + ':' +
         this.base64Encode(iv) + ':' +
         this.base64Encode(new Uint8Array(encrypted.data));
     } catch (err) {
-      throw new Error('[DataCrypto] encryptScoped: 加密失败 — ' +
+      throw new Error(t('keyvault_crypto.datacrypto.315a2c', undefined, '[DataCrypto] encryptScoped: 加密失败 — ') +
         DataCrypto.errDetail(err));
     }
   }
@@ -596,14 +1108,14 @@ export class DataCrypto {
   decryptScoped(scope: string, table: string, recordId: string,
     fieldName: string, envelope: string, resetEpoch: number): string {
     if (!this.ready || !this.dek) {
-      throw new Error('[DataCrypto] decryptScoped: DEK 未就绪，请先解锁');
+      throw new Error(t('keyvault_crypto.datacrypto.39445f', undefined, '[DataCrypto] decryptScoped: DEK 未就绪，请先解锁'));
     }
     this.validateFieldContext(scope, table, recordId, fieldName, 1, 1, 1);
     try {
       const parts: string[] = envelope.split(':');
       if (parts.length !== 4 ||
         parts[0] !== this.SCOPED_ENVELOPE_VERSION.toString()) {
-        throw new Error('字段密文版本或格式错误');
+        throw new Error(t('keyvault_crypto.datacrypto.1a367f', undefined, '字段密文版本或格式错误'));
       }
       const headerJson: string =
         this.uint8ArrayToString(this.base64Decode(parts[1]));
@@ -618,21 +1130,21 @@ export class DataCrypto {
         header.keyVersion < 1 ||
         header.aadVersion < 1 ||
         header.schemaVersion < 1) {
-        throw new Error('字段密文上下文不匹配');
+        throw new Error(t('keyvault_crypto.datacrypto.6a75da', undefined, '字段密文上下文不匹配'));
       }
       const iv: Uint8Array = this.base64Decode(parts[2]);
       const ctWithTag: Uint8Array = this.base64Decode(parts[3]);
       if (iv.length !== this.IV_LENGTH ||
         ctWithTag.length < this.TAG_LENGTH) {
-        throw new Error('字段密文长度错误');
+        throw new Error(t('keyvault_crypto.datacrypto.f49669', undefined, '字段密文长度错误'));
       }
       const aad: Uint8Array =
         this.stringToUint8Array(this.scopedFieldAad(header, headerJson));
       const decrypted = this.decryptGcmPayload(iv, ctWithTag, aad);
-      return this.uint8ArrayToString(decrypted.data);
+      return this.decodeDecryptedText(decrypted.data);
     } catch (err) {
       throw new Error(
-        '[DataCrypto] decryptScoped: 解密失败 (上下文不匹配或数据损坏) — ' +
+        t('keyvault_crypto.datacrypto.bdd62d', undefined, '[DataCrypto] decryptScoped: 解密失败 (上下文不匹配或数据损坏) — ') +
         DataCrypto.errDetail(err));
     }
   }
@@ -646,7 +1158,8 @@ export class DataCrypto {
       return this.decryptScoped(
         scope, table, recordId, fieldName, value, resetEpoch);
     }
-    throw new Error('[DataCrypto] 不支持或损坏的字段密文: ' + kind);
+    throw cryptoCodedError(CRYPTO_REASON_UNKNOWN_ENVELOPE,
+      t('keyvault_crypto.datacrypto.c51cd0', undefined, '[DataCrypto] 不支持或损坏的字段密文: ') + kind);
   }
 
   migrateValueToScopedV3(scope: string, table: string, recordId: string,
@@ -668,7 +1181,8 @@ export class DataCrypto {
         scope, table, recordId, fieldName, this.decrypt(value),
         resetEpoch);
     }
-    throw new Error('[DataCrypto] 无法迁移未知或损坏的密文: ' + kind);
+    throw cryptoCodedError(CRYPTO_REASON_UNKNOWN_ENVELOPE,
+      t('keyvault_crypto.datacrypto.8fb6a5', undefined, '[DataCrypto] 无法迁移未知或损坏的密文: ') + kind);
   }
 
   /** New VNC writes use the account/reset-bound v3 envelope. */
@@ -697,13 +1211,13 @@ export class DataCrypto {
   ): string {
     if (!this.ready || !this.dek) {
       throw new Error(
-        '[DataCrypto] decryptLegacyVncFieldV2: DEK 未就绪，请先解锁');
+        t('keyvault_crypto.datacrypto.a86da9', undefined, '[DataCrypto] decryptLegacyVncFieldV2: DEK 未就绪，请先解锁'));
     }
     try {
       const parts: string[] = envelope.split(':');
       if (parts.length !== 4 ||
         parts[0] !== this.LEGACY_VNC_ENVELOPE_VERSION.toString()) {
-        throw new Error('VNC 密文版本或格式错误');
+        throw new Error(t('keyvault_crypto.datacrypto.19439b', undefined, 'VNC 密文版本或格式错误'));
       }
       const headerJson: string = this.uint8ArrayToString(this.base64Decode(parts[1]));
       const header: VncFieldEnvelopeHeader = this.parseVncHeader(headerJson);
@@ -713,21 +1227,21 @@ export class DataCrypto {
         header.keyVersion !== this.LEGACY_VNC_KEY_VERSION ||
         header.aadVersion !== this.LEGACY_VNC_AAD_VERSION ||
         header.schemaVersion < 1) {
-        throw new Error('VNC 密文上下文不匹配');
+        throw new Error(t('keyvault_crypto.datacrypto.1ade2f', undefined, 'VNC 密文上下文不匹配'));
       }
       const iv: Uint8Array = this.base64Decode(parts[2]);
       const ctWithTag: Uint8Array = this.base64Decode(parts[3]);
       if (iv.length !== this.IV_LENGTH || ctWithTag.length < this.TAG_LENGTH) {
-        throw new Error('VNC 密文长度错误');
+        throw new Error(t('keyvault_crypto.datacrypto.d47da6', undefined, 'VNC 密文长度错误'));
       }
       const aad: Uint8Array =
         this.stringToUint8Array(this.vncFieldAad(header, headerJson));
       const decrypted = this.decryptGcmPayload(iv, ctWithTag, aad);
-      return this.uint8ArrayToString(decrypted.data);
+      return this.decodeDecryptedText(decrypted.data);
     } catch (err) {
       throw new Error(
-        '[DataCrypto] decryptLegacyVncFieldV2: 解密失败 ' +
-        '(上下文不匹配或数据损坏) — ' + DataCrypto.errDetail(err));
+        t('keyvault_crypto.datacrypto.6fe369', undefined, '[DataCrypto] decryptLegacyVncFieldV2: 解密失败 ') +
+        t('keyvault_crypto.datacrypto.6a182f', undefined, '(上下文不匹配或数据损坏) — ') + DataCrypto.errDetail(err));
     }
   }
 
@@ -741,7 +1255,7 @@ export class DataCrypto {
     if (this.dek) {
       this.dek.fill(0); // 覆写内存
     }
-    this.dek = null;
+    this.replaceDek(null);
     this.ready = false;
     try {
       const cryptoStore = this.cloudStore as CryptoCloudStore;
@@ -778,8 +1292,7 @@ export class DataCrypto {
   /** 清除所有加密状态 (用户主动关闭加密时调用) — 清除盐值+验证器, 数据恢复明文存储 */
   resetSetup(): void {
     this.lock();
-    this.attemptCount = 0;
-    this.lockUntil = 0;
+    this.unlockBudget.clear();
     // RDB 状态必须由 CloudStore 的原子关闭/重置事务处理。
     hilog.info(DOMAIN, TAG, '加密内存状态已清除 (resetSetup)');
   }
@@ -793,33 +1306,51 @@ export class DataCrypto {
     return await this.unlock(password);
   }
 
-  /** Atomically migrates every account-owned sensitive field to scoped v3. */
+  /**
+   * Atomically migrates every account-owned sensitive field to scoped v3. With
+   * nothing to migrate cloud sync is left alone; otherwise queued sync work
+   * finishes first instead of being refused.
+   */
   async autoMigrate(cloud: CryptoCloudStore): Promise<number> {
     if (!this.ready || !this.dek) {
       hilog.warn(DOMAIN, TAG, 'DEK 未就绪, 跳过迁移');
       return 0;
     }
+    const startedAt: number = Date.now();
     const operationGeneration: number = this.beginCryptoOperation();
     const operationLease: AccountSessionLease | null =
       this.scopeLease === null
         ? null : cloneAccountSessionLease(this.scopeLease);
     let exclusiveLifecycleAcquired: boolean = false;
     try {
+      if (!cloud.cryptoMigrationPending(operationLease)) { return 0; }
+      if (!(await cloud.waitForCloudSyncIdle(
+        operationLease, CRYPTO_MIGRATION_IDLE_WAIT_MS))) {
+        throw cryptoCodedError(CRYPTO_REASON_SYNC_NOT_QUIET, t('keyvault_crypto.datacrypto.a6a9ab', undefined, '[DataCrypto] 无法等待云同步进入安全静默状态'));
+      }
       exclusiveLifecycleAcquired =
         await cloud.beginExclusiveCryptoLifecycle(operationLease);
       if (!exclusiveLifecycleAcquired ||
         !this.cryptoOperationIsCurrent(
           operationGeneration, operationLease)) {
-        throw new Error('[DataCrypto] 无法等待云同步进入安全静默状态');
+        throw cryptoCodedError(CRYPTO_REASON_SYNC_NOT_QUIET, t('keyvault_crypto.datacrypto.a6a9ab', undefined, '[DataCrypto] 无法等待云同步进入安全静默状态'));
       }
       const count: number =
         cloud.migrateAllDataToScopedV3(this, operationLease);
       if (count < 0) {
-        throw new Error('[DataCrypto] 原子加密迁移失败，全部改动已回滚');
+        throw cryptoCodedError(CRYPTO_REASON_TRANSACTION_ROLLED_BACK, t('keyvault_crypto.datacrypto.a6f1bb', undefined, '[DataCrypto] 原子加密迁移失败，全部改动已回滚'));
       }
       hilog.info(DOMAIN, TAG,
         '原子加密迁移完成: ' + count.toString() + ' 条记录已升级');
+      recordCryptoOperation('crypto_migrate', 'succeeded',
+        cloud.lastCryptoMigrationSkippedRecords() > 0 ? CRYPTO_REASON_RECORDS_SKIPPED : 0,
+        Date.now() - startedAt, count);
       return count;
+    } catch (err) {
+      const detail: string = DataCrypto.errDetail(err);
+      recordCryptoOperation('crypto_migrate', 'failed',
+        cryptoFailureReasonFromError(err as Object), Date.now() - startedAt);
+      throw new Error(detail);
     } finally {
       if (exclusiveLifecycleAcquired &&
         !cloud.endExclusiveCryptoLifecycle(operationLease)) {
@@ -833,19 +1364,6 @@ export class DataCrypto {
   // ============================================================
   // 内部方法
   // ============================================================
-
-  /** 是否为锁定状态 */
-  private isLocked(): boolean {
-    if (this.lockUntil > Date.now()) {
-      return true;
-    }
-    if (this.lockUntil > 0) {
-      // 锁定期已过, 重置
-      this.attemptCount = 0;
-      this.lockUntil = 0;
-    }
-    return false;
-  }
 
   private notifyStateChange(): void {
     const listeners: Array<DataCryptoStateListener> = this.stateListeners.slice();
@@ -888,6 +1406,10 @@ export class DataCrypto {
   /** PBKDF2 派生 AES-256 密钥 */
   private async deriveKey(password: string, salt: Uint8Array,
     iterations: number = this.PBKDF2_ITERATIONS): Promise<Uint8Array> {
+    if (this.kdfInFlight) {
+      throw new Error(t('keyvault_crypto.cryptounlockpolicy.e98654', undefined, '身份验证超时或系统繁忙，请重试'));
+    }
+    this.kdfInFlight = true;
     try {
       const spec: cryptoFramework.PBKDF2Spec = {
         algName: 'PBKDF2',
@@ -897,23 +1419,38 @@ export class DataCrypto {
         keySize: this.KEY_SIZE
       };
       const kdf = cryptoFramework.createKdf('PBKDF2|SHA256');
-      const secret = kdf.generateSecretSync(spec);
-      return new Uint8Array(secret.data);
+      const secret = await kdf.generateSecret(spec);
+      try { return new Uint8Array(secret.data); } finally { secret.data.fill(0); }
     } catch (err) {
       hilog.error(DOMAIN, TAG, "[deriveKey] PBKDF2失败: " + DataCrypto.errDetail(err));
-      throw new Error('PBKDF2 密钥派生失败, 设备可能不支持此加密算法');
+      throw new Error(t('keyvault_crypto.datacrypto.58c4a0', undefined, 'PBKDF2 密钥派生失败, 设备可能不支持此加密算法'));
+    } finally {
+      this.kdfInFlight = false;
     }
   }
 
   /** HMAC-SHA256 计算验证器 */
   private verifierContext(verifierVersion: number, keyVersion: number): string {
+    return this.verifierContextForScope(
+      verifierVersion,
+      keyVersion,
+      this.scopeLease !== null ? this.scopeLease.ownerScopeId : ''
+    );
+  }
+
+  private verifierContextForScope(
+    verifierVersion: number,
+    keyVersion: number,
+    ownerScopeId: string
+  ): string {
     if (verifierVersion <= 1) { return this.VERIFY_CONTEXT; }
-    if (this.scopeLease === null ||
-      this.scopeLease.ownerScopeId.trim() === '') {
-      throw new Error('[DataCrypto] 验证器缺少账户作用域');
+    const scope: string = ownerScopeId.trim();
+    if (scope === '') {
+      throw cryptoCodedError(CRYPTO_REASON_SCOPE_CHANGED,
+        t('keyvault_crypto.datacrypto.3e9e3f', undefined, '[DataCrypto] 验证器缺少账户作用域'));
     }
     return 'remotedesktop-verify-v2|' +
-      this.scopeLease.ownerScopeId +
+      scope +
       '|key=' + keyVersion.toString();
   }
 
@@ -932,19 +1469,39 @@ export class DataCrypto {
       return new Uint8Array(result.data);
     } catch (err) {
       hilog.error(DOMAIN, TAG, "[computeVerifier] HMAC失败: " + DataCrypto.errDetail(err));
-      throw new Error('HMAC 验证器计算失败, 设备可能不支持此加密算法');
+      throw new Error(t('keyvault_crypto.datacrypto.51ff6e', undefined, 'HMAC 验证器计算失败, 设备可能不支持此加密算法'));
     }
   }
 
-  /** 将 DEK (Uint8Array) 导入为 SymKey 对象 (用于 AES 加解密) */
+  private replaceDek(key: Uint8Array | null): void {
+    if (this.dek === key) { return; }
+    const imported: cryptoFramework.SymKey | null = this.importedDek;
+    this.dek = key;
+    this.importedDek = null;
+    this.clearImportedDek(imported);
+  }
+
+  private clearImportedDek(imported: cryptoFramework.SymKey | null): void {
+    if (imported === null) { return; }
+    try { imported.clearMem(); } catch (_error) {
+      hilog.warn(DOMAIN, TAG, 'Platform could not clear an imported DEK');
+    }
+  }
+
   private importDekAsSymKey(): cryptoFramework.SymKey {
-    return this.rawToSymKey(this.dek!, 'AES256');
+    if (this.importedDek === null) {
+      const key: Uint8Array | null = this.dek;
+      if (key === null) { throw new Error('DEK unavailable'); }
+      const generator: cryptoFramework.SymKeyGenerator = cryptoFramework.createSymKeyGenerator('AES256');
+      this.importedDek = generator.convertKeySync({ data: key });
+    }
+    return this.importedDek;
   }
 
   private decryptGcmPayload(iv: Uint8Array, ctWithTag: Uint8Array,
     aad: Uint8Array = new Uint8Array(0)): cryptoFramework.DataBlob {
     if (ctWithTag.length < this.TAG_LENGTH) {
-      throw new Error("[DataCrypto] decrypt: 密文太短 len=" + ctWithTag.length.toString() + " min=" + this.TAG_LENGTH.toString());
+      throw new Error(t('keyvault_crypto.datacrypto.425281', undefined, '[DataCrypto] decrypt: 密文太短 len=') + ctWithTag.length.toString() + " min=" + this.TAG_LENGTH.toString());
     }
     const ctLen = ctWithTag.length - this.TAG_LENGTH;
     const ct = new Uint8Array(ctLen);
@@ -989,13 +1546,13 @@ export class DataCrypto {
     if (typeof scope !== 'string' || typeof table !== 'string' || typeof recordId !== 'string' ||
       typeof fieldName !== 'string' || typeof schemaVersion !== 'number' ||
       typeof cryptoVersion !== 'number' || typeof keyVersion !== 'number' || typeof aadVersion !== 'number') {
-      throw new Error('VNC 密文头字段错误');
+      throw new Error(t('keyvault_crypto.datacrypto.bdca1a', undefined, 'VNC 密文头字段错误'));
     }
     const header: VncFieldEnvelopeHeader = {
       scope, table, recordId, fieldName, schemaVersion, cryptoVersion, keyVersion, aadVersion
     };
     if (this.canonicalVncHeader(header) !== value) {
-      throw new Error('VNC 密文头不是 canonical JSON');
+      throw new Error(t('keyvault_crypto.datacrypto.139fbc', undefined, 'VNC 密文头不是 canonical JSON'));
     }
     return header;
   }
@@ -1042,7 +1599,7 @@ export class DataCrypto {
       header.resetEpoch < 0 ||
       Math.floor(header.resetEpoch) !== header.resetEpoch ||
       this.canonicalScopedHeader(header) !== value) {
-      throw new Error('字段密文头错误或不是 canonical JSON');
+      throw new Error(t('keyvault_crypto.datacrypto.a8c470', undefined, '字段密文头错误或不是 canonical JSON'));
     }
     return header;
   }
@@ -1054,10 +1611,10 @@ export class DataCrypto {
       table.trim() === '' ||
       recordId.trim() === '' ||
       fieldName.trim() === '') {
-      throw new Error('[DataCrypto] 字段加密上下文不能为空');
+      throw new Error(t('keyvault_crypto.datacrypto.0be3e9', undefined, '[DataCrypto] 字段加密上下文不能为空'));
     }
     if (schemaVersion < 1 || keyVersion < 1 || aadVersion < 1) {
-      throw new Error('[DataCrypto] 字段加密版本无效');
+      throw new Error(t('keyvault_crypto.datacrypto.796470', undefined, '[DataCrypto] 字段加密版本无效'));
     }
   }
 
@@ -1078,14 +1635,6 @@ export class DataCrypto {
       header.resetEpoch.toString() + '|' + headerJson;
   }
 
-  /** 将原始字节转换为 SymKey */
-  private rawToSymKey(keyData: Uint8Array, algName: string): cryptoFramework.SymKey {
-    const keyGenerator = cryptoFramework.createSymKeyGenerator(algName);
-    const keyBlob: cryptoFramework.DataBlob = { data: keyData };
-    const symKey = keyGenerator.convertKeySync(keyBlob);
-    return symKey;
-  }
-
   /**
    * 生成密码学安全随机字节
    *
@@ -1101,14 +1650,14 @@ export class DataCrypto {
         if (blob && blob.data) {
           return new Uint8Array(blob.data);
         }
-        lastErr = 'generateRandomSync 返回空数据';
+        lastErr = t('keyvault_crypto.datacrypto.da2dec', undefined, 'generateRandomSync 返回空数据');
       } catch (err) {
         lastErr = DataCrypto.errDetail(err);
         hilog.warn(DOMAIN, TAG,
           "[generateRandom] 硬件RNG不可用 (retry=" + retry.toString() + "): " + lastErr);
       }
     }
-    throw new Error('硬件随机数生成器不可用 (' + lastErr + '), 请确认设备支持加密功能');
+    throw new Error(t('keyvault_crypto.datacrypto.855481', undefined, '硬件随机数生成器不可用 (') + lastErr + t('keyvault_crypto.datacrypto.f1585b', undefined, '), 请确认设备支持加密功能'));
   }
 
   /** 常量时间字节比较 (防时序攻击) */
@@ -1134,27 +1683,39 @@ export class DataCrypto {
   // 编码辅助
   // ============================================================
 
+  private static base64(): util.Base64Helper {
+    if (DataCrypto.base64Helper === null) { DataCrypto.base64Helper = new util.Base64Helper(); }
+    return DataCrypto.base64Helper;
+  }
+
   /** Base64 编码 */
   private base64Encode(data: Uint8Array): string {
-    const helper = new util.Base64Helper();
-    return helper.encodeToStringSync(data);
+    return DataCrypto.base64().encodeToStringSync(data);
   }
 
   /** Base64 解码 */
   private base64Decode(encoded: string): Uint8Array {
-    const helper = new util.Base64Helper();
-    return helper.decodeSync(encoded);
+    return DataCrypto.base64().decodeSync(encoded);
   }
 
   /** 字符串 → Uint8Array (UTF-8) */
   private stringToUint8Array(str: string): Uint8Array {
-    const encoder = new util.TextEncoder();
-    return encoder.encodeInto(str);
+    if (DataCrypto.textEncoder === null) { DataCrypto.textEncoder = new util.TextEncoder(); }
+    return DataCrypto.textEncoder.encodeInto(str);
   }
 
-  /** Uint8Array → 字符串 (UTF-8) — 使用 buffer API 正确解码多字节字符 */
+  private encryptTextBuffer(cipher: cryptoFramework.Cipher, plaintext: string): cryptoFramework.DataBlob {
+    const data: Uint8Array = this.stringToUint8Array(plaintext);
+    try { return cipher.doFinalSync({ data }); } finally { data.fill(0); }
+  }
+
+  private decodeDecryptedText(data: Uint8Array): string {
+    try { return this.uint8ArrayToString(data); } finally { data.fill(0); }
+  }
+
+  /** Decode through a view of the caller's bytes, avoiding an extra plaintext copy. */
   private uint8ArrayToString(data: Uint8Array): string {
-    return buffer.from(data).toString('utf-8');
+    return buffer.from(data.buffer, data.byteOffset, data.byteLength).toString('utf-8');
   }
 
   /**
@@ -1165,7 +1726,7 @@ export class DataCrypto {
     const e = err as Record<string, Object>;
     const code = e['code'];
     const msg = (e['message'] as string) || '';
-    let detail = msg.length > 0 ? msg : '未知错误';
+    let detail = msg.length > 0 ? msg : t('keyvault_crypto.datacrypto.5f76ed', undefined, '未知错误');
     if (code !== undefined && code !== null) {
       detail = 'code=' + code.toString() + ' ' + detail;
     }

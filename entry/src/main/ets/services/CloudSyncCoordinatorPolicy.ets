@@ -2,9 +2,11 @@ import {
   CloudSyncDirection,
   cloudPullOrder,
   coreCloudSyncTableNames,
+  isolatedCloudFirstTableNames,
   optionalCloudSyncTableNames
 } from './CloudSyncPolicy';
 import { effectiveCloudSyncTables } from './CloudSyncSelectionPolicy';
+import { t } from './i18n/I18nService';
 
 export type CloudSyncSource =
   'startup' | 'foreground' | 'cloudEvent' |
@@ -21,6 +23,7 @@ export interface CloudSyncRequest {
   source: CloudSyncSource;
   direction: CloudSyncDirection;
   tables: string[];
+  resolvingEmptySnapshot?: boolean;
 }
 
 export interface CloudSyncRetryRecord {
@@ -36,7 +39,8 @@ export type CloudSyncFailureKind =
   'none' | 'version_conflict' | 'empty_snapshot' | 'tombstone_cleanup' |
   'unsafe_payload' | 'cloud_service' | 'network' | 'indeterminate' |
   'restore_pending' | 'no_selection' | 'local_finalize' | 'unknown' |
-  'crypto_reset_pending';
+  'crypto_reset_pending' | 'crypto_waiting' |
+  'empty_snapshot_changed' | 'empty_snapshot_finalize' | 'empty_snapshot_unverified';
 
 export type CloudSyncWatchdogTimeoutKind =
   'none' | 'accept_timeout' | 'idle_timeout' | 'overall_timeout';
@@ -66,6 +70,19 @@ export function shouldDeferAutomaticPushDuringBootstrap(
   bootstrapState: CloudSyncBootstrapState
 ): boolean {
   return bootstrapState === 'pending';
+}
+
+/**
+ * A cloud-first apply can itself produce a local mutation: the VNC plain-secret
+ * purge deletes rows while the download still holds the lifecycle. Uploads are
+ * not allowed in that phase, so the intent waits for the pull to settle instead
+ * of being dropped and re-pulled from the cloud on every start.
+ */
+export function shouldDeferAutomaticPushDuringDownload(
+  lifecyclePhase: string
+): boolean {
+  return lifecyclePhase === 'bootstrap_in_progress' ||
+    lifecyclePhase === 'download_in_progress';
 }
 
 export function shouldUseCloudFirstForInitialBootstrap(
@@ -169,7 +186,8 @@ export function shouldRejectAutomaticEmptyCloudSnapshot(
   authoritativeEmptyProof: boolean = false
 ): boolean {
   return direction === 'cloudFirst' &&
-    (source === 'startup' || source === 'foreground' || source === 'cloudEvent') &&
+    (source === 'startup' || source === 'foreground' || source === 'cloudEvent' ||
+      source === 'selectionReenable') &&
     beforeVisibleRows > 0 && afterVisibleRows === 0 &&
     !authoritativeEmptyProof;
 }
@@ -206,13 +224,14 @@ export function cloudFirstCompatibleTablesAfterOptionalFailure(
       failedTables.length === 0) {
     return [];
   }
+  const isolated: string[] = isolatedCloudFirstTableNames();
   const optional: string[] = optionalCloudSyncTableNames();
   const core: string[] = coreCloudSyncTableNames();
   const failed: string[] = [];
   for (let i = 0; i < failedTables.length; i++) {
     const table: string = failedTables[i];
     if (table === '' || tables.indexOf(table) < 0 ||
-        optional.indexOf(table) < 0) {
+        (isolated.indexOf(table) < 0 && optional.indexOf(table) < 0)) {
       return [];
     }
     if (failed.indexOf(table) < 0) { failed.push(table); }
@@ -225,7 +244,7 @@ export function cloudFirstCompatibleTablesAfterOptionalFailure(
       continue;
     }
     completed.push(table);
-    if (core.indexOf(table) >= 0) { completedCore = true; }
+    if (core.indexOf(table) >= 0 && isolated.indexOf(table) < 0) { completedCore = true; }
   }
   return completedCore ? completed : [];
 }
@@ -254,40 +273,52 @@ export function shouldBlockAutomaticRetry(kind: CloudSyncFailureKind): boolean {
 
 export function cloudSyncFailureMessage(kind: CloudSyncFailureKind): string {
   if (kind === 'version_conflict') {
-    return '云端版本冲突，已停止自动重试，未继续覆盖本地数据。请先下载并确认云端数据，再重新上传。';
+    return t('cloud_backup.cloudsynccoordinatorpolicy.000b36', undefined, '云端版本冲突，已停止自动重试，未继续覆盖本地数据。请先下载并确认云端数据，再重新上传。');
   }
   if (kind === 'empty_snapshot') {
-    return '检测到云端返回空快照，已保留本地数据，本次同步未应用。请确认华为账号和云空间后重试。';
+    return t('cloud_backup.cloudsynccoordinatorpolicy.ed6032', undefined, '检测到云端返回空数据，已保留本地数据，本次同步未应用。请确认华为账号和云空间后重试。');
   }
   if (kind === 'tombstone_cleanup') {
-    return '云端删除记录清理未完成，已暂停自动同步。请检查网络后重试。';
+    return t('cloud_backup.cloudsynccoordinatorpolicy.13e36a', undefined, '云端删除记录清理未完成，已暂停自动同步。请检查网络后重试。');
   }
   if (kind === 'unsafe_payload') {
-    return '检测到未加密或不完整的敏感云数据，已回滚本次下载并暂停自动同步。请先确认主密码和云端版本。';
+    return t('cloud_backup.cloudsynccoordinatorpolicy.37d30f', undefined, '检测到未加密或不完整的敏感云数据，已回滚本次下载并暂停自动同步。请先确认主密码和云端版本。');
   }
   if (kind === 'cloud_service') {
-    return '华为云空间当前不可用，请确认账号、云空间服务和系统云同步开关。';
+    return t('cloud_backup.cloudsynccoordinatorpolicy.bf3871', undefined, '华为云空间当前不可用，请确认账号、云空间服务和系统云同步开关。');
   }
   if (kind === 'network') {
-    return '云同步未完成，请检查网络后重试。';
+    return t('cloud_backup.cloudsynccoordinatorpolicy.9f030e', undefined, '云同步未完成，请检查网络后重试。');
   }
   if (kind === 'indeterminate') {
-    return '系统云同步回调超时，已暂停本地修改和账号切换，避免迟到数据覆盖。应用会在收到终态后自动核对；若长时间未恢复，请完全退出后重新打开应用。';
+    return t('cloud_backup.cloudsynccoordinatorpolicy.09c129', undefined, '系统云同步超时未返回结果，已暂停本地修改和账号切换，避免迟到的数据覆盖本地内容。应用会在收到最终结果后自动核对；若长时间未恢复，请完全退出后重新打开应用。');
   }
   if (kind === 'restore_pending') {
-    return '本地恢复数据尚未确认上传，已保持恢复隔离；首次云端核对和自动上传均未执行。请明确选择保留本地恢复或从云端重新下载。';
+    return t('cloud_backup.cloudsynccoordinatorpolicy.786892', undefined, '本地恢复的数据尚未确认上传，仍处于隔离状态；首次云端核对和自动上传均未执行。请明确选择保留本地恢复或从云端重新下载。');
   }
   if (kind === 'no_selection') {
-    return '尚未选择可同步的数据类型；未启动云端传输，也未改变现有同步状态。';
+    return t('cloud_backup.cloudsynccoordinatorpolicy.0aef94', undefined, '尚未选择可同步的数据类型；未启动云端传输，也未改变现有同步状态。');
+  }
+  if (kind === 'crypto_waiting') {
+    return t('cloud_backup.cloudsynccoordinatorpolicy.e9c9d5', undefined, '部分敏感数据暂未同步：解锁或在「设置 → 数据安全」处理主密码冲突后会继续，其他数据不受影响。');
   }
   if (kind === 'crypto_reset_pending') {
-    return '主密码已重置：为避免清空云端和其他设备的数据，敏感数据的上传已暂停。' +
-      '可在“云同步”中选择“以本机为准覆盖云端”后再上传。';
+    return t('cloud_backup.cloudsynccoordinatorpolicy.d67d6e', undefined, '主密码已重置：为避免清空云端和其他设备的数据，敏感数据的上传已暂停。') +
+      t('cloud_backup.cloudsynccoordinatorpolicy.f112f1', undefined, '可在「云同步」中选择「以本机为准覆盖云端」后再上传。');
+  }
+  if (kind === 'empty_snapshot_changed') {
+    return t('cloud_backup.empty_snapshot_changed', undefined, '空快照保护状态已变化，请核对当前数据范围后重新确认。');
+  }
+  if (kind === 'empty_snapshot_finalize') {
+    return t('cloud_backup.empty_snapshot_finalize', undefined, '云端传输已结束，仍在等待本机结算。自动同步保持暂停，重试原操作即可继续本机结算。');
+  }
+  if (kind === 'empty_snapshot_unverified') {
+    return t('cloud_backup.empty_snapshot_unverified', undefined, '上次传输没有已保存的云端完成回执，相关表仍受保护。请先在华为云空间核对结果。');
   }
   if (kind === 'local_finalize') {
-    return '云端下载已结束，但本地事务收尾未完成；数据仍受保护，应用会在前台自动重新核对。';
+    return t('cloud_backup.cloudsynccoordinatorpolicy.b66b96', undefined, '云端下载已结束，但本地收尾未完成；数据仍受保护，应用会在前台自动重新核对。');
   }
-  return '云同步未完成，数据未确认全部同步，请稍后重试。';
+  return t('cloud_backup.cloudsynccoordinatorpolicy.d2417f', undefined, '云同步未完成，数据未确认全部同步，请稍后重试。');
 }
 
 /** The originating business table identifies one automatic retry stream. */
@@ -421,6 +452,13 @@ export function cloudSyncBlockedByLocalRestore(
 /** Freeze a user's selection in canonical pull/encryption order for one operation. */
 export function snapshotCloudSyncTables(selectedBusinessTables: string[]): string[] {
   const selected: string[] = effectiveCloudSyncTables(selectedBusinessTables);
+  // P1-15: Preserve an explicit cryptoparams entry (e.g. VNC encrypted transfer
+  // or cryptoparams-only failure tracking) even when vncrecordv2 is not in
+  // CLOUD_SYNC_ENCRYPTED_TABLES.
+  if (selectedBusinessTables.indexOf('cryptoparams') >= 0 &&
+      selected.indexOf('cryptoparams') < 0) {
+    selected.unshift('cryptoparams');
+  }
   return cloudPullOrder().filter((table: string): boolean => selected.indexOf(table) >= 0);
 }
 
@@ -507,10 +545,10 @@ export interface CloudSyncTableDetailsSnapshot {
 
 /** A successful code without complete target-table statistics is uncertain. */
 export function cloudSyncTargetTableCompleted(
-  details: Record<string, CloudSyncTableDetailsSnapshot> | null,
+  details: Record<string, CloudSyncTableDetailsSnapshot> | null | undefined,
   table: string
 ): boolean {
-  if (details === null || table.trim().length === 0) { return false; }
+  if (details === null || details === undefined || table.trim().length === 0) { return false; }
   const tableDetails: CloudSyncTableDetailsSnapshot | undefined = details[table];
   if (tableDetails === undefined || tableDetails.upload === undefined ||
     tableDetails.download === undefined) {
@@ -522,13 +560,82 @@ export function cloudSyncTargetTableCompleted(
     download.failed === 0 && download.remained === 0;
 }
 
-/** API 23 reports the common operational failures through ProgressCode. */
+/** API 23/26 reports the common operational failures through ProgressCode. */
 export function classifyCloudSyncProgressCode(code: number): CloudSyncFailureKind {
   if (code === 2 || code === 7) { return 'network'; }
-  if (code === 3 || code === 4 || code === 5 || code === 6) {
+  if (code === 3 || code === 4 || code === 5 || code === 6 || code === 8) {
     return 'cloud_service';
   }
   return code === 0 ? 'none' : 'unknown';
+}
+
+/** User-facing bilingual message prioritizing concrete HarmonyOS ProgressCode diagnostics. */
+export function cloudSyncProgressFailureMessage(
+  progressCode: number,
+  table: string,
+  fallbackKind: CloudSyncFailureKind
+): string {
+  if (fallbackKind === 'none') { return ''; }
+  if (progressCode < 3 || progressCode > 8 ||
+    classifyCloudSyncProgressCode(progressCode) !== fallbackKind) {
+    return cloudSyncFailureMessage(fallbackKind);
+  }
+  const safeTable: string = table.trim().length > 0 ? table.trim() : 'cloud';
+  if (progressCode === 7) {
+    return t('cloud_backup.cloudsynccoordinatorpolicy.progress_network_strategy', undefined,
+      '系统网络策略阻止了云同步（进度码 7），请检查系统云空间网络限制、应用联网权限或切换网络后重试。');
+  }
+  if (progressCode === 8) {
+    return t('cloud_backup.cloudsynccoordinatorpolicy.progress_stop_cloud_sync', undefined,
+      '系统已停止云同步（进度码 8），请确认系统设置中的华为云空间同步开关已开启后重试。');
+  }
+  if (progressCode === 6) {
+    return t('cloud_backup.cloudsynccoordinatorpolicy.progress_no_space',
+      [{ key: 'table', value: safeTable }],
+      '华为云空间拒绝了 {table} 的同步（系统进度码 6：云端空间不足）。其他表的结果已保留；请勿反复覆盖上传。');
+  }
+  if (progressCode === 5) {
+    return t('cloud_backup.cloudsynccoordinatorpolicy.progress_record_limit',
+      [{ key: 'table', value: safeTable }],
+      '华为云空间中的 {table} 已达到记录上限，其他表的结果已保留。');
+  }
+  if (progressCode === 4) {
+    return t('cloud_backup.cloudsynccoordinatorpolicy.progress_locked_by_others',
+      [{ key: 'table', value: safeTable }],
+      '华为云空间中的 {table} 正被其他同步任务占用，请稍后重试。');
+  }
+  if (progressCode === 3) {
+    return t('cloud_backup.cloudsynccoordinatorpolicy.progress_cloud_disabled', undefined,
+      '系统已关闭华为云空间同步，请在系统设置中启用后重试。');
+  }
+  return cloudSyncFailureMessage(fallbackKind);
+}
+
+export type CloudNetworkStrategyResetResult =
+  'default' | 'wifi_cellular_fallback' | 'unchanged';
+
+/**
+ * Older releases persisted a Wi-Fi-only app strategy in HarmonyOS datamgr_service,
+ * which blocks HarmonyOS PC wired Ethernet and cellular cloud sync with
+ * ProgressCode.BLOCKED_BY_NETWORK_STRATEGY (7). Reset to the unrestricted
+ * system default first, falling back to explicit [WIFI, CELLULAR] if an OS
+ * build rejects the omitted-param reset.
+ */
+export async function resetCloudNetworkStrategyWithFallback(
+  applyDefault: () => Promise<void>,
+  applyWifiAndCellular: () => Promise<void>
+): Promise<CloudNetworkStrategyResetResult> {
+  try {
+    await applyDefault();
+    return 'default';
+  } catch (_defaultErr) {
+    try {
+      await applyWifiAndCellular();
+      return 'wifi_cellular_fallback';
+    } catch (_fallbackErr) {
+      return 'unchanged';
+    }
+  }
 }
 
 /** Returns -1 after the last allowed retry attempt. */

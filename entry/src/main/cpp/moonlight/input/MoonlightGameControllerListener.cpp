@@ -1,5 +1,8 @@
 #include "moonlight/input/MoonlightGameControllerListener.h"
 
+#include "moonlight/input/MoonlightControllerIdentity.h"
+#include "moonlight/input/MoonlightControllerTuning.h"
+
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -16,7 +19,10 @@
 #include <utility>
 
 #if defined(__OHOS__)
+#include <cstdlib>
 #include <dlfcn.h>
+#include <hilog/log.h>
+#include <multimodalinput/oh_input_manager.h>
 #include <GameControllerKit/game_device.h>
 #include <GameControllerKit/game_pad.h>
 #include <GameControllerKit/game_pad_event.h>
@@ -26,6 +32,12 @@ namespace remotedesk::moonlight {
 namespace {
 
 constexpr std::size_t kMaximumSdkTextBytes = 256U;
+
+#if defined(RDP_NATIVE_CALLBACK_TESTING) && !defined(__OHOS__)
+std::mutex hostMonitorMutex;
+const void* hostMonitorOwner = nullptr;
+bool hostMonitorEnabled = false;
+#endif
 
 std::uint64_t stableDeviceId(const char* value) noexcept {
     // FNV-1a is used only as an in-process stable slot key. The SDK string is
@@ -44,6 +56,14 @@ std::uint64_t stableDeviceId(const char* value) noexcept {
     return hash == 0U ? 1U : hash;
 }
 
+double clampUnit(double value) noexcept {
+    return std::isfinite(value) ? std::clamp(value, -1.0, 1.0) : 0.0;
+}
+
+double clampTrigger(double value) noexcept {
+    return std::isfinite(value) ? std::clamp(value, 0.0, 1.0) : 0.0;
+}
+
 #if defined(__OHOS__)
 
 #define REMOTEDESK_GAME_CONTROLLER_SYMBOLS(X) \
@@ -55,6 +75,8 @@ std::uint64_t stableDeviceId(const char* value) noexcept {
     X(OH_GameDevice_DeviceEvent_GetDeviceInfo) \
     X(OH_GameDevice_DeviceInfo_GetDeviceId) \
     X(OH_GameDevice_DeviceInfo_GetDeviceType) \
+    X(OH_GameDevice_DeviceInfo_GetName) \
+    X(OH_GameDevice_DeviceInfo_GetProduct) \
     X(OH_GameDevice_GetAllDeviceInfos) \
     X(OH_GameDevice_RegisterDeviceMonitor) \
     X(OH_GameDevice_UnregisterDeviceMonitor) \
@@ -69,6 +91,7 @@ std::uint64_t stableDeviceId(const char* value) noexcept {
     X(OH_GamePad_AxisEvent_GetYAxisValue) \
     X(OH_GamePad_AxisEvent_GetZAxisValue) \
     X(OH_GamePad_ButtonEvent_GetButtonAction) \
+    X(OH_GamePad_ButtonEvent_GetButtonCode) \
     X(OH_GamePad_ButtonEvent_GetDeviceId) \
     X(OH_GamePad_LeftShoulder_RegisterButtonInputMonitor) \
     X(OH_GamePad_LeftShoulder_UnregisterButtonInputMonitor) \
@@ -187,24 +210,77 @@ std::string boundedText(const char* value) {
     return std::string(value, length);
 }
 
-double clampUnit(double value) noexcept {
-    if (!std::isfinite(value)) {
-        return 0.0;
+// GameControllerKit hands out malloc'd strings that the caller must free.
+class SdkText final {
+  public:
+    SdkText() = default;
+    ~SdkText() { std::free(value_); }
+    SdkText(const SdkText&) = delete;
+    SdkText& operator=(const SdkText&) = delete;
+    char** out() noexcept { return &value_; }
+    const char* get() const noexcept { return value_; }
+
+  private:
+    char* value_ = nullptr;
+};
+
+// GameControllerKit reports no vendor id, so look the pad up in Input Kit by
+// its product id, preferring the entry with the same name.
+std::uint32_t inputKitVendor(std::int32_t product, const std::string& name) noexcept {
+    std::array<std::int32_t, 64U> ids {};
+    std::int32_t count = 0;
+    if (product == 0 ||
+        OH_Input_GetDeviceIds(ids.data(), static_cast<std::int32_t>(ids.size()), &count) !=
+            INPUT_SUCCESS) {
+        return 0U;
     }
-    return std::clamp(value, -1.0, 1.0);
+    Input_DeviceInfo* info = OH_Input_CreateDeviceInfo();
+    if (info == nullptr) {
+        return 0U;
+    }
+    std::uint32_t found = 0U;
+    count = std::min(count, static_cast<std::int32_t>(ids.size()));
+    for (std::int32_t index = 0; index < count; ++index) {
+        std::int32_t vendor = 0;
+        std::int32_t candidate = 0;
+        char* candidateName = nullptr;
+        if (OH_Input_GetDevice(ids[static_cast<std::size_t>(index)], &info) != INPUT_SUCCESS ||
+            OH_Input_GetDeviceProduct(info, &candidate) != INPUT_SUCCESS ||
+            candidate != product ||
+            OH_Input_GetDeviceVendor(info, &vendor) != INPUT_SUCCESS || vendor <= 0) {
+            continue;
+        }
+        const bool sameName = OH_Input_GetDeviceName(info, &candidateName) == INPUT_SUCCESS &&
+            candidateName != nullptr && name == candidateName;
+        if (found == 0U || sameName) {
+            found = static_cast<std::uint32_t>(vendor);
+        }
+        if (sameName) {
+            break;
+        }
+    }
+    OH_Input_DestroyDeviceInfo(&info);
+    return found;
 }
 
-double clampTrigger(double value) noexcept {
-    if (!std::isfinite(value)) {
-        return 0.0;
-    }
-    return std::clamp(value, 0.0, 1.0);
-}
+// Enough to see what one pad model reports, without logging a whole session.
+constexpr int kControllerLogBudget = 300;
+std::atomic<int> controllerLogBudget {kControllerLogBudget};
+
+#define REMOTEDESK_LOG_CONTROLLER(...) \
+    do { \
+        if (controllerLogBudget.load(std::memory_order_relaxed) > 0 && \
+            controllerLogBudget.fetch_sub(1, std::memory_order_relaxed) > 0) { \
+            (void)OH_LOG_Print(LOG_APP, LOG_INFO, 0x0014, "MoonlightPad", __VA_ARGS__); \
+        } \
+    } while (false)
 
 struct DeviceInfoCopy final {
     std::uint64_t deviceId = 0U;
     GameDevice_DeviceType type = UNKNOWN;
     std::string sdkId;
+    std::string name;
+    std::int32_t product = 0;
 };
 
 bool copyDeviceInfo(GameControllerApi& api,
@@ -213,16 +289,21 @@ bool copyDeviceInfo(GameControllerApi& api,
     if (info == nullptr) {
         return false;
     }
-    char* sdkId = nullptr;
+    SdkText sdkId;
     GameDevice_DeviceType type = UNKNOWN;
-    if (api.OH_GameDevice_DeviceInfo_GetDeviceId(info, &sdkId) != GAME_CONTROLLER_SUCCESS ||
-        sdkId == nullptr ||
+    if (api.OH_GameDevice_DeviceInfo_GetDeviceId(info, sdkId.out()) != GAME_CONTROLLER_SUCCESS ||
+        sdkId.get() == nullptr ||
         api.OH_GameDevice_DeviceInfo_GetDeviceType(info, &type) != GAME_CONTROLLER_SUCCESS) {
         return false;
     }
-    output.sdkId = boundedText(sdkId);
-    output.deviceId = stableDeviceId(sdkId);
+    output.sdkId = boundedText(sdkId.get());
+    output.deviceId = stableDeviceId(sdkId.get());
     output.type = type;
+    SdkText name;
+    if (api.OH_GameDevice_DeviceInfo_GetName(info, name.out()) == GAME_CONTROLLER_SUCCESS) {
+        output.name = boundedText(name.get());
+    }
+    (void)api.OH_GameDevice_DeviceInfo_GetProduct(info, &output.product);
     return output.deviceId != 0U && output.type == GAME_PAD;
 }
 
@@ -286,6 +367,9 @@ bool applyMoonlightGameControllerButtonInput(
             bit = kMoonlightControllerButtonPlay;
             break;
         case MoonlightGameControllerButtonInput::Home:
+            bit = kMoonlightControllerButtonBack;
+            break;
+        case MoonlightGameControllerButtonInput::Guide:
             bit = kMoonlightControllerButtonSpecial;
             break;
     }
@@ -298,6 +382,34 @@ bool applyMoonlightGameControllerButtonInput(
         sample.hasHatAxes = false;
     }
     return true;
+}
+
+bool applyMoonlightGameControllerAxisInput(
+    MoonlightGameControllerAxisSource source,
+    const MoonlightGameControllerAxisValues& values,
+    MoonlightControllerSample& sample) noexcept {
+    switch (source) {
+        case MoonlightGameControllerAxisSource::Dpad:
+            sample.hasHatAxes = true;
+            sample.hatX = clampUnit(values.hatX);
+            sample.hatY = clampUnit(values.hatY);
+            return false;
+        case MoonlightGameControllerAxisSource::LeftStick:
+            sample.leftStickX = clampUnit(values.x);
+            sample.leftStickY = clampUnit(values.y);
+            return false;
+        case MoonlightGameControllerAxisSource::RightStick:
+            sample.rightStickX = clampUnit(values.z);
+            sample.rightStickY = clampUnit(values.rz);
+            return false;
+        case MoonlightGameControllerAxisSource::LeftTrigger:
+            sample.leftTrigger = clampTrigger(values.brake);
+            return sample.leftTrigger > 0.0;
+        case MoonlightGameControllerAxisSource::RightTrigger:
+            sample.rightTrigger = clampTrigger(values.gas);
+            return sample.rightTrigger > 0.0;
+    }
+    return false;
 }
 
 struct MoonlightGameControllerListener::Impl final {
@@ -324,6 +436,9 @@ struct MoonlightGameControllerListener::Impl final {
     std::uint64_t nextGeneration = 1U;
     std::unordered_map<std::uint64_t, std::uint64_t> generations;
     std::unordered_map<std::uint64_t, std::string> sdkIds;
+    std::unordered_map<std::uint64_t, MoonlightControllerType> types;
+    // Start time of the current Start + Select hold, zero when not held.
+    std::atomic<std::uint64_t> menuComboSinceUs {0U};
     std::unordered_map<std::uint64_t, MoonlightControllerSample> samples;
     // Some controllers expose triggers only as buttons, while analog pads
     // produce both button-threshold and axis callbacks. Once an axis is
@@ -462,13 +577,20 @@ class CallbackLease final {
 };
 
 std::uint64_t ensureDevice(MoonlightGameControllerListener::Impl& impl,
-                           const char* sdkId) noexcept {
+                           const DeviceInfoCopy& device) noexcept {
     try {
-        const auto id = stableDeviceId(sdkId);
+        const auto id = device.deviceId;
         if (id == 0U) {
             return 0U;
         }
-        const auto boundedId = boundedText(sdkId);
+        const auto& boundedId = device.sdkId;
+        // Queried before the lock: Input Kit answers from another process.
+        const auto vendor = inputKitVendor(device.product, device.name);
+        const auto type = classifyMoonlightController(vendor, device.name);
+        REMOTEDESK_LOG_CONTROLLER(
+            "online name=%{public}s vendor=%{public}04x product=%{public}04x type=%{public}d",
+            device.name.c_str(), vendor, static_cast<unsigned>(device.product),
+            static_cast<int>(type));
         std::lock_guard<std::mutex> lock(impl.mutex);
         const auto existing = impl.sdkIds.find(id);
         if (existing != impl.sdkIds.end() && existing->second != boundedId) {
@@ -485,6 +607,7 @@ std::uint64_t ensureDevice(MoonlightGameControllerListener::Impl& impl,
         const auto generation = impl.nextGeneration == 0U ? 1U : impl.nextGeneration;
         impl.nextGeneration = saturatingIncrement(generation);
         impl.generations[id] = generation;
+        impl.types[id] = type;
         impl.samples[id] = {};
         impl.leftTriggerAxisDevices.erase(id);
         impl.rightTriggerAxisDevices.erase(id);
@@ -523,8 +646,7 @@ std::uint64_t findOnlineDevice(MoonlightGameControllerListener::Impl& impl,
 void emitConnected(MoonlightGameControllerListener::Impl& impl,
                    std::uint64_t id) noexcept {
     MoonlightControllerProfile profile;
-    profile.type = MoonlightControllerType::Unknown;
-    profile.supportedButtonFlags = kMoonlightControllerApi23ButtonMask;
+    profile.supportedButtonFlags = kMoonlightControllerStandardButtonMask;
     profile.analogTriggers = true;
     std::uint64_t generation = 0U;
     std::uint64_t sequence = 0U;
@@ -541,6 +663,14 @@ void emitConnected(MoonlightGameControllerListener::Impl& impl,
         }
         impl.activeDeviceId = id;
         generation = found->second;
+        const auto type = impl.types.find(id);
+        if (type != impl.types.end()) {
+            profile.type = type->second;
+        }
+        const auto chosen = moonlightControllerTuning().type;
+        if (chosen != MoonlightControllerType::Unknown) {
+            profile.type = chosen;
+        }
         if (impl.sequences[id] != 0U) {
             return;
         }
@@ -550,6 +680,9 @@ void emitConnected(MoonlightGameControllerListener::Impl& impl,
         impl.timestamps[id] = timestamp;
     }
     if (impl.sink != nullptr) {
+        // Drops a vibration the last session may have left on.
+        publishMoonlightControllerGone();
+        publishMoonlightControllerSample({});
         SinkDispatchScope dispatch(impl);
         impl.sink->onPhysicalControllerConnected(
             id, generation, sequence, timestamp, profile);
@@ -576,10 +709,20 @@ void emitSample(MoonlightGameControllerListener::Impl& impl,
         timestamp = std::max(saturatingIncrement(impl.timestamps[id]), monotonicNowUs());
         impl.timestamps[id] = timestamp;
         impl.samples[id] = sample;
+        constexpr std::uint32_t kMenuCombo =
+            kMoonlightControllerButtonPlay | kMoonlightControllerButtonBack;
+        if ((sample.buttonFlags & kMenuCombo) != kMenuCombo) {
+            impl.menuComboSinceUs.store(0U, std::memory_order_relaxed);
+        } else if (impl.menuComboSinceUs.load(std::memory_order_relaxed) == 0U) {
+            impl.menuComboSinceUs.store(monotonicNowUs(), std::memory_order_relaxed);
+        }
     }
     if (impl.sink != nullptr) {
+        publishMoonlightControllerSample(sample);
         SinkDispatchScope dispatch(impl);
-        impl.sink->onPhysicalControllerSample(id, generation, sequence, timestamp, sample);
+        impl.sink->onPhysicalControllerSample(
+            id, generation, sequence, timestamp,
+            tuneMoonlightControllerSample(sample, moonlightControllerTuning()));
     }
 }
 
@@ -603,6 +746,7 @@ void emitDisconnected(MoonlightGameControllerListener::Impl& impl,
             return;
         }
         impl.activeDeviceId = 0U;
+        impl.menuComboSinceUs.store(0U, std::memory_order_relaxed);
         generation = found->second;
         sequence = saturatingIncrement(impl.sequences[id]);
         impl.sequences[id] = sequence;
@@ -614,6 +758,7 @@ void emitDisconnected(MoonlightGameControllerListener::Impl& impl,
         notify = true;
     }
     if (notify && impl.sink != nullptr) {
+        publishMoonlightControllerGone();
         SinkDispatchScope dispatch(impl);
         impl.sink->onPhysicalControllerDisconnected(id, generation, sequence, timestamp);
     }
@@ -640,14 +785,22 @@ void buttonCallback(const GamePad_ButtonEvent* event,
         return;
     }
     std::lock_guard<std::mutex> dispatchLock(lease.impl->dispatchMutex);
-    char* sdkId = nullptr;
+    SdkText sdkId;
     GamePad_Button_ActionType action = UP;
+    std::int32_t code = 0;
     auto& api = lease.impl->api;
-    if (api.OH_GamePad_ButtonEvent_GetDeviceId(event, &sdkId) != GAME_CONTROLLER_SUCCESS ||
+    if (api.OH_GamePad_ButtonEvent_GetDeviceId(event, sdkId.out()) != GAME_CONTROLLER_SUCCESS ||
         api.OH_GamePad_ButtonEvent_GetButtonAction(event, &action) != GAME_CONTROLLER_SUCCESS) {
         return;
     }
-    const auto id = findOnlineDevice(*lease.impl, sdkId);
+    (void)api.OH_GamePad_ButtonEvent_GetButtonCode(event, &code);
+    if (input == MoonlightGameControllerButtonInput::Home && code == KEYCODE_BUTTON_MODE) {
+        input = MoonlightGameControllerButtonInput::Guide;
+    }
+    REMOTEDESK_LOG_CONTROLLER(
+        "button input=%{public}d code=%{public}d action=%{public}d",
+        static_cast<int>(input), code, static_cast<int>(action));
+    const auto id = findOnlineDevice(*lease.impl, sdkId.get());
     if (id == 0U) {
         return;
     }
@@ -694,36 +847,56 @@ REMOTEDESK_GAMEPAD_BUTTON_CALLBACK(rightStickCallback, RightStick)
 
 #undef REMOTEDESK_GAMEPAD_BUTTON_CALLBACK
 
+// A few samples per control, so a stick cannot spend the whole log budget.
+std::array<std::atomic<int>, 5U> axisLogBudget {};
+
+void logAxisOnce(GamePad_AxisSourceType source,
+                 const MoonlightGameControllerAxisValues& v) noexcept {
+    const auto index = static_cast<std::size_t>(source);
+    if (index >= axisLogBudget.size() ||
+        axisLogBudget[index].load(std::memory_order_relaxed) <= 0 ||
+        axisLogBudget[index].fetch_sub(1, std::memory_order_relaxed) <= 0) {
+        return;
+    }
+    (void)OH_LOG_Print(LOG_APP, LOG_INFO, 0x0014, "MoonlightPad",
+        "axis source=%{public}d x=%{public}.2f y=%{public}.2f z=%{public}.2f rz=%{public}.2f "
+        "hat=%{public}.0f,%{public}.0f brake=%{public}.2f gas=%{public}.2f",
+        static_cast<int>(source), v.x, v.y, v.z, v.rz, v.hatX, v.hatY, v.brake, v.gas);
+}
+
 void axisCallback(const GamePad_AxisEvent* event) {
     CallbackLease lease(acquireCallback());
     if (lease.impl == nullptr || event == nullptr) {
         return;
     }
     std::lock_guard<std::mutex> dispatchLock(lease.impl->dispatchMutex);
-    char* sdkId = nullptr;
-    GamePad_AxisSourceType source = DPAD;
-    double x = 0.0;
-    double y = 0.0;
-    double z = 0.0;
-    double rz = 0.0;
-    double hatX = 0.0;
-    double hatY = 0.0;
-    double brake = 0.0;
-    double gas = 0.0;
+    SdkText sdkId;
+    GamePad_AxisSourceType sdkSource = DPAD;
+    MoonlightGameControllerAxisValues values;
     auto& api = lease.impl->api;
-    if (api.OH_GamePad_AxisEvent_GetDeviceId(event, &sdkId) != GAME_CONTROLLER_SUCCESS ||
-        api.OH_GamePad_AxisEvent_GetAxisSourceType(event, &source) != GAME_CONTROLLER_SUCCESS ||
-        api.OH_GamePad_AxisEvent_GetXAxisValue(event, &x) != GAME_CONTROLLER_SUCCESS ||
-        api.OH_GamePad_AxisEvent_GetYAxisValue(event, &y) != GAME_CONTROLLER_SUCCESS ||
-        api.OH_GamePad_AxisEvent_GetZAxisValue(event, &z) != GAME_CONTROLLER_SUCCESS ||
-        api.OH_GamePad_AxisEvent_GetRZAxisValue(event, &rz) != GAME_CONTROLLER_SUCCESS ||
-        api.OH_GamePad_AxisEvent_GetHatXAxisValue(event, &hatX) != GAME_CONTROLLER_SUCCESS ||
-        api.OH_GamePad_AxisEvent_GetHatYAxisValue(event, &hatY) != GAME_CONTROLLER_SUCCESS ||
-        api.OH_GamePad_AxisEvent_GetBrakeAxisValue(event, &brake) != GAME_CONTROLLER_SUCCESS ||
-        api.OH_GamePad_AxisEvent_GetGasAxisValue(event, &gas) != GAME_CONTROLLER_SUCCESS) {
+    if (api.OH_GamePad_AxisEvent_GetDeviceId(event, sdkId.out()) != GAME_CONTROLLER_SUCCESS ||
+        api.OH_GamePad_AxisEvent_GetAxisSourceType(event, &sdkSource) != GAME_CONTROLLER_SUCCESS ||
+        api.OH_GamePad_AxisEvent_GetXAxisValue(event, &values.x) != GAME_CONTROLLER_SUCCESS ||
+        api.OH_GamePad_AxisEvent_GetYAxisValue(event, &values.y) != GAME_CONTROLLER_SUCCESS ||
+        api.OH_GamePad_AxisEvent_GetZAxisValue(event, &values.z) != GAME_CONTROLLER_SUCCESS ||
+        api.OH_GamePad_AxisEvent_GetRZAxisValue(event, &values.rz) != GAME_CONTROLLER_SUCCESS ||
+        api.OH_GamePad_AxisEvent_GetHatXAxisValue(event, &values.hatX) != GAME_CONTROLLER_SUCCESS ||
+        api.OH_GamePad_AxisEvent_GetHatYAxisValue(event, &values.hatY) != GAME_CONTROLLER_SUCCESS ||
+        api.OH_GamePad_AxisEvent_GetBrakeAxisValue(event, &values.brake) != GAME_CONTROLLER_SUCCESS ||
+        api.OH_GamePad_AxisEvent_GetGasAxisValue(event, &values.gas) != GAME_CONTROLLER_SUCCESS) {
         return;
     }
-    const auto id = findOnlineDevice(*lease.impl, sdkId);
+    MoonlightGameControllerAxisSource source = MoonlightGameControllerAxisSource::Dpad;
+    switch (sdkSource) {
+        case DPAD: break;
+        case LEFT_THUMBSTICK: source = MoonlightGameControllerAxisSource::LeftStick; break;
+        case RIGHT_THUMBSTICK: source = MoonlightGameControllerAxisSource::RightStick; break;
+        case LEFT_TRIGGER: source = MoonlightGameControllerAxisSource::LeftTrigger; break;
+        case RIGHT_TRIGGER: source = MoonlightGameControllerAxisSource::RightTrigger; break;
+        default: return;
+    }
+    logAxisOnce(sdkSource, values);
+    const auto id = findOnlineDevice(*lease.impl, sdkId.get());
     if (id == 0U) {
         return;
     }
@@ -732,28 +905,10 @@ void axisCallback(const GamePad_AxisEvent* event) {
     {
         std::lock_guard<std::mutex> lock(lease.impl->mutex);
         auto& sample = lease.impl->samples[id];
-        switch (source) {
-            case DPAD:
-                sample.hasHatAxes = true;
-                sample.hatX = clampUnit(hatX);
-                sample.hatY = clampUnit(hatY);
-                break;
-            case LEFT_THUMBSTICK:
-                sample.leftStickX = clampUnit(x);
-                sample.leftStickY = clampUnit(y);
-                break;
-            case RIGHT_THUMBSTICK:
-                sample.rightStickX = clampUnit(x);
-                sample.rightStickY = clampUnit(y);
-                break;
-            case LEFT_TRIGGER:
-                lease.impl->leftTriggerAxisDevices.insert(id);
-                sample.leftTrigger = clampTrigger(std::max(z, brake));
-                break;
-            case RIGHT_TRIGGER:
-                lease.impl->rightTriggerAxisDevices.insert(id);
-                sample.rightTrigger = clampTrigger(std::max(rz, gas));
-                break;
+        if (applyMoonlightGameControllerAxisInput(source, values, sample)) {
+            (source == MoonlightGameControllerAxisSource::LeftTrigger
+                 ? lease.impl->leftTriggerAxisDevices
+                 : lease.impl->rightTriggerAxisDevices).insert(id);
         }
         copy = sample;
     }
@@ -781,7 +936,7 @@ void deviceCallback(const GameDevice_DeviceEvent* event) {
         return;
     }
     if (status == ONLINE) {
-        const auto id = ensureDevice(*lease.impl, copy.sdkId.c_str());
+        const auto id = ensureDevice(*lease.impl, copy);
         if (id != 0U) {
             emitConnected(*lease.impl, id);
         }
@@ -916,7 +1071,9 @@ void stopRegisteredListener(MoonlightGameControllerListener::Impl& impl) noexcep
     {
         std::unique_lock<std::mutex> lock(registry.mutex);
         impl.started.store(false, std::memory_order_release);
-        registry.cv.wait(lock, [&]() { return registry.inFlight == 0U; });
+        if (registry.active == &impl) {
+            registry.cv.wait(lock, [&]() { return registry.inFlight == 0U; });
+        }
     }
     if (impl.registrationActive.exchange(false, std::memory_order_acq_rel)) {
         const auto axes = axisMonitors(impl.api);
@@ -937,6 +1094,8 @@ void stopRegisteredListener(MoonlightGameControllerListener::Impl& impl) noexcep
     std::lock_guard<std::mutex> lock(impl.mutex);
     impl.generations.clear();
     impl.sdkIds.clear();
+    impl.types.clear();
+    impl.menuComboSinceUs.store(0U, std::memory_order_relaxed);
     impl.samples.clear();
     impl.leftTriggerAxisDevices.clear();
     impl.rightTriggerAxisDevices.clear();
@@ -971,7 +1130,28 @@ MoonlightGameControllerListener::~MoonlightGameControllerListener() {
 }
 
 bool MoonlightGameControllerListener::start() noexcept {
-#if !defined(__OHOS__)
+#if defined(RDP_NATIVE_CALLBACK_TESTING) && !defined(__OHOS__)
+    if (impl_ == nullptr) { return false; }
+    std::uint64_t generation = 0U;
+    {
+        std::lock_guard<std::mutex> lock(hostMonitorMutex);
+        if (!hostMonitorEnabled || (hostMonitorOwner != nullptr && hostMonitorOwner != impl_.get())) {
+            return false;
+        }
+        if (hostMonitorOwner == impl_.get()) { return true; }
+        hostMonitorOwner = impl_.get();
+        impl_->started.store(true, std::memory_order_release);
+        generation = impl_->nextGeneration++;
+    }
+    MoonlightControllerProfile profile;
+    profile.type = MoonlightControllerType::Xbox;
+    profile.supportedButtonFlags = kMoonlightControllerButtonA;
+    const auto now = std::chrono::steady_clock::now().time_since_epoch();
+    const auto timestamp = std::chrono::duration_cast<std::chrono::microseconds>(now).count();
+    impl_->sink->onPhysicalControllerConnected(1U, generation, 1U,
+        static_cast<std::uint64_t>(timestamp), profile);
+    return true;
+#elif !defined(__OHOS__)
     return false;
 #else
     if (impl_ == nullptr) {
@@ -1022,6 +1202,8 @@ bool MoonlightGameControllerListener::start() noexcept {
     const auto buttons = buttonMonitors(impl_->api);
     const auto thumbButtons = thumbstickButtonMonitors(impl_->api);
     const auto axes = axisMonitors(impl_->api);
+    controllerLogBudget.store(kControllerLogBudget, std::memory_order_relaxed);
+    for (auto& budget : axisLogBudget) { budget.store(24, std::memory_order_relaxed); }
     if (impl_->api.OH_GameDevice_RegisterDeviceMonitor(deviceCallback) ==
         GAME_CONTROLLER_SUCCESS) {
         deviceRegistered = true;
@@ -1092,7 +1274,13 @@ bool MoonlightGameControllerListener::start() noexcept {
 }
 
 void MoonlightGameControllerListener::stop() noexcept {
-#if defined(__OHOS__)
+#if defined(RDP_NATIVE_CALLBACK_TESTING) && !defined(__OHOS__)
+    std::lock_guard<std::mutex> lock(hostMonitorMutex);
+    if (impl_ != nullptr && hostMonitorOwner == impl_.get()) {
+        impl_->started.store(false, std::memory_order_release);
+        hostMonitorOwner = nullptr;
+    }
+#elif defined(__OHOS__)
     if (impl_ == nullptr) {
         return;
     }
@@ -1130,7 +1318,7 @@ void MoonlightGameControllerListener::replayOnlineDevices() noexcept {
             const bool valid = copyDeviceInfo(api, info, copy);
             (void)api.OH_GameDevice_DestroyDeviceInfo(&info);
             if (valid) {
-                const auto id = ensureDevice(*impl_, copy.sdkId.c_str());
+                const auto id = ensureDevice(*impl_, copy);
                 if (id != 0U) {
                     emitConnected(*impl_, id);
                 }
@@ -1156,9 +1344,56 @@ std::size_t MoonlightGameControllerListener::onlineDeviceCount() const noexcept 
     return impl_->onlineDevices.size();
 }
 
+std::uint64_t MoonlightGameControllerListener::menuComboHeldMs() const noexcept {
+#if defined(__OHOS__)
+    const std::uint64_t since = impl_ == nullptr ? 0U :
+        impl_->menuComboSinceUs.load(std::memory_order_relaxed);
+    const std::uint64_t now = monotonicNowUs();
+    return since == 0U || now < since ? 0U : (now - since) / 1000U;
+#else
+    return 0U;
+#endif
+}
+
+bool MoonlightGameControllerListener::setGuideButton(bool pressed) noexcept {
+#if defined(__OHOS__)
+    CallbackLease lease(acquireCallback());
+    if (lease.impl == nullptr || lease.impl != impl_.get()) {
+        return false;
+    }
+    std::lock_guard<std::mutex> dispatchLock(lease.impl->dispatchMutex);
+    std::uint64_t id = 0U;
+    MoonlightControllerSample copy;
+    {
+        std::lock_guard<std::mutex> lock(lease.impl->mutex);
+        id = lease.impl->activeDeviceId;
+        if (id == 0U) {
+            return false;
+        }
+        auto& sample = lease.impl->samples[id];
+        (void)applyMoonlightGameControllerButtonInput(
+            MoonlightGameControllerButtonInput::Guide, pressed, sample);
+        copy = sample;
+    }
+    REMOTEDESK_LOG_CONTROLLER("guide pressed=%{public}d", pressed ? 1 : 0);
+    emitSample(*lease.impl, id, copy);
+    return true;
+#else
+    (void)pressed;
+    return false;
+#endif
+}
+
 std::uint64_t MoonlightGameControllerListener::stableDeviceIdForTesting(
     const char* value) noexcept {
     return stableDeviceId(value);
 }
+
+#if defined(RDP_NATIVE_CALLBACK_TESTING) && !defined(__OHOS__)
+void MoonlightGameControllerListener::enableHostMonitorForTesting(bool enabled) noexcept {
+    std::lock_guard<std::mutex> lock(hostMonitorMutex);
+    hostMonitorEnabled = enabled;
+}
+#endif
 
 } // namespace remotedesk::moonlight

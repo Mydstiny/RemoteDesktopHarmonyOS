@@ -1,5 +1,5 @@
 import { describe, expect, it } from '@ohos/hypium';
-import { RemoteSessionInputOwner } from '../main/ets/services/RemoteSessionInputOwner';
+import { RemoteSessionInputOwner, remotePointerPassesFloatingPanels } from '../main/ets/services/RemoteSessionInputOwner';
 import { SessionTrafficSampler, SessionTrafficSnapshot, trafficDelta } from '../main/ets/services/SessionTrafficSampler';
 
 export default function sessionOwnershipTrafficTest(): void {
@@ -43,6 +43,19 @@ export default function sessionOwnershipTrafficTest(): void {
       const reconnect: SessionTrafficSnapshot = { available: true, sessionId: 1, generation: 'b', scope: 'tcp',
         sampleMs: 3000, rxHigh: 0, rxLow: 0, txHigh: 0, txLow: 0 };
       expect(sampler.sample(reconnect).rateAvailable).assertFalse();
+    });
+
+    it('locked_modifier_panel_keeps_the_pointer_but_not_keys', 0, (): void => {
+      const panel: Array<string> = ['modifierPanelVisible'];
+      expect(remotePointerPassesFloatingPanels(panel, false, 'touch-pad')).assertTrue();
+      expect(remotePointerPassesFloatingPanels(panel, false, 'mouseMove')).assertTrue();
+      expect(remotePointerPassesFloatingPanels(['modifierPanelVisible', 'shortcutPanelVisible'], false,
+        'touch')).assertTrue();
+      expect(remotePointerPassesFloatingPanels(panel, false, 'key')).assertFalse();
+      expect(remotePointerPassesFloatingPanels(panel, true, 'touch')).assertFalse();
+      expect(remotePointerPassesFloatingPanels(['modifierPanelVisible', 'showControlPanel'], false,
+        'touch')).assertFalse();
+      expect(remotePointerPassesFloatingPanels([], false, 'touch')).assertFalse();
     });
   });
 }

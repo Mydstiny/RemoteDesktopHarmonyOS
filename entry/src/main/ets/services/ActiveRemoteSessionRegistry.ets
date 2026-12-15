@@ -6,6 +6,17 @@
  */
 import { RemoteProtocol } from './RemoteSessionState';
 import { RemoteSessionTransitionGate } from './RemoteSessionTransitionGate';
+import { RemoteSessionRecordRegistry } from './RemoteSessionWindowCoordinator';
+import { hilog } from '@kit.PerformanceAnalysisKit';
+import { t } from './i18n/I18nService';
+
+/**
+ * A termination marker fences the slot while native teardown runs. Teardown
+ * normally finishes in seconds; a marker older than this was lost (a failed
+ * teardown, a reused page that dropped its handle) and would otherwise block
+ * every later connection until the process is killed.
+ */
+export const ACTIVE_SESSION_TERMINATION_STALE_MS: number = 60000;
 
 const ACTIVE_REMOTE_SESSION_KEY = 'activeRemoteSessionRecord';
 
@@ -48,7 +59,7 @@ export interface ActiveRemoteSessionTermination {
   epoch: number;
 }
 
-export class ActiveRemoteSessionRegistry {
+export class ActiveRemoteSessionRegistry implements RemoteSessionRecordRegistry {
   private static instance: ActiveRemoteSessionRegistry | null = null;
   private ownerScopeId: string = '';
   private accountGeneration: number = 0;
@@ -56,6 +67,7 @@ export class ActiveRemoteSessionRegistry {
   private restoreAdoption: ActiveRemoteSessionRestoreAdoption | null = null;
   private terminationEpoch: number = 0;
   private termination: ActiveRemoteSessionTermination | null = null;
+  private terminationStartedAtMs: number = 0;
 
   static getInstance(): ActiveRemoteSessionRegistry {
     if (ActiveRemoteSessionRegistry.instance === null) {
@@ -79,10 +91,44 @@ export class ActiveRemoteSessionRegistry {
     }
   }
 
+  /** Clears the slot when its termination marker outlived any real teardown. */
+  releaseStaleTermination(nowMs: number = Date.now()): boolean {
+    if (this.termination === null || this.terminationStartedAtMs <= 0 ||
+      nowMs - this.terminationStartedAtMs < ACTIVE_SESSION_TERMINATION_STALE_MS) {
+      return false;
+    }
+    hilog.warn(0x0000, 'ActiveSessionRegistry', 'termination expired after ' +
+      Math.round((nowMs - this.terminationStartedAtMs) / 1000).toString() + 's; slot released');
+    this.clear('termination-expired');
+    return true;
+  }
+
+  /**
+   * A teardown that ended in failure or lost its native owner still ends this
+   * page's claim on the slot; keeping the marker only blocked reconnects.
+   */
+  releaseFailedTermination(termination: ActiveRemoteSessionTermination | null, reason: string): boolean {
+    if (!this.isTerminationCurrent(termination)) { return false; }
+    hilog.warn(0x0000, 'ActiveSessionRegistry', 'termination released after ' + reason);
+    this.clear('termination-failed');
+    return true;
+  }
+
+  /** Drops a restore adoption that its page abandoned before it attached. */
+  abandonRestoreAdoption(adoption: ActiveRemoteSessionRestoreAdoption | null): boolean {
+    if (adoption === null || this.restoreAdoption === null ||
+      !this.restoreAdoptionEquals(this.restoreAdoption, adoption)) {
+      return false;
+    }
+    this.restoreAdoption = null;
+    return true;
+  }
+
   setActive(record: ActiveRemoteSessionRecord,
     adoption: ActiveRemoteSessionRestoreAdoption | null = null): boolean {
     if (!RemoteSessionTransitionGate.getInstance()
       .newSessionAllowed()) { return false; }
+    this.releaseStaleTermination();
     if (this.termination !== null || !this.restoreOwnerAllows(adoption)) { return false; }
     if (record.ownerScopeId !== this.ownerScopeId ||
       record.accountGeneration !== this.accountGeneration ||
@@ -195,7 +241,7 @@ export class ActiveRemoteSessionRegistry {
       raw.accountGeneration !== this.accountGeneration) {
       return null;
     }
-    return {
+    const copy: ActiveRemoteSessionRecord = {
       ownerScopeId: raw.ownerScopeId,
       accountGeneration: raw.accountGeneration,
       sessionId: raw.sessionId,
@@ -209,6 +255,7 @@ export class ActiveRemoteSessionRegistry {
       createdAtMs: raw.createdAtMs,
       updatedAtMs: raw.updatedAtMs
     };
+    return copy;
   }
 
   hasRestorePending(ownerScopeId: string, accountGeneration: number,
@@ -306,6 +353,7 @@ export class ActiveRemoteSessionRegistry {
   beginTermination(record: ActiveRemoteSessionRecord,
     adoption: ActiveRemoteSessionRestoreAdoption | null):
     ActiveRemoteSessionTermination | null {
+    this.releaseStaleTermination();
     const active: ActiveRemoteSessionRecord | null = this.getActive();
     if (this.termination !== null || active === null ||
         active.ownerScopeId !== record.ownerScopeId ||
@@ -330,6 +378,7 @@ export class ActiveRemoteSessionRegistry {
       epoch: this.terminationEpoch
     };
     this.termination = this.cloneTermination(termination);
+    this.terminationStartedAtMs = Date.now();
     this.restoreAdoption = null;
     return this.cloneTermination(termination);
   }
@@ -406,12 +455,14 @@ export class ActiveRemoteSessionRegistry {
   clear(_reason: string): void {
     this.restoreAdoption = null;
     this.termination = null;
+    this.terminationStartedAtMs = 0;
     AppStorage.setOrCreate<ActiveRemoteSessionRecord | null>(ACTIVE_REMOTE_SESSION_KEY, null);
   }
 
   clearIfMatches(ownerScopeId: string, accountGeneration: number, sessionId: number,
     protocol: RemoteProtocol,
     adoption: ActiveRemoteSessionRestoreAdoption | null = null): boolean {
+    this.releaseStaleTermination();
     if (this.termination !== null || !this.restoreOwnerAllows(adoption)) { return false; }
     const active: ActiveRemoteSessionRecord | null = this.getActive();
     if (active === null || active.ownerScopeId !== ownerScopeId ||
@@ -485,6 +536,6 @@ export function remoteVideoSessionBusyMessage(active: ActiveRemoteSessionRecord 
     active.protocol !== RemoteProtocol.vnc) { return ''; }
   const name: string = active.protocol === RemoteProtocol.rdp ? 'RDP' :
     (active.protocol === RemoteProtocol.vnc ? 'VNC' : 'RustDesk');
-  const label: string = activeLabel.trim().length > 0 ? '「' + activeLabel.trim() + '」的 ' : '';
-  return label + name + ' 会话还在运行。目前同一时间只能打开一个远程画面（RDP、RustDesk、VNC），请先断开它再连接。';
+  const label: string = activeLabel.trim().length > 0 ? t('common.punct.quote_open', undefined, '「') + activeLabel.trim() + t('common.activeremotesessionregistry.7fbcda', undefined, '」的 ') : '';
+  return label + name + t('common.activeremotesessionregistry.685946', undefined, ' 会话还在运行。目前同一时间只能打开一个远程画面（RDP、RustDesk、VNC），请先断开它再连接。');
 }

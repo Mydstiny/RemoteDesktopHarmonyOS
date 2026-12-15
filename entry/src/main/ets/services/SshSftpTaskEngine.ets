@@ -1,6 +1,6 @@
 import { recordSftpFailure } from './SshDiagnosticEvents';
 import { common } from '@kit.AbilityKit';
-import { fileIo } from '@kit.CoreFileKit';
+import { fileIo, fileUri, statfs } from '@kit.CoreFileKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { ExtensionLoader } from './ExtensionLoader';
 import {
@@ -8,6 +8,7 @@ import {
   SftpListAsyncResult,
   SftpMutationAsyncResult,
   SftpReadAsyncResult,
+  SftpStatAsyncResult,
   SftpWriteAsyncResult
 } from '../types/rdpnapi';
 import {
@@ -34,6 +35,8 @@ import {
   sshSftpSessionSnapshotCanAttach
 } from './SshSftpTaskPolicy';
 import { SshSftpTaskStore } from './SshSftpTaskStore';
+import { SshSftpUploadResumeResult, readSftpUploadChunk,
+  recoverSshSftpUploadPrefix } from './SshSftpUploadResume';
 import { SshLocalFileEntry, SshLocalFileProvider } from './SshLocalFileProvider';
 import {
   SshSftpEngineSession,
@@ -41,12 +44,23 @@ import {
   SshSftpTrackedSession
 } from './SshSftpSessionOwnerPolicy';
 
+import {
+  SSH_FILE_CHANNEL_UNKNOWN,
+  sshFileChannelUsesStream
+} from './ssh/sftp/SshFileChannelPolicy';
+
 export { SshSftpEngineSession } from './SshSftpSessionOwnerPolicy';
 export { SshSftpTrackedSession } from './SshSftpSessionOwnerPolicy';
 
-const MAX_TRANSFER_BYTES: number = 512 * 1024 * 1024;
 const UPLOAD_CHUNK_BYTES: number = 64 * 1024;
-const DOWNLOAD_CHUNK_BYTES: number = 64 * 1024;
+const DOWNLOAD_CHUNK_BYTES: number = 256 * 1024;
+const SFTP_WRITE_STREAM_BYTES: number = 256 * 1024;
+const SFTP_REMOTE_CHECKPOINT_BYTES: number = 1024 * 1024;
+const SFTP_REMOTE_CHECKPOINT_MS: number = 2000;
+/** SCP / shell streams: larger slices, native side still yields every 32 KiB. */
+// One stream write holds the session owner; keep it short so port forwards
+// and keepalives on a slow link are not starved.
+const STREAM_CHUNK_BYTES: number = 64 * 1024;
 const DURABILITY_UNSUPPORTED: number = -56;
 const CONFLICT_ERROR: number = -409;
 const SSH_STATE_CONNECTED: number = 2;
@@ -258,6 +272,12 @@ interface SshSftpResolvedSessions {
   target: SshSftpTrackedSession | null;
 }
 
+interface SshSftpActiveStream {
+  sessionId: number;
+  generation: number;
+  streamId: number;
+}
+
 interface SshSftpEngineConflictPlan {
   action: 'ready' | 'skip' | 'waiting' | 'failed';
   targetPath: string;
@@ -294,10 +314,16 @@ export class SshSftpTaskEngine {
   /** A queued batch can be admitted before one of its SSH endpoints is ready. */
   private readonly pendingBatches: Set<string> = new Set<string>();
   private readonly activeTasks: Map<string, string> = new Map<string, string>();
+  private readonly activeStreams: Map<string, SshSftpActiveStream[]> = new Map<string, SshSftpActiveStream[]>();
+  private readonly activeSessions: Map<string, SshSftpResolvedSessions> = new Map<string, SshSftpResolvedSessions>();
   /** Final user discard is deferred until an active file operation releases the staging root. */
   private readonly discardRequested: Set<string> = new Set<string>();
   /** Page teardown releases provider grants without deleting durable task records. */
   private readonly runtimeReleaseRequested: Set<string> = new Set<string>();
+  /** Resolved file channel per native session generation (SFTP / SCP / shell). */
+  private readonly fileChannels: Map<string, number> = new Map<string, number>();
+  /** Host's saved file-channel preference (native 0/1/2); pushed before a channel is resolved. */
+  private fileChannelPreferenceResolver: ((hostId: string) => number) | null = null;
   private readonly listeners: SshSftpTaskEngineListener[] = [];
   /** Sessions can be adopted while local-provider authorization restores. */
   private readonly pendingSessions: Map<string, SshSftpEngineSession> =
@@ -414,12 +440,20 @@ export class SshSftpTaskEngine {
     if (!this.running.has(id)) { this.finalizeBatchRuntimeRelease(binding); }
   }
 
-  /** Release every page-only provider binding that is not being discarded. */
-  releaseAllBatchRuntimes(): void {
-    const bindings: SshSftpBatchBinding[] = Array.from(this.bindings.values());
-    for (let index = 0; index < bindings.length; index++) {
-      this.releaseBatchRuntime(bindings[index].batchId);
+  /** Release the provider bindings used by these exact closing native sessions. */
+  releaseBatchRuntimesForSessions(sessions: SshSftpEngineSession[]): string[] {
+    const ending: string[] = [];
+    const matches = (endpoint: SshSftpTrackedSession | null): boolean => endpoint !== null &&
+      sessions.some((entry: SshSftpEngineSession): boolean => entry.hostId === endpoint.hostId &&
+        entry.sessionId === endpoint.sessionId && entry.generation === endpoint.generation);
+    for (const binding of this.bindings.values()) {
+      const active = this.activeSessions.get(binding.batchId);
+      const source = active?.source ?? this.sessionForEndpoint(binding.sourceEndpoint);
+      const target = active?.target ?? this.sessionForEndpoint(binding.targetEndpoint);
+      if (matches(source) || matches(target)) { ending.push(binding.batchId); }
     }
+    for (const id of ending) { this.releaseBatchRuntime(id); }
+    return ending;
   }
 
   attachSession(session: SshSftpEngineSession): SshSftpTrackedSession | null {
@@ -540,6 +574,37 @@ export class SshSftpTaskEngine {
     this.startBatch(id);
   }
 
+  private trackSftpStream(taskId: string, session: SshSftpEngineSession, streamId: number): SshSftpActiveStream {
+    const stream: SshSftpActiveStream = { sessionId: session.sessionId, generation: session.generation, streamId };
+    const current: SshSftpActiveStream[] = this.activeStreams.get(taskId) ?? [];
+    current.push(stream);
+    this.activeStreams.set(taskId, current);
+    return stream;
+  }
+
+  private async closeSftpStream(taskId: string, stream: SshSftpActiveStream,
+    commit: boolean): Promise<SftpMutationAsyncResult> {
+    try {
+      return await this.loader.closeRemoteStreamAsync(stream.sessionId, stream.streamId, commit, stream.generation);
+    } finally {
+      const current: SshSftpActiveStream[] = this.activeStreams.get(taskId) ?? [];
+      const remaining: SshSftpActiveStream[] = current.filter((item: SshSftpActiveStream): boolean => item !== stream);
+      if (remaining.length === 0) {
+        this.activeStreams.delete(taskId);
+      } else {
+        this.activeStreams.set(taskId, remaining);
+      }
+    }
+  }
+
+  private cancelSftpStreams(taskId: string): void {
+    const streams: SshSftpActiveStream[] = this.activeStreams.get(taskId) ?? [];
+    for (let index: number = 0; index < streams.length; index++) {
+      const stream: SshSftpActiveStream = streams[index];
+      void this.loader.closeRemoteStreamAsync(stream.sessionId, stream.streamId, false, stream.generation);
+    }
+  }
+
   cancelBatch(batchId: string): void {
     const id: string = batchId.trim();
     const binding: SshSftpBatchBinding | undefined = this.bindings.get(id);
@@ -550,6 +615,7 @@ export class SshSftpTaskEngine {
       if (tasks[index].stage !== 'completed' && tasks[index].stage !== 'cancelled') {
         const result = this.store.command(tasks[index].taskId, { kind: 'cancel' });
         if (result.accepted) {
+          this.cancelSftpStreams(tasks[index].taskId);
           this.publish('taskChanged', id, result.record, 'cancelled');
         }
       }
@@ -645,6 +711,7 @@ export class SshSftpTaskEngine {
         }
         const task: SshSftpTaskRecord = tasks[0];
         this.activeTasks.set(binding.batchId, task.taskId);
+        this.activeSessions.set(binding.batchId, sessions);
         this.logDiagnostic('pump task batch=' + binding.batchId + ' task=' + task.taskId +
           ' stage=' + task.stage + ' remoteToRemote=' + this.isRemoteToRemote(task).toString());
         const sessionTask: SshSftpTaskRecord = this.updateTask(task, task.stage,
@@ -668,6 +735,7 @@ export class SshSftpTaskEngine {
           completed = await this.executeDownload(binding, sessions.source, sessionTask);
         }
         this.activeTasks.delete(binding.batchId);
+        this.activeSessions.delete(binding.batchId);
         if (!completed) { return; }
       }
     } finally {
@@ -678,6 +746,7 @@ export class SshSftpTaskEngine {
         this.pendingBatches.has(binding.batchId) &&
         this.bindings.has(binding.batchId);
       this.activeTasks.delete(binding.batchId);
+      this.activeSessions.delete(binding.batchId);
       this.running.delete(binding.batchId);
       this.logDiagnostic('pump end batch=' + binding.batchId +
         ' pending=' + this.pendingBatches.has(binding.batchId).toString());
@@ -734,6 +803,15 @@ export class SshSftpTaskEngine {
   private sessionDiagnostic(session: SshSftpEngineSession | null): string {
     return session === null ? 'none' : session.sessionId.toString() + '/' +
       session.generation.toString();
+  }
+
+  hasActiveSessionWork(hostId: string, sessionId: number, generation: number): boolean {
+    const matches = (session: SshSftpEngineSession | null): boolean => session !== null &&
+      session.hostId === hostId && session.sessionId === sessionId && session.generation === generation;
+    for (const endpoints of this.activeSessions.values()) {
+      if (matches(endpoints.source) || matches(endpoints.target)) { return true; }
+    }
+    return false;
   }
 
   private endpointSessionReady(endpoint: SftpEndpoint): boolean {
@@ -856,7 +934,7 @@ export class SshSftpTaskEngine {
   private async commitRemotePartial(binding: SshSftpBatchBinding, task: SshSftpTaskRecord,
     targetSession: SshSftpEngineSession, partialPath: string, targetPath: string,
     expectedSize: number, partialIdentity: SshSftpFileIdentity,
-    diagnosticPrefix: string): Promise<boolean> {
+    diagnosticPrefix: string, fsyncDegraded: boolean = false): Promise<boolean> {
     if (this.taskIsStopped(task.taskId)) { return false; }
     let committing: SshSftpTaskRecord = this.updateTask(task, 'committing', expectedSize,
       partialIdentity.size, partialIdentity.mtime, targetPath, task.fileName,
@@ -907,7 +985,7 @@ export class SshSftpTaskEngine {
       return this.failOperationOrWait(binding, committing, targetSession,
         diagnosticPrefix + '-target-unverified');
     }
-    return this.completeFileTask(binding, committing, 'completed');
+    return this.completeFileTask(binding, committing, fsyncDegraded ? 'completed-fsync-unsupported' : 'completed');
   }
 
   /** Copy directly between two SSH SFTP channels without staging credentials or bytes locally. */
@@ -966,7 +1044,7 @@ export class SshSftpTaskEngine {
         'remote-copy-source-stat-lost', sourceSession);
     }
     const sourceIdentity: SshSftpFileIdentity | null = sourceIdentityResult.identity;
-    if (sourceIdentity === null || sourceIdentity.size > MAX_TRANSFER_BYTES ||
+    if (sourceIdentity === null || !sshSftpOffsetIsValid(0, sourceIdentity.size) ||
       (task.sourceSize >= 0 && !sshSftpIdentityMatches(
         { size: task.sourceSize, mtime: task.sourceMtime }, sourceIdentity))) {
       hilog.warn(0x0017, 'SshTerminal', diagnosticPrefix +
@@ -1168,7 +1246,7 @@ export class SshSftpTaskEngine {
     const sourceUri: string | null = await this.provider.resolveRelative(binding.localRoot, relative);
     if (sourceUri === null) { return this.failTask(binding, task, 'local-source-missing'); }
     const sourceIdentity: SshSftpFileIdentity | null = await this.readLocalIdentity(sourceUri);
-    if (sourceIdentity === null || sourceIdentity.size > MAX_TRANSFER_BYTES ||
+    if (sourceIdentity === null || !sshSftpOffsetIsValid(0, sourceIdentity.size) ||
       (task.sourceSize >= 0 && !sshSftpIdentityMatches(
         { size: task.sourceSize, mtime: task.sourceMtime }, sourceIdentity))) {
       return this.failTask(binding, task, 'local-source-identity-changed');
@@ -1184,87 +1262,102 @@ export class SshSftpTaskEngine {
         partialPath = effectiveTask.remotePath + sshSftpPartialSuffix(effectiveTask.taskId);
       }
     }
-    const offset: number = effectiveTask.verifiedOffset >= 0 ? effectiveTask.verifiedOffset : 0;
-    if (!sshSftpOffsetIsValid(offset, sourceIdentity.size) ||
-      !this.sessionActive(binding.hostId, session)) {
-      return this.sessionActive(binding.hostId, session)
-        ? this.failTask(binding, effectiveTask, 'upload-offset-invalid')
-        : this.waitForConnection(binding, effectiveTask);
+    if (sshFileChannelUsesStream(await this.fileChannelFor(session))) {
+      return await this.executeStreamUpload(binding, session, effectiveTask, sourceUri,
+        sourceIdentity, partialPath);
     }
-    let partialIdentity: SshSftpFileIdentity | null = null;
-    if (offset > 0) {
-      const partialResult: SshSftpEngineIdentityResult = await this.readRemoteIdentityResult(
-        session.sessionId, partialPath, session.generation);
-      if (partialResult.transportLost) {
-        return this.failOperationOrWait(binding, effectiveTask, session,
-          'upload-resume-partial-stat-lost', true);
-      }
-      partialIdentity = partialResult.identity;
-      if (partialIdentity === null || partialIdentity.size !== offset || partialIdentity.mtime < 0 ||
-        effectiveTask.partialSize !== offset || effectiveTask.partialMtime < 0 ||
-        effectiveTask.partialMtime !== partialIdentity.mtime) {
-        return this.failTask(binding, effectiveTask, 'upload-partial-identity-mismatch');
-      }
-    }
-    this.updateTask(effectiveTask, 'transferring', offset,
-      partialIdentity === null ? -1 : partialIdentity.size,
-      partialIdentity === null ? -1 : partialIdentity.mtime);
+    const recordedOffset: number = Math.max(0, effectiveTask.verifiedOffset);
+    const owner: SshSftpTaskRecord = effectiveTask;
+    const current = (): boolean => this.store.get(owner.taskId) === owner &&
+      this.sessionActive(binding.hostId, session) && !this.taskIsStopped(owner.taskId);
+    if (!this.sessionActive(binding.hostId, session)) { return this.waitForConnection(binding, effectiveTask); }
     let source: fileIo.File | null = null;
+    let stream: SshSftpActiveStream | null = null;
     try {
-      // Resumed async I/O against a re-opened authorized docs URI can remain
-      // pending on API 24 after pause closes the original descriptor. A task
-      // with a verified offset uses deterministic local I/O around its seek.
-      source = offset > 0
+      // Reopened picker descriptors use synchronous local I/O around resume.
+      source = recordedOffset > 0 || effectiveTask.partialSize >= 0
         ? fileIo.openSync(sourceUri, fileIo.OpenMode.READ_ONLY)
         : await fileIo.open(sourceUri, fileIo.OpenMode.READ_ONLY);
+      if (!current()) {
+        return this.sessionActive(binding.hostId, session) ? false : this.waitForConnection(binding, effectiveTask);
+      }
+      const recovered: SshSftpUploadResumeResult = await recoverSshSftpUploadPrefix(this.loader, {
+        sessionId: session.sessionId, sessionGeneration: session.generation, partialPath,
+        localPath: sourceUri, localFd: source.fd, sourceIdentity,
+        checkpointOffset: recordedOffset, checkpointSize: effectiveTask.partialSize,
+        checkpointMtime: effectiveTask.partialMtime,
+        canAdoptPartial: effectiveTask.sourceSize >= 0 && effectiveTask.sourceMtime >= 0,
+        isCurrent: current
+      });
+      if (!current()) {
+        return this.sessionActive(binding.hostId, session) ? false : this.waitForConnection(binding, effectiveTask);
+      }
+      if (recovered.status !== 'ready') {
+        return this.failOperationOrWait(binding, effectiveTask, session,
+          recovered.status === 'mismatch' ? 'upload-partial-identity-mismatch' : 'upload-resume-verify-failed',
+          recovered.transportLost);
+      }
+      const offset: number = recovered.offset;
       if (fileIo.lseek(source.fd, offset) !== offset) {
         return this.failTask(binding, effectiveTask, 'upload-local-seek-failed');
       }
-      let uploaded: number = offset;
-      if (sourceIdentity.size === 0) {
-        const empty: SftpWriteAsyncResult = await this.loader.writeRemoteFileChunkAsync(
-          session.sessionId, partialPath, new ArrayBuffer(0), 0, true, session.generation);
-        if (empty.errorCode < 0 || empty.bytesWritten !== 0) {
-          return this.failOperationOrWait(binding, effectiveTask, session,
-            empty.errorCode === DURABILITY_UNSUPPORTED ? 'upload-durability-unsupported' :
-              'upload-empty-partial-failed', empty.transportLost === true);
-        }
-        const identityResult: SshSftpEngineIdentityResult = await this.readRemoteIdentityResult(
-          session.sessionId, partialPath, session.generation);
-        if (identityResult.transportLost) {
-          return this.failOperationOrWait(binding, effectiveTask, session,
-            'upload-empty-partial-stat-lost', true);
-        }
-        const identity: SshSftpFileIdentity | null = identityResult.identity;
-        if (identity === null || identity.size !== 0 || identity.mtime < 0) {
-          return this.failTask(binding, effectiveTask, 'upload-empty-partial-unverified');
-        }
-        const checkpointed: SshSftpTaskRecord | null =
-          this.checkpointConfirmedUploadWrite(effectiveTask, 0, identity);
-        if (checkpointed === null) { return false; }
-        effectiveTask = checkpointed;
-        if (this.taskIsStopped(effectiveTask.taskId)) { return false; }
+      const partialIdentity: SshSftpFileIdentity | null = recovered.partialIdentity;
+      effectiveTask = this.updateTask(effectiveTask, 'transferring', offset,
+        partialIdentity === null ? -1 : partialIdentity.size,
+        partialIdentity === null ? -1 : partialIdentity.mtime, effectiveTask.remotePath,
+        effectiveTask.fileName, session.generation, effectiveTask.targetPath || effectiveTask.remotePath,
+        effectiveTask.sourcePath || effectiveTask.relativePath, effectiveTask.commitState, sourceIdentity);
+      if (this.taskIsStopped(effectiveTask.taskId)) { return false; }
+      const opened = await this.loader.openSftpTransferStreamAsync(session.sessionId, partialPath, true,
+        sourceIdentity.size, offset, session.generation, recovered.transportGeneration,
+        partialIdentity === null ? -1 : partialIdentity.mtime);
+      if (opened.streamId > 0) {
+        stream = this.trackSftpStream(effectiveTask.taskId, session, opened.streamId);
       }
+      if (this.taskIsStopped(effectiveTask.taskId) ||
+        this.store.get(effectiveTask.taskId) !== effectiveTask) { return false; }
+      if (opened.errorCode < 0 || stream === null) {
+        return this.failOperationOrWait(binding, effectiveTask, session,
+          'upload-stream-open-failed', opened.transportLost === true);
+      }
+      if (!this.sessionActive(binding.hostId, session)) { return this.waitForConnection(binding, effectiveTask); }
+      let uploaded: number = offset;
+      let lastCheckpoint: number = offset;
+      let lastCheckpointAt: number = Date.now();
       while (uploaded < sourceIdentity.size) {
         if (!this.sessionActive(binding.hostId, session)) {
           return this.waitForConnection(binding, effectiveTask);
         }
         if (this.taskIsStopped(effectiveTask.taskId)) { return false; }
-        const chunkSize: number = Math.min(UPLOAD_CHUNK_BYTES, sourceIdentity.size - uploaded);
-        const chunk = new ArrayBuffer(chunkSize);
-        const readLength: number = offset > 0
-          ? fileIo.readSync(source.fd, chunk)
-          : await fileIo.read(source.fd, chunk);
-        if (readLength <= 0) { return this.failTask(binding, effectiveTask, 'upload-local-read-failed'); }
-        const payload: ArrayBuffer = readLength === chunkSize ? chunk : chunk.slice(0, readLength);
-        const written: SftpWriteAsyncResult = await this.loader.writeRemoteFileChunkAsync(
-          session.sessionId, partialPath, payload, uploaded, uploaded === 0, session.generation);
+        const chunkSize: number = Math.min(SFTP_WRITE_STREAM_BYTES, sourceIdentity.size - uploaded);
+        const payload: ArrayBuffer = await readSftpUploadChunk(source.fd, chunkSize, offset > 0);
+        if (this.taskIsStopped(effectiveTask.taskId)) {
+          if (uploaded !== lastCheckpoint && this.sessionActive(binding.hostId, session)) {
+            const stopped = await this.readRemoteIdentityResult(session.sessionId, partialPath, session.generation);
+            if (stopped.identity !== null && stopped.identity.size === uploaded && stopped.identity.mtime >= 0) {
+              this.checkpointConfirmedUploadWrite(effectiveTask, uploaded, stopped.identity);
+            }
+          }
+          return false;
+        }
+        if (this.store.get(effectiveTask.taskId) !== effectiveTask) { return false; }
+        if (!this.sessionActive(binding.hostId, session)) {
+          return this.waitForConnection(binding, effectiveTask);
+        }
+        if (payload.byteLength === 0) { return this.failTask(binding, effectiveTask, 'upload-local-read-failed'); }
+        const written: SftpWriteAsyncResult = await this.loader.writeRemoteStreamAsync(
+          session.sessionId, stream.streamId, payload, session.generation);
         if (written.errorCode < 0 || written.bytesWritten !== payload.byteLength) {
+          if (this.taskIsStopped(effectiveTask.taskId)) { return false; }
           return this.failOperationOrWait(binding, effectiveTask, session,
-            written.errorCode === DURABILITY_UNSUPPORTED ? 'upload-durability-unsupported' :
-              'upload-write-unconfirmed', written.transportLost === true);
+            'upload-write-unconfirmed', written.transportLost === true);
         }
         uploaded += payload.byteLength;
+        const checkpointAt: number = Date.now();
+        if (uploaded !== sourceIdentity.size && uploaded - lastCheckpoint < SFTP_REMOTE_CHECKPOINT_BYTES &&
+          checkpointAt - lastCheckpointAt < SFTP_REMOTE_CHECKPOINT_MS && !this.taskIsStopped(effectiveTask.taskId)) {
+          continue;
+        }
         const identityResult: SshSftpEngineIdentityResult = await this.readRemoteIdentityResult(
           session.sessionId, partialPath, session.generation);
         if (identityResult.transportLost) {
@@ -1279,9 +1372,17 @@ export class SshSftpTaskEngine {
           this.checkpointConfirmedUploadWrite(effectiveTask, uploaded, identity);
         if (checkpointed === null) { return false; }
         effectiveTask = checkpointed;
+        lastCheckpoint = uploaded;
+        lastCheckpointAt = checkpointAt;
         if (this.taskIsStopped(effectiveTask.taskId)) { return false; }
       }
       if (this.taskIsStopped(effectiveTask.taskId)) { return false; }
+      const closed: SftpMutationAsyncResult = await this.closeSftpStream(effectiveTask.taskId, stream, true);
+      stream = null;
+      if (closed.errorCode < 0) {
+        return this.failOperationOrWait(binding, effectiveTask, session,
+          'upload-stream-close-unconfirmed', closed.transportLost === true);
+      }
       const finalSource: SshSftpFileIdentity | null = await this.readLocalIdentity(sourceUri);
       if (finalSource === null || !sshSftpIdentityMatches(sourceIdentity, finalSource)) {
         return this.failTask(binding, effectiveTask, 'upload-source-changed');
@@ -1298,10 +1399,13 @@ export class SshSftpTaskEngine {
       }
       if (this.taskIsStopped(effectiveTask.taskId)) { return false; }
       return await this.commitRemotePartial(binding, effectiveTask, session, partialPath,
-        effectiveTask.remotePath, sourceIdentity.size, partialFinal, 'upload');
+        effectiveTask.remotePath, sourceIdentity.size, partialFinal, 'upload', closed.fsyncDegraded === true);
     } catch (_err) {
       return this.failTask(binding, effectiveTask, 'upload-exception');
     } finally {
+      if (stream !== null) {
+        await this.closeSftpStream(effectiveTask.taskId, stream, false);
+      }
       if (source !== null) {
         try { await fileIo.close(source); } catch (_err) { /* best effort */ }
       }
@@ -1318,7 +1422,7 @@ export class SshSftpTaskEngine {
         'download-remote-stat-lost', true);
     }
     const remoteIdentity: SshSftpFileIdentity | null = remoteIdentityResult.identity;
-    if (remoteIdentity === null || remoteIdentity.size > MAX_TRANSFER_BYTES ||
+    if (remoteIdentity === null || !sshSftpOffsetIsValid(0, remoteIdentity.size) ||
       (task.sourceSize >= 0 && !sshSftpIdentityMatches(
         { size: task.sourceSize, mtime: task.sourceMtime }, remoteIdentity))) {
       return this.failTask(binding, task, 'download-remote-identity-changed');
@@ -1342,6 +1446,10 @@ export class SshSftpTaskEngine {
     }
     const partialPath: string = await this.partialPath(task.taskId);
     if (partialPath.length === 0) { return this.failTask(binding, task, 'download-partial-path-invalid'); }
+    if (sshFileChannelUsesStream(await this.fileChannelFor(session))) {
+      return await this.executeStreamDownload(binding, session, task, remoteIdentity,
+        partialPath, targetUri);
+    }
     const offset: number = task.verifiedOffset >= 0 ? task.verifiedOffset : 0;
     if (!sshSftpOffsetIsValid(offset, remoteIdentity.size)) {
       return this.failTask(binding, task, 'download-offset-invalid');
@@ -1354,10 +1462,16 @@ export class SshSftpTaskEngine {
         return this.failTask(binding, task, 'download-partial-identity-mismatch');
       }
     }
+    if (!await this.hasLocalSpace(partialPath, remoteIdentity.size - offset)) {
+      return this.failTask(binding, task, 'download-local-space-insufficient');
+    }
+    if (this.taskIsStopped(task.taskId)) { return false; }
+    if (!this.sessionActive(binding.hostId, session)) { return this.waitForConnection(binding, task); }
     this.updateTask(task, 'transferring', offset,
       partialIdentity === null ? -1 : partialIdentity.size,
       partialIdentity === null ? -1 : partialIdentity.mtime);
     let target: fileIo.File | null = null;
+    let stream: SshSftpActiveStream | null = null;
     try {
       const openMode: number = fileIo.OpenMode.READ_WRITE | fileIo.OpenMode.CREATE |
         (offset === 0 ? fileIo.OpenMode.TRUNC : 0);
@@ -1365,6 +1479,13 @@ export class SshSftpTaskEngine {
       if (fileIo.lseek(target.fd, offset) !== offset) {
         return this.failTask(binding, task, 'download-local-seek-failed');
       }
+      const opened = await this.loader.openSftpTransferStreamAsync(session.sessionId, task.remotePath, false,
+        remoteIdentity.size, offset, session.generation);
+      if (opened.errorCode < 0 || opened.streamId <= 0) {
+        return this.failOperationOrWait(binding, task, session,
+          'download-stream-open-failed', opened.transportLost === true);
+      }
+      stream = this.trackSftpStream(task.taskId, session, opened.streamId);
       let downloaded: number = offset;
       while (downloaded < remoteIdentity.size) {
         if (!this.sessionActive(binding.hostId, session)) {
@@ -1372,8 +1493,9 @@ export class SshSftpTaskEngine {
         }
         if (this.taskIsStopped(task.taskId)) { return false; }
         const chunkSize: number = Math.min(DOWNLOAD_CHUNK_BYTES, remoteIdentity.size - downloaded);
-        const result: SftpReadAsyncResult = await this.loader.readRemoteFileChunkAsync(
-          session.sessionId, task.remotePath, downloaded, chunkSize, session.generation);
+        const result: SftpReadAsyncResult = await this.loader.readRemoteStreamAsync(
+          session.sessionId, stream.streamId, chunkSize, session.generation);
+        if (this.taskIsStopped(task.taskId)) { return false; }
         if (result.errorCode < 0 || result.data.byteLength <= 0 ||
           result.data.byteLength > remoteIdentity.size - downloaded) {
           return this.failOperationOrWait(binding, task, session,
@@ -1390,6 +1512,13 @@ export class SshSftpTaskEngine {
         }
         task = this.updateTask(task, 'transferring', downloaded, identity.size, identity.mtime);
         if (this.taskIsStopped(task.taskId)) { return false; }
+      }
+      if (this.taskIsStopped(task.taskId)) { return false; }
+      const closed: SftpMutationAsyncResult = await this.closeSftpStream(task.taskId, stream, true);
+      stream = null;
+      if (closed.errorCode < 0) {
+        return this.failOperationOrWait(binding, task, session,
+          'download-stream-close-unconfirmed', closed.transportLost === true);
       }
       if (this.taskIsStopped(task.taskId)) { return false; }
       await fileIo.fsync(target.fd);
@@ -1420,6 +1549,226 @@ export class SshSftpTaskEngine {
     } catch (_err) {
       return this.failTask(binding, task, 'download-exception');
     } finally {
+      if (stream !== null) {
+        await this.closeSftpStream(task.taskId, stream, false);
+      }
+      if (target !== null) {
+        try { await fileIo.close(target); } catch (_err) { /* best effort */ }
+      }
+    }
+  }
+
+  setFileChannelPreferenceResolver(resolver: ((hostId: string) => number) | null): void {
+    this.fileChannelPreferenceResolver = resolver;
+  }
+
+  /** The host's transfer preference changed: the native side re-resolves, so must we. */
+  invalidateFileChannels(sessionId: number): void {
+    const prefix: string = sessionId.toString() + ':';
+    const stale: string[] = [];
+    this.fileChannels.forEach((_value: number, key: string): void => {
+      if (sessionId <= 0 || key.startsWith(prefix)) { stale.push(key); }
+    });
+    for (let index = 0; index < stale.length; index++) { this.fileChannels.delete(stale[index]); }
+  }
+
+  /** Resolved channel of one native session generation; unknown on failure (SFTP path). */
+  async fileChannelFor(session: SshSftpEngineSession): Promise<number> {
+    const key: string = session.sessionId.toString() + ':' + session.generation.toString();
+    const cached: number | undefined = this.fileChannels.get(key);
+    if (cached !== undefined) { return cached; }
+    const resolver: ((hostId: string) => number) | null = this.fileChannelPreferenceResolver;
+    if (resolver !== null && session.hostId.trim().length > 0) {
+      // A resumed task can reach the native resolver before the file panel
+      // ever listed a directory; without this "SFTP only" would fall back.
+      this.loader.setSshFileChannelPreference(session.sessionId, resolver(session.hostId.trim()));
+    }
+    const result = await this.loader.getSshFileChannelAsync(session.sessionId, session.generation);
+    const channel: number = result.errorCode >= 0 && Number.isInteger(result.fileChannel)
+      ? result.fileChannel : SSH_FILE_CHANNEL_UNKNOWN;
+    if (result.errorCode >= 0) {
+      if (this.fileChannels.size > 32) { this.fileChannels.clear(); }
+      this.fileChannels.set(key, channel);
+    }
+    this.logDiagnostic('file channel session=' + key + ' channel=' + channel.toString() +
+      ' ret=' + result.errorCode.toString());
+    return channel;
+  }
+
+  /**
+   * SCP / shell upload: one whole-file stream into the hidden partial, then the
+   * same atomic rename as SFTP. No resume — a stopped or failed task restarts
+   * from byte 0, so its checkpoint never claims a verified offset.
+   */
+  private async executeStreamUpload(binding: SshSftpBatchBinding, session: SshSftpEngineSession,
+    task: SshSftpTaskRecord, sourceUri: string, sourceIdentity: SshSftpFileIdentity,
+    partialPath: string): Promise<boolean> {
+    if (!this.sessionActive(binding.hostId, session)) { return this.waitForConnection(binding, task); }
+    let effectiveTask: SshSftpTaskRecord = this.updateTask(task, 'transferring', 0, -1, -1);
+    let source: fileIo.File | null = null;
+    let streamId: number = 0;
+    let committed: boolean = false;
+    try {
+      source = await fileIo.open(sourceUri, fileIo.OpenMode.READ_ONLY);
+      const opened = await this.loader.openRemoteStreamAsync(session.sessionId, partialPath, true,
+        sourceIdentity.size, session.generation);
+      if (opened.errorCode < 0 || opened.streamId <= 0) {
+        // The channel may have changed under us (preference switch); re-resolve next time.
+        this.fileChannels.delete(session.sessionId.toString() + ':' + session.generation.toString());
+        return this.failOperationOrWait(binding, effectiveTask, session,
+          'upload-stream-open-failed', opened.transportLost === true);
+      }
+      streamId = opened.streamId;
+      let uploaded: number = 0;
+      while (uploaded < sourceIdentity.size) {
+        if (!this.sessionActive(binding.hostId, session)) {
+          return this.waitForConnection(binding, effectiveTask);
+        }
+        if (this.taskIsStopped(effectiveTask.taskId)) { return false; }
+        const chunkSize: number = Math.min(STREAM_CHUNK_BYTES, sourceIdentity.size - uploaded);
+        const chunk = new ArrayBuffer(chunkSize);
+        const readLength: number = await fileIo.read(source.fd, chunk);
+        if (readLength <= 0) { return this.failTask(binding, effectiveTask, 'upload-local-read-failed'); }
+        const payload: ArrayBuffer = readLength === chunkSize ? chunk : chunk.slice(0, readLength);
+        const written: SftpWriteAsyncResult = await this.loader.writeRemoteStreamAsync(
+          session.sessionId, streamId, payload, session.generation);
+        if (written.errorCode < 0 || written.bytesWritten !== payload.byteLength) {
+          return this.failOperationOrWait(binding, effectiveTask, session,
+            'upload-stream-write-failed', written.transportLost === true);
+        }
+        uploaded += payload.byteLength;
+        // Progress only: partial identity stays unknown (-1), so no resume.
+        effectiveTask = this.updateTask(effectiveTask, 'transferring', uploaded, -1, -1);
+      }
+      if (this.taskIsStopped(effectiveTask.taskId)) { return false; }
+      const closed: SftpMutationAsyncResult = await this.loader.closeRemoteStreamAsync(
+        session.sessionId, streamId, true, session.generation);
+      streamId = 0;
+      if (closed.errorCode < 0) {
+        return this.failOperationOrWait(binding, effectiveTask, session,
+          'upload-stream-commit-failed', closed.transportLost === true);
+      }
+      const finalSource: SshSftpFileIdentity | null = await this.readLocalIdentity(sourceUri);
+      if (finalSource === null || !sshSftpIdentityMatches(sourceIdentity, finalSource)) {
+        return this.failTask(binding, effectiveTask, 'upload-source-changed');
+      }
+      const partialFinalResult: SshSftpEngineIdentityResult = await this.readRemoteIdentityResult(
+        session.sessionId, partialPath, session.generation);
+      if (partialFinalResult.transportLost) {
+        return this.failOperationOrWait(binding, effectiveTask, session,
+          'upload-stream-final-stat-lost', true);
+      }
+      const partialFinal: SshSftpFileIdentity | null = partialFinalResult.identity;
+      if (partialFinal === null || !sshSftpCommitSizeMatches(partialFinal.size, sourceIdentity.size)) {
+        return this.failTask(binding, effectiveTask, 'upload-stream-size-mismatch');
+      }
+      if (this.taskIsStopped(effectiveTask.taskId)) { return false; }
+      committed = true;
+      return await this.commitRemotePartial(binding, effectiveTask, session, partialPath,
+        effectiveTask.remotePath, sourceIdentity.size, partialFinal, 'upload-stream');
+    } catch (_err) {
+      return this.failTask(binding, effectiveTask, 'upload-stream-exception');
+    } finally {
+      if (streamId > 0) {
+        await this.loader.closeRemoteStreamAsync(session.sessionId, streamId, false, session.generation);
+      }
+      if (source !== null) {
+        try { await fileIo.close(source); } catch (_err) { /* best effort */ }
+      }
+      if (!committed && this.sessionActive(binding.hostId, session)) {
+        // A stream partial can never be resumed; do not leave it on the host.
+        await this.loader.removeRemoteFileAsync(session.sessionId, partialPath, session.generation);
+      }
+    }
+  }
+
+  /** SCP / shell download into the local partial, then the same verified export as SFTP. */
+  private async executeStreamDownload(binding: SshSftpBatchBinding, session: SshSftpEngineSession,
+    task: SshSftpTaskRecord, remoteIdentity: SshSftpFileIdentity, partialPath: string,
+    targetUri: string): Promise<boolean> {
+    if (!await this.hasLocalSpace(partialPath, remoteIdentity.size)) {
+      return this.failTask(binding, task, 'download-local-space-insufficient');
+    }
+    if (this.taskIsStopped(task.taskId)) { return false; }
+    if (!this.sessionActive(binding.hostId, session)) { return this.waitForConnection(binding, task); }
+    let effectiveTask: SshSftpTaskRecord = this.updateTask(task, 'transferring', 0, -1, -1);
+    let target: fileIo.File | null = null;
+    let streamId: number = 0;
+    try {
+      target = await fileIo.open(partialPath,
+        fileIo.OpenMode.READ_WRITE | fileIo.OpenMode.CREATE | fileIo.OpenMode.TRUNC);
+      const opened = await this.loader.openRemoteStreamAsync(session.sessionId, task.remotePath, false,
+        -1, session.generation);
+      if (opened.errorCode < 0 || opened.streamId <= 0) {
+        // The channel may have changed under us (preference switch); re-resolve next time.
+        this.fileChannels.delete(session.sessionId.toString() + ':' + session.generation.toString());
+        return this.failOperationOrWait(binding, effectiveTask, session,
+          'download-stream-open-failed', opened.transportLost === true);
+      }
+      streamId = opened.streamId;
+      if (opened.remoteSize >= 0 && opened.remoteSize !== remoteIdentity.size) {
+        return this.failTask(binding, effectiveTask, 'download-stream-size-changed');
+      }
+      let downloaded: number = 0;
+      while (downloaded < remoteIdentity.size) {
+        if (!this.sessionActive(binding.hostId, session)) {
+          return this.waitForConnection(binding, effectiveTask);
+        }
+        if (this.taskIsStopped(effectiveTask.taskId)) { return false; }
+        const want: number = Math.min(STREAM_CHUNK_BYTES, remoteIdentity.size - downloaded);
+        const result: SftpReadAsyncResult = await this.loader.readRemoteStreamAsync(
+          session.sessionId, streamId, want, session.generation);
+        if (result.errorCode < 0 || result.data.byteLength <= 0 ||
+          result.data.byteLength > remoteIdentity.size - downloaded) {
+          return this.failOperationOrWait(binding, effectiveTask, session,
+            'download-stream-read-failed', result.transportLost === true);
+        }
+        const written: number = await fileIo.write(target.fd, result.data);
+        if (written !== result.data.byteLength) {
+          return this.failTask(binding, effectiveTask, 'download-local-write-failed');
+        }
+        downloaded += written;
+        effectiveTask = this.updateTask(effectiveTask, 'transferring', downloaded, -1, -1);
+      }
+      if (this.taskIsStopped(effectiveTask.taskId)) { return false; }
+      const closed: SftpMutationAsyncResult = await this.loader.closeRemoteStreamAsync(
+        session.sessionId, streamId, true, session.generation);
+      streamId = 0;
+      if (closed.errorCode < 0) {
+        return this.failOperationOrWait(binding, effectiveTask, session,
+          'download-stream-commit-failed', closed.transportLost === true);
+      }
+      await fileIo.fsync(target.fd);
+      await fileIo.close(target);
+      target = null;
+      const finalRemoteResult: SshSftpEngineIdentityResult = await this.readRemoteIdentityResult(
+        session.sessionId, task.remotePath, session.generation);
+      if (finalRemoteResult.transportLost) {
+        return this.failOperationOrWait(binding, effectiveTask, session,
+          'download-final-stat-lost', true);
+      }
+      const finalRemote: SshSftpFileIdentity | null = finalRemoteResult.identity;
+      const finalPartial: SshSftpFileIdentity | null = await this.readLocalIdentity(partialPath);
+      if (finalRemote === null || !sshSftpIdentityMatches(remoteIdentity, finalRemote) ||
+        finalPartial === null || !sshSftpCommitSizeMatches(finalPartial.size, remoteIdentity.size)) {
+        return this.failTask(binding, effectiveTask, 'download-final-identity-mismatch');
+      }
+      if (this.taskIsStopped(effectiveTask.taskId)) { return false; }
+      const exportAttempt: SshSftpTaskRecord = effectiveTask;
+      if (!await this.exportPartial(partialPath, targetUri, remoteIdentity.size)) {
+        return this.failTask(binding, effectiveTask, 'download-atomic-export-failed');
+      }
+      if (this.taskIsStopped(effectiveTask.taskId)) {
+        return this.completeStoppedDownloadExport(binding, exportAttempt,
+          remoteIdentity.size, 'completed-after-picker-export');
+      }
+      return this.completeFileTask(binding, effectiveTask, 'completed');
+    } catch (_err) {
+      return this.failTask(binding, effectiveTask, 'download-stream-exception');
+    } finally {
+      if (streamId > 0) {
+        await this.loader.closeRemoteStreamAsync(session.sessionId, streamId, false, session.generation);
+      }
       if (target !== null) {
         try { await fileIo.close(target); } catch (_err) { /* best effort */ }
       }
@@ -1593,7 +1942,8 @@ export class SshSftpTaskEngine {
     sessionGeneration: number = task.sessionGeneration,
     targetPath: string = task.targetPath || remotePath,
     sourcePath: string = task.sourcePath || task.relativePath,
-    commitState: 'renaming' | 'renamed' | undefined = task.commitState): SshSftpTaskRecord {
+    commitState: 'renaming' | 'renamed' | undefined = task.commitState,
+    verifiedSource?: SshSftpFileIdentity): SshSftpTaskRecord {
     const current: SshSftpTaskRecord | null = this.store.get(task.taskId);
     if (current !== null && (current.stage === 'paused' || current.stage === 'cancelled')) {
       return current;
@@ -1611,8 +1961,8 @@ export class SshSftpTaskEngine {
       fileName,
       totalBytes: task.totalBytes,
       verifiedOffset: offset,
-      sourceSize: task.sourceSize,
-      sourceMtime: task.sourceMtime,
+      sourceSize: verifiedSource?.size ?? task.sourceSize,
+      sourceMtime: verifiedSource?.mtime ?? task.sourceMtime,
       partialSize,
       partialMtime,
       sessionGeneration,
@@ -1734,29 +2084,17 @@ export class SshSftpTaskEngine {
 
   private async readRemoteIdentityResult(sessionId: number, path: string,
     expectedGeneration: number = 0): Promise<SshSftpEngineIdentityResult> {
-    const result: SftpListAsyncResult = await this.loader.listRemoteDirAsync(
-      sessionId, this.parentRemotePath(path), expectedGeneration);
-    if (result.errorCode < 0) {
-      return {
-        identity: null,
-        errorCode: result.errorCode,
-        transportLost: result.transportLost === true
+    const result: SftpStatAsyncResult = await this.loader.statRemotePathAsync(sessionId, path, expectedGeneration);
+    const entry: SftpFileEntry | null = result.entry;
+    let identity: SshSftpFileIdentity | null = null;
+    if (result.errorCode >= 0 && entry !== null && !entry.isDirectory) {
+      const regular: boolean = !entry.isSpecialFile && !entry.isSymbolicLink;
+      identity = {
+        size: regular && Number.isSafeInteger(entry.size) && entry.size >= 0 ? entry.size : -1,
+        mtime: regular && Number.isSafeInteger(entry.mtime) && entry.mtime >= 0 ? entry.mtime : -1
       };
     }
-    for (let index = 0; index < result.entries.length; index++) {
-      const entry: SftpFileEntry = result.entries[index];
-      if (!entry.isDirectory && entry.path === path) {
-        return {
-          identity: {
-            size: Number.isFinite(entry.size) && entry.size >= 0 ? entry.size : -1,
-            mtime: Number.isFinite(entry.mtime) && entry.mtime >= 0 ? entry.mtime : -1
-          },
-          errorCode: result.errorCode,
-          transportLost: false
-        };
-      }
-    }
-    return { identity: null, errorCode: result.errorCode, transportLost: false };
+    return { identity, errorCode: result.errorCode, transportLost: result.transportLost === true };
   }
 
   private async readLocalIdentity(path: string): Promise<SshSftpFileIdentity | null> {
@@ -1848,9 +2186,24 @@ export class SshSftpTaskEngine {
     return base + '/' + name;
   }
 
+  private async hasLocalSpace(target: string, bytes: number): Promise<boolean> {
+    if (bytes === 0) { return true; }
+    try {
+      const path: string = target.startsWith('file://') ? new fileUri.FileUri(target).path : target;
+      if (!path.startsWith('/')) { return true; }
+      const directory: string = path.substring(0, Math.max(1, path.lastIndexOf('/')));
+      const available: number = await statfs.getFreeSize(directory);
+      return !Number.isFinite(available) || available < 0 || available >= bytes;
+    } catch (_error) {
+      // Document providers may not expose a volume path. The guarded write still reports I/O failure.
+      return true;
+    }
+  }
+
   private async exportPartial(partialPath: string, finalUri: string,
     expectedSize: number): Promise<boolean> {
-    if (partialPath.length === 0 || finalUri.length === 0 || partialPath === finalUri) { return false; }
+    if (partialPath.length === 0 || finalUri.length === 0 || partialPath === finalUri ||
+      !sshSftpOffsetIsValid(0, expectedSize) || !await this.hasLocalSpace(finalUri, expectedSize)) { return false; }
     let source: fileIo.File | null = null;
     let destination: fileIo.File | null = null;
     try {

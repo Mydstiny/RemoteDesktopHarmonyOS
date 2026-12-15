@@ -66,3 +66,27 @@ RDP_TEST_CASE(video_backpressure_does_not_disable_software_codecs) {
     RDP_ASSERT(!controller.isWaitingForKeyframe());
     RDP_ASSERT(!controller.shouldRequestKeyframe());
 }
+
+RDP_TEST_CASE(video_backpressure_wait_keyframe_refresh_repeats_until_keyframe) {
+    VideoBackpressureController controller(3);
+
+    // Not waiting: nothing to ask for.
+    RDP_ASSERT(!controller.takeWaitKeyframeRefresh(1000));
+    RDP_ASSERT(controller.admitFrame(3, false) ==
+               VideoFrameAdmission::DropAndWaitForKeyframe);
+    // The first drop of a wait asks at once, then once per interval.
+    RDP_ASSERT(controller.takeWaitKeyframeRefresh(1000));
+    RDP_ASSERT(controller.admitFrame(0, false) ==
+               VideoFrameAdmission::DropWaitingKeyframe);
+    RDP_ASSERT(!controller.takeWaitKeyframeRefresh(1500));
+    RDP_ASSERT(controller.takeWaitKeyframeRefresh(1000 + Render::kWaitKeyframeRefreshIntervalMs));
+    RDP_ASSERT(!controller.takeWaitKeyframeRefresh(1100 + Render::kWaitKeyframeRefreshIntervalMs));
+
+    // A keyframe ends the wait; the next overflow asks again immediately.
+    RDP_ASSERT(controller.admitFrame(0, true) ==
+               VideoFrameAdmission::AcceptRecoveryKeyframe);
+    RDP_ASSERT(!controller.takeWaitKeyframeRefresh(5000));
+    RDP_ASSERT(controller.admitFrame(3, false) ==
+               VideoFrameAdmission::DropAndWaitForKeyframe);
+    RDP_ASSERT(controller.takeWaitKeyframeRefresh(2100));
+}

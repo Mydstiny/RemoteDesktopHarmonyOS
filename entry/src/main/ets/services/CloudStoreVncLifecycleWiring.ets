@@ -458,12 +458,18 @@ export async function rollbackVncSelectionCheckpoint(
         'VNC recovery transaction begin failed');
     }
     begun = true;
-    if (!port.settleRecoveryLifecycle() ||
-      !port.restoreBarrier(previousBarrier) ||
+    // P1-7: Keep the transaction pure-write (restoreBarrier + deleteCheckpoint),
+    // commit and clear begun=false BEFORE post-commit verification or settleRecoveryLifecycle.
+    if (!port.restoreBarrier(previousBarrier) ||
       !port.deleteCheckpoint() ||
       !port.commit()) {
       throw new Error(
         'VNC recovery transaction failed');
+    }
+    begun = false;
+    if (!port.settleRecoveryLifecycle()) {
+      throw new Error(
+        'VNC recovery lifecycle settlement failed');
     }
     const checkpointAfter:
       CloudMetadataReadResult =

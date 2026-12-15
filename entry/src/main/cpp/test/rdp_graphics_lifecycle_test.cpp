@@ -91,6 +91,27 @@ RDP_TEST_CASE(rdp_renderer_geometry_replay_wins_after_late_decoder_bind) {
     RDP_ASSERT_EQ(rendererHeight, 1600);
 }
 
+RDP_TEST_CASE(rdp_graphics_lifecycle_reset_invalidates_stale_resize_ticket) {
+    RdpGraphicsLifecycle lifecycle;
+    lifecycle.reset(1920, 1080, true);
+    const auto old = lifecycle.beginResize(2560, 1440);
+    lifecycle.reset(1280, 720, false);
+    RDP_ASSERT(lifecycle.reconcileInitialDesktopSize(1280, 800));
+    const auto current = lifecycle.beginResize(1600, 900);
+    RDP_ASSERT(old.accepted && current.accepted && old.epoch != current.epoch);
+    RDP_ASSERT(!lifecycle.completeResize(old.epoch, false));
+    RDP_ASSERT(!lifecycle.completeResize(old.epoch, true));
+    const auto pending = lifecycle.snapshot();
+    RDP_ASSERT(pending.resizeInProgress && !pending.presentationAllowed);
+    RDP_ASSERT_EQ(pending.desktopWidth, 1280);
+    RDP_ASSERT_EQ(pending.resizeFailures, 0ULL);
+    RDP_ASSERT(lifecycle.completeResize(current.epoch, true));
+    const auto finished = lifecycle.snapshot();
+    RDP_ASSERT(finished.presentationAllowed && !finished.resizeInProgress);
+    RDP_ASSERT_EQ(finished.desktopWidth, 1600);
+    RDP_ASSERT_EQ(finished.desktopHeight, 900);
+}
+
 RDP_TEST_CASE(rdp_graphics_lifecycle_ignores_duplicate_and_stale_channel_events) {
     RdpGraphicsLifecycle lifecycle;
     lifecycle.reset(1920, 1080, true);

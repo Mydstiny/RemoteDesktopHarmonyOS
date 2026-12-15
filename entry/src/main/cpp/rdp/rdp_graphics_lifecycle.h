@@ -39,6 +39,28 @@ struct RdpRendererGeometryReplay {
     int height = 0;
 };
 
+struct RdpRendererGeometryRequest {
+    uint64_t sessionGeneration = 0;
+    uint64_t epoch = 0;
+    int width = 0;
+    int height = 0;
+
+    bool valid() const {
+        return sessionGeneration != 0 && width > 0 && height > 0;
+    }
+
+    bool olderThan(const RdpRendererGeometryRequest& other) const {
+        return sessionGeneration < other.sessionGeneration ||
+            (sessionGeneration == other.sessionGeneration && epoch < other.epoch);
+    }
+};
+
+enum class RdpSourceSizeResult {
+    Applied,
+    Busy,
+    Unavailable,
+};
+
 inline RdpRendererGeometryReplay ResolveRdpRendererGeometryReplay(
         const RdpGraphicsLifecycleSnapshot& graphics) {
     if (graphics.resizeInProgress || graphics.desktopWidth <= 0 ||
@@ -55,7 +77,7 @@ public:
     void reset(int width, int height, bool gfxRequested);
     bool reconcileInitialDesktopSize(int width, int height);
     RdpResizeTicket beginResize(int width, int height);
-    void completeResize(uint64_t epoch, bool success);
+    bool completeResize(uint64_t epoch, bool success);
 
     RdpGfxChannelAction onChannelConnected(uintptr_t context);
     void completeChannelInitialization(uintptr_t context, bool success);
@@ -68,6 +90,7 @@ private:
 
     mutable std::mutex mutex_;
     RdpGraphicsLifecycleSnapshot snapshot_;
+    uint64_t nextResizeEpoch_ = 0;  // Retained when a new session resets its snapshot.
     int pendingWidth_ = 0;
     int pendingHeight_ = 0;
     bool channelInitializing_ = false;

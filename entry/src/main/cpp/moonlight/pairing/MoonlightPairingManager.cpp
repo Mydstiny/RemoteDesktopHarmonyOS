@@ -18,6 +18,7 @@
 #include <mutex>
 #include <optional>
 #include <sstream>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -32,6 +33,19 @@ constexpr std::size_t kMaxIdentityPemBytes = 32U * 1024U;
 constexpr std::size_t kMaxHostIdentityBytes = 256U;
 constexpr std::size_t kMaxHostLabelBytes = 512U;
 constexpr std::chrono::milliseconds kCleanupTimeout{2000};
+constexpr std::uint16_t kDefaultHttpPort = 47989U;
+constexpr std::uint16_t kDefaultHttpsPort = 47984U;
+constexpr std::int32_t kXmlStatusPairingInProgress = 409;
+constexpr std::size_t kFinalChallengeAttempts = 3U;
+// The host API shares this between its HTTPS port candidates.
+constexpr std::chrono::milliseconds kFinalChallengeAttemptTimeout{18000};
+constexpr std::array<std::chrono::milliseconds, kFinalChallengeAttempts - 1U>
+    kFinalChallengeBackoff{std::chrono::milliseconds{300}, std::chrono::milliseconds{800}};
+constexpr std::chrono::milliseconds kFinalChallengeBackoffSlice{20};
+// Sunshine answers getservercert only once the user has entered the PIN, and
+// records the client before the last step. request.timeout bounds that wait;
+// what follows gets this budget so a PIN entered late can still finish.
+constexpr std::chrono::milliseconds kAfterPinBudget{75000};
 
 #if defined(RDP_NATIVE_CALLBACK_TESTING)
 std::atomic<std::uint64_t> gPairingCleanseCount{0};
@@ -624,12 +638,6 @@ private:
     MoonlightHostCall& call_;
 };
 
-bool possiblySent(const MoonlightHostResult& result) noexcept {
-    return std::any_of(result.diagnostics.begin(), result.diagnostics.end(), [](const auto& item) {
-        return item.sendState != MoonlightTransportSendState::NotSent;
-    });
-}
-
 MoonlightPairingCode mapHostCode(const MoonlightHostResult& result) noexcept {
     if (result.mutationOutcomeUnknown || result.error == MoonlightHostError::ActionUnknown) {
         return MoonlightPairingCode::MutationOutcomeUnknown;
@@ -643,6 +651,13 @@ MoonlightPairingCode mapHostCode(const MoonlightHostResult& result) noexcept {
         return MoonlightPairingCode::DeadlineExceeded;
     case MoonlightHostError::ShuttingDown:
         return MoonlightPairingCode::ShuttingDown;
+    case MoonlightHostError::HostBusy:
+        return MoonlightPairingCode::HostBusy;
+    case MoonlightHostError::XmlStatusRejected:
+    case MoonlightHostError::HttpUnauthorized:
+    case MoonlightHostError::HttpNotFound:
+    case MoonlightHostError::HttpFailure:
+        return MoonlightPairingCode::HostRejected;
     case MoonlightHostError::InvalidField:
     case MoonlightHostError::MissingRequiredField:
     case MoonlightHostError::MalformedXml:
@@ -650,6 +665,25 @@ MoonlightPairingCode mapHostCode(const MoonlightHostResult& result) noexcept {
         return MoonlightPairingCode::ProtocolFailure;
     default:
         return MoonlightPairingCode::TransportFailure;
+    }
+}
+
+// Sunshine decides the pairing at clientpairingsecret; this call only proves
+// the pinned TLS path works, and repeating it changes nothing there.
+bool finalChallengeRetryable(MoonlightHostError error) noexcept {
+    switch (error) {
+    case MoonlightHostError::ConnectFailure:
+    case MoonlightHostError::TlsVersionFailure:
+    case MoonlightHostError::TlsChainFailure:
+    case MoonlightHostError::TransportFailure:
+    case MoonlightHostError::DeadlineExceeded:
+    case MoonlightHostError::HostBusy:
+    case MoonlightHostError::XmlStatusRejected:
+    case MoonlightHostError::HttpUnauthorized:
+    case MoonlightHostError::HttpFailure:
+        return true;
+    default:
+        return false;
     }
 }
 
@@ -672,7 +706,150 @@ MoonlightPairingCode mapIdentityCode(MoonlightIdentityCode code) noexcept {
     }
 }
 
+const char* pairingStageToken(MoonlightPairingStage stage) noexcept {
+    switch (stage) {
+    case MoonlightPairingStage::Idle: return "idle";
+    case MoonlightPairingStage::Preflight: return "preflight";
+    case MoonlightPairingStage::WaitingForServerCertificate: return "server_certificate";
+    case MoonlightPairingStage::AwaitingTrust: return "awaiting_trust";
+    case MoonlightPairingStage::ClientChallenge: return "client_challenge";
+    case MoonlightPairingStage::ServerChallenge: return "server_challenge";
+    case MoonlightPairingStage::SecretVerification: return "secret_verification";
+    case MoonlightPairingStage::ClientSecret: return "client_secret";
+    case MoonlightPairingStage::FinalChallenge: return "final_challenge";
+    case MoonlightPairingStage::Committing: return "committing";
+    case MoonlightPairingStage::Paired: return "paired";
+    case MoonlightPairingStage::Cancelling:
+    case MoonlightPairingStage::Failed:
+    case MoonlightPairingStage::Cancelled: break;
+    }
+    return "none";
+}
+
+const char* pairingCodeToken(MoonlightPairingCode code) noexcept {
+    switch (code) {
+    case MoonlightPairingCode::Ok: return "ok";
+    case MoonlightPairingCode::InvalidArgument: return "invalid_argument";
+    case MoonlightPairingCode::Busy: return "busy";
+    case MoonlightPairingCode::Unavailable: return "unavailable";
+    case MoonlightPairingCode::LegacySha1Disabled: return "legacy_sha1_disabled";
+    case MoonlightPairingCode::IdentityFailure: return "identity_failure";
+    case MoonlightPairingCode::TransportFailure: return "transport_failure";
+    case MoonlightPairingCode::MutationOutcomeUnknown: return "mutation_outcome_unknown";
+    case MoonlightPairingCode::AlreadyInProgress: return "already_in_progress";
+    case MoonlightPairingCode::CertificateInvalid: return "certificate_invalid";
+    case MoonlightPairingCode::TrustRejected: return "trust_rejected";
+    case MoonlightPairingCode::TrustTimeout: return "trust_timeout";
+    case MoonlightPairingCode::Stale: return "stale";
+    case MoonlightPairingCode::PinWrong: return "pin_wrong";
+    case MoonlightPairingCode::ServerAuthenticationFailed: return "server_authentication_failed";
+    case MoonlightPairingCode::ProtocolFailure: return "protocol_failure";
+    case MoonlightPairingCode::CryptoFailure: return "crypto_failure";
+    case MoonlightPairingCode::Cancelled: return "cancelled";
+    case MoonlightPairingCode::DeadlineExceeded: return "deadline_exceeded";
+    case MoonlightPairingCode::CommitFailed: return "commit_failed";
+    case MoonlightPairingCode::RepairRequired: return "repair_required";
+    case MoonlightPairingCode::ShuttingDown: return "shutting_down";
+    case MoonlightPairingCode::HostRejected: return "host_rejected";
+    case MoonlightPairingCode::HostBusy: return "host_busy";
+    case MoonlightPairingCode::AlreadyPaired: return "already_paired";
+    }
+    return "none";
+}
+
+const char* transportStageToken(MoonlightTransportStage stage) noexcept {
+    switch (stage) {
+    case MoonlightTransportStage::None: return "none";
+    case MoonlightTransportStage::Dns: return "dns";
+    case MoonlightTransportStage::Connect: return "connect";
+    case MoonlightTransportStage::Tls: return "tls";
+    case MoonlightTransportStage::Http: return "http";
+    case MoonlightTransportStage::Body: return "body";
+    case MoonlightTransportStage::Parse: return "parse";
+    case MoonlightTransportStage::Commit: return "commit";
+    case MoonlightTransportStage::Complete: return "complete";
+    }
+    return "none";
+}
+
+const char* sendStateToken(MoonlightTransportSendState state) noexcept {
+    switch (state) {
+    case MoonlightTransportSendState::NotSent: return "not_sent";
+    case MoonlightTransportSendState::SentResponseUnknown: return "sent_response_unknown";
+    case MoonlightTransportSendState::ConfirmedResponse: return "confirmed_response";
+    }
+    return "not_sent";
+}
+
+const char* remoteCleanupToken(MoonlightRemoteCleanup cleanup) noexcept {
+    switch (cleanup) {
+    case MoonlightRemoteCleanup::NotNeeded: return "not_needed";
+    case MoonlightRemoteCleanup::Confirmed: return "confirmed";
+    case MoonlightRemoteCleanup::Failed: return "failed";
+    case MoonlightRemoteCleanup::OutcomeUnknown: return "outcome_unknown";
+    }
+    return "not_needed";
+}
+
 } // namespace
+
+const char* moonlightHostErrorDiagnosticToken(MoonlightHostError error) noexcept {
+    switch (error) {
+    case MoonlightHostError::None: return "none";
+    case MoonlightHostError::InvalidRequest: return "invalid_request";
+    case MoonlightHostError::InvalidEndpoint: return "invalid_endpoint";
+    case MoonlightHostError::InvalidPort: return "invalid_port";
+    case MoonlightHostError::InvalidQuery: return "invalid_query";
+    case MoonlightHostError::UrlTooLong: return "url_too_long";
+    case MoonlightHostError::RequestBusy: return "request_busy";
+    case MoonlightHostError::ShuttingDown: return "shutting_down";
+    case MoonlightHostError::Cancelled: return "cancelled";
+    case MoonlightHostError::StaleRequest: return "stale_request";
+    case MoonlightHostError::DeadlineExceeded: return "deadline_exceeded";
+    case MoonlightHostError::DnsFailure: return "dns_failure";
+    case MoonlightHostError::ConnectFailure: return "connect_failure";
+    case MoonlightHostError::TlsVersionFailure: return "tls_version_failure";
+    case MoonlightHostError::TlsChainFailure: return "tls_chain_failure";
+    case MoonlightHostError::TrustConflict: return "trust_conflict";
+    case MoonlightHostError::HttpUnauthorized: return "http_unauthorized";
+    case MoonlightHostError::HttpNotFound: return "http_not_found";
+    case MoonlightHostError::HttpFailure: return "http_failure";
+    case MoonlightHostError::BodyTooLarge: return "body_too_large";
+    case MoonlightHostError::MalformedXml: return "malformed_xml";
+    case MoonlightHostError::XmlBudgetExceeded: return "xml_budget_exceeded";
+    case MoonlightHostError::XmlStatusRejected: return "xml_status_rejected";
+    case MoonlightHostError::MissingRequiredField: return "missing_required_field";
+    case MoonlightHostError::InvalidField: return "invalid_field";
+    case MoonlightHostError::DuplicateApp: return "duplicate_app";
+    case MoonlightHostError::HostBusy: return "host_busy";
+    case MoonlightHostError::ActionUnknown: return "action_unknown";
+    case MoonlightHostError::TransportFailure: return "transport_failure";
+    case MoonlightHostError::InternalFailure: return "internal_failure";
+    }
+    return "internal_failure";
+}
+
+MoonlightPairingDiagnosticTokens moonlightPairingDiagnosticTokens(
+    const MoonlightPairingResult& result) noexcept {
+    MoonlightPairingDiagnosticTokens tokens;
+    // The terminal stage only says Failed; the trace names the step that ran.
+    for (auto stage = result.stageTrace.rbegin(); stage != result.stageTrace.rend(); ++stage) {
+        const char* token = pairingStageToken(*stage);
+        if (token[0] != 'n') {
+            tokens.stage = token;
+            break;
+        }
+    }
+    tokens.code = pairingCodeToken(result.code);
+    tokens.hostError = moonlightHostErrorDiagnosticToken(result.lastHostError);
+    tokens.transportStage = transportStageToken(result.lastTransportStage);
+    tokens.sendState = sendStateToken(result.lastSendState);
+    tokens.portClass = result.lastPort == 0U ? "none" :
+        (result.lastPort == kDefaultHttpPort || result.lastPort == kDefaultHttpsPort) ?
+        "default" : "custom";
+    tokens.remoteCleanup = remoteCleanupToken(result.remoteCleanup);
+    return tokens;
+}
 
 struct MoonlightPairingManager::Impl final {
     Impl(std::shared_ptr<MoonlightHostApi> valueHostApi,
@@ -770,6 +947,12 @@ void observeHostResult(const MoonlightHostResult& hostResult, MoonlightPairingRe
     result.lastHttpStatus = hostResult.httpStatus;
     result.lastXmlStatus = hostResult.xmlStatus.value_or(0);
     result.transportAttempts += hostResult.diagnostics.size();
+    if (!hostResult.diagnostics.empty()) {
+        const auto& last = hostResult.diagnostics.back();
+        result.lastTransportStage = last.stage;
+        result.lastSendState = last.sendState;
+        result.lastPort = last.port;
+    }
 }
 
 bool hasOnlyPairingPayload(const MoonlightPairingPayload& payload,
@@ -943,11 +1126,11 @@ MoonlightPairingResult MoonlightPairingManager::execute(MoonlightPairingRequest 
             }
         }
         ActiveLease activeLease(impl, active);
-        const auto deadline = impl->monotonicClock() + request.timeout;
-        bool remoteMutationPossible = false;
+        auto deadline = impl->monotonicClock() + request.timeout;
+        bool receivedPairingCertificate = false;
         bool cleanupHandled = false;
         ScopeExit exceptionCleanup([&]() {
-            if (remoteMutationPossible && !cleanupHandled) {
+            if (receivedPairingCertificate && !cleanupHandled) {
                 result.remoteCleanup = runRemoteCleanup(
                     impl, request, result, active->network.generation);
             }
@@ -973,7 +1156,7 @@ MoonlightPairingResult MoonlightPairingManager::execute(MoonlightPairingRequest 
                 code == MoonlightPairingCode::DeadlineExceeded) {
                 transition(MoonlightPairingStage::Cancelling);
             }
-            if (cleanup && remoteMutationPossible) {
+            if (cleanup && receivedPairingCertificate) {
                 result.remoteCleanup = runRemoteCleanup(
                     impl, request, result, active->network.generation);
             }
@@ -1012,7 +1195,6 @@ MoonlightPairingResult MoonlightPairingManager::execute(MoonlightPairingRequest 
             call.timeout = remaining;
             auto hostResult = impl->hostApi->execute(call);
             observeHostResult(hostResult, result);
-            remoteMutationPossible = remoteMutationPossible || possiblySent(hostResult);
             return hostResult;
         };
 
@@ -1101,21 +1283,29 @@ MoonlightPairingResult MoonlightPairingManager::execute(MoonlightPairingRequest 
                            acquired.lease.certificatePem().data()),
                        acquired.lease.certificatePem().size())});
         auto certificateResult = runCall(getCertificate, true);
+        if (certificateResult.xmlStatus.value_or(0) == kXmlStatusPairingInProgress) {
+            // The host refused to open a session because an earlier request is
+            // still waiting for its PIN; nothing changed on the host.
+            wipePairingPayload(certificateResult);
+            return finish(MoonlightPairingCode::AlreadyInProgress, false);
+        }
         if (!certificateResult.ok()) {
             const auto code = mapHostCode(certificateResult);
             wipePairingPayload(certificateResult);
-            return finish(code, true);
+            // Without a valid certificate response, a timeout or refusal
+            // cannot authorize unpairing an existing client on the host.
+            return finish(code, false);
         }
+        deadline = std::max(deadline, impl->monotonicClock() + kAfterPinBudget);
         if (!certificateResult.pairing.has_value() ||
             !certificateResult.pairing->paired.value_or(false) ||
-            !certificateResult.pairing->plainCertificateHex.has_value() ||
             !hasOnlyPairingPayload(*certificateResult.pairing, true, false, false)) {
-            const auto code = certificateResult.pairing.has_value() &&
-                                      certificateResult.pairing->paired.value_or(false)
-                                  ? MoonlightPairingCode::AlreadyInProgress
-                                  : MoonlightPairingCode::ProtocolFailure;
             wipePairingPayload(certificateResult);
-            return finish(code, true);
+            return finish(MoonlightPairingCode::ProtocolFailure, false);
+        }
+        if (!certificateResult.pairing->plainCertificateHex.has_value()) {
+            wipePairingPayload(certificateResult);
+            return finish(MoonlightPairingCode::AlreadyPaired, false);
         }
         MoonlightSecureBuffer serverCertificateBytes;
         const bool certificateHexValid =
@@ -1123,7 +1313,7 @@ MoonlightPairingResult MoonlightPairingManager::execute(MoonlightPairingRequest 
                       serverCertificateBytes);
         wipePairingPayload(certificateResult);
         if (!certificateHexValid) {
-            return finish(MoonlightPairingCode::CertificateInvalid, true);
+            return finish(MoonlightPairingCode::CertificateInvalid, false);
         }
         std::vector<std::uint8_t> serverCertificateEncoded(
             serverCertificateBytes.data(),
@@ -1132,8 +1322,9 @@ MoonlightPairingResult MoonlightPairingManager::execute(MoonlightPairingRequest 
         if (!parseCertificate(serverCertificateEncoded, request.hostId, request.hostLabel,
                               impl->wallClock(),
                               serverCertificate)) {
-            return finish(MoonlightPairingCode::CertificateInvalid, true);
+            return finish(MoonlightPairingCode::CertificateInvalid, false);
         }
+        receivedPairingCertificate = true;
         result.certificateSha256 = serverCertificate.candidate.certificateSha256;
 
         transition(MoonlightPairingStage::AwaitingTrust);
@@ -1341,21 +1532,38 @@ MoonlightPairingResult MoonlightPairingManager::execute(MoonlightPairingRequest 
         if (const auto stopped = stoppedCode(); stopped.has_value()) {
             return finish(*stopped, true);
         }
-        MoonlightHostCall finalChallenge;
-        finalChallenge.operation = MoonlightHostOperation::PairChallenge;
-        finalChallenge.endpoint = request.endpoint;
-        finalChallenge.endpoint.pinnedTrustAvailable = true;
-        QueryWiper finalWiper(finalChallenge);
-        finalChallenge.key = hostKey(request.key);
-        finalChallenge.expectedNetworkGeneration = active->network.generation;
-        const auto finalRemaining = remainingTimeout(impl, deadline, false);
-        if (finalRemaining < MoonlightHostLimits::kMinTimeout) {
-            return finish(MoonlightPairingCode::DeadlineExceeded, true);
+        MoonlightHostResult finalResult;
+        for (std::size_t attempt = 0U;; ++attempt) {
+            if (const auto stopped = stoppedCode(); stopped.has_value()) {
+                return finish(*stopped, true);
+            }
+            MoonlightHostCall finalChallenge;
+            finalChallenge.operation = MoonlightHostOperation::PairChallenge;
+            finalChallenge.endpoint = request.endpoint;
+            finalChallenge.endpoint.pinnedTrustAvailable = true;
+            QueryWiper finalWiper(finalChallenge);
+            finalChallenge.key = hostKey(request.key);
+            finalChallenge.expectedNetworkGeneration = active->network.generation;
+            const auto finalRemaining = remainingTimeout(impl, deadline, false);
+            if (finalRemaining < MoonlightHostLimits::kMinTimeout) {
+                return finish(MoonlightPairingCode::DeadlineExceeded, true);
+            }
+            finalChallenge.timeout = std::min(finalRemaining, kFinalChallengeAttemptTimeout);
+            finalResult = impl->hostApi->execute(finalChallenge);
+            observeHostResult(finalResult, result);
+            if (finalResult.ok() || attempt + 1U >= kFinalChallengeAttempts ||
+                !finalChallengeRetryable(finalResult.error)) {
+                break;
+            }
+            const auto resumeAt =
+                std::chrono::steady_clock::now() + kFinalChallengeBackoff[attempt];
+            while (std::chrono::steady_clock::now() < resumeAt) {
+                if (const auto stopped = stoppedCode(); stopped.has_value()) {
+                    return finish(*stopped, true);
+                }
+                std::this_thread::sleep_for(kFinalChallengeBackoffSlice);
+            }
         }
-        finalChallenge.timeout = finalRemaining;
-        auto finalResult = impl->hostApi->execute(finalChallenge);
-        observeHostResult(finalResult, result);
-        remoteMutationPossible = remoteMutationPossible || possiblySent(finalResult);
         if (!finalResult.ok()) {
             const auto code = mapHostCode(finalResult);
             wipePairingPayload(finalResult);

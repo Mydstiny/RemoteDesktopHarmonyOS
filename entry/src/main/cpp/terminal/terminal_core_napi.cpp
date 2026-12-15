@@ -15,8 +15,13 @@
 #include "napi_helpers.h"
 #include <napi/native_api.h>
 #include <hilog/log.h>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <memory>
+#include <mutex>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 
 #undef LOG_DOMAIN
@@ -147,17 +152,67 @@ static napi_value buildJsSnapshot(napi_env env, FfiTerminalSnapshot* snap) {
     return obj;
 }
 
-// ============================================================
-// 内部辅助: 从 NAPI args[0] 读取 int64 handle → void*
-// ============================================================
+namespace {
+constexpr uint64_t kMaxJsInteger = (uint64_t{1} << 53U) - 1U;
+using TerminalPtr = std::unique_ptr<void, decltype(&terminal_core_destroy)>;
 
-static void* getHandle(napi_env env, napi_value arg) {
-    int64_t val = 0;
-    if (napi_get_value_int64(env, arg, &val) != napi_ok) {
-        return nullptr;
+struct TerminalEntry {
+    explicit TerminalEntry(TerminalPtr terminal) : core(std::move(terminal)) {}
+
+    TerminalPtr core;
+    std::mutex operations;
+};
+
+std::mutex terminalRegistryMutex;
+std::unordered_map<uint64_t, std::shared_ptr<TerminalEntry>> terminalRegistry;
+uint64_t nextTerminalId = 1;
+
+uint64_t readTerminalId(napi_env env, napi_value arg) {
+    double value = 0;
+    if (napi_get_value_double(env, arg, &value) != napi_ok ||
+        !(value >= 1 && value <= static_cast<double>(kMaxJsInteger)) ||
+        value != std::floor(value)) {
+        return 0;
     }
-    return reinterpret_cast<void*>(val);
+    return static_cast<uint64_t>(value);
 }
+
+uint64_t registerTerminal(TerminalPtr terminal) {
+    try {
+        auto entry = std::make_shared<TerminalEntry>(std::move(terminal));
+        const std::lock_guard<std::mutex> hold(terminalRegistryMutex);
+        if (nextTerminalId > kMaxJsInteger) {
+            return 0;
+        }
+        const uint64_t id = nextTerminalId++;
+        terminalRegistry.emplace(id, std::move(entry));
+        return id;
+    } catch (...) {
+        return 0;
+    }
+}
+
+std::shared_ptr<TerminalEntry> findTerminal(napi_env env, napi_value arg) {
+    const uint64_t id = readTerminalId(env, arg);
+    const std::lock_guard<std::mutex> hold(terminalRegistryMutex);
+    const auto found = terminalRegistry.find(id);
+    return found != terminalRegistry.end() ? found->second : nullptr;
+}
+
+void retireTerminal(uint64_t id) {
+    // Remove the ID immediately. In-flight calls finish with their own reference.
+    std::shared_ptr<TerminalEntry> retired;
+    {
+        const std::lock_guard<std::mutex> hold(terminalRegistryMutex);
+        const auto found = terminalRegistry.find(id);
+        if (found == terminalRegistry.end()) {
+            return;
+        }
+        retired = std::move(found->second);
+        terminalRegistry.erase(found);
+    }
+}
+} // namespace
 
 // ============================================================
 // NAPI 导出函数
@@ -182,18 +237,14 @@ static napi_value NapiTerminalCoreCreate(napi_env env, napi_callback_info info) 
     if (cols < 1) cols = 1;
     if (rows < 1) rows = 1;
 
-    void* handle = terminal_core_create(static_cast<size_t>(cols), static_cast<size_t>(rows));
-    if (!handle) {
-        napi_value err;
-        napi_create_int64(env, -1, &err);
-        return err;
+    TerminalPtr terminal(terminal_core_create(static_cast<size_t>(cols), static_cast<size_t>(rows)),
+                         terminal_core_destroy);
+    const uint64_t id = terminal ? registerTerminal(std::move(terminal)) : 0;
+    napi_value result = nullptr;
+    if (napi_create_int64(env, id == 0 ? -1 : static_cast<int64_t>(id), &result) != napi_ok) {
+        retireTerminal(id);
+        return nullptr;
     }
-
-    OH_LOG_INFO(LOG_APP, "[TerminalCore] create: handle=%{public}p cols=%{public}zu rows=%{public}zu",
-                handle, static_cast<size_t>(cols), static_cast<size_t>(rows));
-
-    napi_value result;
-    napi_create_int64(env, reinterpret_cast<int64_t>(handle), &result);
     return result;
 }
 
@@ -208,11 +259,7 @@ static napi_value NapiTerminalCoreDestroy(napi_env env, napi_callback_info info)
     NAPI_ASSERT_ARGC(env, argc, 1);
     NAPI_ASSERT_TYPE(env, args[0], napi_number, "handle");
 
-    void* handle = getHandle(env, args[0]);
-    if (handle) {
-        terminal_core_destroy(handle);
-        OH_LOG_INFO(LOG_APP, "[TerminalCore] destroy: handle=%{public}p", handle);
-    }
+    retireTerminal(readTerminalId(env, args[0]));
 
     napi_value undefined;
     napi_get_undefined(env, &undefined);
@@ -234,11 +281,12 @@ static napi_value NapiTerminalCoreSetDefaultForeground(napi_env env, napi_callba
     NAPI_ASSERT_TYPE(env, args[0], napi_number, "handle");
     NAPI_ASSERT_TYPE(env, args[1], napi_number, "foreground");
 
-    void* handle = getHandle(env, args[0]);
-    if (handle) {
+    const auto terminal = findTerminal(env, args[0]);
+    if (terminal) {
         int64_t foreground = 0;
         napi_get_value_int64(env, args[1], &foreground);
-        terminal_core_set_default_foreground(handle, static_cast<uint32_t>(foreground));
+        const std::lock_guard<std::mutex> hold(terminal->operations);
+        terminal_core_set_default_foreground(terminal->core.get(), static_cast<uint32_t>(foreground));
     }
 
     napi_value undefined;
@@ -258,8 +306,8 @@ static napi_value NapiTerminalCoreWrite(napi_env env, napi_callback_info info) {
     NAPI_ASSERT_TYPE(env, args[0], napi_number, "handle");
     NAPI_ASSERT_TYPE(env, args[1], napi_string, "data");
 
-    void* handle = getHandle(env, args[0]);
-    if (!handle) {
+    const auto terminal = findTerminal(env, args[0]);
+    if (!terminal) {
         napi_value undefined;
         napi_get_undefined(env, &undefined);
         return undefined;
@@ -279,7 +327,8 @@ static napi_value NapiTerminalCoreWrite(napi_env env, napi_callback_info info) {
     size_t copied = 0;
     napi_get_value_string_utf8(env, args[1], reinterpret_cast<char*>(buf.data()), bufSize + 1, &copied);
 
-    terminal_core_write(handle, buf.data(), copied);
+    const std::lock_guard<std::mutex> hold(terminal->operations);
+    terminal_core_write(terminal->core.get(), buf.data(), copied);
 
     napi_value undefined;
     napi_get_undefined(env, &undefined);
@@ -306,17 +355,18 @@ static napi_value NapiTerminalCoreWriteBytes(napi_env env, napi_callback_info in
         return nullptr;
     }
 
-    void* handle = getHandle(env, args[0]);
+    const auto terminal = findTerminal(env, args[0]);
     void* data = nullptr;
     size_t dataLen = 0;
-    if (!handle || napi_get_arraybuffer_info(env, args[1], &data, &dataLen) != napi_ok ||
+    if (!terminal || napi_get_arraybuffer_info(env, args[1], &data, &dataLen) != napi_ok ||
         (data == nullptr && dataLen > 0)) {
         napi_value undefined;
         napi_get_undefined(env, &undefined);
         return undefined;
     }
     if (dataLen > 0) {
-        terminal_core_write(handle, static_cast<const uint8_t*>(data), dataLen);
+        const std::lock_guard<std::mutex> hold(terminal->operations);
+        terminal_core_write(terminal->core.get(), static_cast<const uint8_t*>(data), dataLen);
     }
 
     napi_value undefined;
@@ -337,8 +387,8 @@ static napi_value NapiTerminalCoreResize(napi_env env, napi_callback_info info) 
     NAPI_ASSERT_TYPE(env, args[1], napi_number, "cols");
     NAPI_ASSERT_TYPE(env, args[2], napi_number, "rows");
 
-    void* handle = getHandle(env, args[0]);
-    if (!handle) {
+    const auto terminal = findTerminal(env, args[0]);
+    if (!terminal) {
         napi_value undefined;
         napi_get_undefined(env, &undefined);
         return undefined;
@@ -348,7 +398,8 @@ static napi_value NapiTerminalCoreResize(napi_env env, napi_callback_info info) 
     napi_get_value_int64(env, args[1], &cols);
     napi_get_value_int64(env, args[2], &rows);
 
-    terminal_core_resize(handle, static_cast<size_t>(cols > 0 ? cols : 1),
+    const std::lock_guard<std::mutex> hold(terminal->operations);
+    terminal_core_resize(terminal->core.get(), static_cast<size_t>(cols > 0 ? cols : 1),
                          static_cast<size_t>(rows > 0 ? rows : 1));
 
     napi_value undefined;
@@ -368,8 +419,8 @@ static napi_value NapiTerminalCoreScrollView(napi_env env, napi_callback_info in
     NAPI_ASSERT_TYPE(env, args[0], napi_number, "handle");
     NAPI_ASSERT_TYPE(env, args[1], napi_number, "deltaLines");
 
-    void* handle = getHandle(env, args[0]);
-    if (!handle) {
+    const auto terminal = findTerminal(env, args[0]);
+    if (!terminal) {
         napi_value undefined;
         napi_get_undefined(env, &undefined);
         return undefined;
@@ -378,7 +429,8 @@ static napi_value NapiTerminalCoreScrollView(napi_env env, napi_callback_info in
     int64_t delta = 0;
     napi_get_value_int64(env, args[1], &delta);
 
-    terminal_core_scroll_view(handle, static_cast<int64_t>(delta));
+    const std::lock_guard<std::mutex> hold(terminal->operations);
+    terminal_core_scroll_view(terminal->core.get(), static_cast<int64_t>(delta));
 
     napi_value undefined;
     napi_get_undefined(env, &undefined);
@@ -396,9 +448,10 @@ static napi_value NapiTerminalCoreScrollToBottom(napi_env env, napi_callback_inf
     NAPI_ASSERT_ARGC(env, argc, 1);
     NAPI_ASSERT_TYPE(env, args[0], napi_number, "handle");
 
-    void* handle = getHandle(env, args[0]);
-    if (handle) {
-        terminal_core_scroll_to_bottom(handle);
+    const auto terminal = findTerminal(env, args[0]);
+    if (terminal) {
+        const std::lock_guard<std::mutex> hold(terminal->operations);
+        terminal_core_scroll_to_bottom(terminal->core.get());
     }
 
     napi_value undefined;
@@ -417,14 +470,15 @@ static napi_value NapiTerminalCoreSnapshot(napi_env env, napi_callback_info info
     NAPI_ASSERT_ARGC(env, argc, 1);
     NAPI_ASSERT_TYPE(env, args[0], napi_number, "handle");
 
-    void* handle = getHandle(env, args[0]);
-    if (!handle) {
+    const auto terminal = findTerminal(env, args[0]);
+    if (!terminal) {
         napi_value undefined;
         napi_get_undefined(env, &undefined);
         return undefined;
     }
 
-    FfiTerminalSnapshot* snap = terminal_core_snapshot(handle);
+    const std::lock_guard<std::mutex> hold(terminal->operations);
+    FfiTerminalSnapshot* snap = terminal_core_snapshot(terminal->core.get());
     if (!snap) {
         napi_value undefined;
         napi_get_undefined(env, &undefined);
@@ -447,14 +501,15 @@ static napi_value NapiTerminalCoreDirtySnapshot(napi_env env, napi_callback_info
     NAPI_ASSERT_ARGC(env, argc, 1);
     NAPI_ASSERT_TYPE(env, args[0], napi_number, "handle");
 
-    void* handle = getHandle(env, args[0]);
-    if (!handle) {
+    const auto terminal = findTerminal(env, args[0]);
+    if (!terminal) {
         napi_value undefined;
         napi_get_undefined(env, &undefined);
         return undefined;
     }
 
-    FfiTerminalSnapshot* snap = terminal_core_dirty_snapshot(handle);
+    const std::lock_guard<std::mutex> hold(terminal->operations);
+    FfiTerminalSnapshot* snap = terminal_core_dirty_snapshot(terminal->core.get());
     if (!snap) {
         napi_value undefined;
         napi_get_undefined(env, &undefined);

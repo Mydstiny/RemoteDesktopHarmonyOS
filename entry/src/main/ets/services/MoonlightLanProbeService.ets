@@ -14,7 +14,8 @@ import {
 } from '../model/MoonlightModels';
 import {
   MoonlightHostAddVerification,
-  MOONLIGHT_DEFAULT_CONTROL_PORT
+  MOONLIGHT_DEFAULT_CONTROL_PORT,
+  moonlightWanAddressFromServerInfo
 } from './MoonlightHostAddFlowPolicy';
 
 const REQUEST_TIMEOUT_MS: number = 3500;
@@ -283,6 +284,12 @@ export function parseMoonlightServerInfo(
       state === null || pairedText === null || httpsPort === null) {
     return null;
   }
+  // The public address the host reports (GameStream detects it, Sunshine reports its configured external_ip) is
+  // kept as a `wan` fallback candidate; an unusable or private value is simply not kept.
+  const externalIp: string | null = strictBoundedText(serverInfoValue(body, 'ExternalIP'), 64);
+  const externalPort: string | null = strictBoundedText(serverInfoValue(body, 'ExternalPort'), 8);
+  const externalAddress: MoonlightAddress | null = externalIp === null || externalPort === null ? null :
+    moonlightWanAddressFromServerInfo(externalIp, externalPort, address);
   return {
     serverUuid: uniqueId,
     serverName: hostname || address.host,
@@ -292,6 +299,7 @@ export function parseMoonlightServerInfo(
       host: address.host, family: address.family, port: address.port,
       scope: address.scope
     },
+    externalAddress: externalAddress === null ? undefined : externalAddress,
     httpsPort: httpsPort,
     paired: boolAttribute(pairedText),
     // The native pairing result fills this with the exact leaf SHA-256.

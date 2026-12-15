@@ -3,18 +3,20 @@ import { VncDisplayScaleMode, VncLocalCursorMode } from './VncModelPolicy';
 export type VncToolbarDeviceClass = 'pc' | 'pad' | 'phone';
 export type VncToolbarOrientation = 'portrait' | 'landscape';
 export type VncToolbarSide = 'left' | 'right';
-export type VncToolbarPrimaryActionId = 'keyboard' | 'controlMode' | 'wheel' | 'shortcuts' |
-  'display' | 'displayScale' | 'portrait' | 'diagnostics' | 'disconnect';
+export type VncToolbarPrimaryActionId = 'keyboard' | 'avoidance' | 'controlMode' | 'keyboardIntent' | 'wheel' | 'shortcuts' |
+  'display' | 'displayScale' | 'portrait' | 'diagnostics' | 'disconnect' | 'screenshot';
 export type VncCursorOwnershipEvidence = 'bootstrap' | 'protocol_cursor' |
   'framebuffer_composited' | 'protocol_hidden';
 
 const VNC_TOOLBAR_PRIMARY_ACTION_IDS: VncToolbarPrimaryActionId[] = [
-  'keyboard', 'controlMode', 'wheel', 'shortcuts', 'displayScale', 'diagnostics', 'disconnect'
+  'keyboard', 'avoidance', 'controlMode', 'keyboardIntent', 'wheel', 'shortcuts', 'displayScale', 'diagnostics',
+  'disconnect'
 ];
 
 /** PC 顶栏和 Phone/Pad 侧栏必须消费完全相同、顺序一致的动作集合。 */
 export function vncToolbarPrimaryActionIds(displayCount: number = 0,
-  portraitEnabled: boolean = false): VncToolbarPrimaryActionId[] {
+  portraitEnabled: boolean = false,
+  screenshotVisible: boolean = false): VncToolbarPrimaryActionId[] {
   const actions: VncToolbarPrimaryActionId[] = VNC_TOOLBAR_PRIMARY_ACTION_IDS.slice();
   if (displayCount > 1) {
     actions.splice(actions.indexOf('shortcuts') + 1, 0, 'display');
@@ -22,6 +24,10 @@ export function vncToolbarPrimaryActionIds(displayCount: number = 0,
   if (portraitEnabled) {
     actions.splice(Math.max(0, actions.length - 1), 0, 'portrait');
   }
+  const beforeLast = (): number => actions.indexOf('diagnostics') >= 0 ? actions.indexOf('diagnostics') :
+    Math.max(0, actions.indexOf('disconnect'));
+  // Pro 截屏: before 性能.
+  if (screenshotVisible) { actions.splice(beforeLast(), 0, 'screenshot'); }
   return actions;
 }
 
@@ -82,13 +88,14 @@ export function vncToolbarRailWidth(deviceClass: VncToolbarDeviceClass,
 export function vncToolbarRailHeight(deviceClass: VncToolbarDeviceClass,
   viewOnly: boolean, collapsed: boolean,
   availableHeight: number = Number.MAX_SAFE_INTEGER,
-  displayCount: number = 0, portraitEnabled: boolean = false): number {
+  displayCount: number = 0, portraitEnabled: boolean = false,
+  screenshotVisible: boolean = false): number {
   if (deviceClass === 'pc') { return 0; }
   const normalizedAvailable: number = Number.isFinite(availableHeight) ?
     Math.max(1, availableHeight) : Number.MAX_SAFE_INTEGER;
   if (collapsed) { return Math.max(1, Math.min(72, normalizedAvailable)); }
   const actionCount: number =
-    vncToolbarPrimaryActionIds(displayCount, portraitEnabled).length;
+    vncToolbarPrimaryActionIds(displayCount, portraitEnabled, screenshotVisible).length;
   const actionHeight: number = actionCount * 44;
   const actionGaps: number = Math.max(0, actionCount - 1) * 5;
   const collapseHandleHeight: number = 44;

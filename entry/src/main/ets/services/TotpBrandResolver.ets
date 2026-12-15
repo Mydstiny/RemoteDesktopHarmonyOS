@@ -1,5 +1,3 @@
-import { TOTP_BRAND_MANIFEST, TotpBrandManifestEntry } from './TotpBrandManifest';
-import { findTotpOfficialBrand, TotpOfficialBrandEntry } from './TotpBrandOfficialAssetRegistry';
 import { TotpAvatarMode, TotpEntry } from '../model/TotpEntry';
 
 export type TotpBrandAvatarMode = 'local' | 'initials';
@@ -18,6 +16,8 @@ export interface TotpBrandResolution {
 }
 
 interface TotpBrandCandidate {
+  aliases: string[];
+  exactDomains: string[];
   brandId: string;
   displayName: string;
   localAsset: string;
@@ -77,35 +77,41 @@ function accountDomain(account: string): string {
   return normalizeVerifiedDomain(account.substring(at + 1));
 }
 
-function findEntry(
-  issuer: string,
-  account: string
-): TotpBrandCandidate | null {
-  const issuerKey: string = normalizeAlias(issuer);
-  const domainKey: string = accountDomain(account);
-  const official: TotpOfficialBrandEntry | null = findTotpOfficialBrand(issuerKey, domainKey);
-  if (official !== null) { return official; }
-  if (issuerKey.length > 0) {
-    for (let index = 0; index < TOTP_BRAND_MANIFEST.length; index++) {
-      const entry: TotpBrandManifestEntry = TOTP_BRAND_MANIFEST[index];
-      for (let aliasIndex = 0; aliasIndex < entry.aliases.length; aliasIndex++) {
-        if (issuerKey === normalizeAlias(entry.aliases[aliasIndex])) { return entry; }
+let byAlias: Map<string, TotpBrandCandidate> | null = null;
+let byDomain: Map<string, TotpBrandCandidate> | null = null;
+let loading: Promise<boolean> | null = null;
+
+export function totpBrandIndexReady(): boolean { return byAlias !== null; }
+
+export function ensureTotpBrandIndex(read: () => Promise<string>): Promise<boolean> {
+  if (byAlias !== null) { return Promise.resolve(true); }
+  if (loading !== null) { return loading; }
+  loading = Promise.resolve().then(read).then((raw: string): boolean => {
+    const entries = JSON.parse(raw) as TotpBrandCandidate[];
+    if (!Array.isArray(entries) || entries.length === 0) { return false; }
+    const aliases = new Map<string, TotpBrandCandidate>();
+    const domains = new Map<string, TotpBrandCandidate>();
+    // The generated table puts reviewed official overrides before community glyphs.
+    for (const entry of entries) {
+      if (!entry.brandId || !Array.isArray(entry.aliases) || !Array.isArray(entry.exactDomains)) { return false; }
+      for (const alias of entry.aliases) {
+        if (!aliases.has(alias)) { aliases.set(alias, entry); }
+      }
+      for (const domain of entry.exactDomains) {
+        if (!domains.has(domain)) { domains.set(domain, entry); }
       }
     }
-    // The account is commonly an unrelated email address. A non-empty issuer
-    // must therefore never be replaced by the account provider's logo.
-    return null;
-  }
-  if (domainKey.length === 0) { return null; }
-  for (let index = 0; index < TOTP_BRAND_MANIFEST.length; index++) {
-    const entry: TotpBrandManifestEntry = TOTP_BRAND_MANIFEST[index];
-    for (let domainIndex = 0; domainIndex < entry.exactDomains.length; domainIndex++) {
-      if (domainKey === normalizeVerifiedDomain(entry.exactDomains[domainIndex])) {
-        return entry;
-      }
-    }
-  }
-  return null;
+    byDomain = domains;
+    byAlias = aliases;
+    return true;
+  }).catch((): boolean => false).finally((): void => { loading = null; });
+  return loading;
+}
+
+function findEntry(issuer: string, account: string): TotpBrandCandidate | null {
+  const issuerKey = normalizeAlias(issuer);
+  if (issuerKey.length > 0) { return byAlias?.get(issuerKey) ?? null; }
+  return byDomain?.get(accountDomain(account)) ?? null;
 }
 
 function hexChannel(value: string): number {

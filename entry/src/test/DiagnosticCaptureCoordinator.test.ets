@@ -12,7 +12,7 @@ class CoordinatorClock implements DiagnosticClock {
 
 export default function diagnosticCaptureCoordinatorTest(): void {
   describe('DiagnosticCaptureCoordinator', (): void => {
-    it('keeps_capture_owners_mutually_exclusive', 0, (): void => {
+    it('keeps_two_capture_owners_mutually_exclusive', 0, (): void => {
       const runtime: DiagnosticCaptureRuntime = new DiagnosticCaptureRuntime(new CoordinatorClock());
       const coordinator: DiagnosticCaptureCoordinator = new DiagnosticCaptureCoordinator(runtime);
       expect(coordinator.start('manual-sheet', 'manual', 1, ['core.app'])).assertEqual('ok');

@@ -18,7 +18,6 @@ export interface RemoteCursorMotionState {
 export const REMOTE_CURSOR_LOCAL_SETTLE_MS: number = 180;
 export const REMOTE_CURSOR_REMOTE_CONVERGENCE_PX: number = 12;
 export const REMOTE_CURSOR_REMOTE_SILENCE_MS: number = 750;
-
 function finite(value: number, fallback: number): number {
   return Number.isFinite(value) ? value : fallback;
 }

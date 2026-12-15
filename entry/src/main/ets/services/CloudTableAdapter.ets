@@ -72,10 +72,18 @@ const LOCAL_ONLY_COLUMNS: Record<string, string[]> = {
     'rdpgatewaycertificateallowuntrustedroot',
     'rdpgatewaycertificateallowhostmismatch', 'rdpgatewaycertificaterouteidentity',
     'rustdeskrelayid', 'rustdeskaccountid',
-    'rustdeskpasswordmode', 'rustdeskauthmode', 'rustdeskdirectenabled',
-    'rustdeskdirecthost', 'rustdeskdirectport', 'rdpcredentialid',
-    'rdpcredentialstoragemode', 'sourcetype',
-    'rustdesktargetdevice', 'rustdeskadaptiveorientation'
+    'rustdeskdirectenabled', 'rustdeskdirecthost', 'rustdeskdirectport', 'rdpcredentialid',
+    'rdpauthmode', 'rdpcredentialstoragemode', 'rdprestrictedadminsecretsource',
+    'rdpendpointmode', 'rdpgatewaytransport', 'rdpgatewayservername', 'rdpclienthostname',
+    'sshproxytype', 'sshproxyauthmethod', 'sshproxykeyid', 'sourcetype',
+    'rustdesktargetdevice', 'rustdeskadaptiveorientation',
+    'rustdeskproaccountid', 'rustdeskpropeerid', 'rustdeskproplatform', 'rustdeskpromanaged',
+    'rustdeskprolastseenat', 'rustdeskprosyncerror',
+    'lanaddressmode', 'landiscoveryidentity', 'lanlastresolvedat',
+    'meshlinkkind', 'meshpeerid', 'meshaddress', 'meshpeername', 'meshroutepreference', 'proxyprofileid',
+    'meshtargetmode', 'meshsubnetcidr',
+    'hmlinkpeerid', 'hmlinkopenlevel', 'hmlinkpicturemode', 'hmlinkaddresses',
+    'hmlinkroutemode', 'hmlinkpinnedaddress', 'hmlinkwanlimitkbps', 'wakeonlan', 'rdpgatewaycredentialid'
   ],
   'sshkeys': ['formatversion', 'privatekeyencrypted'],
   'usersettings': ['key', 'value'],
@@ -92,9 +100,14 @@ const REMOTE_HOST_CLOUD_EXTENSION_COLUMNS: string[] = [
   'sshproxyauthmethod', 'sshproxykeyid',
   'rdpcredentialid', 'rdpauthmode', 'rdpcredentialstoragemode',
   'rdprestrictedadminsecretsource', 'sourcetype',
+  'rustdeskproaccountid', 'rustdeskpropeerid', 'rustdeskproplatform', 'rustdeskpromanaged',
   'rdpendpointmode', 'rdpgatewaytransport', 'rdpgatewayservername', 'rdpclienthostname',
   'rustdesktargetdevice', 'rustdeskadaptiveorientation',
-  'lanaddressmode', 'landiscoveryidentity', 'lanlastresolvedat'
+  'lanaddressmode', 'landiscoveryidentity', 'lanlastresolvedat',
+  'meshlinkkind', 'meshpeerid', 'meshaddress', 'meshpeername', 'meshroutepreference', 'proxyprofileid',
+  'meshtargetmode', 'meshsubnetcidr',
+  'hmlinkpeerid', 'hmlinkopenlevel', 'hmlinkpicturemode', 'hmlinkaddresses',
+  'hmlinkroutemode', 'hmlinkpinnedaddress', 'hmlinkwanlimitkbps', 'wakeonlan', 'rdpgatewaycredentialid'
 ];
 
 const REMOTE_HOST_EXTENSION_KEY: string = '_remoteDeskExtensionV1';

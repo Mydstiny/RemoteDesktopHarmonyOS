@@ -30,7 +30,7 @@ MoonlightControllerEventContext controllerContext(
 
 MoonlightControllerProfile xboxProfile(bool analogTriggers = true) {
     return {MoonlightControllerType::Xbox,
-            kMoonlightControllerApi23ButtonMask, analogTriggers};
+            kMoonlightControllerStandardButtonMask, analogTriggers};
 }
 
 class ControllerOwnerGate final : public MoonlightInputOwnerGate {
@@ -171,7 +171,7 @@ RDP_TEST_CASE(moonlight_controller_official_flags_and_arrival_projection_are_exa
     RDP_ASSERT_EQ(command.capabilities,
                   kMoonlightControllerCapabilityAnalogTriggers);
     RDP_ASSERT_EQ(command.supportedButtonFlags,
-                  kMoonlightControllerApi23ButtonMask);
+                  kMoonlightControllerStandardButtonMask);
     RDP_ASSERT_EQ(command.state.buttonFlags, static_cast<std::uint32_t>(0));
 }
 
@@ -186,7 +186,7 @@ RDP_TEST_CASE(moonlight_controller_two_profiles_hotplug_reuse_stable_slot_zero) 
 
     MoonlightControllerProfile nintendo{
         MoonlightControllerType::Nintendo,
-        kMoonlightControllerApi23ButtonMask, false};
+        kMoonlightControllerStandardButtonMask, false};
     RDP_ASSERT_EQ(fixture.mapper->connect(
         controllerContext(fixture.identity, 1U, 120U, 72U), nintendo).status,
         MoonlightControllerStatus::Applied);
@@ -447,6 +447,7 @@ RDP_TEST_CASE(moonlight_controller_profile_and_sample_capabilities_are_strict) {
         MoonlightControllerStatus::InvalidRequest);
 
     profile = xboxProfile();
+    profile.supportedButtonFlags &= ~kMoonlightControllerButtonBack;
     RDP_ASSERT_EQ(fixture.mapper->connect(
         controllerContext(fixture.identity, 1U, 100U), profile).status,
         MoonlightControllerStatus::Applied);

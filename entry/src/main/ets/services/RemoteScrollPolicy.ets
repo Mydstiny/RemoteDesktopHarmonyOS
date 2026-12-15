@@ -16,12 +16,21 @@
  * motion is not capped into bursts.
  */
 export const WHEEL_UNITS_PER_NOTCH: number = 120;
-/** Touchpad gain: one notch for every 15 vp of finger travel at 100%. */
-export const TOUCHPAD_WHEEL_UNITS_PER_VP: number = 8;
+/** Touchpad gain: one notch for every 12 vp of finger travel at 100% (the previous calibration). */
+export const TOUCHPAD_WHEEL_UNITS_PER_VP: number = 10;
+/** Most travel one touchpad sample may count; a device reporting larger raw units stays bounded. */
+export const REMOTE_SCROLL_MAX_TOUCHPAD_SAMPLE_VP: number = 64;
+/**
+ * Two-axis touchpad filter: noise floor and narrow cardinal-snap ratio (~14 deg)
+ * so near-straight vertical/horizontal swipes stay clean while diagonal gestures
+ * pass both X and Y smoothly.
+ */
+export const TOUCHPAD_AXIS_NOISE_VP: number = 0.2;
+export const TOUCHPAD_AXIS_LOCK_RATIO: number = 4.0;
 /** One RFB click is a server-defined row; three clicks per notch matches the previous VNC default. */
 export const VNC_WHEEL_UNITS_PER_CLICK: number = 40;
-/** macOS trackpad pixels: 1.6 px per vp of finger travel at 100%. */
-export const MAC_TRACKPAD_UNITS_PER_PIXEL: number = 5;
+/** macOS trackpad pixels: about 1.6 px per vp of finger travel at 100%. */
+export const MAC_TRACKPAD_UNITS_PER_PIXEL: number = 6;
 /** Most one sample may carry (16 notches); a larger jump is bounded instead of queued. */
 export const REMOTE_SCROLL_MAX_UNITS_PER_SAMPLE: number = 1920;
 /** A touch/touchpad pause longer than this starts a new gesture without the old fraction. */
@@ -68,6 +77,16 @@ export function remoteScrollWire(protocol: string, rustDeskPeerScrollWire: numbe
   return 'notches';
 }
 
+/**
+ * Sideways scrolling keeps the same wires, except RDP: many Windows programs compute WM_MOUSEHWHEEL as delta / 120 with
+ * integer division, and the small deltas that scroll vertically so smoothly then do nothing at all. Whole notches work
+ * everywhere.
+ */
+export function remoteHorizontalScrollWire(protocol: string, rustDeskPeerScrollWire: number,
+  touchpadSource: boolean): RemoteScrollWire {
+  return protocol === 'rdp' ? 'notches' : remoteScrollWire(protocol, rustDeskPeerScrollWire, touchpadSource);
+}
+
 export function remoteScrollWireStep(wire: RemoteScrollWire): number {
   if (wire === 'units') { return 1; }
   if (wire === 'pixels') { return MAC_TRACKPAD_UNITS_PER_PIXEL; }
@@ -89,7 +108,29 @@ export function mouseWheelUnits(rawDelta: number, speedPercent: number): number 
 export function touchpadWheelUnits(distanceVp: number, touchpadMultiplier: number, speedPercent: number): number {
   if (!Number.isFinite(distanceVp) || distanceVp === 0) { return 0; }
   const multiplier: number = Number.isFinite(touchpadMultiplier) && touchpadMultiplier > 0 ? touchpadMultiplier : 1;
-  return distanceVp * TOUCHPAD_WHEEL_UNITS_PER_VP * multiplier * speedFactor(speedPercent);
+  const travel: number = Math.max(-REMOTE_SCROLL_MAX_TOUCHPAD_SAMPLE_VP,
+    Math.min(REMOTE_SCROLL_MAX_TOUCHPAD_SAMPLE_VP, distanceVp));
+  return travel * TOUCHPAD_WHEEL_UNITS_PER_VP * multiplier * speedFactor(speedPercent);
+}
+
+export interface TouchpadAxes {
+  x: number;
+  y: number;
+}
+
+/**
+ * Filter two-axis touchpad travel: drop tiny perpendicular jitter on near-cardinal
+ * swipes while preserving diagonal motion across both axes.
+ */
+export function filterTouchpadAxes(x: number, y: number): TouchpadAxes {
+  const dx: number = Number.isFinite(x) ? x : 0;
+  const dy: number = Number.isFinite(y) ? y : 0;
+  const ax: number = Math.abs(dx);
+  const ay: number = Math.abs(dy);
+  if (ax < TOUCHPAD_AXIS_NOISE_VP && ay < TOUCHPAD_AXIS_NOISE_VP) { return { x: 0, y: 0 }; }
+  if (ay >= ax * TOUCHPAD_AXIS_LOCK_RATIO) { return { x: 0, y: dy }; }
+  if (ax >= ay * TOUCHPAD_AXIS_LOCK_RATIO) { return { x: dx, y: 0 }; }
+  return { x: dx, y: dy };
 }
 
 /**

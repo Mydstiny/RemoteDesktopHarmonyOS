@@ -20,6 +20,7 @@
 #include "input/remote_cursor_snapshot.h"
 #include "transfer_runtime_status.h"
 #include "rdp/rdp_gateway_policy.h"
+#include "rdp/rdp_h264_capability_gate.h"
 #include "ssh/ssh_route_policy.h"
 #include "render/phone_frame_receipt.h"
 
@@ -35,15 +36,17 @@ enum class CodecType {
     VP8  = 2,
     VP9  = 3,
     AV1  = 4,
-    /** VNC delivers a complete BGRA framebuffer, never an encoded video frame. */
+    /** Normalized BGRA pixels; each engine declares its actual output capabilities. */
     RAW_BGRA = 5
 };
 
 /** 鼠标按钮 */
 enum class MouseButton {
-    LEFT   = 0,
-    MIDDLE = 1,
-    RIGHT  = 2
+    LEFT    = 0,
+    MIDDLE  = 1,
+    RIGHT   = 2,
+    BACK    = 4,
+    FORWARD = 5
 };
 
 struct RemoteKeyEvent {
@@ -85,6 +88,7 @@ struct ClipboardSnapshot {
     std::string kind = "none";
     std::string text;
     bool ready = false;
+    bool receivePaused = false;
 };
 
 /** 连接配置 — 建立远程连接所需的全部参数 */
@@ -106,13 +110,19 @@ struct ConnectionConfig {
     // is resolved to Microsoft RD Gateway only when gatewayHost is present.
     std::string rdpEndpointMode;
     std::string rdpGatewayTransport;
+    std::string rdpTransportPolicy = "tcp";
+    /** "auto" | "classic" | "compat"; Release builds treat anything but "auto" as "auto". */
+    std::string rdpGraphicsMode = "auto";
     std::string rdpGatewayServerName;
+    // RD Gateway account (RDP-20). Off: the Gateway authenticates with the host's own account, as before.
+    bool        rdpGatewaySeparateCredentials = false;
+    std::string rdpGatewayUsername;
+    std::string rdpGatewayPassword;
+    std::string rdpGatewayDomain;
     bool        multiMonitor;    // 🆕 多显示器模式
     int         monitorCount;    // 🆕 显示器数量
     int         colorDepth;      // 🆕 色深 (BPP)
     int         rdpDesktopScaleFactor = 100;
-    // Debug only: load the MS-RDPEWA channel backed by the session security-key broker.
-    bool        rdpSecurityKeyRedirect = false;
     int         rdpDeviceScaleFactor = 100;
     int         rdpDesktopPhysicalWidthMm = 0;
     int         rdpDesktopPhysicalHeightMm = 0;
@@ -125,12 +135,21 @@ struct ConnectionConfig {
     std::string privateKeyPem;    // 🆕 SSH 私钥 PEM (临时明文, 仅 publickey 认证)
     std::string privateKeyPassphrase; // 🆕 SSH 私钥口令 (可选)
     std::vector<std::string> sshKeyboardInteractiveResponses; // SSH keyboard-interactive/MFA responses
+    // SSH per-host switches (device-local host settings), all off by default:
+    bool        sshLegacyAlgorithms = false; // 「兼容老旧设备」: also offer SHA-1 KEX, ssh-rsa/ssh-dss and hmac-sha1
+    bool        sshCompression = false;      // offer zlib@openssh.com compression to the target
+    bool        sshAgentForwarding = false;  // forward a built-in agent holding only this host's key
     std::string sshLocale;             // optional bounded LANG request for the target shell
     std::string sshProxyType;          // direct | http_connect | socks5 | frp_* | ssh_jump
     std::string sshProxyHost;          // proxy, FRP mapped, or jump endpoint
     int         sshProxyPort;
     std::string sshProxyUsername;      // optional proxy username
-    std::string sshProxyPassword;      // transient proxy password
+    std::string sshProxyPassword;      // transient proxy password (rustdesk_port_forward: the RustDesk device password)
+    // rustdesk_port_forward only, transient like sshProxyPassword: the rendezvous server key (a public key, or a
+    // shared access key) and the Server Pro session token. Cleared at every teardown point that clears
+    // sshProxyPassword. The non-secret rest of the tunnel route is SshRoute::rustdesk.
+    std::string sshRustDeskServerKey;
+    std::string sshRustDeskToken;
     // ProxyJump authentication is a separate SSH identity. Never fall back
     // to the target username, password, key, or keyboard-interactive answers.
     std::string sshProxyAuthMethod;     // password | publickey | kbd-interactive
@@ -147,6 +166,8 @@ struct ConnectionConfig {
     // Opt-in only: let the SSH owner pause after KEX and ask ArkUI to persist
     // an unknown/changed key before any authentication material is sent.
     bool        sshHostKeyPromptEnabled;
+    // 虚拟组网: a changed target key stops without a prompt even when the jump hops may still prompt.
+    bool        sshTargetHostKeyStrict;
     std::string sshTrustHostId;                 // durable RemoteHost/profile owner id
     std::string sshHostKeyRouteIdentity;         // canonical route identity for prompt TOCTOU fencing
     // ProxyJump 的跳板机与目标机是两个独立的 SSH endpoint，必须分别绑定 key。
@@ -161,9 +182,11 @@ struct ConnectionConfig {
     bool        rdLanDiscovery;    // RustDesk: LAN 发现
     bool        rdPrivacyMode;     // RustDesk: 隐私模式
     bool        rdAudioEnabled;     // RustDesk/RDP: 远端音频
+    bool        micEnabled;         // RDP/RustDesk: 本机麦克风发往远端（RDP 录音重定向、RustDesk 语音对讲）
     bool        rdClipboardEnabled; // RDP: 剪贴板重定向
     std::string rdDriveName;        // RDP: Windows 侧共享盘名称
     std::string rdDrivePath;        // RDP: 本地重定向盘路径
+    std::vector<std::string> rdDriveExtras; // RDP-20: 更多共享文件夹 [name, path, ...]
     std::string expectedRdpCertificateFingerprintSha256; // RDP: 用户已确认的服务器证书 SHA256
     std::string expectedRdpGatewayCertificateFingerprintSha256; // RDP Gateway: 独立证书 SHA256
     bool        rdpAllowUntrustedRoot; // RDP: 当前连接允许无法回溯根证书
@@ -209,12 +232,16 @@ struct ConnectionConfig {
     int         vncConnectTimeoutMs;
     int         vncAuthTimeoutMs;
     int         vncFirstFrameTimeoutMs;
-    std::string vncImageQualityPreset; // speed | balanced | quality
-    std::string vncPreferredEncoding;  // auto | zrle | raw; unsupported values fail back to auto
+    std::string vncImageQualityPreset; // speed | balanced | quality | custom
+    std::string vncPreferredEncoding;  // auto | zrle | hextile | tight | raw; Tight gated until decoder ready
     std::string vncColorDepth;         // auto | 32 | 16 | 8
     int         vncFrameRateLimit;     // 0 | 15 | 30 | 60
+    int         vncJpegQuality;        // requested 0..9; only meaningful when Tight/JPEG is active
+    bool vncJpegEnabled = false;
     std::string vncExpectedCertificateFingerprintSha256;
-
+    // RSA-AES (RA2 family) server key pin: SHA-256 of the RSA public key's DER
+    // SubjectPublicKeyInfo, 64 hex digits. Empty means "report and stop".
+    std::string vncExpectedRsaAesKeyFingerprintSha256;
     ConnectionConfig()
         : port(3389), width(1920), height(1080), codec(CodecType::H264),
           gatewayPort(443),
@@ -225,9 +252,9 @@ struct ConnectionConfig {
           multiMonitor(false), monitorCount(1),
           colorDepth(32), rdpAuthIdentityMode(0), rdpAuthMode(RdpAuthenticationMode::Password),
           rdpRestrictedAdminSecretSource(RdpRestrictedAdminSecretSource::NtlmHash), authMethod("password"),
-          sshProxyPort(0), sshHostKeyPromptEnabled(false),
+          sshProxyPort(0), sshHostKeyPromptEnabled(false), sshTargetHostKeyStrict(false),
           rdImageQuality(1), rdDirectIp(false), rdConnectionStrategy(), rdDirectPort(21118),
-          rdLanDiscovery(true), rdPrivacyMode(false), rdAudioEnabled(true), rdClipboardEnabled(true),
+          rdLanDiscovery(true), rdPrivacyMode(false), rdAudioEnabled(true), micEnabled(false), rdClipboardEnabled(true),
           rdDriveName("RemoteDesktop"), rdpAllowUntrustedRoot(false), rdpAllowHostMismatch(false),
           rdpCertificateAllowUnpinnedOnce(false), rdpVerifyCertificateOnConnect(false),
           rdpAllowStandardSecurityOnce(false),
@@ -245,10 +272,21 @@ struct ConnectionConfig {
           vncConnectTimeoutMs(10000), vncAuthTimeoutMs(15000),
           vncFirstFrameTimeoutMs(15000), vncImageQualityPreset("balanced"),
           vncPreferredEncoding("auto"), vncColorDepth("auto"),
-          vncFrameRateLimit(30) {}
+          vncFrameRateLimit(30), vncJpegQuality(6) {}
 };
 
 /** 视频帧数据 — 从协议后端传递到渲染管线 */
+struct WorkspaceRfbFrameTarget {
+    uint64_t rendererGeneration = 0;
+    uint64_t screenGeneration = 0;
+
+    bool ready() const { return rendererGeneration != 0 && screenGeneration != 0; }
+    bool operator==(const WorkspaceRfbFrameTarget& other) const {
+        return rendererGeneration == other.rendererGeneration && screenGeneration == other.screenGeneration;
+    }
+    bool operator!=(const WorkspaceRfbFrameTarget& other) const { return !(*this == other); }
+};
+
 struct VideoFrame {
     const uint8_t* data;        // 编码后的帧数据
     size_t         size;        // 数据大小 (bytes)
@@ -265,10 +303,12 @@ struct VideoFrame {
     int            dirtyHeight;
     int            colorDepth;  // RAW_BGRA source's negotiated VNC color depth; otherwise 0
     int            sourceEncoding; // RFB encoding for RAW_BGRA; otherwise -1
+    bool           sourceHasJpeg = false; // Current RFB FBU contained a successfully decoded JPEG rectangle.
     // Only explicit RustDesk phone frames carry ingress geometry and a decoder receipt.
     uint64_t phoneStreamEpoch = 0;
     uint32_t phoneGeometryEpoch = 0;
     Render::PhoneFrameReceiptPtr phonePresentation;
+    WorkspaceRfbFrameTarget workspaceRfbTarget;
 
     VideoFrame()
         : data(nullptr), size(0), width(0), height(0),
@@ -284,10 +324,11 @@ struct AudioData {
     int            sampleRate;  // 采样率 (Hz)
     int            channels;    // 声道数
     uint64_t       timestamp;   // 时间戳 (ms)
+    bool           interactive; // 稳定 10 ms 小包、需贴近画面（Mac 高性能）：播放器用低延迟档
 
     AudioData()
         : data(nullptr), size(0), sampleRate(48000),
-          channels(2), timestamp(0) {}
+          channels(2), timestamp(0), interactive(false) {}
 };
 
 /** RDP 证书预检结果 */
@@ -313,6 +354,19 @@ struct RdpCertificateInfo {
     std::string tlsProtocol;
     /** Numeric address the probe's TCP connection reached (runtime only; empty before a connection). */
     std::string connectedAddress;
+    /**
+     * Why the first TLS handshake failed, as numbers for the diagnostics log
+     * (0 / -1 when it did not fail): OpenSSL reason code, TLS alert the peer
+     * sent (-1 none), SSL_get_error() kind, and RdpTlsProbePolicy evidence
+     * flags (peer ended the handshake, timeout, legacy retry tried / ok…).
+     */
+    int tlsFailureReason = 0;
+    int tlsFailureAlert = -1;
+    int tlsFailureSslError = 0;
+    int tlsEvidenceFlags = 0;
+    /** The legacy-TLS retry's own failure reason and alert, when it ran and failed. */
+    int tlsLegacyFailureReason = 0;
+    int tlsLegacyFailureAlert = -1;
 };
 
 /**
@@ -320,8 +374,19 @@ struct RdpCertificateInfo {
  * advertised; caps/surface fields are observed from the RDPGFX channel. The
  * wire codec is the dominant codec id actually carried by surface commands.
  */
+struct RdpWireCodecStats {
+    std::string codec;
+    uint64_t commands = 0;
+    uint64_t bytes = 0;
+    uint64_t decodeUs = 0;
+    uint64_t decodeMaxUs = 0;
+    uint64_t failures = 0;
+};
+
 struct RdpGfxEvidenceStats {
     bool requestedApplied = false;
+    /** The graphics mode choice this build honoured: "auto", "classic" or "compat". */
+    std::string userGraphicsMode = "auto";
     bool compiledGfx = false;
     bool compiledH264 = false;
     bool h264PathSafe = false;
@@ -343,10 +408,39 @@ struct RdpGfxEvidenceStats {
     uint64_t unknownCodecCommands = 0;
     uint32_t wireCodecMask = 0;
     std::string wireCodec = "none";
+    /** SurfaceBits commands carrying a codec other than classic RemoteFX. */
+    uint64_t surfaceBitsOtherCommands = 0;
+    /**
+     * One row per observed codec with bytes, decode time and failures.
+     * Classic RemoteFX (SurfaceBits, not RDPGFX) is the "classic_remotefx" row.
+     */
+    std::vector<RdpWireCodecStats> codecs;
 };
 
 /** RDP 原生渲染统计, 用于 ArkTS 侧识别已连接但未出画面的异常 */
+struct RdpUdpStats {
+    bool buildSupported = false;
+    bool experimentalAllowed = false;
+    bool policyRequested = false;
+    bool routeEligible = false;
+    bool serverOffered = false;
+    bool failedAfterReady = false;
+    int tunnelState = 0;
+    int fallbackReason = 1;
+    int udpVersion = 0;
+    uint64_t channelMigrations = 0;
+    uint64_t wireBytesSent = 0;
+    uint64_t wireBytesReceived = 0;
+    uint64_t channelBytesSent = 0;
+    uint64_t channelBytesReceived = 0;
+    // Classes of dynamic channel that moved to the tunnel: 1 graphics, 2 audio, 4 other, 8 bridged static channel.
+    uint32_t channelMask = 0;
+    // Milliseconds since the last valid datagram; 0 unless the tunnel is ready.
+    uint32_t silenceMs = 0;
+};
+
 struct RdpRenderStats {
+    RdpUdpStats udp;
     int paintCount = 0;
     int renderedPaintCount = 0;
     int64_t firstPaintMs = 0;
@@ -411,6 +505,7 @@ struct RdpRenderStats {
     bool desktopResizeInProgress = false;
     bool gfxChannelConnected = false;
     bool displayControlReady = false;
+    bool touchInputReady = false;
     bool displayControlDisabled = false;
     int displayRequestedWidth = 0;
     int displayRequestedHeight = 0;
@@ -433,6 +528,7 @@ struct RdpRenderStats {
     int64_t inputNonDisposableOverflow = 0;
     std::string graphicsMode;
     RdpGfxEvidenceStats gfxEvidence;
+    RdpH264CapabilitySnapshot h264Capabilities;
 };
 
 struct RdpDisplayLayoutRequest {
@@ -532,6 +628,15 @@ public:
     /** Default-network generation changed; adapters must reject stale I/O. */
     virtual void onNetworkChanged(bool /*available*/, uint64_t /*networkGeneration*/) {}
 
+    /**
+     * BGW-13 active liveness: a close-on-exec duplicate of the live session's TCP socket (the caller closes it), or -1
+     * when the adapter cannot expose one safely.
+     */
+    virtual int duplicateLivenessSocket() { return -1; }
+
+    /** BGW-13: write one small protocol message the peer's TCP stack must acknowledge. False when nothing was sent. */
+    virtual bool sendLivenessNudge() { return false; }
+
     /** Inject the loader-owned identity before starting a new connection. */
     virtual void setSessionIdentity(uint64_t /*sessionId*/) {}
 
@@ -557,6 +662,37 @@ public:
         (void)x;
         (void)y;
         (void)units;
+        return false;
+    }
+
+    /**
+     * Horizontal scroll; positive scrolls right. `amount` is in the protocol's own wheel unit: WHEEL_DELTA
+     * units for RDP (120 = one notch), RFB button-6/7 clicks for VNC. Returns false when not supported.
+     */
+    virtual bool sendMouseHorizontalWheel(int x, int y, int amount) {
+        (void)x;
+        (void)y;
+        (void)amount;
+        return false;
+    }
+
+    /** Combined horizontal+vertical wheel with gesture phase (0=begin, 1=update, 2=end). */
+    virtual bool sendMouseWheelEx(int x, int y, int dx, int dy, uint8_t phase) {
+        (void)x;
+        (void)y;
+        (void)dx;
+        (void)dy;
+        (void)phase;
+        return false;
+    }
+
+    /** Multi-touch injection (action: 0=down, 1=move, 2=up, 3=cancel; pressure 0..65535). */
+    virtual bool sendTouch(uint32_t id, uint8_t action, int x, int y, uint16_t pressure) {
+        (void)id;
+        (void)action;
+        (void)x;
+        (void)y;
+        (void)pressure;
         return false;
     }
 
@@ -652,15 +788,22 @@ public:
     virtual void requestFrameRefresh() {}
     virtual void reportVideoPressure(int level) { (void)level; }
 
-    /** RDP 证书预检。非 RDP 协议返回 ok=false。 */
+    /**
+     * RDP 证书预检。非 RDP 协议返回 ok=false。routingCookie: the mstshash
+     * cookie the real connection will send (its normalized user name), so a
+     * bastion host answers the probe as it answers the connection; null sends
+     * none.
+     */
     virtual RdpCertificateInfo probeRdpCertificate(const std::string& host, int port,
                                                    const std::string& serverName,
-                                                   const std::function<bool()>& cancelled = {}) {
+                                                   const std::function<bool()>& cancelled = {},
+                                                   const std::string* routingCookie = nullptr) {
         RdpCertificateInfo info;
         info.host = host;
         info.port = port;
         (void)serverName;
         (void)cancelled;
+        (void)routingCookie;
         info.errorCode = -1;
         info.errorMessage = "RDP certificate probing is not supported by this protocol";
         return info;

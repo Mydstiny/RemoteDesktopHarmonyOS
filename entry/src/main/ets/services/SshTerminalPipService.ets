@@ -10,7 +10,8 @@ import { PiPWindow, BuilderNode, FrameNode, NodeController, UIContext } from '@k
 import { common } from '@kit.AbilityKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { sshDiagnosticErrorCode } from './ssh/observability/SshDiagnosticPolicy';
-import { sshPipPublicStatus } from './ssh/observability/SshPipPrivacyPolicy';
+import { sshPipPublicStatusText } from './ssh/observability/SshPipPrivacyPolicy';
+import { t } from './i18n/I18nService';
 
 const TAG = 'SshTerminalPip';
 const DOMAIN = 0x0017;
@@ -39,14 +40,14 @@ function SshTerminalPipContent(info: SshTerminalPipInfo): void {
     .width('100%')
     .height(24)
 
-    Text('SSH 会话已保留')
+    Text(t('ssh.sshterminalpipservice.0bb1be', undefined, 'SSH 会话已保留'))
       .width('100%')
       .fontSize(16)
       .fontColor('#FFFFFF')
       .fontWeight(FontWeight.Medium)
       .maxLines(1)
 
-    Text('返回应用查看终端内容')
+    Text(t('ssh.sshterminalpipservice.68533d', undefined, '返回应用查看终端内容'))
       .width('100%')
       .fontSize(11)
       .fontColor('#AAB4C0')
@@ -459,7 +460,7 @@ export class SshTerminalPipService {
 
   private normalizedInfo(info: SshTerminalPipInfo): SshTerminalPipInfo {
     return {
-      status: sshPipPublicStatus(info.status)
+      status: sshPipPublicStatusText(info.status)
     };
   }
 

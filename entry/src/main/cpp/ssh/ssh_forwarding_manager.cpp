@@ -196,7 +196,8 @@ SshForwardingResult SshForwardingManager::remove(const std::string& id) {
 }
 
 SshForwardingResult SshForwardingManager::start(const std::string& id,
-                                                uint64_t sessionGeneration) {
+                                                uint64_t sessionGeneration,
+                                                uint64_t transferredBeforeReconnect) {
     if (sessionGeneration == 0) {
         return SshForwardingResult::MissingGeneration;
     }
@@ -219,10 +220,17 @@ SshForwardingResult SshForwardingManager::start(const std::string& id,
         entry->second.activeConnections != 0) {
         return SshForwardingResult::InvalidState;
     }
+    if (entry->second.config.maxBytes != 0 &&
+        transferredBeforeReconnect >= entry->second.config.maxBytes) {
+        entry->second.state = SshForwardingState::Failed;
+        entry->second.transferredBytes = transferredBeforeReconnect;
+        entry->second.lastError = static_cast<int>(SshForwardingResult::ByteLimit);
+        return SshForwardingResult::ByteLimit;
+    }
     entry->second.state = SshForwardingState::Starting;
     entry->second.sessionGeneration = sessionGeneration;
     entry->second.lastError = 0;
-    entry->second.transferredBytes = 0;
+    entry->second.transferredBytes = transferredBeforeReconnect;
     entry->second.actualBindHost.clear();
     entry->second.actualBindPort = 0;
     entry->second.actualBindFamily = 0;

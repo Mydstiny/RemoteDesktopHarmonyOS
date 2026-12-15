@@ -30,6 +30,7 @@ enum class MoonlightBridgeOperation : std::uint8_t {
     Quit,
     Unpair,
     DeleteIdentity,
+    ServerInfo,
 };
 
 enum class MoonlightBridgeCode : std::uint8_t {
@@ -53,6 +54,7 @@ enum class MoonlightBridgeCode : std::uint8_t {
     ProtocolFailure,
     RepairRequired,
     ShuttingDown,
+    CodecUnavailable,
 };
 
 enum class MoonlightBridgeTruth : std::uint8_t {
@@ -105,6 +107,7 @@ struct REMOTEDESK_MOONLIGHT_BRIDGE_HIDDEN MoonlightBridgeLaunchConfiguration fin
     std::uint32_t remoteControllersBitmap = 0;
     std::uint32_t gamepadMask = 0;
     bool persistGamepads = false;
+    bool workspaceWithoutSurface = false;
     VideoCodec videoCodec = VideoCodec::H264;
     ResolutionPolicy resolutionPolicy = ResolutionPolicy::Exact;
 };
@@ -176,6 +179,7 @@ struct REMOTEDESK_MOONLIGHT_BRIDGE_HIDDEN MoonlightBridgeResult final {
     std::uint64_t observedAtMs = 0;
     bool idempotent = false;
     bool mutationMayHaveBeenSent = false;
+    std::uint32_t supportedVideoCodecMask = 0;
     // DeleteIdentity exposes counts only. Native aliases, certificates and
     // secure-store references never cross the bridge boundary.
     std::size_t identityExistingCount = 0;

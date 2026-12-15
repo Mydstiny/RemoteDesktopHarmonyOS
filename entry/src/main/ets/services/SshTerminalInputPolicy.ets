@@ -25,6 +25,102 @@ export function resolveSshTerminalInputOwner(_isDesktopDevice: boolean): SshTerm
   return 'arkui';
 }
 
+/**
+ * The key bar's cursor, Home and End keys follow DECCKM as a physical keyboard's do. Full-screen programs (dialog,
+ * whiptail, htop, vim) switch to application mode and only know ESC O x: ncurses reads the old ESC [ x as a lone Esc
+ * followed by text, and a dialog menu takes that Esc as cancel and exits.
+ */
+export function sshVirtualKeyBarSequence(sequence: string, applicationCursorKeys: boolean,
+  modifiers?: TerminalModifierState): string {
+  const parameter: number = modifiers === undefined ? 1 : modifierParameter(modifiers);
+  if (modifiers !== undefined && parameter > 1) {
+    // What a hardware keyboard sends for the same chord.
+    if (sequence === '\t') {
+      const tab: string = modifiers.shift ? '\x1b[Z' : '\t';
+      return modifiers.alt ? '\x1b' + tab : tab;
+    }
+    if (sequence.length === 1) {
+      if (sequence.charCodeAt(0) < 0x20) { return modifiers.alt ? '\x1b' + sequence : sequence; }
+      return encodeTextInput(sequence, modifiers);
+    }
+    const final: string = sequence.charAt(sequence.length - 1);
+    const body: string = sequence.substring(2, sequence.length - 1);
+    if (final === '~') { return '\x1b[' + body + ';' + parameter.toString() + '~'; }
+    if (body.length === 0 && 'ABCDHFPQRS'.indexOf(final) >= 0) {
+      return '\x1b[1;' + parameter.toString() + final;
+    }
+    return sequence;
+  }
+  if (!applicationCursorKeys || sequence.length !== 3 || !sequence.startsWith('\x1b[')) { return sequence; }
+  return 'ABCDHF'.indexOf(sequence.charAt(2)) >= 0 ? '\x1bO' + sequence.charAt(2) : sequence;
+}
+
+/**
+ * Whether the terminal uses the software keyboard with its key bar. 设置 › SSH 终端 › 输入设备 decides (0 auto, 1
+ * software keyboard, 2 hardware keyboard and mouse); only its auto follows the app-wide keyboard choice, which is made
+ * for remote desktops and must not take the bar away from a terminal that asks for it. A phone always has the bar.
+ */
+export function sshKeyBarRequested(inputMode: number, appIntent: string, phone: boolean, desktop: boolean,
+  physicalKeyboard: boolean): boolean {
+  if (phone || inputMode === 1) { return true; }
+  if (inputMode === 2) { return false; }
+  if (appIntent === 'virtual') { return true; }
+  return appIntent !== 'physical' && !desktop && !physicalKeyboard;
+}
+
+/** A key-bar modifier: off, armed for the next key only, or held until it is tapped again. */
+export type TerminalKeyBarModifierMode = 'off' | 'once' | 'locked';
+
+export function nextTerminalKeyBarModifier(mode: TerminalKeyBarModifierMode,
+  doubleTap: boolean): TerminalKeyBarModifierMode {
+  if (mode === 'off') { return 'once'; }
+  return mode === 'once' && doubleTap ? 'locked' : 'off';
+}
+
+export type SshClipboardShortcut = 'copy' | 'paste' | '';
+export type SshClipboardShortcutKey = 'C' | 'V' | 'INSERT' | '';
+
+export interface SshClipboardShortcutInput {
+  key: SshClipboardShortcutKey;
+  ctrl: boolean;
+  shift: boolean;
+  meta: boolean;
+  alt: boolean;
+  hasSelection: boolean;
+  /** A full-screen program owns the keyboard: plain Ctrl+V stays ^V for it. */
+  rawMode: boolean;
+}
+
+/**
+ * Terminal clipboard keys. Ctrl+Shift+C/V, Cmd+C/V, Ctrl+Insert and Shift+Insert always mean the clipboard. Plain
+ * Ctrl+C copies only while text is selected (otherwise it is the interrupt it has always been), and plain Ctrl+V
+ * pastes at a shell prompt but remains ^V inside a full-screen program.
+ */
+export function sshClipboardShortcut(input: SshClipboardShortcutInput): SshClipboardShortcut {
+  if (input.key === '' || input.alt) { return ''; }
+  if (input.key === 'INSERT') {
+    if (input.ctrl && !input.shift) { return 'copy'; }
+    return input.shift && !input.ctrl ? 'paste' : '';
+  }
+  const copy: boolean = input.key === 'C';
+  if (input.meta && !input.ctrl) { return copy ? 'copy' : 'paste'; }
+  if (!input.ctrl || input.meta) { return ''; }
+  if (input.shift) { return copy ? 'copy' : 'paste'; }
+  if (copy) { return input.hasSelection ? 'copy' : ''; }
+  return input.rawMode ? '' : 'paste';
+}
+
+/** Pasted text must not close the paste early and have the rest run as typed. Repeats: a removal can form a new marker. */
+export function sshBracketedPasteBody(content: string): string {
+  let body: string = content;
+  let previous: string = '';
+  while (body !== previous) {
+    previous = body;
+    body = body.replace(/\u001b\[20[01]~/g, '');
+  }
+  return body;
+}
+
 /** Every retained container above the selected ArkUI editor must join its focus scope. */
 export function sshTerminalInputAncestorsFocusable(isDesktopDevice: boolean): boolean {
   return resolveSshTerminalInputOwner(isDesktopDevice) === 'arkui';
@@ -143,6 +239,8 @@ export interface SshPhysicalKeyInput extends TerminalModifierState {
   keyText?: string;
   unicode?: number;
   capsLock?: boolean;
+  /** false: the keypad digits are navigation keys. Unknown (older systems) keeps them digits. */
+  numLock?: boolean;
   /** AltGraph is already a composed printable character, not ESC+Ctrl text. */
   altGraph?: boolean;
   /** Only true when the caller positively identified a hardware device. */
@@ -243,6 +341,17 @@ export function admitsSshTerminalInputPendingItems(
       SSH_TERMINAL_INPUT_PENDING_MAX_ITEMS;
 }
 
+/** Which lane's oldest item goes next: 0 control, 1 data, 2 ordered paste, -1 none. An empty lane passes -1. */
+export function sshNextTerminalInputLane(controlOrder: number, dataOrder: number, pasteOrder: number): number {
+  const orders: Array<number> = [controlOrder, dataOrder, pasteOrder];
+  let lane: number = -1;
+  for (let index: number = 0; index < orders.length; index++) {
+    if (orders[index] < 0) { continue; }
+    if (lane < 0 || orders[index] < orders[lane]) { lane = index; }
+  }
+  return lane;
+}
+
 interface SshImeTextChange {
   inserted: string;
   deleted: string;
@@ -310,6 +419,34 @@ export function recordSshImeWillInsert(
  * and automatically re-enabling Shift. Multi-unit and non-ASCII values stay
  * on the composition-aware onDid/onChange path.
  */
+/**
+ * Some IMEs (and hardware keyboards routed through an IME) deliver Enter as an
+ * inserted line break instead of a submit action. The composition path strips
+ * CR/LF from committed text, so such an Enter would vanish; the terminal sends
+ * it as one carriage return instead.
+ */
+export function sshImeInsertIsLineBreak(insertValue: string): boolean {
+  if (insertValue.length === 0) { return false; }
+  for (let i: number = 0; i < insertValue.length; i++) {
+    const code: number = insertValue.charCodeAt(i);
+    if (code !== 0x0A && code !== 0x0D) { return false; }
+  }
+  return true;
+}
+
+/**
+ * onSubmit and a line-break insertion may both report one Enter press. Only a
+ * report from the other path inside the window is a duplicate, so auto-repeat
+ * on one path keeps every Enter.
+ */
+export const SSH_TERMINAL_ENTER_DEDUP_MS: number = 120;
+
+export function sshTerminalEnterIsDuplicate(lastSource: string, lastEnterAt: number,
+  source: string, now: number): boolean {
+  return lastSource.length > 0 && lastSource !== source && lastEnterAt > 0 &&
+    now >= lastEnterAt && now - lastEnterAt < SSH_TERMINAL_ENTER_DEDUP_MS;
+}
+
 export function sshImeShouldCommitDirectAscii(insertValue: string): boolean {
   if (insertValue.length !== 1) { return false; }
   const code: number = insertValue.charCodeAt(0);
@@ -526,13 +663,17 @@ function applyControl(text: string): string {
   const code: number = text.charCodeAt(0);
   if (code >= 65 && code <= 90) { return String.fromCharCode(code - 64); }
   if (code >= 97 && code <= 122) { return String.fromCharCode(code - 96); }
-  if (code === 91) { return ESC; }
-  if (code === 92) { return '\u001c'; }
-  if (code === 93) { return '\u001d'; }
-  if (code === 94) { return '\u001e'; }
-  if (code === 95 || code === 45) { return '\u001f'; }
-  if (code === 32) { return '\u0000'; }
-  return text;
+  // The rest of the C0 set, as xterm maps it: both the unshifted key and the symbol above it.
+  switch (text) {
+    case ' ': case '@': case '2': case '`': return '\u0000';
+    case '[': case '{': case '3': return ESC;
+    case '\\': case '|': case '4': return '\u001c';
+    case ']': case '}': case '5': return '\u001d';
+    case '^': case '~': case '6': return '\u001e';
+    case '_': case '-': case '/': case '7': return '\u001f';
+    case '?': case '8': return DEL;
+    default: return text;
+  }
 }
 
 function modifierParameter(modifiers: TerminalModifierState): number {
@@ -672,6 +813,7 @@ export function normalizeSshKeyCode(keyCode: number): number {
     case 140: return KeyCode.KEYCODE_F10;
     case 141: return KeyCode.KEYCODE_F11;
     case 142: return KeyCode.KEYCODE_F12;
+    case 143: return KeyCode.KEYCODE_NUM_LOCK;
     case 144: return KeyCode.KEYCODE_NUMPAD_0;
     case 145: return KeyCode.KEYCODE_NUMPAD_1;
     case 146: return KeyCode.KEYCODE_NUMPAD_2;
@@ -698,6 +840,14 @@ export function normalizeSshKeyCode(keyCode: number): number {
 
 function specialResult(sequence: string, refocusAfterTab: boolean = false): SshEncodedKey {
   return { sequence, consume: sequence.length > 0, refocusAfterTab };
+}
+
+/** Ctrl with a character that has no control code (Ctrl+1, Ctrl+,) is a dead chord, not that character. */
+function chordResult(text: string, ctrl: boolean, alt: boolean): SshEncodedKey {
+  if (ctrl && text.length === 1 && isModifierPrintable(text.charCodeAt(0)) && applyControl(text) === text) {
+    return { sequence: '', consume: true, refocusAfterTab: false };
+  }
+  return specialResult(encodeTextInput(text, { ctrl, alt, shift: false }));
 }
 
 export function encodeTextInput(text: string, modifiers: TerminalModifierState): string {
@@ -747,7 +897,8 @@ export function encodeSpecialKey(
   if (keyCode === KeyCode.KEYCODE_NUMPAD_ENTER) {
     return applicationKeypad ? ESC + 'OM' : '\r';
   }
-  if (keyCode === KeyCode.KEYCODE_ESCAPE) { return ESC; }
+  if (keyCode === KeyCode.KEYCODE_ESCAPE) { return modifiers.alt ? ESC + ESC : ESC; }
+  if (keyCode === KeyCode.KEYCODE_MENU) { return csiTilde(29, modifiers); }
   if (keyCode === KeyCode.KEYCODE_F1) { return csiFunctionFinal('P', modifiers); }
   if (keyCode === KeyCode.KEYCODE_F2) { return csiFunctionFinal('Q', modifiers); }
   if (keyCode === KeyCode.KEYCODE_F3) { return csiFunctionFinal('R', modifiers); }
@@ -785,13 +936,55 @@ export function encodeSpecialKey(
   }
 }
 
+/** With NumLock off the keypad is the navigation block; 5 has no key of its own. */
+function numpadNavigationKeyCode(keyCode: number): number {
+  switch (keyCode) {
+    case KeyCode.KEYCODE_NUMPAD_0: return KeyCode.KEYCODE_INSERT;
+    case KeyCode.KEYCODE_NUMPAD_1: return KeyCode.KEYCODE_MOVE_END;
+    case KeyCode.KEYCODE_NUMPAD_2: return KeyCode.KEYCODE_DPAD_DOWN;
+    case KeyCode.KEYCODE_NUMPAD_3: return KeyCode.KEYCODE_PAGE_DOWN;
+    case KeyCode.KEYCODE_NUMPAD_4: return KeyCode.KEYCODE_DPAD_LEFT;
+    case KeyCode.KEYCODE_NUMPAD_6: return KeyCode.KEYCODE_DPAD_RIGHT;
+    case KeyCode.KEYCODE_NUMPAD_7: return KeyCode.KEYCODE_MOVE_HOME;
+    case KeyCode.KEYCODE_NUMPAD_8: return KeyCode.KEYCODE_DPAD_UP;
+    case KeyCode.KEYCODE_NUMPAD_9: return KeyCode.KEYCODE_PAGE_UP;
+    case KeyCode.KEYCODE_NUMPAD_DOT: return KeyCode.KEYCODE_FORWARD_DEL;
+    default: return keyCode;
+  }
+}
+
+/** The character a key types, from its event: case follows Shift and CapsLock, not whichever of them `unicode` saw. */
+function physicalKeyText(keyCode: number, unicode: number | undefined, shift: boolean,
+  capsLock: boolean | undefined): string {
+  if (!isPrintableUnicode(unicode) || unicode === undefined) { return ''; }
+  const text: string = codePointText(unicode);
+  const asciiLetter: boolean = (unicode >= 65 && unicode <= 90) || (unicode >= 97 && unicode <= 122);
+  if (asciiLetter && capsLock !== undefined && keyCode >= KeyCode.KEYCODE_A && keyCode <= KeyCode.KEYCODE_Z) {
+    return shift !== capsLock ? text.toUpperCase() : text.toLowerCase();
+  }
+  return shift ? applyShift(text) : text;
+}
+
+/**
+ * Ctrl+Alt that typed a character of its own is AltGr on that layout ('@' on Ctrl+Alt+Q): the composed character is
+ * what the user meant. On the US layout the event carries the key's plain character, so ESC+Ctrl still goes out.
+ */
+function composedByAltGraph(keyCode: number, unicode: number | undefined): boolean {
+  if (!isPrintableUnicode(unicode) || unicode === undefined) { return false; }
+  const base: string = keyCodeToBasePrintable(keyCode);
+  if (base.length === 0) { return false; }
+  const text: string = codePointText(unicode);
+  return text !== base && text.toLowerCase() !== base && text !== applyShift(base);
+}
+
 export function encodePhysicalKey(input: SshPhysicalKeyInput): SshEncodedKey {
   // Volume/media/power keys are HarmonyOS system keys, not Android digits or arrows
   // (22 is mute, not Right): leave them to the system instead of typing into the shell.
   if (input.canonicalHarmony !== true && isHarmonySystemKeyEvent(input.keyCode, input.keyText)) {
     return { sequence: '', consume: false, refocusAfterTab: false };
   }
-  const keyCode: number = input.canonicalHarmony === true ? input.keyCode : normalizeSshKeyCode(input.keyCode);
+  let keyCode: number = input.canonicalHarmony === true ? input.keyCode : normalizeSshKeyCode(input.keyCode);
+  if (input.numLock === false && !isPrintableUnicode(input.unicode)) { keyCode = numpadNavigationKeyCode(keyCode); }
   const modifiers: TerminalModifierState = { ctrl: input.ctrl, alt: input.alt, shift: input.shift };
   if (keyCode === KeyCode.KEYCODE_DEL) {
     // xterm: Ctrl+Backspace is ^H, Alt prefixes ESC (Alt+Backspace deletes a word).
@@ -812,14 +1005,14 @@ export function encodePhysicalKey(input: SshPhysicalKeyInput): SshEncodedKey {
   }
   const unicode: number | undefined = input.unicode;
   if (isPrintableUnicode(unicode) && unicode !== undefined) {
-    const text: string = codePointText(unicode);
-    // AltGr is reported as Ctrl+Alt by some keyboards, while `unicode` is
-    // already the composed character the user intended (for example `@` or
-    // `€`). Sending ESC+Ctrl would produce a different terminal byte stream.
-    if (input.altGraph === true) {
-      return specialResult(text);
+    if (input.altGraph === true || (input.ctrl && input.alt && composedByAltGraph(keyCode, unicode))) {
+      return specialResult(codePointText(unicode));
     }
-    return specialResult(encodeTextInput(text, modifiers));
+    // With Ctrl or Alt held HarmonyOS reports the symbol above the key (Ctrl+/ as '?', Alt+3 as '#'): the key decides.
+    const base: string = input.ctrl || input.alt ? keyCodeToBasePrintable(keyCode) : '';
+    const text: string = base.length > 0 ? (input.shift ? applyShift(base) : base) :
+      physicalKeyText(keyCode, unicode, input.shift, input.capsLock);
+    return chordResult(text, input.ctrl, input.alt);
   }
   const fallback: string = keyCodeToBasePrintable(keyCode);
   if (fallback.length > 0 && input.allowKeyCodeFallback === true) {
@@ -839,12 +1032,7 @@ export function encodePhysicalKey(input: SshPhysicalKeyInput): SshEncodedKey {
     // important on hardware keyboards/platforms that omit unicode in KeyEvent;
     // otherwise the same key falls through to IME and can be duplicated by
     // onChange.
-    const fallbackModifiers: TerminalModifierState = {
-      ctrl: input.ctrl,
-      alt: input.alt,
-      shift: false
-    };
-    return specialResult(encodeTextInput(text, fallbackModifiers));
+    return chordResult(text, input.ctrl, input.alt);
   }
   return { sequence: '', consume: false, refocusAfterTab: false };
 }

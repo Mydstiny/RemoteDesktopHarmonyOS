@@ -78,6 +78,15 @@ export default function platformCloudIdentityPolicyTest():
         expect(platformCloudIdentityProofRetryable(
           unavailablePlatformCloudIdentityProof(
             'permission_denied'))).assertFalse();
+        // The read-only service reports the non-requested permission as a
+        // terminal state: cloud sync uses the Account Kit binding and no
+        // foreground retry may raise the dialog.
+        expect(platformCloudIdentityProofRetryable(
+          unavailablePlatformCloudIdentityProof(
+            'permission_not_requested'))).assertFalse();
+        expect(platformCloudIdentityProofIsValid(
+          unavailablePlatformCloudIdentityProof(
+            'permission_not_requested'))).assertFalse();
       });
   });
 }

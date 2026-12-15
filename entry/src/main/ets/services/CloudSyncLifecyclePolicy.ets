@@ -59,6 +59,9 @@ function isFailureKind(value: string): boolean {
   return value === 'none' ||
     value === 'version_conflict' ||
     value === 'empty_snapshot' ||
+    value === 'empty_snapshot_changed' ||
+    value === 'empty_snapshot_finalize' ||
+    value === 'empty_snapshot_unverified' ||
     value === 'tombstone_cleanup' ||
     value === 'unsafe_payload' ||
     value === 'cloud_service' ||
@@ -68,6 +71,7 @@ function isFailureKind(value: string): boolean {
     value === 'no_selection' ||
     value === 'local_finalize' ||
     value === 'crypto_reset_pending' ||
+    value === 'crypto_waiting' ||
     value === 'unknown';
 }
 
@@ -560,10 +564,23 @@ export function cloudSyncAutomaticUploadAllowed(
  */
 export function cloudSyncManualUploadAllowed(
   state: CloudSyncDurableState,
-  resolvingRestore: boolean
+  resolvingRestore: boolean,
+  resolvingEmptySnapshot: boolean = false
 ): boolean {
-  return cloudSyncAutomaticUploadAllowed(state) ||
-    (resolvingRestore && state.phase === 'restore_quarantine');
+  if (cloudSyncAutomaticUploadAllowed(state) ||
+    (resolvingRestore && state.phase === 'restore_quarantine')) {
+    return true;
+  }
+  // D2: When initial bootstrap hits an empty cloud snapshot while local data exists,
+  // allow the user's explicit "keep local and upload" choice even before bootstrap completes.
+  if (resolvingEmptySnapshot &&
+    (state.phase === 'bootstrap_required' ||
+      state.phase === 'ready' ||
+      state.phase === 'retry_wait' ||
+      state.phase === 'conflict_blocked')) {
+    return true;
+  }
+  return false;
 }
 
 export function cloudSyncDownloadAllowed(

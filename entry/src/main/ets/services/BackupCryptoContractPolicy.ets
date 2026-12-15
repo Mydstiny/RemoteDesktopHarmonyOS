@@ -1,3 +1,4 @@
+import { t } from './i18n/I18nService';
 /**
  * What a full-backup restore may take from the backup's crypto parameters.
  *
@@ -49,12 +50,39 @@ export function backupCryptoContractFromRows(
   return backupCryptoContract(salt, verifier);
 }
 
+/** Reset epoch carried by cryptoparams rows (0 when absent, matching first-time setup). */
+export function backupResetEpochFromRows(
+  rows: Array<Record<string, string>>
+): number {
+  for (let i = 0; i < rows.length; i++) {
+    const key: string = rows[i]['key'] || '';
+    if (key === 'vnc_reset_epoch') {
+      const parsed: number = Number(rows[i]['value'] || '');
+      return Number.isFinite(parsed) && parsed > 0 ? Math.floor(parsed) : 0;
+    }
+  }
+  return 0;
+}
+
 export function decideBackupCryptoRestore(
   backup: BackupCryptoContract,
-  target: BackupCryptoContract
+  target: BackupCryptoContract,
+  backupResetEpoch: number = 0,
+  targetResetEpoch: number = 0
 ): BackupCryptoRestoreDecision {
-  if (!target.configured) { return backup.configured ? 'adopt' : 'keep_target'; }
+  const safeBackupEpoch: number = Number.isFinite(backupResetEpoch) && backupResetEpoch > 0
+    ? Math.floor(backupResetEpoch) : 0;
+  const safeTargetEpoch: number = Number.isFinite(targetResetEpoch) && targetResetEpoch > 0
+    ? Math.floor(targetResetEpoch) : 0;
+  if (!target.configured) {
+    if (!backup.configured) { return 'keep_target'; }
+    // Adopting a pre-reset backup onto a higher target reset epoch would cause
+    // every scoped v3 ciphertext's AAD epoch check to fail after unlock (P1-11).
+    if (safeTargetEpoch > safeBackupEpoch) { return 'secrets_withheld'; }
+    return 'adopt';
+  }
   if (!backup.configured) { return 'keep_target'; }
+  if (safeTargetEpoch !== safeBackupEpoch) { return 'secrets_withheld'; }
   return backup.salt === target.salt && backup.verifier === target.verifier ?
     'keep_target' : 'secrets_withheld';
 }
@@ -93,13 +121,13 @@ export function backupCryptoRestoreNotice(
 ): string {
   if (!fullBackup) { return ''; }
   if (decision === 'secrets_withheld') {
-    return '；' + backupCryptoWithheldMessage(backupConfigured);
+    return t('common.punct.semicolon_sep', undefined, '；') + backupCryptoWithheldMessage(backupConfigured);
   }
   if (decision === 'adopt' && backupConfigured) {
-    return '；备份带有主密码加密，恢复后需输入备份时的主密码解锁';
+    return t('keyvault_crypto.backupcryptocontractpolicy.6ce6bc', undefined, '；备份带有主密码加密，恢复后需输入备份时的主密码解锁');
   }
   if (decision === 'keep_target' && !backupConfigured && targetConfigured) {
-    return '；备份中的密码未加密，解锁后会自动用本机主密码加密';
+    return t('keyvault_crypto.backupcryptocontractpolicy.0869a9', undefined, '；备份中的密码未加密，解锁后会自动用本机主密码加密');
   }
   return '';
 }

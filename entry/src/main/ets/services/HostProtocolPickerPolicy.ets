@@ -1,3 +1,4 @@
+import { t } from './i18n/I18nService';
 export const HOST_PROTOCOL_COMING_SOON_LABEL: string = '即将支持';
 export type MoonlightPickerIconMode = 'brand' | 'system-fallback';
 
@@ -33,7 +34,7 @@ export function resolveHostProtocolPickerOption(
     routeEnabled: routeEnabled,
     runtimeAvailable: runtimeAvailable,
     shellOnly: shellOnly,
-    statusLabel: shellOnly ? '仅添加' : (routeEnabled ? '' :
+    statusLabel: shellOnly ? t('nav_hosts.hostprotocolpickerpolicy.4dfb39', undefined, '仅添加') : (routeEnabled ? '' :
       HOST_PROTOCOL_COMING_SOON_LABEL),
     opacity: routeEnabled ? 1 : 0.58
   };

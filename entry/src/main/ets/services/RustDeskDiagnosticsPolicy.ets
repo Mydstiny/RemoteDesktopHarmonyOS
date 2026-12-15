@@ -1,8 +1,9 @@
 import { NativeVideoDiagnosticEvidence } from './VideoDiagnosticEvidence';
+import { t } from './i18n/I18nService';
 /**
  * RustDeskDiagnosticsPolicy — 诊断开关、生命周期和数值显示的纯规则。
  *
- * 这里不读取 Preferences，也不调用 native；这样基础开关和专业性能数据子开关的
+ * 这里不读取 Preferences，也不调用 native；这样基础开关和 Pro 子开关的
  * 依赖关系可以在没有连接、没有设备资源接口的情况下独立测试。
  */
 
@@ -28,10 +29,10 @@ export interface RustDeskDiagnosticsPreferenceState {
 }
 
 /**
- * 专业性能数据 is a direct user choice, not a disabled child control. Enabling it
+ * Pro is a direct user choice, not a disabled child control. Enabling it
  * promotes the base monitor in the same preference update; disabling it leaves
  * the base monitor unchanged. Turning the base monitor off deliberately keeps
- * the 专业性能数据 preference for the next session.
+ * the Pro preference for the next session.
  */
 export function resolveRustDeskProDiagnosticsToggle(showDiagnostics: boolean,
   _showProDiagnostics: boolean, nextProEnabled: boolean): RustDeskDiagnosticsPreferenceState {
@@ -53,25 +54,25 @@ export function formatDiagnosticRate(value: number): string {
 export function formatDiagnosticFrameRate(value: number, rateAvailable: boolean,
   videoSeen: boolean, stale: boolean): string {
   if (!videoSeen) {
-    return '等待视频流';
+    return t('rustdesk.rustdeskdiagnosticspolicy.0941e9', undefined, '等待视频流');
   }
   if (stale) {
-    return '静止 / 待更新';
+    return t('rustdesk.rustdeskdiagnosticspolicy.e98cf7', undefined, '静止 / 待更新');
   }
   if (!rateAvailable) {
-    return '采样中';
+    return t('rustdesk.rustdeskdiagnosticspolicy.a38e9c', undefined, '采样中');
   }
   return isFiniteDiagnosticNumber(value) && value >= 0 ? value.toFixed(1) : '—';
 }
 
 export function rustDeskDiagnosticsStreamState(videoSeen: boolean, lastFrameAgeMs: number): string {
   if (!videoSeen) {
-    return '等待视频流';
+    return t('rustdesk.rustdeskdiagnosticspolicy.0941e9', undefined, '等待视频流');
   }
   if (isFiniteDiagnosticNumber(lastFrameAgeMs) && lastFrameAgeMs >= 3000) {
-    return '画面静止或停滞';
+    return t('rustdesk.rustdeskdiagnosticspolicy.9021de', undefined, '画面静止或停滞');
   }
-  return '正在接收';
+  return t('rustdesk.rustdeskdiagnosticspolicy.1da7e4', undefined, '正在接收');
 }
 
 export function formatDiagnosticLatency(value: number): string {
@@ -106,8 +107,8 @@ export function formatDiagnosticDurationUs(value: number): string {
 }
 
 export function rustDeskCodecLabel(codec: number): string {
-  if (codec === 0) { return 'H264'; }
-  if (codec === 1) { return 'H265'; }
+  if (codec === 0) { return 'H.264'; }
+  if (codec === 1) { return 'H.265'; }
   if (codec === 2) { return 'VP8'; }
   if (codec === 3) { return 'VP9'; }
   if (codec === 4) { return 'AV1'; }
@@ -118,9 +119,9 @@ export function rustDeskCodecPreferenceLabel(preference: number): string {
   if (preference === 1) { return 'VP8'; }
   if (preference === 2) { return 'VP9'; }
   if (preference === 3) { return 'AV1'; }
-  if (preference === 4) { return 'H264'; }
-  if (preference === 5) { return 'H265'; }
-  return '自动';
+  if (preference === 4) { return 'H.264'; }
+  if (preference === 5) { return 'H.265'; }
+  return t('rustdesk.rustdeskdiagnosticshud.4afad8', undefined, '自动');
 }
 
 /**
@@ -161,29 +162,29 @@ export function rustDeskCodecAlignment(
   const requested: string = rustDeskCodecPreferenceLabel(preference);
   const actual: string = rustDeskCodecLabel(actualCodec);
   if (!videoSeen || actualCodec < 0 || actualCodec > 4) {
-    return { preference: requested, actual: '等待视频流', state: '等待实际编码', aligned: false };
+    return { preference: requested, actual: t('rustdesk.rustdeskdiagnosticspolicy.0941e9', undefined, '等待视频流'), state: t('rustdesk.rustdeskdiagnosticspolicy.84b324', undefined, '等待实际编码'), aligned: false };
   }
   const expected: number = rustDeskCodecForPreference(preference);
   if (expected < 0) {
-    return { preference: requested, actual, state: '自动协商', aligned: true };
+    return { preference: requested, actual, state: t('rustdesk.rustdeskdiagnosticspolicy.ca3da1', undefined, '自动协商'), aligned: true };
   }
   if (expected === actualCodec) {
-    return { preference: requested, actual, state: '偏好与实际流已对齐', aligned: true };
+    return { preference: requested, actual, state: t('rustdesk.rustdeskdiagnosticspolicy.d471a0', undefined, '偏好与实际流已对齐'), aligned: true };
   }
-  let state: string = '偏好与实际流不同，协商证据不可用';
+  let state: string = t('rustdesk.rustdeskdiagnosticspolicy.9e4631', undefined, '实际编码与偏好不同，没有协商记录');
   if (evidence !== undefined) {
     const connection: number = evidence.connectionCodecPreference ?? -1;
     const sent: number = evidence.sentCodecPreference ?? -1;
     if (connection >= 0 && connection !== preference) {
-      state = '设置已更改，待重连应用';
+      state = t('rustdesk.rustdeskdiagnosticspolicy.8571ae', undefined, '设置已更改，待重连应用');
     } else if (sent === preference) {
-      state = '偏好已发送，对端返回其他编码';
+      state = t('rustdesk.rustdeskdiagnosticspolicy.a5190d', undefined, '偏好已发送，对端返回其他编码');
     } else if ((evidence.codecOptionSendFailures ?? 0) > 0) {
-      state = '编码偏好发送失败';
+      state = t('rustdesk.rustdeskdiagnosticspolicy.9c101f', undefined, '编码偏好发送失败');
     } else if (sent < 0) {
-      state = '尚无编码偏好发送成功记录';
+      state = t('rustdesk.rustdeskdiagnosticspolicy.43e803', undefined, '尚无编码偏好发送成功记录');
     } else {
-      state = '连接请求与已发送偏好不同';
+      state = t('rustdesk.rustdeskdiagnosticspolicy.387dc6', undefined, '连接请求与已发送偏好不同');
     }
   }
   return { preference: requested, actual, state, aligned: false };

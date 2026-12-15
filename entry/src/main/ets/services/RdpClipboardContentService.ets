@@ -1,5 +1,6 @@
 import { pasteboard } from '@kit.BasicServicesKit';
 import { image } from '@kit.ImageKit';
+import { taskpool } from '@kit.ArkTS';
 import { colorSpaceManager } from '@kit.ArkGraphics2D';
 import { ExtensionLoader } from './ExtensionLoader';
 import { ClipboardCoordinator, ClipboardLease, RemoteClipboardSnapshot } from './ClipboardCoordinator';
@@ -20,11 +21,35 @@ const FORMAT_PNG: number = 2;
 const FORMAT_DIBV5: number = 3;
 const FORMAT_HTML: number = 4;
 const FORMAT_RTF: number = 5;
+/** Tries for one copy whose content arrived but could not be written to the local clipboard. */
+const MAX_REMOTE_WRITE_ATTEMPTS: number = 3;
 
 type ClipboardCurrentGuard = () => boolean;
 
 interface ClipboardImageSize { width: number; height: number; }
+export interface RdpRemoteContentOffer { known: boolean; text: boolean; image: boolean; }
 interface ClipboardImageContent { png: ArrayBuffer; rgbaStraight: ArrayBuffer; width: number; height: number; }
+
+@Concurrent
+function convertClipboardPixels(raw: ArrayBuffer, width: number, height: number, stride: number,
+  opaque: boolean, premultiplied: boolean, bgra: boolean): ArrayBuffer {
+  const source: Uint8Array = new Uint8Array(raw);
+  const result: Uint8Array = new Uint8Array(width * height * 4);
+  for (let y: number = 0; y < height; y++) {
+    for (let x: number = 0; x < width; x++) {
+      const from: number = y * stride + x * 4;
+      const to: number = (y * width + x) * 4;
+      const alpha: number = opaque ? 255 : source[from + 3];
+      result[to + 3] = alpha;
+      for (let channel: number = 0; channel < 3; channel++) {
+        const sample: number = source[from + (bgra ? 2 - channel : channel)];
+        result[to + channel] = premultiplied && alpha !== 255
+          ? (alpha === 0 ? 0 : Math.min(255, Math.round(sample * 255 / alpha))) : sample;
+      }
+    }
+  }
+  return result.buffer as ArrayBuffer;
+}
 
 /** Image/rich representations stay within one captured RDP session and one copy event. */
 export class RdpClipboardContentService {
@@ -36,6 +61,10 @@ export class RdpClipboardContentService {
   private localInFlight: boolean = false;
   private remoteInFlight: boolean = false;
   private diagnosticCode: string = '';
+  // The bridge asks again every 500 ms until a copy is delivered; content that did not arrive must not be
+  // downloaded over and over.
+  private attemptedSequence: number = 0;
+  private remoteAttempts: number = 0;
 
   constructor(loader: ExtensionLoader, lease: ClipboardLease,
     authorityWriter?: (operation: () => boolean) => boolean) {
@@ -131,7 +160,8 @@ export class RdpClipboardContentService {
     const height: number = info.size.height;
     const byteCount: number = pixelMap.getPixelBytesNumber();
     const stride: number = pixelMap.getBytesNumberPerRow();
-    if (!this.validSize(width, height) || info.pixelFormat !== image.PixelMapFormat.RGBA_8888 ||
+    const bgra: boolean = info.pixelFormat === image.PixelMapFormat.BGRA_8888;
+    if (!this.validSize(width, height) || (!bgra && info.pixelFormat !== image.PixelMapFormat.RGBA_8888) ||
       !Number.isSafeInteger(byteCount) || byteCount <= 0 || byteCount > MAX_RGBA_BYTES ||
       !Number.isSafeInteger(stride) || stride < width * 4 || stride * height > byteCount ||
       (info.alphaType !== image.AlphaType.OPAQUE && info.alphaType !== image.AlphaType.PREMUL &&
@@ -143,22 +173,11 @@ export class RdpClipboardContentService {
     if (after.size.width !== width || after.size.height !== height || after.pixelFormat !== info.pixelFormat ||
       after.alphaType !== info.alphaType || pixelMap.getPixelBytesNumber() !== byteCount ||
       pixelMap.getBytesNumberPerRow() !== stride) { return null; }
-    const source: Uint8Array = new Uint8Array(raw);
-    const result: Uint8Array = new Uint8Array(width * height * 4);
-    for (let y: number = 0; y < height; y++) {
-      for (let x: number = 0; x < width; x++) {
-        const from: number = y * stride + x * 4;
-        const to: number = (y * width + x) * 4;
-        const alpha: number = info.alphaType === image.AlphaType.OPAQUE ? 255 : source[from + 3];
-        result[to + 3] = alpha;
-        for (let channel: number = 0; channel < 3; channel++) {
-          result[to + channel] = info.alphaType === image.AlphaType.PREMUL
-            ? (alpha === 0 ? 0 : Math.min(255, Math.round(source[from + channel] * 255 / alpha)))
-            : source[from + channel];
-        }
-      }
-    }
-    return result.buffer;
+    if (!bgra && stride === width * 4 && byteCount === width * height * 4 &&
+      info.alphaType === image.AlphaType.UNPREMUL) { return raw; }
+    const result: ArrayBuffer = await taskpool.execute(convertClipboardPixels, raw, width, height, stride,
+      info.alphaType === image.AlphaType.OPAQUE, info.alphaType === image.AlphaType.PREMUL, bgra) as ArrayBuffer;
+    return this.current(isCurrent) && result.byteLength === width * height * 4 ? result : null;
   }
 
   private async imageContentFromPng(buffer: ArrayBuffer, isCurrent: ClipboardCurrentGuard): Promise<ClipboardImageContent | null> {
@@ -187,6 +206,26 @@ export class RdpClipboardContentService {
       const png: ArrayBuffer = await packer.packing(pixelMap,
         { format: MIME_PNG, quality: 100, bufferSize: MAX_PNG_BYTES, needsPackProperties: false });
       if (!this.current(isCurrent) || png.byteLength > MAX_PNG_BYTES) { return null; }
+      const packedSize: ClipboardImageSize | null = this.pngSize(png);
+      if (packedSize === null || packedSize.width !== info.size.width || packedSize.height !== info.size.height) {
+        return null;
+      }
+      // An immutable sRGB PixelMap can supply the bitmap representation directly.
+      // Use the encoded snapshot for editable and non-sRGB images so both forms
+      // agree on pixels and the established colour conversion is retained.
+      if (pixelMap.isEditable === false) {
+        try {
+          if (pixelMap.getColorSpace().getColorSpaceName() === colorSpaceManager.ColorSpace.SRGB) {
+            const rgba: ArrayBuffer | null = await this.straightPixels(pixelMap, isCurrent);
+            if (!this.current(isCurrent)) { return null; }
+            if (rgba !== null) {
+              return { png, rgbaStraight: rgba, width: info.size.width, height: info.size.height };
+            }
+          }
+        } catch (_directUnavailable) {
+          if (!this.current(isCurrent)) { return null; }
+        }
+      }
       const result: ClipboardImageContent | null = await this.imageContentFromPng(png, isCurrent);
       if (!this.current(isCurrent) || result === null || result.width !== info.size.width || result.height !== info.size.height) {
         return null;
@@ -342,34 +381,67 @@ export class RdpClipboardContentService {
     finally { await this.releasePixelMap(pixelMap); }
   }
 
-  /** No HTML rendering or URL access: store only explicit offered representations. */
+  /** Nothing more will be tried for this copy unless the user asks again. */
+  remoteSettled(sequence: number): boolean {
+    return this.attemptedSequence === sequence && !this.remoteInFlight && this.remoteAttempts >= MAX_REMOTE_WRITE_ATTEMPTS;
+  }
+
+  /** Another download of this copy is allowed: the user asked for it. */
+  allowRetry(sequence: number): void {
+    if (this.attemptedSequence === sequence) { this.remoteAttempts = 0; }
+  }
+
+  /** What the current copy offers, without downloading any of it. */
+  remoteOffer(sequence: number): RdpRemoteContentOffer {
+    const offer: SessionRdpClipboardFormats = this.loader.getSessionRdpClipboardFormats(this.sessionId, this.generation);
+    const known: boolean = offer.sequence === sequence;
+    return { known, text: known && offer.formats.indexOf(FORMAT_TEXT) >= 0,
+      image: known && (offer.formats.indexOf(FORMAT_PNG) >= 0 || offer.formats.indexOf(FORMAT_DIBV5) >= 0) };
+  }
+
+  /** A well-formed PNG whose picture is over the limit: the same copy's bitmap would be refused too. */
+  private pngPictureTooLarge(buffer: ArrayBuffer): boolean {
+    if (buffer.byteLength < 33) { return false; }
+    const view: DataView = new DataView(buffer);
+    if (view.getUint32(0, false) !== 0x89504e47 || view.getUint32(12, false) !== 0x49484452) { return false; }
+    return !this.validSize(view.getUint32(16, false), view.getUint32(20, false));
+  }
+
+  /**
+   * No HTML rendering or URL access: store only explicit offered representations.
+   * textOnly: plain text and HTML alone, without the picture and RTF forms.
+   */
   async receiveRemote(snapshot: RemoteClipboardSnapshot, isCurrent: ClipboardCurrentGuard,
-    remoteTag: string): Promise<boolean> {
+    remoteTag: string, textOnly: boolean = false): Promise<boolean> {
     if (!this.current(isCurrent) || snapshot.kind !== 'rich' || !snapshot.ready || this.remoteInFlight ||
       !ClipboardCoordinator.getInstance().isRemoteTag(remoteTag)) { return false; }
+    if (this.attemptedSequence !== snapshot.sequence) { this.attemptedSequence = snapshot.sequence; this.remoteAttempts = 0; }
+    if (this.remoteAttempts >= MAX_REMOTE_WRITE_ATTEMPTS) { return false; }
+    this.remoteAttempts++;
     this.remoteInFlight = true;
     this.diagnosticCode = '';
     let pixelMap: image.PixelMap | null = null;
     try {
       const offer: SessionRdpClipboardFormats = this.loader.getSessionRdpClipboardFormats(this.sessionId, this.generation);
       if (!this.current(isCurrent) || offer.sequence !== snapshot.sequence) { return false; }
-      const supported: number[] = [FORMAT_TEXT, FORMAT_PNG, FORMAT_DIBV5, FORMAT_HTML, FORMAT_RTF];
+      // The bitmap is the largest form: it is asked for below, and only when no usable PNG came.
+      const supported: number[] = textOnly ? [FORMAT_TEXT, FORMAT_HTML] : [FORMAT_TEXT, FORMAT_PNG, FORMAT_HTML, FORMAT_RTF];
       const selected: number[] = supported.filter((format: number): boolean => offer.formats.indexOf(format) >= 0);
       const requests: Promise<SessionRdpClipboardContent | null>[] = selected.map((format: number): Promise<SessionRdpClipboardContent | null> =>
         this.requestFormat(snapshot.sequence, format, isCurrent));
       const received: (SessionRdpClipboardContent | null)[] = await Promise.all(requests);
       if (!this.current(isCurrent)) { return false; }
       const content: SessionRdpClipboardContent = {};
+      let bitmapWanted: boolean = !textOnly && offer.formats.indexOf(FORMAT_DIBV5) >= 0;
       for (let index: number = 0; index < selected.length; index++) {
         const candidate: SessionRdpClipboardContent | null = received[index];
         if (candidate === null) { continue; }
         const format: number = selected[index];
         if (format === FORMAT_TEXT && candidate.textUtf8 !== undefined && validateClipboardText(candidate.textUtf8, true).ok) {
           content.textUtf8 = candidate.textUtf8;
-        } else if (format === FORMAT_PNG && candidate.png !== undefined && this.pngSize(candidate.png) !== null) {
-          content.png = candidate.png;
-        } else if (format === FORMAT_DIBV5) {
-          content.rgbaStraight = candidate.rgbaStraight; content.width = candidate.width; content.height = candidate.height;
+        } else if (format === FORMAT_PNG && candidate.png !== undefined) {
+          if (this.pngSize(candidate.png) !== null) { content.png = candidate.png; }
+          else if (this.pngPictureTooLarge(candidate.png)) { bitmapWanted = false; }
         } else if (format === FORMAT_HTML && candidate.htmlUtf8 !== undefined && this.validHtml(candidate.htmlUtf8)) {
           content.htmlUtf8 = candidate.htmlUtf8;
         } else if (format === FORMAT_RTF && candidate.rtfBytes !== undefined && this.validRtf(candidate.rtfBytes)) {
@@ -378,6 +450,11 @@ export class RdpClipboardContentService {
       }
       if (content.png !== undefined) { pixelMap = await this.decodePng(content.png, isCurrent); }
       if (!this.current(isCurrent)) { return false; }
+      if (pixelMap === null && bitmapWanted) {
+        const bitmap: SessionRdpClipboardContent | null = await this.requestFormat(snapshot.sequence, FORMAT_DIBV5, isCurrent);
+        if (!this.current(isCurrent)) { return false; }
+        content.rgbaStraight = bitmap?.rgbaStraight; content.width = bitmap?.width; content.height = bitmap?.height;
+      }
       if (pixelMap === null && content.rgbaStraight !== undefined) { pixelMap = await this.createDibPixelMap(content, isCurrent); }
       if (!this.current(isCurrent)) { return false; }
       const values: Record<string, pasteboard.ValueType> = {};
@@ -385,7 +462,11 @@ export class RdpClipboardContentService {
       if (content.htmlUtf8 !== undefined) { values[pasteboard.MIMETYPE_TEXT_HTML] = content.htmlUtf8; }
       if (content.rtfBytes !== undefined) { values[MIME_RTF] = content.rtfBytes; }
       if (content.textUtf8 !== undefined) { values[pasteboard.MIMETYPE_TEXT_PLAIN] = content.textUtf8; }
-      if (Object.keys(values).length === 0) { this.diagnosticCode = 'clipboard_content_unavailable'; return false; }
+      if (Object.keys(values).length === 0) {
+        // Asking for the same bytes again gives the same answer.
+        this.remoteAttempts = MAX_REMOTE_WRITE_ATTEMPTS;
+        this.diagnosticCode = 'clipboard_content_unavailable'; return false;
+      }
       if (pixelMap === null && content.htmlUtf8 === undefined && content.rtfBytes === undefined) {
         this.diagnosticCode = 'clipboard_plain_text_fallback';
       }

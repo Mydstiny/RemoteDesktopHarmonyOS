@@ -4,6 +4,8 @@
 
 import { describe, it, expect } from '@ohos/hypium';
 import {
+  HARMONY_KEYCODE_ALT_LEFT,
+  HARMONY_KEYCODE_ALT_RIGHT,
   HARMONY_KEYCODE_CTRL_LEFT,
   HARMONY_KEYCODE_CTRL_RIGHT,
   HARMONY_KEYCODE_META_LEFT,
@@ -12,6 +14,7 @@ import {
   RemoteKeyboardLayout,
   RemoteModifierChordState,
   detectLocalKeyboardKind,
+  mapPhysicalKeyAltAsCommand,
   mapPhysicalKeyForRemote,
   normalizeLocalKeyboardPreference,
   remoteKeyboardLayoutForPeerPlatform,
@@ -45,6 +48,15 @@ export default function remotePhysicalKeyboardPolicyTest(): void {
         HARMONY_KEYCODE_META_LEFT)).assertEqual(HARMONY_KEYCODE_META_LEFT);
       expect(mapPhysicalKeyForRemote(RemoteKeyboardLayout.WINDOWS, LocalKeyboardKind.PC,
         HARMONY_KEYCODE_CTRL_LEFT)).assertEqual(HARMONY_KEYCODE_CTRL_LEFT);
+    });
+
+    it('maps_alt_to_command_and_win_to_option_leaving_ctrl', 0, (): void => {
+      expect(mapPhysicalKeyAltAsCommand(HARMONY_KEYCODE_ALT_LEFT)).assertEqual(HARMONY_KEYCODE_META_LEFT);
+      expect(mapPhysicalKeyAltAsCommand(HARMONY_KEYCODE_ALT_RIGHT)).assertEqual(HARMONY_KEYCODE_META_RIGHT);
+      expect(mapPhysicalKeyAltAsCommand(HARMONY_KEYCODE_META_LEFT)).assertEqual(HARMONY_KEYCODE_ALT_LEFT);
+      expect(mapPhysicalKeyAltAsCommand(HARMONY_KEYCODE_META_RIGHT)).assertEqual(HARMONY_KEYCODE_ALT_RIGHT);
+      expect(mapPhysicalKeyAltAsCommand(HARMONY_KEYCODE_CTRL_LEFT)).assertEqual(HARMONY_KEYCODE_CTRL_LEFT);
+      expect(mapPhysicalKeyAltAsCommand(2012)).assertEqual(2012);
     });
 
     it('never_changes_non_modifier_keys', 0, (): void => {

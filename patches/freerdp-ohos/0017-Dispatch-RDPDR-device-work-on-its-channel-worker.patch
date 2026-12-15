@@ -1,0 +1,263 @@
+Subject: [PATCH] Dispatch RDPDR device work on its channel worker
+
+Serialize application device registration and removal with RDPDR's own
+protocol processing, after its device manager is initialized. Use the
+preallocated queue event to stop and join the worker. Retire work that
+cannot run even when the asynchronous channel's queue cannot grow.
+
+diff --git a/channels/rdpdr/client/rdpdr_main.c b/channels/rdpdr/client/rdpdr_main.c
+index 152943bde..ebe62c64c 100644
+--- a/channels/rdpdr/client/rdpdr_main.c
++++ b/channels/rdpdr/client/rdpdr_main.c
+@@ -33,6 +33,7 @@
+ #include <winpr/sysinfo.h>
+ #include <winpr/assert.h>
+ #include <winpr/stream.h>
++#include <winpr/interlocked.h>
+ 
+ #include <winpr/print.h>
+ #include <winpr/sspicli.h>
+@@ -2162,6 +2163,51 @@ static VOID VCAPITYPE rdpdr_virtual_channel_open_event_ex(LPVOID lpUserParam, DW
+ 		                "rdpdr_virtual_channel_open_event_ex reported an error");
+ }
+ 
++enum
++{
++	RDPDR_MSG_DEVICE_WORK = 1
++};
++
++typedef struct
++{
++	pcRdpdrDeviceWork work;
++	pcRdpdrDeviceWorkRetired retired;
++	void* custom;
++} RDPDR_DEVICE_WORK;
++
++static void rdpdr_run_device_work(rdpdrPlugin* rdpdr, RDPDR_DEVICE_WORK* request)
++{
++	if (rdpdr && (InterlockedCompareExchange(&rdpdr->deviceWorkClosing, 0, 0) == 0))
++		request->work(&rdpdr->context, request->custom);
++	else
++		request->retired(request->custom);
++	free(request);
++}
++
++UINT freerdp_rdpdr_post_device_work(RdpdrClientContext* context, pcRdpdrDeviceWork work,
++                                   pcRdpdrDeviceWorkRetired retired, void* custom)
++{
++	if (!context || !work || !retired)
++		return ERROR_INVALID_PARAMETER;
++	rdpdrPlugin* rdpdr = context->handle;
++	if (!rdpdr || !rdpdr->queue || !rdpdr->OpenHandle ||
++	    (InterlockedCompareExchange(&rdpdr->deviceWorkClosing, 0, 0) != 0))
++		return CHANNEL_RC_NOT_OPEN;
++
++	RDPDR_DEVICE_WORK* request = malloc(sizeof(*request));
++	if (!request)
++		return CHANNEL_RC_NO_MEMORY;
++	*request = (RDPDR_DEVICE_WORK){ work, retired, custom };
++	if (!MessageQueue_Post(rdpdr->queue, nullptr, RDPDR_MSG_DEVICE_WORK, request, nullptr))
++	{
++		free(request);
++		return CHANNEL_RC_NO_MEMORY;
++	}
++	return CHANNEL_RC_OK;
++}
++
++static void queue_free(void* obj);
++
+ static DWORD WINAPI rdpdr_virtual_channel_client_thread(LPVOID arg)
+ {
+ 	rdpdrPlugin* rdpdr = (rdpdrPlugin*)arg;
+@@ -2186,20 +2232,25 @@ static DWORD WINAPI rdpdr_virtual_channel_client_thread(LPVOID arg)
+ 		return error;
+ 	}
+ 
+-	while (1)
++	while (InterlockedCompareExchange(&rdpdr->deviceWorkClosing, 0, 0) == 0)
+ 	{
+ 		wMessage message = WINPR_C_ARRAY_INIT;
+-		WINPR_ASSERT(rdpdr);
+-
+-		if (!MessageQueue_Wait(rdpdr->queue))
++		if (!MessageQueue_Wait(rdpdr->queue) ||
++		    (InterlockedCompareExchange(&rdpdr->deviceWorkClosing, 0, 0) != 0))
+ 			break;
+ 
+ 		if (MessageQueue_Peek(rdpdr->queue, &message, TRUE))
+ 		{
+-			if (message.id == WMQ_QUIT)
++			if ((message.id == WMQ_QUIT) ||
++			    (InterlockedCompareExchange(&rdpdr->deviceWorkClosing, 0, 0) != 0))
++			{
++				queue_free(&message);
+ 				break;
++			}
+ 
+-			if (message.id == 0)
++			if (message.id == RDPDR_MSG_DEVICE_WORK)
++				rdpdr_run_device_work(rdpdr, message.wParam);
++			else if (message.id == 0)
+ 			{
+ 				wStream* data = (wStream*)message.wParam;
+ 
+@@ -2235,12 +2286,16 @@ static void queue_free(void* obj)
+ 	wStream* s = nullptr;
+ 	wMessage* msg = (wMessage*)obj;
+ 
+-	if (!msg || (msg->id != 0))
++	if (!msg)
+ 		return;
+-
+-	s = (wStream*)msg->wParam;
+-	WINPR_ASSERT(s);
+-	Stream_Release(s);
++	if (msg->id == RDPDR_MSG_DEVICE_WORK)
++		rdpdr_run_device_work(nullptr, msg->wParam);
++	else if (msg->id == 0)
++	{
++		s = (wStream*)msg->wParam;
++		WINPR_ASSERT(s);
++		Stream_Release(s);
++	}
+ }
+ 
+ /**
+@@ -2257,6 +2312,7 @@ static UINT rdpdr_virtual_channel_event_connected(rdpdrPlugin* rdpdr, LPVOID pDa
+ 	WINPR_UNUSED(pData);
+ 	WINPR_UNUSED(dataLength);
+ 
++	(void)InterlockedExchange(&rdpdr->deviceWorkClosing, 0);
+ 	if (rdpdr->async)
+ 	{
+ 		rdpdr->queue = MessageQueue_New(nullptr);
+@@ -2304,37 +2360,41 @@ static UINT rdpdr_virtual_channel_event_disconnected(rdpdrPlugin* rdpdr)
+ 
+ 	WINPR_ASSERT(rdpdr);
+ 
+-	if (rdpdr->OpenHandle == 0)
+-		return CHANNEL_RC_OK;
+-
+-	if (rdpdr->queue && rdpdr->thread)
++	(void)InterlockedExchange(&rdpdr->deviceWorkClosing, 1);
++	if (rdpdr->thread)
+ 	{
+-		if (MessageQueue_PostQuit(rdpdr->queue, 0) &&
+-		    (WaitForSingleObject(rdpdr->thread, INFINITE) == WAIT_FAILED))
++		WINPR_ASSERT(rdpdr->queue);
++		/* Closing must still work when the queue is full and cannot grow.
++		 * Signal its existing event out of band and always join before
++		 * retiring queue entries or freeing any worker-owned state. */
++		const BOOL woken = SetEvent(MessageQueue_Event(rdpdr->queue));
++		if (WaitForSingleObject(rdpdr->thread, woken ? INFINITE : 0) != WAIT_OBJECT_0)
+ 		{
+ 			error = GetLastError();
+-			WLog_Print(rdpdr->log, WLOG_ERROR, "WaitForSingleObject failed with error %" PRIu32 "!",
++			WLog_Print(rdpdr->log, WLOG_ERROR, "RDPDR worker join failed with error %" PRIu32,
+ 			           error);
+-			return error;
++			return error ? error : ERROR_INTERNAL_ERROR;
+ 		}
+-	}
+-
+-	if (rdpdr->thread)
+ 		(void)CloseHandle(rdpdr->thread);
+-	MessageQueue_Free(rdpdr->queue);
+-	rdpdr->queue = nullptr;
+-	rdpdr->thread = nullptr;
+-
+-	WINPR_ASSERT(rdpdr->channelEntryPoints.pVirtualChannelCloseEx);
+-	error = rdpdr->channelEntryPoints.pVirtualChannelCloseEx(rdpdr->InitHandle, rdpdr->OpenHandle);
++		rdpdr->thread = nullptr;
++	}
++	if ((error = drive_hotplug_thread_terminate(rdpdr)))
++		return error;
+ 
+-	if (CHANNEL_RC_OK != error)
++	if (rdpdr->OpenHandle != 0)
+ 	{
+-		WLog_Print(rdpdr->log, WLOG_ERROR, "pVirtualChannelCloseEx failed with %s [%08" PRIX32 "]",
+-		           WTSErrorToString(error), error);
++		WINPR_ASSERT(rdpdr->channelEntryPoints.pVirtualChannelCloseEx);
++		error = rdpdr->channelEntryPoints.pVirtualChannelCloseEx(rdpdr->InitHandle, rdpdr->OpenHandle);
++		if (CHANNEL_RC_OK != error)
++		{
++			WLog_Print(rdpdr->log, WLOG_ERROR, "pVirtualChannelCloseEx failed with %s [%08" PRIX32 "]",
++			           WTSErrorToString(error), error);
++		}
++		rdpdr->OpenHandle = 0;
+ 	}
+ 
+-	rdpdr->OpenHandle = 0;
++	MessageQueue_Free(rdpdr->queue);
++	rdpdr->queue = nullptr;
+ 
+ 	if (rdpdr->data_in)
+ 	{
+@@ -2354,6 +2414,16 @@ static UINT rdpdr_virtual_channel_event_disconnected(rdpdrPlugin* rdpdr)
+ static void rdpdr_virtual_channel_event_terminated(rdpdrPlugin* rdpdr)
+ {
+ 	WINPR_ASSERT(rdpdr);
++	/* OpenEx can fail after the worker has started. Termination also owns
++	 * cleanup if no disconnect was delivered or its join failed. */
++	(void)rdpdr_virtual_channel_event_disconnected(rdpdr);
++	if (rdpdr->thread || rdpdr->hotplugThread)
++	{
++		/* The enclosing FreeRDP context is about to be freed. A worker
++		 * that could not be joined still borrows that context. */
++		WLog_Print(rdpdr->log, WLOG_FATAL, "Cannot terminate RDPDR with a live worker");
++		abort();
++	}
+ #if !defined(_WIN32)
+ 	if (rdpdr->stopEvent)
+ 	{
+@@ -2444,10 +2514,12 @@ static VOID VCAPITYPE rdpdr_virtual_channel_init_event_ex(LPVOID lpUserParam, LP
+ 
+ 		case CHANNEL_EVENT_CONNECTED:
+ 			if ((error = rdpdr_virtual_channel_event_connected(rdpdr, pData, dataLength)))
++			{
+ 				WLog_Print(rdpdr->log, WLOG_ERROR,
+ 				           "rdpdr_virtual_channel_event_connected failed with error %" PRIu32 "!",
+ 				           error);
+-
++				(void)rdpdr_virtual_channel_event_disconnected(rdpdr);
++			}
+ 			break;
+ 
+ 		case CHANNEL_EVENT_DISCONNECTED:
+diff --git a/channels/rdpdr/client/rdpdr_main.h b/channels/rdpdr/client/rdpdr_main.h
+index eebaf8009..01e6e8604 100644
+--- a/channels/rdpdr/client/rdpdr_main.h
++++ b/channels/rdpdr/client/rdpdr_main.h
+@@ -67,6 +67,7 @@ typedef struct
+ 	void* InitHandle;
+ 	DWORD OpenHandle;
+ 	wMessageQueue* queue;
++	LONG deviceWorkClosing;
+ 
+ 	DEVMAN* devman;
+ 	BOOL ignoreInvalidDevices;
+diff --git a/include/freerdp/client/rdpdr.h b/include/freerdp/client/rdpdr.h
+index c90680c31..c190d9886 100644
+--- a/include/freerdp/client/rdpdr.h
++++ b/include/freerdp/client/rdpdr.h
+@@ -91,6 +91,19 @@ extern "C"
+ 		WINPR_ATTR_NODISCARD pcRdpdrHotplugDevice RdpdrHotplugDevice;
+ 	};
+ 
++	typedef void (*pcRdpdrDeviceWork)(RdpdrClientContext* context, void* custom);
++	typedef void (*pcRdpdrDeviceWorkRetired)(void* custom);
++
++	/* Post work to the initialized asynchronous RDPDR worker. The caller must
++	 * keep the channel context live and serialize posting with disconnect.
++	 * On success, work or retired is called exactly once. Retired may run
++	 * during queue destruction and must not call back into RDPDR. On error,
++	 * no callback runs and the caller still owns custom. */
++	WINPR_ATTR_NODISCARD
++	FREERDP_API UINT freerdp_rdpdr_post_device_work(RdpdrClientContext* context,
++	                                               pcRdpdrDeviceWork work,
++	                                               pcRdpdrDeviceWorkRetired retired, void* custom);
++
+ #ifdef __cplusplus
+ }
+ #endif

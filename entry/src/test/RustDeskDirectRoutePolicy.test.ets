@@ -73,6 +73,18 @@ export default function rustDeskDirectRoutePolicyTest(): void {
         'RDERR|stage=peer_login|code=peer_password_required|attempt=3|detail=x')).assertEqual('login_rejected');
       expect(rustDeskDirectFailureStage(
         'RDERR|stage=peer_login|code=peer_login_failed|attempt=3|detail=x')).assertEqual('login_failed');
+      expect(rustDeskDirectFailureStage(
+        'RDERR|stage=peer_login|code=peer_login_address_rejected|attempt=3|detail=x')).assertEqual('login_address');
+      expect(rustDeskDirectFailureStage(
+        'RDERR|stage=peer_login|code=peer_ip_blocked|attempt=3|detail=x')).assertEqual('login_blocked');
+      expect(rustDeskDirectFailureStage(
+        'RDERR|stage=peer_login|code=peer_id_blocked|attempt=3|detail=x')).assertEqual('login_blocked');
+      expect(rustDeskDirectFailureStage(
+        'RDERR|stage=peer_login|code=peer_login_locked|attempt=3|detail=x')).assertEqual('login_locked');
+      expect(rustDeskDirectFailureStage(
+        'RDERR|stage=peer_login|code=peer_window_closed|attempt=3|detail=x')).assertEqual('login_window');
+      expect(rustDeskDirectFailureStage(
+        'RDERR|stage=peer_login|code=peer_connection_not_allowed|attempt=3|detail=x')).assertEqual('login_not_allowed');
       // An authentication code wins over the native state that reported it.
       expect(rustDeskDirectFailureStage(
         'RDERR|stage=peer_channel|code=peer_password_rejected|attempt=3|detail=x')).assertEqual('login_password');
@@ -83,13 +95,15 @@ export default function rustDeskDirectRoutePolicyTest(): void {
         .assertEqual('cancelled');
       expect(rustDeskDirectFailureStage('[E-RUSTDESK-FIRST-FRAME] no video')).assertEqual('first_frame');
       expect(rustDeskDirectFailureStage('连接失败 -2')).assertEqual('unknown');
-      // These codes are documented in the diagnostic glossary; they must stay stable.
+      // These codes are documented for the AI glossary; they must stay stable.
       expect(rustDeskDirectStageCode('unknown')).assertEqual(0);
       expect(rustDeskDirectStageCode('validation')).assertEqual(1);
       expect(rustDeskDirectStageCode('tcp_timeout')).assertEqual(3);
       expect(rustDeskDirectStageCode('tcp_unreachable')).assertEqual(5);
       expect(rustDeskDirectStageCode('first_frame')).assertEqual(11);
       expect(rustDeskDirectStageCode('connected')).assertEqual(13);
+      expect(rustDeskDirectStageCode('login_address')).assertEqual(14);
+      expect(rustDeskDirectStageCode('login_not_allowed')).assertEqual(18);
       expect(rustDeskDirectSourceCode('relay')).assertEqual(0);
       expect(rustDeskDirectSourceCode('manual_direct')).assertEqual(1);
       expect(rustDeskDirectSourceCode('lan_discovery')).assertEqual(2);

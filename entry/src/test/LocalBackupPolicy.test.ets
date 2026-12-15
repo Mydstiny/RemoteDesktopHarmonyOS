@@ -5,6 +5,10 @@ import {
   LocalBackupDocument,
   createLocalBackupDocument,
   createLocalBackupRestorePreview,
+  deviceLocalImportBlockedByEncryption,
+  deviceLocalImportPlan,
+  deviceLocalImportSummary,
+  deviceLocalImportTotal,
   localBackupExtensionOwnerTable,
   localBackupLocalTableNames,
   localBackupCanonicalPayload,
@@ -840,7 +844,7 @@ export default function localBackupPolicyTest(): void {
           salt !== '', 'full');
         return adaptLocalBackupDocumentForRestore(document, owner, false)!;
       };
-      const ciphertext: string = '3:nonce:cipher:tag';
+      const ciphertext: string = '3:eyJhYWRWZXJzaW9uIjoxLCJjcnlwdG9WZXJzaW9uIjoxLCJmaWVsZE5hbWUiOiJmIiwia2V5VmVyc2lvbiI6MSwicmVjb3JkSWQiOiJyIiwicmVzZXRFcG9jaCI6MCwic2NoZW1hVmVyc2lvbiI6MSwic2NvcGUiOiJzIiwidGFibGUiOiJ0In0=:AAAAAAAAAAAAAAAA:AAAAAAAAAAAAAAAAAAAAAA==';
       // Different contract: keep the device's parameters, import no ciphertext.
       const other = planForTargetCryptoContract(fullPlan('salt-a', ciphertext),
         backupCryptoContract('salt-b', 'v-salt-b'));
@@ -899,6 +903,119 @@ export default function localBackupPolicyTest(): void {
         validateLocalBackupDocumentDetailed(JSON.stringify(newer));
       expect(result.document === null).assertTrue();
       expect(result.stage).assertEqual('unsupported_version');
+    });
+
+    it('imports_only_offline_rows_into_the_signed_in_account', 0, (): void => {
+      const owner: string = 'owner-' + 'a'.repeat(64);
+      const row = (values: string[]): Record<string, string> => {
+        const result: Record<string, string> = {};
+        for (let i = 0; i + 1 < values.length; i += 2) { result[values[i]] = values[i + 1]; }
+        return result;
+      };
+      const tables: Record<string, Array<Record<string, string>>> = {};
+      tables['remotehosts'] = [
+        row(['id', 'lan-host', 'userid', 'device-local', 'label', 'nas', 'protocol', 'ssh',
+          'host', '192.168.1.20', 'passward', 'plain-secret']),
+        row(['id', 'old-host', 'userid', 'local', 'label', 'legacy', 'protocol', 'ssh', 'host', 'example.com']),
+        row(['id', 'taken-host', 'userid', 'device-local', 'label', 'dup', 'protocol', 'ssh', 'host', 'a.example']),
+        row(['id', 'foreign-host', 'userid', 'owner-' + 'b'.repeat(64), 'label', 'other', 'protocol', 'ssh',
+          'host', 'b.example']),
+        row(['id', 'blank-host', 'userid', '', 'label', 'blank', 'protocol', 'ssh', 'host', 'c.example'])
+      ];
+      tables['totpentries'] = [row(['id', 'totp-1', 'userid', 'device-local', 'issuer', 'x', 'secret', 'JBSWY3DP'])];
+      tables['usersettings'] = [row(['id', 'setting:accentColor', 'userid', 'device-local', 'key', 'accentColor'])];
+      const extensions: Array<Record<string, string>> = [
+        row(['id', 'remotehosts:lan-host', 'tablename', 'remotehosts', 'recordid', 'lan-host', 'payload', '{}']),
+        row(['id', 'remotehosts:taken-host', 'tablename', 'remotehosts', 'recordid', 'taken-host', 'payload', '{}'])
+      ];
+      tables['vncrecordv2'] = [row(['id', 'vncsettings_device-local', 'userid', 'device-local',
+        'recordtype', 'settings', 'ownerid', 'device-local', 'ownertype', 'account'])];
+      const dynamicHost = (id: string, hostOwner: string): Record<string, string> => row([
+        'id', 'dynamiclanhosts:' + id, 'tablename', 'dynamiclanhosts', 'recordid', id, 'updatedat', '5',
+        'payload', JSON.stringify(row(['ownerid', hostOwner, 'schemaversion', '1', 'password', 'pw',
+          'hostjson', JSON.stringify(row(['id', id, 'userId', hostOwner, 'host', '10.0.0.9']))]))]);
+      const dynamicLanHosts: Array<Record<string, string>> = [
+        dynamicHost('lan-ssh', 'device-local'),
+        dynamicHost('lan-taken', 'device-local'),
+        dynamicHost('lan-foreign', 'owner-' + 'c'.repeat(64))
+      ];
+      const existing: Record<string, string[]> = {};
+      existing['remotehosts'] = ['taken-host'];
+      existing['localextensions'] = ['dynamiclanhosts:lan-taken'];
+      const planned = deviceLocalImportPlan(
+        { tables, extensions, localTables: {}, dynamicLanHosts }, owner, existing);
+      expect(planned !== null).assertTrue();
+      const hosts: Array<Record<string, string>> = planned!.plan.tables['remotehosts'];
+      expect(hosts.length).assertEqual(2);
+      expect(hosts.map((host: Record<string, string>): string => host['id']).join(','))
+        .assertEqual('lan-host,old-host');
+      // Rebound to the account; LAN hosts and plaintext secrets stay on this device's copy.
+      expect(hosts[0]['userid']).assertEqual(owner);
+      expect(hosts[0]['passward']).assertEqual('plain-secret');
+      expect(planned!.plan.tables['totpentries'][0]['userid']).assertEqual(owner);
+      expect(planned!.plan.tables['usersettings'] === undefined).assertTrue();
+      expect(planned!.plan.presentTables.indexOf('cryptoparams')).assertEqual(-1);
+      // An existing account row and its extension are never touched.
+      expect(planned!.plan.extensions.length).assertEqual(1);
+      expect(planned!.plan.extensions[0]['recordid']).assertEqual('lan-host');
+      expect(planned!.plan.targetAccountScope).assertEqual(owner);
+      expect(planned!.plan.sensitivityMode).assertEqual('full');
+      expect(planned!.plan.insertOnly === true).assertTrue();
+      // The owner-keyed VNC settings record would shadow the account's own settings.
+      expect(planned!.plan.tables['vncrecordv2'].length).assertEqual(0);
+      // Device-stored LAN/SSH hosts are rebound in both owner fields.
+      const lanHosts: Array<Record<string, string>> = planned!.plan.dynamicLanHosts!;
+      expect(lanHosts.length).assertEqual(1);
+      expect(lanHosts[0]['recordid']).assertEqual('lan-ssh');
+      const lanPayload: Record<string, string> = JSON.parse(lanHosts[0]['payload']) as Record<string, string>;
+      expect(lanPayload['ownerid']).assertEqual(owner);
+      expect(lanPayload['password']).assertEqual('pw');
+      const lanHost: Record<string, string> = JSON.parse(lanPayload['hostjson']) as Record<string, string>;
+      expect(lanHost['userId']).assertEqual(owner);
+      expect(planned!.counts.hosts).assertEqual(2);
+      expect(planned!.counts.lanHosts).assertEqual(1);
+      expect(planned!.counts.vnc).assertEqual(0);
+      expect(planned!.counts.totp).assertEqual(1);
+      expect(planned!.counts.skippedExisting).assertEqual(2);
+      expect(planned!.counts.skippedForeign).assertEqual(3);
+      expect(deviceLocalImportTotal(planned!.counts)).assertEqual(4);
+      expect(deviceLocalImportSummary(planned!.counts)).assertEqual('主机 2 台、仅本机主机 1 台、2FA 1 个');
+      // Only a canonical account owner can receive offline data.
+      expect(deviceLocalImportPlan(
+        { tables, extensions, localTables: {}, dynamicLanHosts }, 'device-local', existing) === null)
+        .assertTrue();
+    });
+
+    it('refuses_an_offline_import_that_carries_master_password_ciphertext', 0, (): void => {
+      const row = (values: string[]): Record<string, string> => {
+        const result: Record<string, string> = {};
+        for (let i = 0; i + 1 < values.length; i += 2) { result[values[i]] = values[i + 1]; }
+        return result;
+      };
+      const plain: Record<string, Array<Record<string, string>>> = {};
+      plain['remotehosts'] = [row(['id', 'h', 'userid', 'device-local', 'passward', 'plain'])];
+      expect(deviceLocalImportBlockedByEncryption({ tables: plain, extensions: [], localTables: {}, dynamicLanHosts: [] }))
+        .assertFalse();
+      const sealed: Record<string, Array<Record<string, string>>> = {};
+      sealed['remotehosts'] = [row(['id', 'h', 'userid', 'device-local', 'passward', '3:eyJhYWRWZXJzaW9uIjoxLCJjcnlwdG9WZXJzaW9uIjoxLCJmaWVsZE5hbWUiOiJmIiwia2V5VmVyc2lvbiI6MSwicmVjb3JkSWQiOiJyIiwicmVzZXRFcG9jaCI6MCwic2NoZW1hVmVyc2lvbiI6MSwic2NvcGUiOiJzIiwidGFibGUiOiJ0In0=:AAAAAAAAAAAAAAAA:AAAAAAAAAAAAAAAAAAAAAA=='])];
+      expect(deviceLocalImportBlockedByEncryption({ tables: sealed, extensions: [], localTables: {}, dynamicLanHosts: [] }))
+        .assertTrue();
+      const configured: Record<string, Array<Record<string, string>>> = {};
+      configured['cryptoparams'] = [
+        row(['id', 's', 'key', 'crypto_salt', 'value', 'salt']),
+        row(['id', 'v', 'key', 'crypto_verifier', 'value', 'verifier'])
+      ];
+      expect(deviceLocalImportBlockedByEncryption({ tables: configured, extensions: [], localTables: {}, dynamicLanHosts: [] }))
+        .assertTrue();
+      // Secrets of device-stored hosts and of host extensions are checked too.
+      const sealedLan: Array<Record<string, string>> = [row(['id', 'dynamiclanhosts:x', 'tablename', 'dynamiclanhosts',
+        'recordid', 'x', 'payload', JSON.stringify(row(['ownerid', 'device-local', 'password', '3:eyJhYWRWZXJzaW9uIjoxLCJjcnlwdG9WZXJzaW9uIjoxLCJmaWVsZE5hbWUiOiJmIiwia2V5VmVyc2lvbiI6MSwicmVjb3JkSWQiOiJyIiwicmVzZXRFcG9jaCI6MCwic2NoZW1hVmVyc2lvbiI6MSwic2NvcGUiOiJzIiwidGFibGUiOiJ0In0=:AAAAAAAAAAAAAAAA:AAAAAAAAAAAAAAAAAAAAAA==']))])];
+      expect(deviceLocalImportBlockedByEncryption(
+        { tables: plain, extensions: [], localTables: {}, dynamicLanHosts: sealedLan })).assertTrue();
+      const sealedExtension: Array<Record<string, string>> = [row(['id', 'remotehosts:h', 'tablename', 'remotehosts',
+        'recordid', 'h', 'payload', JSON.stringify(row(['sshkeypassphrase', '3:eyJhYWRWZXJzaW9uIjoxLCJjcnlwdG9WZXJzaW9uIjoxLCJmaWVsZE5hbWUiOiJmIiwia2V5VmVyc2lvbiI6MSwicmVjb3JkSWQiOiJyIiwicmVzZXRFcG9jaCI6MCwic2NoZW1hVmVyc2lvbiI6MSwic2NvcGUiOiJzIiwidGFibGUiOiJ0In0=:AAAAAAAAAAAAAAAA:AAAAAAAAAAAAAAAAAAAAAA==']))])];
+      expect(deviceLocalImportBlockedByEncryption(
+        { tables: plain, extensions: sealedExtension, localTables: {}, dynamicLanHosts: [] })).assertTrue();
     });
   });
 }

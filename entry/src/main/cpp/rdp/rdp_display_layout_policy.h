@@ -78,6 +78,22 @@ inline bool ShouldResolveResizeAsRequest(bool inFlight, bool disabled) {
     return inFlight && !disabled;
 }
 
+struct SendTicket {
+    const void* channel;
+    uint64_t sessionGeneration;
+    uint64_t channelGeneration;
+    uint64_t decision;
+};
+
+inline bool MatchesSendTicket(SendTicket started, SendTicket current) {
+    return started.channel == current.channel && started.sessionGeneration == current.sessionGeneration &&
+        started.channelGeneration == current.channelGeneration && started.decision == current.decision;
+}
+
+inline bool CanCompleteSend(SendTicket started, SendTicket current, bool inFlight) {
+    return inFlight && MatchesSendTicket(started, current);
+}
+
 inline bool IsSendDue(bool hasPending, bool inFlight, int64_t lastSendUs, int64_t nowUs) {
     if (!hasPending || inFlight) {
         return false;

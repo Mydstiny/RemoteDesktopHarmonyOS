@@ -1,3 +1,5 @@
+import { appUiOnAccentText, appUiTint } from '../common/AppUiColorPolicy';
+import { SessionGlassTone, sessionGlass } from '../common/SessionGlass';
 import { RemoteSessionInputOwner } from '../services/RemoteSessionInputOwner';
 /**
  * RemoteModifierPanel.ets — 统一组合键、修饰键与功能键面板
@@ -6,20 +8,6 @@ import { RemoteSessionInputOwner } from '../services/RemoteSessionInputOwner';
  * 的远端画布保持可操作；标题栏承担拖动手柄，位置由会话页约束并持久化。
  */
 import { hilog } from '@kit.PerformanceAnalysisKit';
-import {
-  RemoteCustomShortcut,
-  RemoteCustomShortcutKeyGroup,
-  RemoteCustomShortcutKeyOption,
-  remoteCustomShortcutKeyGroupForKeyCode,
-  remoteCustomShortcutKeyOptions,
-  remoteCustomShortcutAvailableOnPlatform,
-  remoteCustomShortcutKeyAvailableOnPlatform,
-  remoteCustomShortcutLabel,
-  remoteCustomShortcutLabelForPlatform,
-  remoteCustomShortcutSteps,
-  remoteCustomShortcutDisplayName,
-  REMOTE_CUSTOM_SHORTCUT_STEP_GAP_MS
-} from '../services/RemoteCustomShortcutPolicy';
 import {
   normalizeRemoteShortcutPlatform,
   RemoteShortcutCategory,
@@ -35,6 +23,9 @@ import {
 } from '../services/RemoteKeyboardSettingsPolicy';
 import { RemoteKeyboardSettingsService } from '../services/RemoteKeyboardSettingsService';
 import { remoteModifierPanelWidth } from '../services/RemoteFloatingPanelPlacementPolicy';
+import { remoteSoftModifierTapNext } from '../services/RemoteSoftKeyboardInputPolicy';
+import { t, I18N_STORAGE_REVISION_KEY } from '../services/i18n/I18nService';
+import { sessionEdgeFade } from '../common/SessionEdgeFade';
 
 const TAG = 'ModifierPanel';
 const DOMAIN = 0x0014;
@@ -42,6 +33,9 @@ const DRAG_COMMIT_THRESHOLD = 3;
 
 @Component
 export struct RemoteModifierPanel {
+  @StorageProp(I18N_STORAGE_REVISION_KEY) i18nRevision: number = 0;
+  @StorageProp('currentTheme') glassTheme: string = 'light';
+  private gt(): SessionGlassTone { return sessionGlass(this.glassTheme === 'dark'); }
   @Consume('sessionInputOwner') sessionInputOwner: RemoteSessionInputOwner = new RemoteSessionInputOwner();
   @Prop visible: boolean = false;
   /** VNC can mount the panel invisibly for one layout pass before revealing it. */
@@ -61,12 +55,12 @@ export struct RemoteModifierPanel {
   @Prop maxPanelHeight: number = 480;
   /** Phone edge rails can use the same full-canvas size as Moonlight. */
   @Prop roomyPhoneLayout: boolean = false;
-  @Prop customizationEnabled: boolean = false;
-  @Prop customShortcuts: Array<RemoteCustomShortcut> = [];
   /** Optional session-surface emphasis; empty keeps the global accent. */
   @Prop emphasisColor: string = '';
   /** Optional per-session platform; empty keeps the persisted global choice. */
   @Prop shortcutPlatformOverride: string = '';
+  /** The remote system is known (Mac 高性能): no Windows/macOS switch. */
+  @Prop shortcutPlatformFixed: boolean = false;
   @StorageProp('accentColor') accentColor: string = '#007DFF';
   @StorageProp('currentBreakpoint') breakpoint: string = 'sm';
   @StorageLink(REMOTE_KEYBOARD_SHORTCUT_PLATFORM_KEY) shortcutPlatformMode: string = 'windows';
@@ -92,9 +86,6 @@ export struct RemoteModifierPanel {
   /** 上报快捷键面板真实布局尺寸。 */
   onShortcutSizeChange: (width: number, height: number) => void =
     (_width: number, _height: number): void => {};
-  onSaveCustomShortcut: (id: string, keyCodes: Array<number>) => boolean =
-    (_id: string, _keyCodes: Array<number>): boolean => false;
-  onDeleteCustomShortcut: (id: string) => void = (_id: string): void => {};
   onShortcutPlatformChange: (platform: RemoteShortcutPlatform) => void =
     (_platform: RemoteShortcutPlatform): void => {};
 
@@ -105,32 +96,12 @@ export struct RemoteModifierPanel {
   @State private panelDragMoved: boolean = false;
   @State private shortcutDragMoved: boolean = false;
   @State private pressedKeyId: string = '';
-  @State @Watch('syncCustomEditorOwner') private customEditorVisible: boolean = false;
-  @State private customEditingId: string = '';
-  @State private customModifierCodes: Array<number> = [];
-  @State private customKeyGroup: RemoteCustomShortcutKeyGroup = 'letters';
-  @State private customActionKeyCode: number = 2017;
   @State private panelSection: string = 'shortcuts';
-  // Custom key combinations come after the presets.
-  @State private proCustomShortcuts: boolean = false;
-  private stopProEntries: (() => void) | null = null;
-
-  private editorInputToken: number = 0;
-  private syncCustomEditorOwner(): void {
-    if (this.customEditorVisible && this.editorInputToken === 0) {
-      this.editorInputToken = this.sessionInputOwner.acquire('shortcut-editor', 'editor');
-    } else if (!this.customEditorVisible) {
-      this.sessionInputOwner.release(this.editorInputToken); this.editorInputToken = 0;
-    }
-  }
-  aboutToAppear(): void {
-  }
-
-  aboutToDisappear(): void { this.sessionInputOwner.release(this.editorInputToken); this.editorInputToken = 0; this.stopProEntries?.(); this.stopProEntries = null; }
   @State private shortcutCategory: RemoteShortcutCategory = 'editing';
   @State private viewportWidth: number = 360;
   @State private viewportHeight: number = 640;
   private suppressModTapName: string = '';
+  private lastModTapAtMs: Map<string, number> = new Map<string, number>();
   private suppressModTapUntilMs: number = 0;
 
   // ============================================================
@@ -191,10 +162,6 @@ export struct RemoteModifierPanel {
       this.shortcutPlatformMode = platform;
       RemoteKeyboardSettingsService.getInstance().saveShortcutPlatform(platform, getContext(this));
     }
-    if (!remoteCustomShortcutKeyAvailableOnPlatform(this.customActionKeyCode, platform)) {
-      this.customKeyGroup = 'functions';
-      this.customActionKeyCode = 2090;
-    }
     // 首先回到通用编辑键，避免 macOS 桌面分类中合法的
     // Control 组合被误解为平台没有切换。
     this.shortcutCategory = 'editing';
@@ -205,7 +172,6 @@ export struct RemoteModifierPanel {
   }
 
   private closeUnifiedPanel(): void {
-    this.closeCustomShortcutEditor();
     if (this.visible || this.prepareOnly) { this.onClose(); }
     if (this.shortcutVisible) { this.onCloseShortcut(); }
   }
@@ -292,11 +258,11 @@ export struct RemoteModifierPanel {
   }
 
   private keyBgFor(id: string, base: string): string {
-    return this.isPressed(id) ? 'rgba(255,255,255,0.18)' : base;
+    return this.isPressed(id) ? this.gt().keyPressed : base;
   }
 
   private keyBorderFor(id: string, base: string): string {
-    return this.isPressed(id) ? 'rgba(255,255,255,0.34)' : base;
+    return this.isPressed(id) ? this.gt().keyPressed : base;
   }
 
   private suppressNextModTap(mod: string): void {
@@ -308,68 +274,6 @@ export struct RemoteModifierPanel {
     return this.suppressModTapName === mod && Date.now() < this.suppressModTapUntilMs;
   }
 
-  private customModifierActive(keyCode: number): boolean {
-    return this.customModifierCodes.indexOf(keyCode) >= 0;
-  }
-
-  private toggleCustomModifier(keyCode: number): void {
-    const next: Array<number> = this.customModifierCodes.slice(0);
-    const index: number = next.indexOf(keyCode);
-    if (index >= 0) {
-      next.splice(index, 1);
-    } else {
-      next.push(keyCode);
-    }
-    this.customModifierCodes = next;
-  }
-
-  private customDraftKeyCodes(): Array<number> {
-    const result: Array<number> = this.customModifierCodes.slice(0);
-    result.push(remoteCustomShortcutKeyAvailableOnPlatform(
-      this.customActionKeyCode, this.shortcutPlatform()) ? this.customActionKeyCode : 2090);
-    return result;
-  }
-
-  private visibleCustomShortcuts(): Array<RemoteCustomShortcut> {
-    return this.customShortcuts.filter((shortcut: RemoteCustomShortcut): boolean =>
-      remoteCustomShortcutAvailableOnPlatform(shortcut, this.shortcutPlatform()));
-  }
-
-  private beginCustomShortcutEditor(shortcut: RemoteCustomShortcut | null = null): void {
-    this.customEditorVisible = true;
-    this.customEditingId = shortcut === null ? '' : shortcut.id;
-    this.customModifierCodes = shortcut === null ? [] :
-      shortcut.keyCodes.slice(0, Math.max(0, shortcut.keyCodes.length - 1));
-    this.customActionKeyCode = shortcut === null || shortcut.keyCodes.length === 0 ?
-      2017 : shortcut.keyCodes[shortcut.keyCodes.length - 1];
-    this.customKeyGroup = remoteCustomShortcutKeyGroupForKeyCode(this.customActionKeyCode);
-  }
-
-  private closeCustomShortcutEditor(): void {
-    this.customEditorVisible = false;
-    this.customEditingId = '';
-    this.customModifierCodes = [];
-    this.customKeyGroup = 'letters';
-    this.customActionKeyCode = 2017;
-  }
-
-  private saveCustomShortcutEditor(): void {
-    const keyCodes: Array<number> = this.customDraftKeyCodes();
-    if (remoteCustomShortcutLabel(keyCodes).length === 0) { return; }
-    if (this.onSaveCustomShortcut(this.customEditingId, keyCodes)) {
-      this.closeCustomShortcutEditor();
-    }
-  }
-
-  private customKeyOptions(): Array<RemoteCustomShortcutKeyOption> {
-    return remoteCustomShortcutKeyOptions(this.customKeyGroup, this.shortcutPlatform());
-  }
-
-  /**
-   * Vertical scrolling is owned exclusively by the panel body. Chunking the
-   * button catalogs into ordinary Rows avoids nested Grid/Scroll recognizers
-   * swallowing the drag before the outer body can reach its final row.
-   */
   private shortcutPresetRows(): Array<Array<RemoteShortcutPreset>> {
     const items: Array<RemoteShortcutPreset> = this.visibleShortcutPresets();
     const rows: Array<Array<RemoteShortcutPreset>> = [];
@@ -379,72 +283,27 @@ export struct RemoteModifierPanel {
     return rows;
   }
 
-  private customActionRows(): Array<Array<RemoteCustomShortcutKeyOption>> {
-    const items: Array<RemoteCustomShortcutKeyOption> = this.customKeyOptions();
-    const rows: Array<Array<RemoteCustomShortcutKeyOption>> = [];
-    for (let index: number = 0; index < items.length; index += 5) {
-      rows.push(items.slice(index, Math.min(index + 5, items.length)));
-    }
-    return rows;
-  }
-
-  private customGroupLabel(group: RemoteCustomShortcutKeyGroup): string {
-    if (group === 'letters') { return '字母'; }
-    if (group === 'digits') { return '数字'; }
-    if (group === 'symbols') { return '符号'; }
-    if (group === 'functions') { return 'F 键'; }
-    if (group === 'directions') { return '方向'; }
-    if (group === 'system') { return '系统'; }
-    if (group === 'numpad') { return '小键盘'; }
-    return '导航';
-  }
-
-  private shortcutTransaction: number = 0;
-
-  /** Sends every step before closing; another local owner cancels the transaction. */
-  private sendCustomShortcut(shortcut: RemoteCustomShortcut): void {
-    const steps: Array<Array<number>> = remoteCustomShortcutSteps(shortcut);
-    const label: string = remoteCustomShortcutDisplayName(shortcut, this.shortcutPlatform());
-    const ownerEpoch: number = this.sessionInputOwner.epoch();
-    const transaction: number = ++this.shortcutTransaction;
-    const send: (index: number) => void = (index: number): void => {
-      if (transaction !== this.shortcutTransaction || !this.proCustomShortcuts ||
-          !this.sessionInputOwner.current(ownerEpoch)) { return; }
-      this.sessionInputOwner.runAction((): void => { this.onShortcutTap(steps[index].slice(0), label); });
-      if (index + 1 === steps.length) { this.finishShortcutAction(); }
-    };
-    steps.forEach((_step: Array<number>, index: number): void => {
-      if (index === 0) { send(index); }
-      else { setTimeout((): void => { send(index); }, index * REMOTE_CUSTOM_SHORTCUT_STEP_GAP_MS); }
-    });
-  }
-
   // ============================================================
-  // 样式：深色半透明材质，保持远端画面可辨识。
+  // 样式：和会话侧栏、面板相同的浅色玻璃，键帽是玻璃上的白色小卡片。
   // ============================================================
 
-  private panelBg(): string {
-    return 'rgba(12,17,26,0.76)';
-  }
+  /** Text on the accent fill: white, or dark ink when the user's accent is a pale one. */
+  private onActive(): string { return appUiOnAccentText(this.activeColor()); }
 
   private activeColor(): string {
     return this.emphasisColor.trim().length > 0 ? this.emphasisColor : this.accentColor;
   }
 
-  private panelBorder(): string {
-    return 'rgba(255,255,255,0.10)';
-  }
-
   private keyBg(): string {
-    return 'rgba(255,255,255,0.05)';
+    return this.gt().key;
   }
 
   private keyBorder(): string {
-    return 'rgba(255,255,255,0.08)';
+    return this.gt().hairline;
   }
 
   private modOnceBg(): string {
-    return this.activeColor() + '44';
+    return appUiTint(this.activeColor(), 'CC');
   }
 
   private modOnceBorder(): string {
@@ -452,27 +311,27 @@ export struct RemoteModifierPanel {
   }
 
   private modLockedBg(): string {
-    return this.activeColor() + '66';
+    return this.activeColor();
   }
 
   private modLockedBorder(): string {
-    return this.activeColor() + 'CC';
+    return appUiTint(this.activeColor(), 'CC');
   }
 
   private fnActiveBg(): string {
-    return 'rgba(102,221,122,0.24)';
+    return 'rgba(48,164,108,0.18)';
   }
 
   private fnActiveBorder(): string {
-    return 'rgba(102,221,122,0.45)';
+    return 'rgba(48,164,108,0.50)';
   }
 
   private dangerBg(): string {
-    return 'rgba(255,138,128,0.24)';
+    return 'rgba(229,72,77,0.12)';
   }
 
   private dangerBorder(): string {
-    return 'rgba(255,138,128,0.40)';
+    return 'rgba(229,72,77,0.34)';
   }
 
   private panelWidth(): number {
@@ -496,7 +355,7 @@ export struct RemoteModifierPanel {
     Stack() {
       Text(this.modLabel(mod))
         .fontSize(12)
-        .fontColor(this.isModActive(mod) ? '#FFFFFF' : 'rgba(242,244,247,0.82)')
+        .fontColor(this.isModActive(mod) ? this.onActive() : this.gt().ink)
         .fontWeight(this.isModActive(mod) ? FontWeight.Bold : FontWeight.Normal)
         .height(34)
         .width('100%')
@@ -511,13 +370,13 @@ export struct RemoteModifierPanel {
         })
         .shadow({
           radius: this.isPressed('mod-' + mod) ? 20 : (this.isModLocked(mod) ? 18 : (this.isModActive(mod) ? 14 : 6)),
-          color: this.isPressed('mod-' + mod) ? 'rgba(255,255,255,0.24)' :
-            (this.isModLocked(mod) ? this.activeColor() + '66' :
-              (this.isModActive(mod) ? this.activeColor() + '44' : 'rgba(0,0,0,0.20)')),
+          color: this.isPressed('mod-' + mod) ? 'rgba(0,0,0,0.16)' :
+            (this.isModLocked(mod) ? appUiTint(this.activeColor(), '66') :
+              (this.isModActive(mod) ? appUiTint(this.activeColor(), '44') : 'rgba(0,0,0,0.08)')),
           offsetY: 1
         })
       if (this.isModLocked(mod)) {
-        Text('锁')
+        Text(t('common.remotemodifierpanel.a9e2a2', undefined, '锁', this.i18nRevision))
           .fontSize(7)
           .fontColor('rgba(255,255,255,0.8)')
           .fontWeight(FontWeight.Bold)
@@ -547,6 +406,15 @@ export struct RemoteModifierPanel {
               return;
             }
             hilog.info(DOMAIN, TAG, 'mod tap: ' + mod);
+            const now: number = Date.now();
+            // A second tap right after the one that latched it once keeps it down (双击常驻).
+            if (remoteSoftModifierTapNext(this.getModLatch(mod), this.lastModTapAtMs.get(mod) ?? 0, now) === 'locked') {
+              this.lastModTapAtMs.delete(mod);
+              this.sessionInputOwner.runAction((): void => { this.onLockModifier(mod); });
+              return;
+            }
+            if (this.getModLatch(mod) === 'off') { this.lastModTapAtMs.set(mod, now); }
+            else { this.lastModTapAtMs.delete(mod); }
             this.sessionInputOwner.runAction((): void => { this.onToggleModifier(mod); });
           })
       )
@@ -558,7 +426,7 @@ export struct RemoteModifierPanel {
   FnKey() {
     Text('Fn')
       .fontSize(11)
-      .fontColor(this.fnLayer ? '#DFFFE6' : 'rgba(242,244,247,0.82)')
+      .fontColor(this.fnLayer ? this.gt().good : this.gt().ink)
       .fontWeight(this.fnLayer ? FontWeight.Bold : FontWeight.Normal)
       .height(34)
       .width(38)
@@ -587,12 +455,12 @@ export struct RemoteModifierPanel {
   ActionKey(label: string, keyCode: number) {
     Text(label)
       .fontSize(12)
-      .fontColor(keyCode > 0 ? 'rgba(242,244,247,0.82)' : 'rgba(255,255,255,0.18)')
+      .fontColor(keyCode > 0 ? this.gt().ink : this.gt().faint)
       .height(34).layoutWeight(1)
       .textAlign(TextAlign.Center)
       .borderRadius(10)
-      .backgroundColor(keyCode > 0 ? this.keyBgFor('key-' + label, this.keyBg()) : 'rgba(255,255,255,0.02)')
-      .border({ width: 0.5, color: keyCode > 0 ? this.keyBorderFor('key-' + label, this.keyBorder()) : 'rgba(255,255,255,0.04)' })
+      .backgroundColor(keyCode > 0 ? this.keyBgFor('key-' + label, this.keyBg()) : this.gt().subtle)
+      .border({ width: 0.5, color: keyCode > 0 ? this.keyBorderFor('key-' + label, this.keyBorder()) : this.gt().hairline })
       .margin({ left: 3, right: 3 })
       .scale({ x: this.isPressed('key-' + label) ? 0.96 : 1, y: this.isPressed('key-' + label) ? 0.96 : 1 })
       .animation({ duration: 80, curve: Curve.EaseOut })
@@ -616,12 +484,12 @@ export struct RemoteModifierPanel {
   EnterKey() {
     Text('Enter')
       .fontSize(12)
-      .fontColor('#FFFFFF')
+      .fontColor(this.onActive())
       .fontWeight(FontWeight.Medium)
       .height(34).layoutWeight(1)
       .textAlign(TextAlign.Center)
       .borderRadius(10)
-      .backgroundColor(this.keyBgFor('key-Enter', this.activeColor() + '99'))
+      .backgroundColor(this.keyBgFor('key-Enter', this.activeColor()))
       .border({ width: 1, color: this.keyBorderFor('key-Enter', this.activeColor()) })
       .margin({ left: 3, right: 3 })
       .scale({ x: this.isPressed('key-Enter') ? 0.96 : 1, y: this.isPressed('key-Enter') ? 0.96 : 1 })
@@ -640,14 +508,14 @@ export struct RemoteModifierPanel {
   ShortcutBtn(label: string, keyCodes: number[]) {
     Text(label)
       .fontSize(11)
-      .fontColor('rgba(255,255,255,0.84)')
+      .fontColor(this.gt().ink)
       .fontWeight(FontWeight.Medium)
       .height(34)
       .width('100%')
       .textAlign(TextAlign.Center)
       .borderRadius(10)
-      .backgroundColor(this.keyBgFor('shortcut-' + label, 'rgba(255,255,255,0.06)'))
-      .border({ width: 0.5, color: this.keyBorderFor('shortcut-' + label, 'rgba(255,255,255,0.10)') })
+      .backgroundColor(this.keyBgFor('shortcut-' + label, this.gt().key))
+      .border({ width: 0.5, color: this.keyBorderFor('shortcut-' + label, this.gt().hairline) })
       .scale({ x: this.isPressed('shortcut-' + label) ? 0.96 : 1, y: this.isPressed('shortcut-' + label) ? 0.96 : 1 })
       .animation({ duration: 80, curve: Curve.EaseOut })
       .onTouch((event: TouchEvent): void => {
@@ -667,11 +535,11 @@ export struct RemoteModifierPanel {
       Column({ space: 2 }) {
         Text(item.label)
           .fontSize(11).fontWeight(FontWeight.Medium)
-          .fontColor(item.dangerous ? '#FFD4D0' : 'rgba(255,255,255,0.90)')
+          .fontColor(item.dangerous ? this.gt().dangerInk : this.gt().ink)
           .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
         Text(item.chord)
           .fontSize(9)
-          .fontColor(item.dangerous ? 'rgba(255,180,172,0.82)' : 'rgba(255,255,255,0.54)')
+          .fontColor(item.dangerous ? this.gt().dangerInk : this.gt().ink2)
           .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
       }.width('100%').justifyContent(FlexAlign.Center)
     }
@@ -680,7 +548,7 @@ export struct RemoteModifierPanel {
     .backgroundColor(item.dangerous ? this.dangerBg() : this.keyBg())
     .border({ width: item.dangerous ? 1 : 0.5,
       color: item.dangerous ? this.dangerBorder() : this.keyBorder() })
-    .accessibilityText(item.label + '，' + item.chord)
+    .accessibilityText(item.label + t('common.punct.comma_sep', undefined, '，', this.i18nRevision) + item.chord)
     .onClick((): void => {
       this.sessionInputOwner.runAction((): void => { this.onShortcutTap(item.keyCodes.slice(0), item.chord); });
       this.finishShortcutAction();
@@ -691,42 +559,41 @@ export struct RemoteModifierPanel {
   PlatformChoice(platform: RemoteShortcutPlatform, label: string) {
     Button(label)
       .height(34).layoutWeight(1).fontSize(11)
-      .fontColor(this.shortcutPlatform() === platform ? '#FFFFFF' : 'rgba(255,255,255,0.62)')
+      .fontColor(this.shortcutPlatform() === platform ? this.onActive() : this.gt().ink2)
       .backgroundColor(this.shortcutPlatform() === platform ?
-        this.activeColor() : 'rgba(255,255,255,0.04)')
+        this.activeColor() : this.gt().subtle)
       .borderRadius(9)
       .onClick((): void => { this.selectShortcutPlatform(platform); })
-      .accessibilityText('切换到 ' + label + ' 快捷键')
+      .accessibilityText(t('common.remotemodifierpanel.994f9c', undefined, '切换到 ', this.i18nRevision) + label + t('common.remotemodifierpanel.628ad6', undefined, ' 快捷键', this.i18nRevision))
   }
 
   @Builder
   SectionChoice(section: string, label: string) {
     Text(label)
       .height(32).layoutWeight(1).fontSize(10).textAlign(TextAlign.Center)
-      .fontColor(this.panelSection === section ? '#FFFFFF' : 'rgba(255,255,255,0.56)')
+      .fontColor(this.panelSection === section ? this.onActive() : this.gt().ink2)
       .fontWeight(this.panelSection === section ? FontWeight.Bold : FontWeight.Normal)
       .borderRadius(9)
       .backgroundColor(this.panelSection === section ?
-        this.activeColor() + '88' : 'rgba(255,255,255,0.03)')
+        this.activeColor() : this.gt().subtle)
       .onClick((): void => {
         if (section !== 'functions' || this.functionKeysVisible) {
           this.panelSection = section;
-          if (section !== 'custom') { this.closeCustomShortcutEditor(); }
         }
       })
       .opacity(section === 'functions' && !this.functionKeysVisible ? 0.38 : 1)
       .accessibilityText(section === 'functions' && !this.functionKeysVisible ?
-        '功能键页已在设置中隐藏' : label)
+        t('common.remotemodifierpanel.6c0d2b', undefined, '功能键页已在设置中隐藏', this.i18nRevision) : label)
   }
 
   @Builder
   ShortcutCategoryChoice(category: RemoteShortcutCategory) {
     Text(remoteShortcutCategoryLabel(category))
-      .fontSize(9).fontColor(this.shortcutCategory === category ? '#FFFFFF' : 'rgba(255,255,255,0.50)')
+      .fontSize(9).fontColor(this.shortcutCategory === category ? this.onActive() : this.gt().ink2)
       .height(28).padding({ left: 10, right: 10 }).textAlign(TextAlign.Center)
       .borderRadius(8)
       .backgroundColor(this.shortcutCategory === category ?
-        this.activeColor() + '66' : 'rgba(255,255,255,0.03)')
+        this.activeColor() : this.gt().subtle)
       .onClick((): void => { this.shortcutCategory = category; })
   }
 
@@ -735,7 +602,7 @@ export struct RemoteModifierPanel {
   DangerShortcut() {
     Text('Ctrl + Alt + Del')
       .fontSize(11)
-      .fontColor('#FFFFFF')
+      .fontColor(this.gt().dangerInk)
       .fontWeight(FontWeight.Bold)
       .height(34)
       .width('100%')
@@ -758,201 +625,21 @@ export struct RemoteModifierPanel {
   }
 
   @Builder
-  CustomModifierChoice(label: string, keyCode: number) {
-    Text(label)
-      .fontSize(11)
-      .fontColor(this.customModifierActive(keyCode) ? '#FFFFFF' : 'rgba(255,255,255,0.68)')
-      .fontWeight(this.customModifierActive(keyCode) ? FontWeight.Bold : FontWeight.Normal)
-      .height(32).layoutWeight(1)
-      .textAlign(TextAlign.Center)
-      .borderRadius(9)
-      .backgroundColor(this.customModifierActive(keyCode) ? this.activeColor() + '88' : this.keyBg())
-      .border({ width: 1, color: this.customModifierActive(keyCode) ?
-        this.activeColor() : this.keyBorder() })
-      .margin({ left: 2, right: 2 })
-      .onClick((): void => { this.toggleCustomModifier(keyCode); })
-  }
-
-  @Builder
-  CustomGroupChoice(group: RemoteCustomShortcutKeyGroup) {
-    Text(this.customGroupLabel(group))
-      .fontSize(10)
-      .fontColor(this.customKeyGroup === group ? '#FFFFFF' : 'rgba(255,255,255,0.55)')
-      .height(28).layoutWeight(1)
-      .textAlign(TextAlign.Center)
-      .borderRadius(8)
-      .backgroundColor(this.customKeyGroup === group ? this.activeColor() + '66' : 'rgba(255,255,255,0.03)')
-      .margin({ left: 2, right: 2 })
-      .onClick((): void => {
-        this.customKeyGroup = group;
-        const options: Array<RemoteCustomShortcutKeyOption> =
-          remoteCustomShortcutKeyOptions(group, this.shortcutPlatform());
-        if (options.length > 0) { this.customActionKeyCode = options[0].keyCode; }
-      })
-  }
-
-  @Builder
-  CustomActionChoice(option: RemoteCustomShortcutKeyOption) {
-    Text(option.label)
-      .fontSize(10)
-      .fontColor(this.customActionKeyCode === option.keyCode ? '#FFFFFF' : 'rgba(255,255,255,0.72)')
-      .height(28).width('100%')
-      .textAlign(TextAlign.Center)
-      .borderRadius(8)
-      .backgroundColor(this.customActionKeyCode === option.keyCode ?
-        this.activeColor() + '88' : this.keyBg())
-      .border({ width: 0.5, color: this.customActionKeyCode === option.keyCode ?
-        this.activeColor() : this.keyBorder() })
-      .onClick((): void => { this.customActionKeyCode = option.keyCode; })
-  }
-
-  @Builder
-  CustomShortcutStrip() {
-    Column() {
-      Row() {
-        Text('自定义组合键')
-          .fontSize(10).fontColor('rgba(255,255,255,0.58)')
-        Blank()
-        Text('＋ 新建')
-          .fontSize(10).fontColor(this.activeColor())
-          .padding({ left: 8, right: 4, top: 4, bottom: 4 })
-          .onClick((): void => { this.beginCustomShortcutEditor(); })
-      }.width('100%').margin({ top: 8, bottom: 4 })
-      if (this.visibleCustomShortcuts().length === 0) {
-        Text(this.customShortcuts.length === 0 ? '可保存最多 32 个组合键，所有图形远程协议共用' :
-          '当前平台没有可用的已保存组合键；F21–F24 仅支持 Windows')
-          .fontSize(9).fontColor('rgba(255,255,255,0.35)')
-          .height(34).width('100%').textAlign(TextAlign.Center)
-          .backgroundColor('rgba(255,255,255,0.025)').borderRadius(8)
-      } else {
-        Scroll() {
-          Row({ space: 6 }) {
-            ForEach(this.visibleCustomShortcuts(), (shortcut: RemoteCustomShortcut): void => {
-              Row() {
-                Text(remoteCustomShortcutDisplayName(shortcut, this.shortcutPlatform()))
-                  .fontSize(10).fontColor('rgba(255,255,255,0.86)')
-                  .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
-                  .layoutWeight(1)
-                  .onClick((): void => {
-                    this.sendCustomShortcut(shortcut);
-                  })
-                // Named or multi-step entries are edited in 设置, where the full editor lives.
-                if (remoteCustomShortcutSteps(shortcut).length === 1 && (shortcut.name ?? '').length === 0) {
-                  Text('✎')
-                    .fontSize(10).fontColor(this.activeColor())
-                    .padding({ left: 6, right: 5, top: 7, bottom: 7 })
-                    .onClick((): void => { this.beginCustomShortcutEditor(shortcut); })
-                }
-                Text('×')
-                  .fontSize(12).fontColor('rgba(255,138,128,0.86)')
-                  .padding({ left: 4, right: 6, top: 6, bottom: 6 })
-                  .onClick((): void => { this.onDeleteCustomShortcut(shortcut.id); })
-              }
-              .width(150).height(36)
-              .padding({ left: 8 })
-              .borderRadius(9)
-              .backgroundColor('rgba(255,255,255,0.05)')
-              .border({ width: 0.5, color: this.keyBorder() })
-            }, (shortcut: RemoteCustomShortcut): string => shortcut.id)
-          }
-        }
-        .width('100%').height(40)
-        .scrollable(ScrollDirection.Horizontal).scrollBar(BarState.Off)
-      }
-    }.width('100%')
-  }
-
-  @Builder
-  CustomShortcutEditor() {
-    Column() {
-      Row() {
-        Text(this.customEditingId.length > 0 ? '编辑组合键' : '新建组合键')
-          .fontSize(11).fontWeight(FontWeight.Medium).fontColor('#FFFFFF')
-        Blank()
-        Text('取消').fontSize(10).fontColor('rgba(255,255,255,0.55)')
-          .padding({ left: 8, right: 4, top: 4, bottom: 4 })
-          .onClick((): void => { this.closeCustomShortcutEditor(); })
-      }.width('100%').margin({ bottom: 7 })
-      Text('1. 选择一个或多个修饰键')
-        .fontSize(9).fontColor('rgba(255,255,255,0.42)').width('100%')
-      Row() {
-        if (this.shortcutPlatform() === 'macos') {
-          this.CustomModifierChoice('Cmd', 2076)
-          this.CustomModifierChoice('Option', 2045)
-          this.CustomModifierChoice('Shift', 2047)
-          this.CustomModifierChoice('Control', 2072)
-        } else {
-          this.CustomModifierChoice('Ctrl', 2072)
-          this.CustomModifierChoice('Alt', 2045)
-          this.CustomModifierChoice('Shift', 2047)
-          this.CustomModifierChoice('Win', 2076)
-        }
-      }.width('100%').margin({ top: 4, bottom: 7 })
-      Text('2. 选择一个主键')
-        .fontSize(9).fontColor('rgba(255,255,255,0.42)').width('100%')
-      Row() {
-        this.CustomGroupChoice('letters')
-        this.CustomGroupChoice('digits')
-        this.CustomGroupChoice('symbols')
-        this.CustomGroupChoice('functions')
-        this.CustomGroupChoice('directions')
-        this.CustomGroupChoice('navigation')
-      }.width('100%').margin({ top: 4, bottom: 3 })
-      Row() {
-        this.CustomGroupChoice('system')
-        this.CustomGroupChoice('numpad')
-      }.width('100%').margin({ bottom: 5 })
-      Column({ space: 4 }) {
-        ForEach(this.customActionRows(), (row: Array<RemoteCustomShortcutKeyOption>): void => {
-          Row({ space: 4 }) {
-            ForEach(row, (option: RemoteCustomShortcutKeyOption): void => {
-              Column() { this.CustomActionChoice(option) }.layoutWeight(1)
-            }, (option: RemoteCustomShortcutKeyOption): string => option.keyCode.toString())
-            if (row.length < 5) { Blank().height(28).layoutWeight(1) }
-            if (row.length < 4) { Blank().height(28).layoutWeight(1) }
-            if (row.length < 3) { Blank().height(28).layoutWeight(1) }
-            if (row.length < 2) { Blank().height(28).layoutWeight(1) }
-          }.width('100%')
-        })
-      }.width('100%')
-      Row() {
-        Text(remoteCustomShortcutLabelForPlatform(
-          this.customDraftKeyCodes(), this.shortcutPlatform()) || '请至少选择一个修饰键')
-          .fontSize(10)
-          .fontColor(remoteCustomShortcutLabel(this.customDraftKeyCodes()).length > 0 ?
-            '#FFFFFF' : 'rgba(255,138,128,0.72)')
-          .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
-          .layoutWeight(1)
-        Text('保存')
-          .fontSize(11).fontWeight(FontWeight.Bold)
-          .fontColor(remoteCustomShortcutLabel(this.customDraftKeyCodes()).length > 0 ?
-            '#FFFFFF' : 'rgba(255,255,255,0.28)')
-          .padding({ left: 14, right: 14, top: 8, bottom: 8 })
-          .borderRadius(9)
-          .backgroundColor(remoteCustomShortcutLabel(this.customDraftKeyCodes()).length > 0 ?
-            this.activeColor() : 'rgba(255,255,255,0.05)')
-          .enabled(remoteCustomShortcutLabel(this.customDraftKeyCodes()).length > 0)
-          .onClick((): void => { this.saveCustomShortcutEditor(); })
-      }.width('100%').margin({ top: 7 })
-    }.width('100%')
-  }
-
-  @Builder
   PanelDragArea(label: string, shortcut: boolean) {
     Row() {
       Text(label)
         .fontSize(13)
-        .fontColor('#E6E6E6')
+        .fontColor(this.gt().ink)
         .fontWeight(FontWeight.Medium)
       Blank()
       Text('⋮⋮')
         .fontSize(12)
-        .fontColor('rgba(255,255,255,0.32)')
+        .fontColor(this.gt().soft)
     }
     .height(44)
     .layoutWeight(1)
     .padding({ left: 6, right: 8 })
-    .accessibilityText(label + '，按住并拖动可移动面板')
+    .accessibilityText(label + t('common.remotemodifierpanel.5827f0', undefined, '，按住并拖动可移动面板', this.i18nRevision))
     .hitTestBehavior(HitTestMode.BLOCK_HIERARCHY)
     .priorityGesture(
       PanGesture({ direction: PanDirection.All, fingers: 1, distance: 3 })
@@ -1033,10 +720,12 @@ export struct RemoteModifierPanel {
   @Builder
   ShortcutLibrary() {
     Column() {
-      Row({ space: 6 }) {
-        this.PlatformChoice('windows', 'Windows · Ctrl')
-        this.PlatformChoice('macos', 'macOS · Cmd')
-      }.width('100%').margin({ bottom: 7 })
+      if (!this.shortcutPlatformFixed) {
+        Row({ space: 6 }) {
+          this.PlatformChoice('windows', 'Windows · Ctrl')
+          this.PlatformChoice('macos', 'macOS · Cmd')
+        }.width('100%').margin({ bottom: 7 })
+      }
       Scroll() {
         Row({ space: 5 }) {
           ForEach(remoteShortcutCategories(), (category: RemoteShortcutCategory): void => {
@@ -1114,7 +803,7 @@ export struct RemoteModifierPanel {
           this.ActionKey('Pause', RemoteModifierPanel.KEY_BREAK)
         }.width('100%')
         Row() {
-          this.ActionKey('⌫ 退格', RemoteModifierPanel.KEY_BACKSPACE)
+          this.ActionKey(t('common.remotemodifierpanel.2ee245', undefined, '⌫ 退格', this.i18nRevision), RemoteModifierPanel.KEY_BACKSPACE)
           this.ActionKey('Space', RemoteModifierPanel.KEY_SPACE)
           this.ActionKey('Caps', RemoteModifierPanel.KEY_CAPS_LOCK)
           this.ActionKey('Scroll', RemoteModifierPanel.KEY_SCROLL_LOCK)
@@ -1144,35 +833,19 @@ export struct RemoteModifierPanel {
     }.width('100%').padding({ top: 8, bottom: 8 })
   }
 
-  @Builder
-  CustomShortcutLibrary() {
-    if (!this.customizationEnabled) {
-      Text('当前协议暂不支持保存自定义组合键')
-        .width('100%').height(120).textAlign(TextAlign.Center)
-        .fontSize(11).fontColor('rgba(255,255,255,0.48)')
-    } else if (this.customEditorVisible) {
-      this.CustomShortcutEditor()
-    } else {
-      this.CustomShortcutStrip()
-      Text('自定义组合键按当前 ' + this.shortcutPlatformLabel() + ' 模式显示；Cmd 与 Win 使用同一远端 Meta 键。')
-        .fontSize(9).fontColor('rgba(255,255,255,0.40)').width('100%')
-        .margin({ top: 10 })
-    }
-  }
-
   build() {
     Column() {
       if (this.visible || this.prepareOnly || this.shortcutVisible) {
         Column() {
           Row() {
-            this.PanelDragArea('组合键与功能键', this.shortcutVisible && !this.visible)
+            this.PanelDragArea(t('common.remotemodifierpanel.cdb784', undefined, '组合键与功能键', this.i18nRevision), this.shortcutVisible && !this.visible)
             Button() {
-              SymbolGlyph($r('sys.symbol.xmark')).fontSize(18).fontColor(['#FFFFFF'])
+              SymbolGlyph($r('sys.symbol.xmark')).fontSize(13).fontColor([this.gt().ink2])
             }
-            .width(44).height(44).padding(0).borderRadius(12)
-            .backgroundColor('rgba(255,255,255,0.08)')
+            .width(30).height(30).padding(0).borderRadius(15).margin({ left: 7, right: 3 })
+            .backgroundColor(this.gt().track)
             .onClick((): void => { this.closeUnifiedPanel(); })
-            .accessibilityText('关闭组合键与功能键面板')
+            .accessibilityText(t('common.remotemodifierpanel.beb66a', undefined, '关闭组合键与功能键面板', this.i18nRevision))
           }.width('100%').margin({ bottom: 4 })
 
           Scroll() {
@@ -1195,37 +868,33 @@ export struct RemoteModifierPanel {
               Row() {
                 this.ActionKey('Esc', RemoteModifierPanel.KEY_ESC)
                 this.ActionKey('Tab', RemoteModifierPanel.KEY_TAB)
-                this.ActionKey('⌫ 退格', RemoteModifierPanel.KEY_BACKSPACE)
+                this.ActionKey(t('common.remotemodifierpanel.2ee245', undefined, '⌫ 退格', this.i18nRevision), RemoteModifierPanel.KEY_BACKSPACE)
                 this.EnterKey()
               }.width('100%').justifyContent(FlexAlign.SpaceEvenly).margin({ top: 6 })
 
               Row({ space: 5 }) {
-                this.SectionChoice('shortcuts', '快捷键')
-                this.SectionChoice('functions', '功能键')
-                this.SectionChoice('directions', '方向键')
-                if (this.proCustomShortcuts) {
-                  this.SectionChoice('custom', '自定义')
-                }
+                this.SectionChoice('shortcuts', t('common.remotemodifierpanel.31e331', undefined, '快捷键', this.i18nRevision))
+                this.SectionChoice('functions', t('common.remotemodifierpanel.4e5202', undefined, '功能键', this.i18nRevision))
+                this.SectionChoice('directions', t('common.remotemodifierpanel.092aaa', undefined, '方向键', this.i18nRevision))
               }.width('100%').margin({ top: 9, bottom: 8 })
 
               if (this.panelSection === 'functions' && this.functionKeysVisible) {
                 this.FunctionKeyLibrary()
               } else if (this.panelSection === 'directions') {
                 this.DirectionKeyLibrary()
-              } else if (this.panelSection === 'custom' && this.proCustomShortcuts) {
-                this.CustomShortcutLibrary()
               } else {
                 this.ShortcutLibrary()
               }
             }.width('100%').padding({ bottom: 14 })
           }
-          .width('100%').layoutWeight(1).scrollable(ScrollDirection.Vertical)
+          .width('100%').layoutWeight(1).scrollable(ScrollDirection.Vertical).fadingEdge(true, sessionEdgeFade())
           .scrollBar(BarState.Auto).edgeEffect(EdgeEffect.Spring)
         }
-        .width(this.panelWidth()).height(this.panelHeight()).padding(10).borderRadius(16)
-        .backgroundColor(this.panelBg()).border({ width: 1, color: this.panelBorder() })
-        .backdropBlur(22)
-        .shadow({ radius: 22, color: 'rgba(0,0,0,0.42)', offsetY: 7 })
+        .width(this.panelWidth()).height(this.panelHeight()).padding(10).borderRadius(22)
+        .backgroundEffect(this.gt().effect)
+        .linearGradient(this.gt().sheen)
+        .border(this.gt().rim)
+        .shadow(this.gt().shadow)
         .transition(TransitionEffect.OPACITY.combine(TransitionEffect.translate({
           x: this.attachSide === 'right' ? 48 : -48, y: 0
         })).animation({ duration: 180, curve: Curve.EaseOut }))

@@ -17,9 +17,11 @@
 #include <memory>
 #include <utility>
 #include "phone_frame_receipt.h"
+#include "presentation_geometry_policy.h"
 
 using SoftwareDecoderFrameCallback = std::function<int(const uint8_t* data, size_t size,
-    int width, int height, int stride, const Render::PhoneDecodedFramePtr& phoneFrame)>;
+    int width, int height, int stride, const Render::PhoneDecodedFramePtr& phoneFrame,
+    Render::PresentationGeometrySize decodedSize)>;
 
 class SoftwareDecoderFrameCallbackGate {
 public:
@@ -41,7 +43,8 @@ public:
     }
 
     int Invoke(const uint8_t* data, size_t size, int width, int height, int stride,
-               const Render::PhoneDecodedFramePtr& phoneFrame = {}) {
+               const Render::PhoneDecodedFramePtr& phoneFrame = {},
+               Render::PresentationGeometrySize decodedSize = {0, 0}) {
         const std::shared_ptr<State> state = state_;
         SoftwareDecoderFrameCallback callback;
         {
@@ -55,7 +58,7 @@ public:
 
         int result = 0;
         try {
-            result = callback(data, size, width, height, stride, phoneFrame);
+            result = callback(data, size, width, height, stride, phoneFrame, decodedSize);
         } catch (...) {
             FinishInvocation(state);
             // Frame callbacks run on the software decoder worker. Do not let

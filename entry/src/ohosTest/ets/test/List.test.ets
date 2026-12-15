@@ -18,6 +18,8 @@ import safeLoggerTest from './SafeLogger.test';
 import rustDeskHostConfigPolicyTest from './RustDeskHostConfigPolicy.test';
 import rustDeskRelayHealthPolicyTest from './RustDeskRelayHealthPolicy.test';
 import backgroundVideoPrewarmPolicyTest from './BackgroundVideoPrewarmPolicy.test';
+import microphoneRedirectTest from './MicrophoneRedirect.test';
+import rustDeskPeerInteractionTest from './RustDeskPeerInteraction.test';
 import remoteImeSessionPolicyTest from './RemoteImeSessionPolicy.test';
 import remoteImeCommandQueueTest from './RemoteImeCommandQueue.test';
 import remoteImmersivePolicyTest from './RemoteImmersivePolicy.test';
@@ -83,6 +85,8 @@ import remoteSessionServiceLeasePolicyTest from '../../../test/RemoteSessionServ
 import moonlightNetworkHandlePolicyTest from '../../../test/MoonlightNetworkHandlePolicy.test';
 import moonlightLanDiscoveryServiceTest from '../../../test/MoonlightLanDiscoveryService.test';
 import sshSettingsPolicyDeviceTest from './SshSettingsPolicy.test';
+import sshFileChannelPolicyTest from './SshFileChannelPolicy.test';
+import vncRsaAesTrustPolicyTest from './VncRsaAesTrustPolicy.test';
 // Every entry/src/test suite runs here through the shared unit-test list, so
 // each one is also compiled in strict ArkTS by ohosTest@OhosTestCompileArkTS.
 import localUnitTestSuite from '../../../test/List.test';
@@ -302,6 +306,8 @@ export default function testsuite() {
   rustDeskHostConfigPolicyTest();
   rustDeskRelayHealthPolicyTest();
   backgroundVideoPrewarmPolicyTest();
+  microphoneRedirectTest();
+  rustDeskPeerInteractionTest();
   remoteImeSessionPolicyTest();
   remoteImeCommandQueueTest();
   remoteImmersivePolicyTest();
@@ -329,5 +335,7 @@ export default function testsuite() {
   totpBrandResourceIntegrationTest();
   nativeCallbackEntryIntegrationTest();
   sshSettingsPolicyDeviceTest();
+  sshFileChannelPolicyTest();
+  vncRsaAesTrustPolicyTest();
   localUnitTestSuite();
 }

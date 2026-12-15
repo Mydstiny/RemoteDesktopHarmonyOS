@@ -11,6 +11,7 @@
 #include <mutex>
 #include <stdexcept>
 #include <thread>
+#include <vector>
 
 namespace {
 
@@ -1084,6 +1085,244 @@ RDP_TEST_CASE(moonlight_common_c_adapter_maps_failure_for_each_exact_stage) {
     }
 }
 
+static MoonlightCommonCRequest requiredEncryptionRequest(std::uint64_t now, std::uint64_t sessionId) {
+    auto request = makeRequest(now, sessionId);
+    auto& offer = *request.streamConfig.offer;
+    offer.encryptionPolicy = MoonlightStreamEncryptionPolicy::Required;
+    offer.requiredEncryptionStreams =
+        MoonlightStreamEncryptAudio | MoonlightStreamEncryptVideo;
+    offer.candidateEncryptionStreams =
+        MoonlightStreamEncryptAudio | MoonlightStreamEncryptVideo;
+    return request;
+}
+
+RDP_TEST_CASE(moonlight_common_c_adapter_required_encryption_fails_closed_after_rtsp) {
+    // Host enabled only video, host enabled nothing, driver cannot report: all stop at the RTSP stage before any
+    // media stream is set up, and only full proof lets the connection run.
+    struct Case {
+        bool reports;
+        std::uint32_t enabled;
+        bool runs;
+    };
+    const Case cases[] = {
+        {true, MoonlightStreamEncryptVideo, false},
+        {true, 0U, false},
+        {false, 0U, false},
+        {true, MoonlightStreamEncryptAudio | MoonlightStreamEncryptVideo, true},
+    };
+    std::uint64_t sessionId = 880U;
+    for (const auto& item : cases) {
+        auto owner = MoonlightSessionOwner::createForTesting();
+        auto media = std::make_shared<FakeMediaPort>();
+        auto clock = std::make_shared<std::atomic<std::uint64_t>>(8800U + sessionId);
+        std::atomic<bool> rtspRefused {false};
+        std::atomic<int> wireFlags {-1};
+        MoonlightCommonCTestDriver driver {
+            [&]() {
+                const auto wire = MoonlightCommonCTestHarness::wireSnapshot();
+                wireFlags.store(wire.has_value() ? wire->encryptionFlags : -1);
+                for (std::int32_t stage = 1; stage <= 4; ++stage) {
+                    if (!MoonlightCommonCTestHarness::stageStarting(stage)) { return -1; }
+                    if (!MoonlightCommonCTestHarness::stageComplete(stage)) {
+                        rtspRefused.store(stage == 4);
+                        // Real common-c keeps going; the next callbacks must all be refused.
+                        (void)MoonlightCommonCTestHarness::stageStarting(5);
+                        return -1;
+                    }
+                }
+                for (std::int32_t stage = 5; stage <= 11; ++stage) {
+                    if (!MoonlightCommonCTestHarness::stageStarting(stage)) { return -1; }
+                    if (stage == 9 &&
+                        (MoonlightCommonCTestHarness::videoSetup(
+                             MoonlightCommonCTestHarness::videoFormatForProfile(h264Profile()),
+                             1920, 1080, 60) != 0 ||
+                         !MoonlightCommonCTestHarness::videoStart())) { return -1; }
+                    if (stage == 10) {
+                        const auto current = MoonlightCommonCTestHarness::wireSnapshot();
+                        if (!current.has_value() ||
+                            MoonlightCommonCTestHarness::audioInit(
+                                current->audioConfiguration,
+                                opusForLayout(MoonlightStreamAudioLayout::Stereo)) != 0 ||
+                            !MoonlightCommonCTestHarness::audioStart()) { return -1; }
+                    }
+                    if (!MoonlightCommonCTestHarness::stageComplete(stage)) { return -1; }
+                }
+                return MoonlightCommonCTestHarness::connectionStarted() ? 0 : -1;
+            },
+            []() {},
+            [&]() {
+                (void)MoonlightCommonCTestHarness::videoStop();
+                (void)MoonlightCommonCTestHarness::audioStop();
+                (void)MoonlightCommonCTestHarness::videoCleanup();
+                (void)MoonlightCommonCTestHarness::audioCleanup();
+            }};
+        if (item.reports) {
+            const auto enabled = item.enabled;
+            driver.negotiatedTransport = [enabled](MoonlightCommonCNegotiatedTransport& out) {
+                out.encryptionStreams = enabled;
+                return true;
+            };
+        }
+        auto adapter = makeAdapter(*owner, std::move(driver), media, clock);
+        const auto accepted = adapter->start(requiredEncryptionRequest(clock->load(), sessionId++));
+        RDP_ASSERT_EQ(accepted.status, MoonlightCommonCStartStatus::Accepted);
+        if (item.runs) {
+            RDP_ASSERT(owner->waitForPhase(accepted.key, MoonlightSessionPhase::Running, 1s));
+            RDP_ASSERT_EQ(wireFlags.load(), static_cast<int>(
+                MoonlightStreamEncryptAudio | MoonlightStreamEncryptVideo));
+            RDP_ASSERT(!rtspRefused.load());
+            RDP_ASSERT_EQ(media->videoSetups(), static_cast<std::size_t>(1));
+            RDP_ASSERT_EQ(adapter->stop(accepted.key, 1s), MoonlightStopStatus::Stopped);
+            continue;
+        }
+        RDP_ASSERT(owner->waitForPhase(accepted.key, MoonlightSessionPhase::Stopped, 1s));
+        RDP_ASSERT_EQ(wireFlags.load(), static_cast<int>(
+            MoonlightStreamEncryptAudio | MoonlightStreamEncryptVideo));
+        RDP_ASSERT(rtspRefused.load());
+        RDP_ASSERT_EQ(media->videoSetups(), static_cast<std::size_t>(0));
+        RDP_ASSERT_EQ(media->audioSetups(), static_cast<std::size_t>(0));
+        const auto snapshot = adapter->snapshot(accepted.key);
+        RDP_ASSERT_EQ(snapshot.terminalCode, MoonlightCommonCCode::EncryptionRequiredUnavailable);
+        RDP_ASSERT(!snapshot.protocolViolation);
+    }
+}
+
+RDP_TEST_CASE(moonlight_common_c_adapter_declares_direct_submit_and_rfi_per_offered_codec) {
+    struct Case {
+        std::vector<MoonlightStreamCodec> codecs;
+        std::int32_t expected;
+    };
+    // CAPABILITY_DIRECT_SUBMIT 0x1, RFI_AVC 0x2, RFI_HEVC 0x4, RFI_AV1 0x40 (Limelight.h).
+    const Case cases[] = {
+        {{MoonlightStreamCodec::H264}, 0x1},
+        {{MoonlightStreamCodec::Hevc}, 0x1 | 0x4},
+        {{MoonlightStreamCodec::Av1}, 0x1 | 0x40},
+        {{MoonlightStreamCodec::H264, MoonlightStreamCodec::Hevc, MoonlightStreamCodec::Av1},
+         0x1 | 0x4 | 0x40},
+    };
+    std::uint64_t sessionId = 900U;
+    for (const auto& item : cases) {
+        auto owner = MoonlightSessionOwner::createForTesting();
+        auto media = std::make_shared<FakeMediaPort>();
+        auto clock = std::make_shared<std::atomic<std::uint64_t>>(9000U + sessionId);
+        std::atomic<int> capabilities {-1};
+        MoonlightCommonCTestDriver driver {
+            [&]() {
+                const auto wire = MoonlightCommonCTestHarness::wireSnapshot();
+                capabilities.store(wire.has_value() ? wire->videoCapabilities : -1);
+                return -1;
+            }, []() {}, []() {}};
+        auto adapter = makeAdapter(*owner, std::move(driver), media, clock);
+        auto request = makeRequest(clock->load(), sessionId++);
+        auto& offered = request.streamConfig.offer->offeredCodecs;
+        std::vector<MoonlightOfferedCodec> kept;
+        for (const auto& codec : offered) {
+            if (std::find(item.codecs.begin(), item.codecs.end(), codec.codec) != item.codecs.end()) {
+                kept.push_back(codec);
+            }
+        }
+        kept.front().preferred = true;
+        for (std::size_t index = 1U; index < kept.size(); ++index) { kept[index].preferred = false; }
+        offered = kept;
+        request.server.codecProfiles.clear();
+        for (const auto& codec : kept) {
+            request.server.codecProfiles.push_back({codec.codec, codec.bitDepth, codec.chroma});
+        }
+        const auto accepted = adapter->start(std::move(request));
+        RDP_ASSERT_EQ(accepted.status, MoonlightCommonCStartStatus::Accepted);
+        RDP_ASSERT(owner->waitForPhase(accepted.key, MoonlightSessionPhase::Failed, 1s));
+        RDP_ASSERT_EQ(capabilities.load(), item.expected);
+    }
+}
+
+RDP_TEST_CASE(moonlight_common_c_adapter_hands_rtsp_ports_to_the_route_before_media) {
+    for (const bool routeOpens : {true, false}) {
+        for (const bool reports : {true, false}) {
+            auto owner = MoonlightSessionOwner::createForTesting();
+            auto media = std::make_shared<FakeMediaPort>();
+            auto clock = std::make_shared<std::atomic<std::uint64_t>>(9300U);
+            std::mutex seenMutex;
+            std::vector<MoonlightCommonCNegotiatedTransport> seen;
+            std::atomic<std::size_t> videoSetupsAtHook {99U};
+            MoonlightCommonCTestDriver driver {
+                [&]() { return driveStagesWithNegotiation() ? 0 : -1; },
+                []() {},
+                [&]() {
+                    (void)MoonlightCommonCTestHarness::videoStop();
+                    (void)MoonlightCommonCTestHarness::audioStop();
+                    (void)MoonlightCommonCTestHarness::videoCleanup();
+                    (void)MoonlightCommonCTestHarness::audioCleanup();
+                }};
+            if (reports) {
+                driver.negotiatedTransport = [](MoonlightCommonCNegotiatedTransport& out) {
+                    out.rtspPort = 50021U;
+                    out.controlPort = 50010U;
+                    out.videoPort = 50009U;
+                    out.audioPort = 50011U;
+                    return true;
+                };
+            }
+            auto adapter = makeAdapter(*owner, std::move(driver), media, clock);
+            auto request = makeRequest(clock->load(), routeOpens ? (reports ? 931U : 932U) : (reports ? 933U : 934U));
+            request.transportNegotiated = [&](const MoonlightCommonCNegotiatedTransport& value) {
+                std::lock_guard<std::mutex> lock(seenMutex);
+                seen.push_back(value);
+                videoSetupsAtHook.store(media->videoSetups());
+                return routeOpens;
+            };
+            const auto accepted = adapter->start(std::move(request));
+            RDP_ASSERT_EQ(accepted.status, MoonlightCommonCStartStatus::Accepted);
+            if (routeOpens) {
+                RDP_ASSERT(owner->waitForPhase(accepted.key, MoonlightSessionPhase::Running, 1s));
+            } else {
+                RDP_ASSERT(owner->waitForPhase(accepted.key, MoonlightSessionPhase::Stopped, 1s) ||
+                           owner->waitForPhase(accepted.key, MoonlightSessionPhase::Failed, 1s));
+                RDP_ASSERT_EQ(adapter->snapshot(accepted.key).terminalCode,
+                              MoonlightCommonCCode::TransportRouteUnavailable);
+                RDP_ASSERT_EQ(media->videoSetups(), static_cast<std::size_t>(0));
+            }
+            {
+                std::lock_guard<std::mutex> lock(seenMutex);
+                RDP_ASSERT_EQ(seen.size(), static_cast<std::size_t>(1));
+                RDP_ASSERT_EQ(seen.front().videoPort, reports ? 50009U : 0U);
+                RDP_ASSERT_EQ(seen.front().controlPort, reports ? 50010U : 0U);
+                RDP_ASSERT_EQ(seen.front().audioPort, reports ? 50011U : 0U);
+            }
+            // The route opens before common-c sets up any media stream.
+            RDP_ASSERT_EQ(videoSetupsAtHook.load(), static_cast<std::size_t>(0));
+            if (routeOpens) {
+                RDP_ASSERT_EQ(adapter->stop(accepted.key, 1s), MoonlightStopStatus::Stopped);
+            }
+        }
+    }
+}
+
+RDP_TEST_CASE(moonlight_common_c_adapter_auto_encryption_does_not_need_proof) {
+    auto owner = MoonlightSessionOwner::createForTesting();
+    auto media = std::make_shared<FakeMediaPort>();
+    auto clock = std::make_shared<std::atomic<std::uint64_t>>(8900U);
+    std::atomic<std::size_t> queried {0U};
+    MoonlightCommonCTestDriver driver {
+        [&]() { return driveStagesWithNegotiation() ? 0 : -1; },
+        []() {},
+        [&]() {
+            (void)MoonlightCommonCTestHarness::videoStop();
+            (void)MoonlightCommonCTestHarness::audioStop();
+            (void)MoonlightCommonCTestHarness::videoCleanup();
+            (void)MoonlightCommonCTestHarness::audioCleanup();
+        }};
+    driver.negotiatedTransport = [&](MoonlightCommonCNegotiatedTransport& out) {
+        ++queried;
+        out.encryptionStreams = 0U;
+        return true;
+    };
+    auto adapter = makeAdapter(*owner, std::move(driver), media, clock);
+    const auto accepted = adapter->start(makeRequest(clock->load(), 890U));
+    RDP_ASSERT(owner->waitForPhase(accepted.key, MoonlightSessionPhase::Running, 1s));
+    RDP_ASSERT_EQ(adapter->snapshot(accepted.key).terminalCode, MoonlightCommonCCode::None);
+    RDP_ASSERT_EQ(adapter->stop(accepted.key, 1s), MoonlightStopStatus::Stopped);
+}
+
 RDP_TEST_CASE(moonlight_common_c_adapter_video_and_audio_negotiation_fail_closed) {
     {
         auto owner = MoonlightSessionOwner::createForTesting();
@@ -1501,10 +1740,12 @@ RDP_TEST_CASE(moonlight_common_c_adapter_coalesces_idr_requests_until_accepted_i
     auto owner = MoonlightSessionOwner::createForTesting();
     auto media = std::make_shared<FakeMediaPort>();
     auto clock = std::make_shared<std::atomic<std::uint64_t>>(15500U);
-    std::array<std::atomic<int>, 4U> returns;
+    std::array<std::atomic<int>, 7U> returns;
     for (auto& value : returns) {
         value.store(99);
     }
+    AdapterGate presentationRebind;
+    AdapterGate videoComplete;
     MoonlightCommonCTestDriver driver {
         [&]() {
             if (!driveStagesWithNegotiation()) {
@@ -1527,8 +1768,24 @@ RDP_TEST_CASE(moonlight_common_c_adapter_coalesces_idr_requests_until_accepted_i
             unit.frameNumber = 4;
             unit.frameType = MoonlightVideoFrameType::Predicted;
             returns[3].store(MoonlightCommonCTestHarness::videoPayload(unit));
+
+            presentationRebind.enterAndWait();
+            media->setVideoSubmitResult(MoonlightVideoSubmitStatus::NeedIdr, true);
+            unit.frameNumber = 5;
+            returns[4].store(MoonlightCommonCTestHarness::videoPayload(unit));
+
+            media->setVideoSubmitResult(MoonlightVideoSubmitStatus::Accepted, false);
+            unit.frameNumber = 6;
+            unit.frameType = MoonlightVideoFrameType::IdR;
+            returns[5].store(MoonlightCommonCTestHarness::videoPayload(unit));
+
+            media->setVideoSubmitResult(MoonlightVideoSubmitStatus::NeedIdr, true);
+            unit.frameNumber = 7;
+            unit.frameType = MoonlightVideoFrameType::Predicted;
+            returns[6].store(MoonlightCommonCTestHarness::videoPayload(unit));
+            videoComplete.enterAndWait();
             return 0;
-        }, []() {},
+        }, [&]() { presentationRebind.release(); videoComplete.release(); },
         []() {
             (void)MoonlightCommonCTestHarness::videoStop();
             (void)MoonlightCommonCTestHarness::audioStop();
@@ -1537,14 +1794,25 @@ RDP_TEST_CASE(moonlight_common_c_adapter_coalesces_idr_requests_until_accepted_i
         }};
     auto adapter = makeAdapter(*owner, std::move(driver), media, clock);
     const auto accepted = adapter->start(makeRequest(clock->load(), 776U));
-    RDP_ASSERT(owner->waitForPhase(accepted.key, MoonlightSessionPhase::Running, 1s));
+    RDP_ASSERT(presentationRebind.waitEntered());
     RDP_ASSERT_EQ(returns[0].load(), -1);
     RDP_ASSERT_EQ(returns[1].load(), 0);
     RDP_ASSERT_EQ(returns[2].load(), 0);
     // Transient sink pressure requests an IDR out of band and keeps common-c
     // P-frame delivery open instead of entering its hard IDR wait.
     RDP_ASSERT_EQ(returns[3].load(), 0);
-    RDP_ASSERT_EQ(media->videoPayloads(), static_cast<std::size_t>(4U));
+    auto stale = accepted.key;
+    ++stale.generation;
+    RDP_ASSERT(!adapter->requestPresentationIdr(stale));
+    RDP_ASSERT(adapter->requestPresentationIdr(accepted.key));
+    presentationRebind.release();
+    RDP_ASSERT(videoComplete.waitEntered());
+    RDP_ASSERT_EQ(returns[4].load(), 0);
+    RDP_ASSERT_EQ(returns[5].load(), 0);
+    RDP_ASSERT_EQ(returns[6].load(), -1);
+    RDP_ASSERT_EQ(media->videoPayloads(), returns.size());
+    videoComplete.release();
+    RDP_ASSERT(owner->waitForPhase(accepted.key, MoonlightSessionPhase::Running, 1s));
     RDP_ASSERT_EQ(adapter->stop(accepted.key, 1s), MoonlightStopStatus::Stopped);
 }
 
@@ -1562,6 +1830,57 @@ RDP_TEST_CASE(moonlight_common_c_adapter_contains_driver_exception_and_cleanses)
     RDP_ASSERT(snapshot.secretsCleared);
     RDP_ASSERT_EQ(owner->snapshot(accepted.key).driverFailure,
                   MoonlightDriverFailure::StartException);
+}
+
+RDP_TEST_CASE(moonlight_common_c_route_slots_neutralize_exact_concurrent_owners) {
+    auto ownerA = MoonlightSessionOwner::createForTesting();
+    auto ownerB = MoonlightSessionOwner::createForTesting();
+    auto mediaA = std::make_shared<FakeMediaPort>();
+    auto mediaB = std::make_shared<FakeMediaPort>();
+    AdapterGate gateA;
+    AdapterGate gateB;
+    std::atomic<int> interruptsA {0};
+    std::atomic<int> interruptsB {0};
+    const auto clock = []() { return 17000U; };
+    const auto driver = [](MoonlightCoreSlot slot, AdapterGate& gate,
+                           std::atomic<int>& interrupts) {
+        return MoonlightCommonCTestDriver {
+            [slot, &gate]() {
+                if (!MoonlightCommonCTestHarness::stageStarting(1, slot)) { return -1; }
+                gate.enterAndWait();
+                return -1;
+            },
+            [&gate, &interrupts]() { ++interrupts; gate.release(); },
+            []() {}};
+    };
+    auto a = MoonlightCommonCAdapter::createForTesting(
+        *ownerA, driver(MoonlightCoreSlot::Primary, gateA, interruptsA),
+        mediaA, clock, MoonlightCoreSlot::Primary);
+    auto b = MoonlightCommonCAdapter::createForTesting(
+        *ownerB, driver(MoonlightCoreSlot::Secondary, gateB, interruptsB),
+        mediaB, clock, MoonlightCoreSlot::Secondary);
+    const auto acceptedA = a->start(makeRequest(clock(), 710U, 8U, 101U));
+    const auto acceptedB = b->start(makeRequest(clock(), 720U, 9U, 102U));
+    RDP_ASSERT(acceptedA.key.valid());
+    RDP_ASSERT(acceptedB.key.valid());
+    RDP_ASSERT(gateA.waitEntered());
+    RDP_ASSERT(gateB.waitEntered());
+    RDP_ASSERT(mediaA->boundKey() == acceptedA.key);
+    RDP_ASSERT(mediaB->boundKey() == acceptedB.key);
+    RDP_ASSERT(!a->snapshot(acceptedB.key).matched);
+    RDP_ASSERT(!b->snapshot(acceptedA.key).matched);
+    RDP_ASSERT(!a->requestPresentationIdr(acceptedB.key));
+    RDP_ASSERT_EQ(b->requestStop(acceptedA.key), MoonlightStopStatus::StaleOwner);
+    RDP_ASSERT_EQ(a->requestStop(acceptedA.key), MoonlightStopStatus::StopRequested);
+    RDP_ASSERT(ownerA->waitForPhase(acceptedA.key, MoonlightSessionPhase::Stopped, 1s));
+    RDP_ASSERT(mediaA->releasedKey() == acceptedA.key);
+    RDP_ASSERT(!b->snapshot(acceptedB.key).terminal);
+    RDP_ASSERT_EQ(interruptsA.load(), 1);
+    RDP_ASSERT_EQ(interruptsB.load(), 0);
+    RDP_ASSERT_EQ(b->requestStop(acceptedB.key), MoonlightStopStatus::StopRequested);
+    RDP_ASSERT(ownerB->waitForPhase(acceptedB.key, MoonlightSessionPhase::Stopped, 1s));
+    RDP_ASSERT(mediaB->releasedKey() == acceptedB.key);
+    RDP_ASSERT_EQ(interruptsB.load(), 1);
 }
 
 RDP_TEST_CASE(moonlight_common_c_adapter_busy_stale_and_destructor_drain_are_exact) {

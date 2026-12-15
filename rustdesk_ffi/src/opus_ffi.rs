@@ -1,4 +1,4 @@
-// opus_ffi.rs — 最小 libopus FFI 绑定 (decode only)
+// opus_ffi.rs — 最小 libopus FFI 绑定 (decode + voice-call encode)
 // 替代 magnum-opus，避免 bindgen + cross-compilation 问题
 // libopus 必须先用 scripts/build_opus_ohos.sh 交叉编译
 
@@ -31,6 +31,11 @@ pub struct OpusDecoder {
 }
 
 #[repr(C)]
+pub struct OpusEncoder {
+    _private: [u8; 0],
+}
+
+#[repr(C)]
 pub struct OpusMSDecoder {
     _private: [u8; 0],
 }
@@ -57,6 +62,23 @@ extern "C" {
         data: *const c_uchar,
         sample_rate: opus_int32,
     ) -> c_int;
+
+    // Encoder (voice call: local microphone to the peer)
+    pub fn opus_encoder_create(
+        sample_rate: opus_int32,
+        channels: c_int,
+        application: c_int,
+        error: *mut c_int,
+    ) -> *mut OpusEncoder;
+    pub fn opus_encoder_destroy(st: *mut OpusEncoder);
+    pub fn opus_encode(
+        st: *mut OpusEncoder,
+        pcm: *const i16,
+        frame_size: c_int,
+        data: *mut c_uchar,
+        max_data_bytes: opus_int32,
+    ) -> opus_int32;
+    pub fn opus_encoder_ctl(st: *mut OpusEncoder, request: c_int, ...) -> c_int;
 
     // Multistream (optional, for surround / multichannel)
     pub fn opus_multistream_decoder_create(
@@ -133,3 +155,62 @@ impl Drop for OpusDecoderHandle {
 
 // Safety: OpusDecoder can be sent across threads
 unsafe impl Send for OpusDecoderHandle {}
+
+/// Safe wrapper around OpusEncoder (S16 interleaved input).
+pub struct OpusEncoderHandle {
+    inner: *mut OpusEncoder,
+    channels: u32,
+}
+
+impl OpusEncoderHandle {
+    pub fn new(sample_rate: u32, channels: u32, application: c_int) -> Result<Self, c_int> {
+        let mut error: c_int = 0;
+        let inner = unsafe {
+            opus_encoder_create(
+                sample_rate as opus_int32,
+                channels as c_int,
+                application,
+                &mut error,
+            )
+        };
+        if error != OPUS_OK || inner.is_null() {
+            if !inner.is_null() {
+                unsafe { opus_encoder_destroy(inner) };
+            }
+            Err(if error != OPUS_OK { error } else { OPUS_ALLOC_FAIL })
+        } else {
+            Ok(Self { inner, channels })
+        }
+    }
+
+    /// Encode one frame; `pcm.len()` must be a multiple of the channel count and a valid Opus frame size.
+    pub fn encode(&mut self, pcm: &[i16], out: &mut [u8]) -> Result<usize, c_int> {
+        let frame_size = pcm.len() / self.channels as usize;
+        let ret = unsafe {
+            opus_encode(
+                self.inner,
+                pcm.as_ptr(),
+                frame_size as c_int,
+                out.as_mut_ptr(),
+                out.len() as opus_int32,
+            )
+        };
+        if ret < 0 {
+            Err(ret)
+        } else {
+            Ok(ret as usize)
+        }
+    }
+}
+
+impl Drop for OpusEncoderHandle {
+    fn drop(&mut self) {
+        if !self.inner.is_null() {
+            unsafe { opus_encoder_destroy(self.inner) };
+            self.inner = std::ptr::null_mut();
+        }
+    }
+}
+
+// Safety: an OpusEncoder has no thread affinity; the wrapper is used by one owner at a time.
+unsafe impl Send for OpusEncoderHandle {}

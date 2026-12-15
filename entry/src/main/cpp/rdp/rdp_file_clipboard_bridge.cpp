@@ -4,22 +4,37 @@
 
 #include <freerdp/settings_types.h>
 #include <freerdp/utils/cliprdr_utils.h>
-#include <winpr/shell.h>
-
 #include <algorithm>
-#include <cstdlib>
-#include <sys/stat.h>
+#include <limits>
+#include <new>
+#include <utility>
 
 namespace {
 
 constexpr char kMimeUriList[] = "text/uri-list";
 constexpr char kFileGroupDescriptorW[] = "FileGroupDescriptorW";
+// The native UI interface exposes requestedBytes as a signed 64-bit number.
+constexpr uint64_t kMaxProgressBytes = std::numeric_limits<int64_t>::max();
+static_assert(std::atomic<uint64_t>::is_always_lock_free &&
+              std::atomic<int64_t>::is_always_lock_free &&
+              std::atomic<uint32_t>::is_always_lock_free);
+
+int64_t steadyMilliseconds(std::chrono::steady_clock::time_point time) {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(time.time_since_epoch()).count();
+}
+
+template <auto Callback, typename Message>
+UINT sendViaCarrier(CliprdrClientContext* helper, const Message* message) {
+    auto* channel = static_cast<CliprdrClientContext*>(helper->handle);
+    const auto send = channel ? channel->*Callback : nullptr;
+    return send ? send(channel, message) : ERROR_INVALID_PARAMETER;
+}
 
 } // namespace
 
-RdpFileClipboardBridge::RdpFileClipboardBridge(void* owner) : owner_(owner) {
+RdpFileClipboardBridge::RdpFileClipboardBridge(void* owner) {
     clipboard_ = ClipboardCreate();
-    fileContext_ = cliprdr_file_context_new(owner_);
+    fileContext_ = cliprdr_file_context_new(owner);
     if (!clipboard_ || !fileContext_ || !initializeClipboardFormats()) {
         if (fileContext_) {
             cliprdr_file_context_free(fileContext_);
@@ -49,6 +64,40 @@ bool RdpFileClipboardBridge::initializeClipboardFormats() {
            cliprdr_file_context_set_locally_available(fileContext_, TRUE) == TRUE;
 }
 
+bool RdpFileClipboardBridge::initializeHelpersLocked() {
+    if (!uninitializeHelpersLocked()) return false;
+
+    // FreeRDP init installs its callbacks even if it returns FALSE. Use a
+    // private context so reinit never publishes helpers over the live channel's
+    // owner-lease wrappers. Admitted helper responses still use the real channel.
+    helperChannel_.handle = channel_;
+    helperChannel_.rdpcontext = channel_->rdpcontext;
+    helperChannel_.ClientFileContentsResponse =
+        sendViaCarrier<&CliprdrClientContext::ClientFileContentsResponse, CLIPRDR_FILE_CONTENTS_RESPONSE>;
+    helperChannel_.ClientFileContentsRequest =
+        sendViaCarrier<&CliprdrClientContext::ClientFileContentsRequest, CLIPRDR_FILE_CONTENTS_REQUEST>;
+    helperChannel_.ClientLockClipboardData =
+        sendViaCarrier<&CliprdrClientContext::ClientLockClipboardData, CLIPRDR_LOCK_CLIPBOARD_DATA>;
+    helperChannel_.ClientUnlockClipboardData =
+        sendViaCarrier<&CliprdrClientContext::ClientUnlockClipboardData, CLIPRDR_UNLOCK_CLIPBOARD_DATA>;
+
+    helperNeedsUninit_ = true;
+    helpersReady_ = cliprdr_file_context_init(fileContext_, &helperChannel_) == TRUE &&
+        helperChannel_.ServerFileContentsRequest != nullptr;
+    if (!helpersReady_) uninitializeHelpersLocked();
+    return helpersReady_;
+}
+
+bool RdpFileClipboardBridge::uninitializeHelpersLocked() {
+    helpersReady_ = false;
+    if (helperNeedsUninit_ && cliprdr_file_context_uninit(fileContext_, &helperChannel_) != TRUE) {
+        return false;
+    }
+    helperNeedsUninit_ = false;
+    helperChannel_ = {};
+    return true;
+}
+
 bool RdpFileClipboardBridge::attach(CliprdrClientContext* channel) {
     if (!channel || !available()) {
         return false;
@@ -57,39 +106,37 @@ bool RdpFileClipboardBridge::attach(CliprdrClientContext* channel) {
     if (channel_ == channel) {
         return true;
     }
-    if (channel_) {
-        cliprdr_file_context_uninit(fileContext_, channel_);
-        channel_->custom = nullptr;
-    }
+    detachLocked(true);
     channel_ = channel;
-    if (cliprdr_file_context_init(fileContext_, channel_) != TRUE) {
-        channel_->custom = nullptr;
-        channel_ = nullptr;
+    if (!initializeHelpersLocked()) {
+        detachLocked(true);
         return false;
     }
-    helperRequest_ = channel_->ServerFileContentsRequest;
-    helperLock_ = channel_->ServerLockClipboardData;
-    helperUnlock_ = channel_->ServerUnlockClipboardData;
-    helperResponse_ = channel_->ServerFileContentsResponse;
     enabled_ = true;
     cliprdr_file_context_remote_set_flags(fileContext_, 0);
     return true;
 }
 
+void RdpFileClipboardBridge::detachLocked(bool carrierLive) {
+    if (!carrierLive) {
+        helperChannel_.handle = nullptr;
+        helperChannel_.rdpcontext = nullptr;
+    }
+    clearLocalFilesLocked();
+    uninitializeHelpersLocked();
+    helperChannel_.handle = nullptr;
+    helperChannel_.rdpcontext = nullptr;
+    channel_ = nullptr;
+}
+
 void RdpFileClipboardBridge::detach() {
     std::lock_guard<std::mutex> lock(mutex_);
-    offer_.clear();
-    if (fileContext_) {
-        cliprdr_file_context_clear(fileContext_);
-    }
-    if (clipboard_) {
-        ClipboardEmpty(clipboard_);
-    }
-    if (channel_) {
-        cliprdr_file_context_uninit(fileContext_, channel_);
-        channel_->custom = nullptr;
-        channel_ = nullptr;
-    }
+    detachLocked(true);
+}
+
+void RdpFileClipboardBridge::abandonChannel() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    detachLocked(false);
 }
 
 bool RdpFileClipboardBridge::available() const {
@@ -106,58 +153,100 @@ RdpFileClipboardOfferResult RdpFileClipboardBridge::publishLocalFiles(
     const std::vector<std::string>& paths, bool* formatListAttempted) {
     if (formatListAttempted) *formatListAttempted = false;
     std::lock_guard<std::mutex> lock(mutex_);
-    if (!enabled_) return RdpFileClipboardOfferResult::InvalidPath;
+    if (!enabled_ || !channel_ || !helpersReady_) return RdpFileClipboardOfferResult::InvalidPath;
     const auto result = offer_.replace(paths);
     if (result != RdpFileClipboardOfferResult::Ready) {
         return result;
     }
-    resetReadProgressLocked(offer_.snapshot().generation);
-    // A request may reach past a file's end; reads of plain files are counted only up to their size.
-    for (const auto& path : paths) {
-        struct stat info {};
-        offeredFileSizes_.push_back(stat(path.c_str(), &info) == 0 && S_ISREG(info.st_mode) ?
-            static_cast<uint64_t>(info.st_size) : 0);
-        if (offeredFileSizes_.back() == 0 || !S_ISREG(info.st_mode)) {
-            // A folder expands into many list entries: no index-to-size mapping is reliable then.
-            offeredFileSizes_.clear();
-            break;
-        }
-    }
-    if (!channel_) {
-        offer_.clear();
-        return RdpFileClipboardOfferResult::InvalidPath;
-    }
     const auto snapshot = offer_.snapshot();
-    // WinPR's URI-list converter decodes percent escapes, while FreeRDP's
-    // local-stream helper takes literal filesystem paths and does not decode.
-    std::string helperPaths;
-    for (const auto& path : snapshot.paths) { helperPaths.append(path); helperPaths.push_back('\n'); }
+    // WinPR descriptor synthesis and the FreeRDP file helper both decode
+    // their input. Use the same encoded list to keep their file indices aligned.
     ClipboardEmpty(clipboard_);
     if (ClipboardSetData(clipboard_, uriListFormatId_, snapshot.uriList.data(),
                          static_cast<UINT32>(snapshot.uriList.size())) != TRUE ||
-        cliprdr_file_context_update_client_data(fileContext_, helperPaths.data(),
-                                                helperPaths.size()) != TRUE) {
-        offer_.clear();
-        cliprdr_file_context_clear(fileContext_);
-        ClipboardEmpty(clipboard_);
+        cliprdr_file_context_update_client_data(fileContext_, snapshot.uriList.data(),
+                                                snapshot.uriList.size()) != TRUE) {
+        clearLocalFilesLocked();
         return RdpFileClipboardOfferResult::InvalidPath;
     }
     if (formatListAttempted) *formatListAttempted = true;
     if (sendCurrentFormatListLocked(false) != CHANNEL_RC_OK) {
-        offer_.clear();
-        cliprdr_file_context_clear(fileContext_);
-        ClipboardEmpty(clipboard_);
+        clearLocalFilesLocked();
         return RdpFileClipboardOfferResult::InvalidPath;
     }
+    resetReadProgressLocked(snapshot.generation);
     return RdpFileClipboardOfferResult::Ready;
 }
 
 void RdpFileClipboardBridge::resetReadProgressLocked(uint64_t generation) {
     readGeneration_ = generation;
+    offeredDescriptors_.reset();
     requestedEndByIndex_.clear();
-    offeredFileSizes_.clear();
+    readBytes_ = 0;
     readRequests_ = 0;
     lastReadRequest_ = {};
+    publishReadProgressLocked();
+}
+
+void RdpFileClipboardBridge::publishReadProgressLocked() {
+    // Writers are already serialized. Publish into the inactive slot so a
+    // suspended writer never blocks the UI. SC loads/stores let readers detect
+    // slot reuse by checking the full version before and after the fields.
+    const auto next = publishedReadVersion_.load() + 1;
+    auto& slot = readProgressSlots_[next % readProgressSlots_.size()];
+    slot.generation.store(readGeneration_);
+    slot.bytes.store(readBytes_);
+    slot.requests.store(readRequests_);
+    slot.lastRequestMs.store(steadyMilliseconds(lastReadRequest_));
+    publishedReadVersion_.store(next);
+}
+
+RdpFileOfferReadProgress RdpFileClipboardBridge::readProgress() const {
+    for (;;) {
+        const auto version = publishedReadVersion_.load();
+        const auto& slot = readProgressSlots_[version % readProgressSlots_.size()];
+        RdpFileOfferReadProgress progress;
+        progress.generation = slot.generation.load();
+        progress.requestedBytes = slot.bytes.load();
+        progress.requests = slot.requests.load();
+        const auto lastRequestMs = slot.lastRequestMs.load();
+        if (publishedReadVersion_.load() != version) continue;
+        if (progress.requests != 0) {
+            progress.lastRequestAgoMs = steadyMilliseconds(std::chrono::steady_clock::now()) - lastRequestMs;
+        }
+        return progress;
+    }
+}
+
+void RdpFileClipboardBridge::recordReadRequestLocked(const CLIPRDR_FILE_CONTENTS_REQUEST& request) {
+    // This client advertises an unpinned file list. A request with an explicit
+    // pin may address an older list and cannot be attributed to this offer.
+    if (request.haveClipDataId || request.listIndex >= requestedEndByIndex_.size() ||
+        (request.dwFlags != FILECONTENTS_SIZE && request.dwFlags != FILECONTENTS_RANGE)) {
+        return;
+    }
+    const auto& descriptor = offeredDescriptors_.get()[request.listIndex];
+    if ((descriptor.dwFlags & FD_ATTRIBUTES) != 0 &&
+        (descriptor.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+        return;
+    }
+    if (readRequests_ < std::numeric_limits<uint32_t>::max()) ++readRequests_;
+    lastReadRequest_ = std::chrono::steady_clock::now();
+    if (request.dwFlags == FILECONTENTS_RANGE && (descriptor.dwFlags & FD_FILESIZE) != 0) {
+        const uint64_t size = (static_cast<uint64_t>(descriptor.nFileSizeHigh) << 32) |
+            descriptor.nFileSizeLow;
+        const uint64_t offset = (static_cast<uint64_t>(request.nPositionHigh) << 32) |
+            request.nPositionLow;
+        if (offset < size && request.cbRequested != 0) {
+            const uint64_t end = offset + std::min<uint64_t>(request.cbRequested, size - offset);
+            auto& furthest = requestedEndByIndex_[request.listIndex];
+            if (end > furthest) {
+                readBytes_ += std::min(end - furthest, kMaxProgressBytes - readBytes_);
+                furthest = end;
+            }
+        }
+    }
+    publishReadProgressLocked();
 }
 
 bool RdpFileClipboardBridge::readActiveLocked(std::chrono::milliseconds window) const {
@@ -166,33 +255,24 @@ bool RdpFileClipboardBridge::readActiveLocked(std::chrono::milliseconds window) 
 
 void RdpFileClipboardBridge::releaseLocalFiles(std::chrono::milliseconds activeWindow) {
     std::lock_guard<std::mutex> lock(mutex_);
-    offer_.clear();
-    if (clipboard_) ClipboardEmpty(clipboard_);
-    if (fileContext_ && !readActiveLocked(activeWindow)) cliprdr_file_context_clear(fileContext_);
+    if (readActiveLocked(activeWindow)) {
+        offer_.clear();
+        if (clipboard_) ClipboardEmpty(clipboard_);
+    } else {
+        clearLocalFilesLocked();
+    }
 }
 
-RdpFileOfferReadProgress RdpFileClipboardBridge::readProgress() const {
-    std::lock_guard<std::mutex> lock(mutex_);
-    RdpFileOfferReadProgress progress;
-    progress.generation = readGeneration_;
-    progress.requests = readRequests_;
-    for (const auto& entry : requestedEndByIndex_) progress.requestedBytes += entry.second;
-    if (readRequests_ > 0) {
-        progress.lastRequestAgoMs = std::chrono::duration_cast<std::chrono::milliseconds>(
-            std::chrono::steady_clock::now() - lastReadRequest_).count();
-    }
-    return progress;
+void RdpFileClipboardBridge::clearLocalFilesLocked() {
+    offer_.clear();
+    if (helpersReady_) cliprdr_file_context_clear(fileContext_);
+    if (clipboard_) ClipboardEmpty(clipboard_);
+    resetReadProgressLocked(0);
 }
 
 void RdpFileClipboardBridge::clearLocalFiles() {
     std::lock_guard<std::mutex> lock(mutex_);
-    offer_.clear();
-    if (fileContext_) {
-        cliprdr_file_context_clear(fileContext_);
-    }
-    if (clipboard_) {
-        ClipboardEmpty(clipboard_);
-    }
+    clearLocalFilesLocked();
 }
 
 // This mutex is the admission/drain barrier for every helper callback. Disable
@@ -201,30 +281,19 @@ void RdpFileClipboardBridge::clearLocalFiles() {
 void RdpFileClipboardBridge::setEnabled(bool enabled) {
     std::lock_guard<std::mutex> lock(mutex_);
     enabled_ = enabled;
-    if (enabled) return;
-    offer_.clear();
-    if (clipboard_) ClipboardEmpty(clipboard_);
-    if (!fileContext_) return;
-    cliprdr_file_context_clear(fileContext_);
-    if (!channel_) return;
-    const auto request = channel_->ServerFileContentsRequest;
-    const auto lockCallback = channel_->ServerLockClipboardData;
-    const auto unlockCallback = channel_->ServerUnlockClipboardData;
-    const auto response = channel_->ServerFileContentsResponse;
-    cliprdr_file_context_uninit(fileContext_, channel_);
-    cliprdr_file_context_init(fileContext_, channel_);
-    // init installs FreeRDP helpers; retain our owner-lease wrappers instead.
-    channel_->ServerFileContentsRequest = request;
-    channel_->ServerLockClipboardData = lockCallback;
-    channel_->ServerUnlockClipboardData = unlockCallback;
-    channel_->ServerFileContentsResponse = response;
+    if (enabled) {
+        if (channel_ && !helpersReady_) initializeHelpersLocked();
+        return;
+    }
+    clearLocalFilesLocked();
+    if (channel_) initializeHelpersLocked();
 }
 
 UINT RdpFileClipboardBridge::handleFileContentsRequest(
     CliprdrClientContext* context, const CLIPRDR_FILE_CONTENTS_REQUEST* request) {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (context != channel_ || !request) return ERROR_INVALID_PARAMETER;
-    if (!enabled_ || !helperRequest_) {
+    if (!context || context != channel_ || !request) return ERROR_INVALID_PARAMETER;
+    if (!enabled_ || !helpersReady_) {
         if (!context->ClientFileContentsResponse) return ERROR_INVALID_PARAMETER;
         CLIPRDR_FILE_CONTENTS_RESPONSE response {};
         response.common.msgType = CB_FILECONTENTS_RESPONSE;
@@ -232,39 +301,32 @@ UINT RdpFileClipboardBridge::handleFileContentsRequest(
         response.streamId = request->streamId;
         return context->ClientFileContentsResponse(context, &response);
     }
-    // Progress of the remote's paste: the furthest byte it asked for in each offered file.
-    ++readRequests_;
-    lastReadRequest_ = std::chrono::steady_clock::now();
-    if ((request->dwFlags & FILECONTENTS_RANGE) != 0) {
-        const uint64_t end = ((static_cast<uint64_t>(request->nPositionHigh) << 32) | request->nPositionLow) +
-            request->cbRequested;
-        const uint64_t bounded = request->listIndex < offeredFileSizes_.size() ?
-            std::min(end, offeredFileSizes_[request->listIndex]) : end;
-        uint64_t& furthest = requestedEndByIndex_[request->listIndex];
-        if (bounded > furthest) furthest = bounded;
-    }
-    return helperRequest_(context, request);
+    recordReadRequestLocked(*request);
+    return helperChannel_.ServerFileContentsRequest(&helperChannel_, request);
 }
 
 UINT RdpFileClipboardBridge::handleLock(
     CliprdrClientContext* context, const CLIPRDR_LOCK_CLIPBOARD_DATA* request) {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (context != channel_ || !request) return ERROR_INVALID_PARAMETER;
-    return enabled_ && helperLock_ ? helperLock_(context, request) : CHANNEL_RC_OK;
+    if (!context || context != channel_ || !request) return ERROR_INVALID_PARAMETER;
+    return enabled_ && helpersReady_ && helperChannel_.ServerLockClipboardData ?
+        helperChannel_.ServerLockClipboardData(&helperChannel_, request) : CHANNEL_RC_OK;
 }
 
 UINT RdpFileClipboardBridge::handleUnlock(
     CliprdrClientContext* context, const CLIPRDR_UNLOCK_CLIPBOARD_DATA* request) {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (context != channel_ || !request) return ERROR_INVALID_PARAMETER;
-    return enabled_ && helperUnlock_ ? helperUnlock_(context, request) : CHANNEL_RC_OK;
+    if (!context || context != channel_ || !request) return ERROR_INVALID_PARAMETER;
+    return enabled_ && helpersReady_ && helperChannel_.ServerUnlockClipboardData ?
+        helperChannel_.ServerUnlockClipboardData(&helperChannel_, request) : CHANNEL_RC_OK;
 }
 
 UINT RdpFileClipboardBridge::handleFileContentsResponse(
     CliprdrClientContext* context, const CLIPRDR_FILE_CONTENTS_RESPONSE* response) {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (context != channel_ || !response) return ERROR_INVALID_PARAMETER;
-    return enabled_ && helperResponse_ ? helperResponse_(context, response) : CHANNEL_RC_OK;
+    if (!context || context != channel_ || !response) return ERROR_INVALID_PARAMETER;
+    return enabled_ && helpersReady_ && helperChannel_.ServerFileContentsResponse ?
+        helperChannel_.ServerFileContentsResponse(&helperChannel_, response) : CHANNEL_RC_OK;
 }
 
 UINT RdpFileClipboardBridge::updateServerCapabilities(
@@ -301,7 +363,10 @@ UINT RdpFileClipboardBridge::sendClientCapabilities() {
         CB_CAPSTYPE_GENERAL,
         sizeof(CLIPRDR_GENERAL_CAPABILITY_SET),
         CB_CAPS_VERSION_2,
-        CB_USE_LONG_FORMAT_NAMES | cliprdr_file_context_current_flags(fileContext_)
+        // MonitorReady advertises support for the lifetime of the carrier.
+        // Enablement and helper readiness gate individual offers and requests.
+        CB_USE_LONG_FORMAT_NAMES | CB_STREAM_FILECLIP_ENABLED |
+            CB_FILECLIP_NO_FILE_PATHS | CB_HUGE_FILE_SUPPORT_ENABLED
     };
     CLIPRDR_CAPABILITIES capabilities {};
     capabilities.common.msgType = CB_CLIP_CAPS;
@@ -316,7 +381,7 @@ UINT RdpFileClipboardBridge::notifyServerFormatList() {
     if (!channel_) {
         return ERROR_INVALID_PARAMETER;
     }
-    return cliprdr_file_context_notify_new_server_format_list(fileContext_);
+    return helpersReady_ ? cliprdr_file_context_notify_new_server_format_list(fileContext_) : CHANNEL_RC_OK;
 }
 
 UINT32 RdpFileClipboardBridge::registerContentFormat(const std::string& name) {
@@ -331,7 +396,8 @@ UINT RdpFileClipboardBridge::sendContentFormatList(const RdpClipboardWireContent
         if (!item.formatId) return ERROR_INVALID_DATA;
         formats.push_back({item.formatId,item.name.empty()?nullptr:const_cast<char*>(item.name.c_str())});
     }
-    const UINT notified=cliprdr_file_context_notify_new_client_format_list(fileContext_);
+    const UINT notified = helpersReady_ ?
+        cliprdr_file_context_notify_new_client_format_list(fileContext_) : CHANNEL_RC_OK;
     if (notified!=CHANNEL_RC_OK) return notified;
     CLIPRDR_FORMAT_LIST list {}; list.common.msgType=CB_FORMAT_LIST;
     list.numFormats=static_cast<UINT32>(formats.size()); list.formats=formats.data();
@@ -352,7 +418,7 @@ UINT RdpFileClipboardBridge::sendCurrentFormatListLocked(bool includeText) {
         formats.push_back({CF_UNICODETEXT, nullptr});
     }
     const auto snapshot = offer_.snapshot();
-    const bool fileStreamingNegotiated =
+    const bool fileStreamingNegotiated = helpersReady_ &&
         (cliprdr_file_context_current_flags(fileContext_) & CB_STREAM_FILECLIP_ENABLED) != 0;
     if (snapshot.ready() && fileStreamingNegotiated) {
         formats.push_back({fileDescriptorFormatId_, const_cast<char*>(kFileGroupDescriptorW)});
@@ -360,7 +426,8 @@ UINT RdpFileClipboardBridge::sendCurrentFormatListLocked(bool includeText) {
     if (formats.empty()) {
         return ERROR_INVALID_DATA;
     }
-    const UINT notifyResult = cliprdr_file_context_notify_new_client_format_list(fileContext_);
+    const UINT notifyResult = helpersReady_ ?
+        cliprdr_file_context_notify_new_client_format_list(fileContext_) : CHANNEL_RC_OK;
     if (notifyResult != CHANNEL_RC_OK) {
         return notifyResult;
     }
@@ -373,7 +440,7 @@ UINT RdpFileClipboardBridge::sendCurrentFormatListLocked(bool includeText) {
 
 UINT32 RdpFileClipboardBridge::remoteFlags() const {
     std::lock_guard<std::mutex> lock(mutex_);
-    return fileContext_ ? cliprdr_file_context_remote_get_flags(fileContext_) : 0;
+    return helpersReady_ ? cliprdr_file_context_remote_get_flags(fileContext_) : 0;
 }
 
 bool RdpFileClipboardBridge::isFileFormat(UINT32 formatId) const {
@@ -383,45 +450,50 @@ bool RdpFileClipboardBridge::isFileFormat(UINT32 formatId) const {
 UINT RdpFileClipboardBridge::respondToFileFormatRequest(
     const CLIPRDR_FORMAT_DATA_REQUEST* request) {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (!enabled_ || !request || !channel_ || !channel_->ClientFormatDataResponse ||
+    if (!enabled_ || !helpersReady_ || !request || !channel_ || !channel_->ClientFormatDataResponse ||
         !isFileFormat(request->requestedFormatId) || !offer_.snapshot().ready()) {
         return ERROR_INVALID_PARAMETER;
     }
-    UINT32 descriptorBytes = 0;
-    auto* descriptors = static_cast<BYTE*>(
-        ClipboardGetData(clipboard_, fileDescriptorFormatId_, &descriptorBytes));
-    if (!descriptors || descriptorBytes == 0 ||
-        descriptorBytes % sizeof(FILEDESCRIPTORW) != 0) {
-        std::free(descriptors);
-        return ERROR_INVALID_DATA;
+    DescriptorList newDescriptors {nullptr, &std::free};
+    auto* descriptors = offeredDescriptors_.get();
+    auto count = static_cast<UINT32>(requestedEndByIndex_.size());
+    std::vector<uint64_t> newEnds;
+    if (!descriptors) {
+        UINT32 bytes = 0;
+        newDescriptors.reset(static_cast<FILEDESCRIPTORW*>(
+            ClipboardGetData(clipboard_, fileDescriptorFormatId_, &bytes)));
+        if (!newDescriptors || bytes == 0 || bytes % sizeof(FILEDESCRIPTORW) != 0) {
+            return ERROR_INVALID_DATA;
+        }
+        descriptors = newDescriptors.get();
+        count = bytes / sizeof(FILEDESCRIPTORW);
+        try {
+            newEnds.resize(count);
+        } catch (const std::bad_alloc&) {
+            return ERROR_NOT_ENOUGH_MEMORY;
+        }
     }
     BYTE* packed = nullptr;
     UINT32 packedSize = 0;
     const UINT serializeResult = cliprdr_serialize_file_list_ex(
-        cliprdr_file_context_remote_get_flags(fileContext_),
-        reinterpret_cast<const FILEDESCRIPTORW*>(descriptors),
-        descriptorBytes / sizeof(FILEDESCRIPTORW), &packed, &packedSize);
-    std::free(descriptors);
-    if (serializeResult != CHANNEL_RC_OK || !packed || packedSize == 0) {
-        std::free(packed);
+        cliprdr_file_context_remote_get_flags(fileContext_), descriptors, count, &packed, &packedSize);
+    std::unique_ptr<BYTE, decltype(&std::free)> wire {packed, &std::free};
+    if (serializeResult != CHANNEL_RC_OK || !wire || packedSize == 0) {
         return serializeResult == CHANNEL_RC_OK ? ERROR_INVALID_DATA : serializeResult;
     }
     CLIPRDR_FORMAT_DATA_RESPONSE response {};
     response.common.msgType = CB_FORMAT_DATA_RESPONSE;
     response.common.msgFlags = CB_RESPONSE_OK;
     response.common.dataLen = packedSize;
-    response.requestedFormatData = packed;
+    response.requestedFormatData = wire.get();
     const UINT result = channel_->ClientFormatDataResponse(channel_, &response);
-    std::free(packed);
-    return result;
-}
-
-void* RdpFileClipboardBridge::ownerFromContext(CliprdrClientContext* context) {
-    if (!context || !context->custom) {
-        return nullptr;
+    if (result == CHANNEL_RC_OK && newDescriptors) {
+        // Keep the successfully advertised list order for every subsequent
+        // response and range request in the same offer.
+        offeredDescriptors_ = std::move(newDescriptors);
+        requestedEndByIndex_ = std::move(newEnds);
     }
-    return cliprdr_file_context_get_context(
-        static_cast<CliprdrFileContext*>(context->custom));
+    return result;
 }
 
 #endif // USE_REAL_FREERDP

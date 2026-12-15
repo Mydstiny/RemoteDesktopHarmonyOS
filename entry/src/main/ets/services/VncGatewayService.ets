@@ -13,6 +13,7 @@ import { vncGatewayAvailability } from './VncGatewayProtocolPolicy';
 import { VncTrustService } from './VncTrustService';
 import { vncGatewayTrustEndpointChanged } from './VncTrustInvalidationPolicy';
 import { recordDiagnosticEvent } from './DiagnosticCaptureRuntime';
+import { t } from './i18n/I18nService';
 
 export interface VncGatewayView extends VncGatewayValues {
   id: string;
@@ -99,8 +100,17 @@ export class VncGatewayService {
     return null;
   }
 
-  save(values: VncGatewayValues, id: string = '', accessToken: string = '',
+  /** Gateway metadata for the exact continuation route. The token stays in its local store. */
+  findRouteView(id: string): VncGatewayView | null {
+    const record: VncRecord | null = this.cloud.findVncRouteRecord(this.getUserId(), id);
+    return record !== null && record.recordType === 'gateway' ? this.toView(record, false) : null;
+  }
+
+  save(input: VncGatewayValues, id: string = '', accessToken: string = '',
     allowPlaintext: boolean = false): VncGatewaySaveResult {
+    const values: VncGatewayValues = { label: input.label, transport: input.transport, host: input.host, port: input.port,
+      path: input.path, repeaterMode: input.repeaterMode, targetId: input.targetId,
+      tls: input.tls, enabled: input.enabled };
     recordDiagnosticEvent('network.routing', 'routing_vnc_gateway', 'started');
     const result: VncGatewaySaveResult = { ok: false, message: '', id };
     const errors: string[] = validateVncGateway(values);
@@ -114,7 +124,7 @@ export class VncGatewayService {
     const previousLocalOnly: boolean = currentRecord !== null &&
       vncGatewayRequiresLocalStorage(this.parsePayload(currentRecord.payload));
     if (currentRecord !== null && localOnly !== previousLocalOnly) {
-      result.message = 'VNC 网关不能用同一 ID 在云同步地址与本机网卡作用域地址之间转换，请新建网关';
+      result.message = t('vnc.vncgatewayservice.62de66', undefined, 'VNC 网关不能在可同步的地址与仅本机网卡有效的地址之间切换，请新建网关');
       return this.diagnosticSaveResult(result);
     }
     const record: VncRecord = new VncRecord();
@@ -141,7 +151,7 @@ export class VncGatewayService {
     record.syncVersion = current === null ? 1 : current.syncVersion + 1;
     finalizeVncRecord(record);
     if (!this.cloud.upsertVncRecord(record, localOnly)) {
-      result.message = this.cloud.getLastMutationResult().message || 'VNC 网关保存失败';
+      result.message = this.cloud.getLastMutationResult().message || t('vnc.vncgatewayservice.49311f', undefined, 'VNC 网关保存失败');
       return this.diagnosticSaveResult(result);
     }
     result.id = record.id;
@@ -154,8 +164,8 @@ export class VncGatewayService {
           ? this.cloud.discardVncRecordAfterFailedCreate(record.userId, record.id)
           : this.cloud.upsertVncRecord(currentRecord, previousLocalOnly);
         result.message = rolledBack
-          ? invalidation.message + '；网关配置已回滚'
-          : invalidation.message + '；网关配置回滚失败，请检查 VNC 数据状态';
+          ? invalidation.message + t('vnc.vncgatewayservice.5efaf6', undefined, '；网关配置已回滚')
+          : invalidation.message + t('vnc.vncgatewayservice.88535d', undefined, '；网关配置回滚失败，请检查 VNC 数据状态');
         return this.diagnosticSaveResult(result);
       }
     }
@@ -171,8 +181,8 @@ export class VncGatewayService {
           ? this.cloud.discardVncRecordAfterFailedCreate(record.userId, record.id)
           : this.cloud.upsertVncRecord(currentRecord, previousLocalOnly);
         result.message = rolledBack
-          ? secretResult.message + '；网关配置已回滚'
-          : secretResult.message + '；网关配置回滚失败，请检查 VNC 数据状态';
+          ? secretResult.message + t('vnc.vncgatewayservice.5efaf6', undefined, '；网关配置已回滚')
+          : secretResult.message + t('vnc.vncgatewayservice.88535d', undefined, '；网关配置回滚失败，请检查 VNC 数据状态');
         return this.diagnosticSaveResult(result);
       }
     }
@@ -210,13 +220,13 @@ export class VncGatewayService {
     return this.secrets.load(this.getUserId(), id, 'gateway_token');
   }
 
-  private toView(record: VncRecord): VncGatewayView {
+  private toView(record: VncRecord, includeLocalState: boolean = true): VncGatewayView {
     const values: VncGatewayValues = this.parsePayload(record.payload);
     return {
       id: record.id, userId: record.userId, label: values.label, transport: values.transport,
       host: values.host, port: values.port, path: values.path, repeaterMode: values.repeaterMode,
       targetId: values.targetId, tls: values.tls, enabled: values.enabled,
-      tokenConfigured: this.secrets.has(record.userId, record.id, 'gateway_token'),
+      tokenConfigured: includeLocalState && this.secrets.has(record.userId, record.id, 'gateway_token'),
       createdAt: record.createdAt, updatedAt: record.updatedAt, syncVersion: record.syncVersion
     };
   }
@@ -247,7 +257,7 @@ export class VncGatewayService {
     const records: VncRecord[] = this.cloud.loadVncRecords(this.getUserId(), true);
     for (let i = 0; i < records.length; i++) {
       if (records[i].id === id && records[i].recordType === 'gateway' && records[i].deletedAt <= 0) {
-        return records[i];
+        return VncRecord.fromJSON(records[i].toJSON());
       }
     }
     return null;

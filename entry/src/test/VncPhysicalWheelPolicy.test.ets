@@ -43,6 +43,14 @@ export default function vncPhysicalWheelPolicyTest(): void {
       expect(shouldTreatPhysicalAxisAsContinuous(true, 0, undefined, 100)).assertTrue();
     });
 
+    it('keeps_a_touchpad_lifecycle_continuous_despite_the_system_scroll_step', 0, (): void => {
+      expect(shouldTreatPhysicalAxisAsContinuous(true, 2, 3, 0)).assertTrue();
+      expect(shouldTreatPhysicalAxisAsContinuous(true, 1, 3, 0)).assertTrue();
+      expect(resolveVncPhysicalWheelRoute(true, 3, 3).resetAfter).assertTrue();
+      expect(shouldTreatPhysicalAxisAsContinuous(true, 0, 3, 0)).assertFalse();
+      expect(shouldTreatPhysicalAxisAsContinuous(false, 2, 3, 0)).assertFalse();
+    });
+
     it('resolves_begin_end_cancel_lifecycle_without_forwarding_cancel', 0, (): void => {
       const begin = resolveVncPhysicalWheelRoute(false, 1, undefined);
       expect(begin.continuous).assertTrue();

@@ -3,6 +3,7 @@ import { RemoteHost } from '../main/ets/model/RemoteHost';
 import { SshProxyProfileV1 } from '../main/ets/services/SshProxyProfilePolicy';
 import { resolveSshProxyRuntimePlan } from '../main/ets/services/SshProxyRuntimePolicy';
 import {
+  SshHostKeyPins,
   sshHostKeyPinsForRoute,
   sshHostKeyRouteBinding,
   sshHostKeyTrustIsCurrent

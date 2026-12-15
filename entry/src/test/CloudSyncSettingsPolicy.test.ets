@@ -50,6 +50,10 @@ export default function cloudSyncSettingsPolicyTest() {
       expect(localNames.indexOf('sshTerminalFontSize') >= 0).assertTrue();
       expect(localNames.indexOf('liveViewMode') >= 0).assertTrue();
       expect(localNames.indexOf('virtualMouseStyle') >= 0).assertTrue();
+      expect(localNames.indexOf('virtualMouseStyleRdp') >= 0).assertTrue();
+      expect(localNames.indexOf('virtualMouseStyleRustDesk') >= 0).assertTrue();
+      expect(localNames.indexOf('virtualMouseStyleVnc') >= 0).assertTrue();
+      expect(localNames.indexOf('virtualMouseStyleMoonlight') >= 0).assertTrue();
       expect(localNames.indexOf('secretPresentationPolicyV1') >= 0).assertTrue();
       expect(cloudUserSettingIsDeviceLocal('rustdeskControlMode')).assertTrue();
       expect(cloudUserSettingIsDeviceLocal('rdpControlMode')).assertTrue();
@@ -91,6 +95,8 @@ export default function cloudSyncSettingsPolicyTest() {
       expect(cloudUserSettingIsSyncable('pro.org.membership.v1')).assertTrue();
       expect(cloudUserSettingIsSyncable('pro.ws.workspace-1')).assertTrue();
       expect(cloudUserSettingIsSyncable('pro.ws.')).assertFalse();
+      expect(cloudUserSettingIsSyncable('pro.proxy.proxy-1')).assertTrue();
+      expect(cloudUserSettingIsSyncable('pro.proxy.')).assertFalse();
       expect(cloudUserSettingIsSyncable('pro.secret')).assertFalse();
     });
   });

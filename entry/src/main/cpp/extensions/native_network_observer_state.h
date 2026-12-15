@@ -111,6 +111,14 @@ public:
             return snapshotLocked(false);
         }
 
+        if (available && pendingLoss_) {
+            // The network came back inside the grace period. With the same
+            // identity nothing changed for the live transports: the loss is
+            // dropped and the comparison below sees "available, same netId".
+            pendingLoss_ = false;
+            ++lossToken_;
+        }
+
         bool changed = observedDefaultAvailable_ != available;
         if (available && observedDefaultAvailable_) {
             if (networkIdKnown && activeNetworkIdKnown_) {
@@ -142,6 +150,56 @@ public:
         publishFence(true, networkGeneration_);
 
         return snapshotLocked(true);
+    }
+
+    /**
+     * A short loss of the active default network (Wi-Fi power save in the
+     * background, a radio handover to the same network) must not retire live
+     * transports that TCP would carry across it. The loss is held back: this
+     * returns a token for commitLoss() after the grace period, or 0 when the
+     * event has no live default network to lose (first callback, a stale lost
+     * for a replaced netId, or a network already lost) and should go to
+     * observeAvailability() at once.
+     */
+    uint64_t deferLoss(int32_t networkId, bool networkIdKnown) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (!availabilityObservationSeen_ || !observedDefaultAvailable_) {
+            return 0;
+        }
+        if (networkIdKnown && activeNetworkIdKnown_ && networkId != activeNetworkId_) {
+            return 0;
+        }
+        if (pendingLoss_) {
+            return lossToken_;
+        }
+        pendingLoss_ = true;
+        pendingLossNetworkId_ = networkId;
+        pendingLossNetworkIdKnown_ = networkIdKnown;
+        return ++lossToken_;
+    }
+
+    /** The grace period ended: a loss still pending is applied as a real route change. */
+    template <typename FencePublisher>
+    DispatchSnapshot commitLoss(uint64_t token, FencePublisher&& publishFence) {
+        int32_t networkId = 0;
+        bool networkIdKnown = false;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (!pendingLoss_ || token == 0 || token != lossToken_) {
+                return snapshotLocked(false);
+            }
+            pendingLoss_ = false;
+            ++lossToken_;
+            networkId = pendingLossNetworkId_;
+            networkIdKnown = pendingLossNetworkIdKnown_;
+        }
+        return observeAvailability(false, networkId, networkIdKnown,
+                                   std::forward<FencePublisher>(publishFence));
+    }
+
+    bool lossPending() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return pendingLoss_;
     }
 
     uint64_t networkGeneration() const {
@@ -188,6 +246,8 @@ private:
         // while no observer was installed.
         availabilityObservationSeen_ = false;
         observedDefaultAvailable_ = false;
+        pendingLoss_ = false;
+        ++lossToken_;
         activeNetworkIdKnown_ = false;
         activeNetworkId_ = 0;
         return observerId;
@@ -201,6 +261,10 @@ private:
     bool observedDefaultAvailable_ = false;
     bool activeNetworkIdKnown_ = false;
     int32_t activeNetworkId_ = 0;
+    bool pendingLoss_ = false;
+    uint64_t lossToken_ = 0;
+    int32_t pendingLossNetworkId_ = 0;
+    bool pendingLossNetworkIdKnown_ = false;
     std::map<int32_t, Target> targets_;
 };
 

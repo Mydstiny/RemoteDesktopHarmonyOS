@@ -74,8 +74,8 @@ export default function rustDeskDiagnosticsPolicyTest(): void {
     });
 
     it('uses_the_public_codec_numbering_for_hud_labels', 0, (): void => {
-      expect(rustDeskCodecLabel(0)).assertEqual('H264');
-      expect(rustDeskCodecLabel(1)).assertEqual('H265');
+      expect(rustDeskCodecLabel(0)).assertEqual('H.264');
+      expect(rustDeskCodecLabel(1)).assertEqual('H.265');
       expect(rustDeskCodecLabel(2)).assertEqual('VP8');
       expect(rustDeskCodecLabel(3)).assertEqual('VP9');
       expect(rustDeskCodecLabel(4)).assertEqual('AV1');
@@ -87,8 +87,8 @@ export default function rustDeskDiagnosticsPolicyTest(): void {
       expect(rustDeskCodecPreferenceLabel(1)).assertEqual('VP8');
       expect(rustDeskCodecPreferenceLabel(2)).assertEqual('VP9');
       expect(rustDeskCodecPreferenceLabel(3)).assertEqual('AV1');
-      expect(rustDeskCodecPreferenceLabel(4)).assertEqual('H264');
-      expect(rustDeskCodecPreferenceLabel(5)).assertEqual('H265');
+      expect(rustDeskCodecPreferenceLabel(4)).assertEqual('H.264');
+      expect(rustDeskCodecPreferenceLabel(5)).assertEqual('H.265');
       expect(rustDeskCodecForPreference(1)).assertEqual(2);
       expect(rustDeskCodecForPreference(2)).assertEqual(3);
       expect(rustDeskCodecForPreference(3)).assertEqual(4);
@@ -109,7 +109,7 @@ export default function rustDeskDiagnosticsPolicyTest(): void {
 
     it('reports_preference_and_actual_codec_alignment_without_faking_live_apply', 0, (): void => {
       const waiting = rustDeskCodecAlignment(5, -1, false);
-      expect(waiting.preference).assertEqual('H265');
+      expect(waiting.preference).assertEqual('H.265');
       expect(waiting.actual).assertEqual('等待视频流');
       expect(waiting.aligned).assertFalse();
 
@@ -123,9 +123,9 @@ export default function rustDeskDiagnosticsPolicyTest(): void {
       expect(aligned.aligned).assertTrue();
 
       const pendingReconnect = rustDeskCodecAlignment(5, 0, true);
-      expect(pendingReconnect.preference).assertEqual('H265');
-      expect(pendingReconnect.actual).assertEqual('H264');
-      expect(pendingReconnect.state).assertEqual('偏好与实际流不同，协商证据不可用');
+      expect(pendingReconnect.preference).assertEqual('H.265');
+      expect(pendingReconnect.actual).assertEqual('H.264');
+      expect(pendingReconnect.state).assertEqual('实际编码与偏好不同，没有协商记录');
       expect(rustDeskCodecAlignment(5, 0, true, { connectionCodecPreference: 5,
         sentCodecPreference: 5 }).state).assertEqual('偏好已发送，对端返回其他编码');
       expect(rustDeskCodecAlignment(5, 0, true, { connectionCodecPreference: 4,

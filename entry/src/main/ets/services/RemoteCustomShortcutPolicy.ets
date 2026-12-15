@@ -1,3 +1,4 @@
+import { t } from './i18n/I18nService';
 export type RemoteCustomShortcutKeyGroup =
   'letters' | 'digits' | 'symbols' | 'functions' | 'directions' | 'navigation' | 'system' | 'numpad';
 
@@ -346,7 +347,7 @@ export function upsertRemoteCustomShortcutSteps(current: Array<RemoteCustomShort
   name: string, steps: Array<Array<number>>): RemoteCustomShortcutUpdate {
   const candidate: RemoteCustomShortcut | null = createRemoteCustomShortcutSteps(id, name, steps);
   if (candidate === null) {
-    return { accepted: false, reason: '每一步都需要一个主键；字母、数字和符号还需要至少一个修饰键',
+    return { accepted: false, reason: t('common.remotecustomshortcutpolicy.4e992d', undefined, '每一步都需要一个主键；字母、数字和符号还需要至少一个修饰键'),
       shortcuts: current.slice(0) };
   }
   let existingIndex: number = -1;
@@ -354,11 +355,11 @@ export function upsertRemoteCustomShortcutSteps(current: Array<RemoteCustomShort
     if (current[index].id === candidate.id) { existingIndex = index; }
     if (current[index].id !== candidate.id &&
       sameSteps(remoteCustomShortcutSteps(current[index]), remoteCustomShortcutSteps(candidate))) {
-      return { accepted: false, reason: '该组合键已经存在', shortcuts: current.slice(0) };
+      return { accepted: false, reason: t('common.remotecustomshortcutpolicy.ea6795', undefined, '该组合键已经存在'), shortcuts: current.slice(0) };
     }
   }
   if (existingIndex < 0 && current.length >= REMOTE_CUSTOM_SHORTCUT_MAX_COUNT) {
-    return { accepted: false, reason: '最多保存 32 个自定义组合键', shortcuts: current.slice(0) };
+    return { accepted: false, reason: t('common.remotecustomshortcutpolicy.dd2410', undefined, '最多保存 32 个自定义组合键'), shortcuts: current.slice(0) };
   }
   const next: Array<RemoteCustomShortcut> = current.slice(0);
   if (existingIndex >= 0) {

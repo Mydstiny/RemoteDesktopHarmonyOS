@@ -141,9 +141,43 @@ fn live_fps_update(
     Some((next, ceiling, target))
 }
 
-#[derive(Default, Debug)]
+#[derive(Debug)]
 struct PhysicalModifierState {
     held_scancodes: Vec<u32>,
+    /// Caps Lock as a state that every Map key event carries (KeyEvent.modifiers CapsLock), as the official
+    /// client sends it: the server re-syncs its own Caps Lock to it on each key (on macOS it keeps a virtual
+    /// Caps Lock down), so a key without it switches Caps Lock off again.
+    caps_lock_on: bool,
+    /// The Caps Lock key is down: auto-repeated downs are not further toggles.
+    caps_key_held: bool,
+    /// Num Lock state carried by Windows/Linux Map key events (defaults true so numpads type digits).
+    /// Without ControlKey::NumLock in KeyEvent.modifiers, RustDesk's server LockModesHandler actively
+    /// turns Windows NumLock OFF and turns numpad 2/4/6/8 into arrow keys.
+    num_lock_on: bool,
+    num_key_held: bool,
+    /// Scroll Lock state carried by Windows/Linux Map key events.
+    scroll_lock_on: bool,
+    scroll_key_held: bool,
+    /// macOS: when the Caps Lock key went down with Caps Lock off (a tap switches the input source, a hold locks).
+    caps_down_at: Option<Instant>,
+    /// macOS: this press already switched Caps Lock off; its release sends nothing.
+    caps_press_turned_off: bool,
+}
+
+impl Default for PhysicalModifierState {
+    fn default() -> Self {
+        Self {
+            held_scancodes: Vec::new(),
+            caps_lock_on: false,
+            caps_key_held: false,
+            num_lock_on: true,
+            num_key_held: false,
+            scroll_lock_on: false,
+            scroll_key_held: false,
+            caps_down_at: None,
+            caps_press_turned_off: false,
+        }
+    }
 }
 
 impl PhysicalModifierState {
@@ -196,6 +230,60 @@ impl PhysicalModifierState {
                     .then_some(group)
             })
             .collect()
+    }
+
+    /// A Caps Lock key event: true when it toggles the state (its first down), false for repeats and the up.
+    fn note_caps_key(&mut self, pressed: bool) -> bool {
+        if !pressed {
+            self.caps_key_held = false;
+            return false;
+        }
+        if self.caps_key_held {
+            return false;
+        }
+        self.caps_key_held = true;
+        self.caps_lock_on = !self.caps_lock_on;
+        true
+    }
+
+    /// A Num Lock key event: true when it toggles the state (its first down), false for repeats and the up.
+    fn note_num_key(&mut self, pressed: bool) -> bool {
+        if !pressed {
+            self.num_key_held = false;
+            return false;
+        }
+        if self.num_key_held {
+            return false;
+        }
+        self.num_key_held = true;
+        self.num_lock_on = !self.num_lock_on;
+        true
+    }
+
+    /// A Scroll Lock key event: true when it toggles the state (its first down), false for repeats and the up.
+    fn note_scroll_key(&mut self, pressed: bool) -> bool {
+        if !pressed {
+            self.scroll_key_held = false;
+            return false;
+        }
+        if self.scroll_key_held {
+            return false;
+        }
+        self.scroll_key_held = true;
+        self.scroll_lock_on = !self.scroll_lock_on;
+        true
+    }
+
+    /// Synchronize lock states from client host flags (SCROLL=0x01, NUM=0x02, CAPS=0x04).
+    /// macOS Map peers manage CapsLock through the tap (IME switch) vs hold (lock) state machine
+    /// and never use NumLock/ScrollLock, so host lock sync must not overwrite macOS CapsLock.
+    fn set_lock_state_for_transport(&mut self, flags: u32, transport: RemoteKeyboardTransport) {
+        if transport == RemoteKeyboardTransport::MacosMap {
+            return;
+        }
+        self.scroll_lock_on = (flags & 0x01) != 0;
+        self.num_lock_on = (flags & 0x02) != 0;
+        self.caps_lock_on = (flags & 0x04) != 0;
     }
 
     fn apply_to_key(&self, key: &mut KeyEvent, current: Option<ControlKey>) {
@@ -385,6 +473,50 @@ fn should_refresh_for_video_starvation(
     }
 }
 
+#[derive(Default)]
+struct VideoStarvationWindow {
+    accepted_total: u64,
+    accepted_in_window: u64,
+    last_accepted_at: Option<Instant>,
+    accepted_since_refresh: u32,
+    refresh_requests: u32,
+    last_refresh_at: Option<Instant>,
+}
+
+impl VideoStarvationWindow {
+    fn accepted(&mut self, count: u32, now: Instant) {
+        if count == 0 {
+            return;
+        }
+        self.last_accepted_at = Some(now);
+        self.accepted_total += u64::from(count);
+        self.accepted_in_window += u64::from(count);
+        self.accepted_since_refresh = self.accepted_since_refresh.saturating_add(count);
+        if self.accepted_since_refresh >= VIDEO_STARVATION_BUDGET_RESET_FRAMES {
+            self.refresh_requests = 0;
+        }
+    }
+
+    fn tick(&mut self, now: Instant, refresh: &mut QualityRefreshGate) -> Option<u128> {
+        let video_age = self.last_accepted_at.map(|at| now.saturating_duration_since(at).as_millis());
+        let refresh_age = self.last_refresh_at.map(|at| now.saturating_duration_since(at).as_millis());
+        let accepted = std::mem::take(&mut self.accepted_in_window);
+        if !should_refresh_for_video_starvation(
+            self.accepted_total, accepted, video_age, refresh_age, self.refresh_requests,
+        ) {
+            return None;
+        }
+        // Queue recovery and starvation may both ask for a refresh in one
+        // turn. The same wire gate sends only one of these requests.
+        refresh.request_recovery();
+        self.refresh_requests += 1;
+        self.accepted_since_refresh = 0;
+        self.last_refresh_at = Some(now);
+        video_age
+    }
+}
+
+
 fn permission_mask(permission: PermissionInfo_Permission) -> u32 {
     match permission {
         PermissionInfo_Permission::Keyboard => PERMISSION_KEYBOARD,
@@ -433,9 +565,12 @@ impl RustDeskConnectionStrategy {
             )),
         }
     }
+
 }
 
 const AUTO_ROUTE_TIMEOUT: Duration = Duration::from_secs(20);
+/// Longest AUTO direct race while a relay fallback is available.
+pub(crate) const AUTO_DIRECT_RACE_WITH_FALLBACK: Duration = Duration::from_millis(1800);
 
 pub(crate) fn route_deadline_for_strategy(strategy: RustDeskConnectionStrategy) -> Option<Instant> {
     (strategy == RustDeskConnectionStrategy::Auto).then(|| Instant::now() + AUTO_ROUTE_TIMEOUT)
@@ -512,6 +647,40 @@ impl<'a> RendezvousCredentials<'a> {
     }
 }
 
+/// The outcome of a key exchange whose peer identity was verified (see
+/// `RustDeskConnector::secure_peer_verified`).
+pub(crate) struct VerifiedPeer {
+    /// The agreed channel key.
+    pub key: [u8; 32],
+    /// The peer's Ed25519 identity key, as signed by the ID server.
+    pub identity_pk: [u8; 32],
+}
+
+impl Drop for VerifiedPeer {
+    fn drop(&mut self) {
+        for byte in self.key.iter_mut() {
+            // SAFETY: exclusive, valid reference.
+            unsafe { std::ptr::write_volatile(byte, 0) };
+        }
+        std::sync::atomic::compiler_fence(Ordering::SeqCst);
+    }
+}
+
+/// How the shared channel layer (src/channel.rs) reaches a peer through the
+/// rendezvous server. TCP only: UDP/KCP is never offered to a tunnel or a
+/// terminal.
+pub(crate) struct ChannelRendezvousRoute<'a> {
+    pub host: &'a str,
+    pub port: u16,
+    pub relay_fallback_port: u16,
+    pub relay_override_host: Option<&'a str>,
+    pub server_key: &'a str,
+    pub api_token: &'a str,
+    pub peer_id: &'a str,
+    pub shared_access_key: bool,
+    pub strategy: RustDeskConnectionStrategy,
+}
+
 /// 完整连接上下文
 pub struct RustDeskConnector {
     /// Wire id of the current upload, download or new folder. A reused file connection gives every job its own
@@ -523,6 +692,8 @@ pub struct RustDeskConnector {
     /// The peer's file service answered on this connection (its login push or a reply): a later slow answer is a
     /// slow folder, not a missing service.
     file_service_seen: bool,
+    /// Resume records for this file connection's peer (RDK-03); None keeps every transfer whole.
+    file_resume: Option<crate::file_resume::FileResumeContext>,
     state: ConnState,
     keypair: KeyPair,
     peer_pk: Option<[u8; 32]>,
@@ -533,6 +704,44 @@ pub struct RustDeskConnector {
     pub stream_stats: String,
     connect_epoch: u64,
 }
+
+/// An authenticated peer intentionally ended the running stream.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PeerStreamEnd {
+    SessionEnded,
+    LoginRejected,
+}
+
+impl PeerStreamEnd {
+    pub(crate) fn code(self) -> &'static str {
+        match self {
+            Self::SessionEnded => "peer_session_ended",
+            Self::LoginRejected => "stream_login_rejected",
+        }
+    }
+
+    pub(crate) fn detail(self) -> &'static str {
+        match self {
+            Self::SessionEnded => "the remote device ended the session",
+            Self::LoginRejected => "the remote device rejected this session login",
+        }
+    }
+
+    fn into_error(self) -> io::Error {
+        match self {
+            Self::SessionEnded => io::Error::new(ErrorKind::ConnectionAborted, self),
+            Self::LoginRejected => io::Error::new(ErrorKind::PermissionDenied, self),
+        }
+    }
+}
+
+impl std::fmt::Display for PeerStreamEnd {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.detail())
+    }
+}
+
+impl std::error::Error for PeerStreamEnd {}
 
 struct PendingFileUpload {
     id: i32,
@@ -545,6 +754,21 @@ struct PendingFileUpload {
 struct AwaitingFileDone {
     id: i32,
     file_name: String,
+}
+
+/// LoginRequest.username for RustDesk's direct listener. The peer accepts its
+/// own ID, an IP (with or without port) or a `domain:port`
+/// (common::is_direct_ip_access); a bare domain is answered with "Offline".
+/// Router port forwarding usually goes through a DDNS name, so a hostname
+/// carries the port the user dialled, as the official client sends it.
+fn direct_login_username(canonical_host: &str, port: u16) -> String {
+    // The peer's is_ipv6_str has no %scope; the zone only matters to our own socket.
+    let address = canonical_host.split('%').next().unwrap_or(canonical_host);
+    if address.parse::<std::net::IpAddr>().is_ok() {
+        address.to_string()
+    } else {
+        format!("{}:{}", canonical_host, port)
+    }
 }
 
 fn file_upload_sender_complete(pending_uploads: usize) -> bool {
@@ -621,6 +845,7 @@ impl RustDeskConnector {
             file_job_id: 1,
             file_replies_pending: false,
             file_service_seen: false,
+            file_resume: None,
             state: ConnState::Disconnected,
             keypair: crypto::generate_keypair(),
             peer_pk: None,
@@ -632,6 +857,10 @@ impl RustDeskConnector {
         }
     }
 
+    pub(crate) fn set_decoder_mask(&mut self, mask: u32) {
+        self.session.set_decoder_mask(mask);
+    }
+
     pub fn set_progress_callback(
         &mut self,
         callback: Option<ConnectProgressCallback>,
@@ -640,16 +869,16 @@ impl RustDeskConnector {
         self.progress_callback = callback.map(|cb| (cb, user_data as usize));
     }
 
-    fn set_connect_state(&mut self, state: ConnState) {
+    pub(crate) fn set_connect_state(&mut self, state: ConnState) {
         let (stage, message) = match &state {
-            ConnState::RendezvousConnecting => (0, "RustDesk: 正在连接协调服务器"),
-            ConnState::RegisteringPeer => (0, "RustDesk: 正在登记远端身份"),
-            ConnState::RegisteringPk => (0, "RustDesk: 正在交换服务器密钥"),
-            ConnState::RequestingRelay => (1, "RustDesk: 正在请求中继路径"),
-            ConnState::ConnectingToPeer => (2, "RustDesk: 正在连接远端设备"),
-            ConnState::KeyExchanging => (3, "RustDesk: 正在建立加密通道"),
-            ConnState::LoggingIn => (4, "RustDesk: 正在验证设备凭据"),
-            ConnState::Connected => (5, "RustDesk: 认证完成，正在等待首帧"),
+            ConnState::RendezvousConnecting => (0, "[S-RD-RENDEZVOUS]"),
+            ConnState::RegisteringPeer => (0, "[S-RD-REGISTER-PEER]"),
+            ConnState::RegisteringPk => (0, "[S-RD-SERVER-KEY]"),
+            ConnState::RequestingRelay => (1, "[S-RD-REQUEST-RELAY]"),
+            ConnState::ConnectingToPeer => (2, "[S-RD-CONNECT-PEER]"),
+            ConnState::KeyExchanging => (3, "[S-RD-SECURE-CHANNEL]"),
+            ConnState::LoggingIn => (4, "[S-RD-VERIFY-CREDENTIALS]"),
+            ConnState::Connected => (5, "[S-RD-WAIT-FIRST-FRAME]"),
             ConnState::Disconnected | ConnState::Error(_) => (-1, ""),
         };
         self.state = state;
@@ -686,7 +915,8 @@ impl RustDeskConnector {
         RendezvousRouteOptions,
         Option<crate::protocol::rendezvous::UdpNatLease>,
     )> {
-        if strategy != RustDeskConnectionStrategy::Auto {
+        if strategy != RustDeskConnectionStrategy::Auto
+            || crate::websocket_stream::is_websocket_endpoint(rendezvous_host) {
             return Ok((RendezvousRouteOptions::force_relay(), None));
         }
 
@@ -833,6 +1063,17 @@ impl RustDeskConnector {
             Duration::from_secs(1)
         } else {
             Duration::from_secs(5)
+        }
+    }
+
+    /// AUTO_TCP_FIRST: when a relay can take over, the direct race gets at
+    /// most 1.8 s so a failed punch falls back to the relay without a visible
+    /// stall; without a fallback it keeps the full candidate timeout.
+    pub(crate) fn auto_direct_race_timeout(candidate_timeout: Duration, relay_fallback: bool) -> Duration {
+        if relay_fallback {
+            candidate_timeout.min(AUTO_DIRECT_RACE_WITH_FALLBACK)
+        } else {
+            candidate_timeout
         }
     }
 
@@ -1022,7 +1263,7 @@ impl RustDeskConnector {
         relay_server: &str,
         signed_pk_present: bool,
         route_deadline: Option<Instant>,
-    ) -> io::Result<TcpStream> {
+    ) -> io::Result<PeerStream> {
         self.set_connect_state(ConnState::RequestingRelay);
         let mut relay_rendezvous = RendezvousClient::new_with_connect_epoch(self.connect_epoch);
         relay_rendezvous.connect_with_timeout(
@@ -1119,7 +1360,10 @@ impl RustDeskConnector {
                 udp_peer,
                 route_stage_timeout(
                     route_deadline,
-                    Self::direct_candidate_timeout(punch),
+                    Self::auto_direct_race_timeout(
+                        Self::direct_candidate_timeout(punch),
+                        route_plan.has_relay_fallback(),
+                    ),
                     self.connect_epoch,
                     "AUTO direct transport race",
                 )?,
@@ -1147,7 +1391,13 @@ impl RustDeskConnector {
 
         let relay_override_changes_ticket = relay_override_host
             .filter(|host| !host.trim().is_empty())
-            .is_some_and(|host| !punch.relay_server.trim().eq_ignore_ascii_case(host.trim()));
+            .is_some_and(|host| {
+                if crate::websocket_stream::is_websocket_endpoint(host) {
+                    // Reverse-proxy paths are case sensitive, unlike DNS names.
+                    crate::websocket_stream::normalized_websocket_scheme(punch.relay_server.trim()) !=
+                        crate::websocket_stream::normalized_websocket_scheme(host.trim())
+                } else { !punch.relay_server.trim().eq_ignore_ascii_case(host.trim()) }
+            });
         if route_plan.has_relay_ticket() && relay_override_changes_ticket {
             // A RelayResponse ticket is paired with the hbbr advertised by
             // hbbs. Request a fresh ticket when an explicit override differs,
@@ -1439,10 +1689,12 @@ impl RustDeskConnector {
         let crypto = self.crypto_channel.as_mut().unwrap();
         // RustDesk 官方 Direct IP 路径把用户输入的直连地址作为 peer
         // 标识发送给被控端；把地址簿里的远程 ID 放在这里会被真实
-        // 被控端判定为错误的 direct login username。
+        // 被控端判定为错误的 direct login username。域名需带端口，
+        // 否则被控端回 "Offline"（见 direct_login_username）。
+        let login_username = direct_login_username(&canonical_peer_host, peer_port);
         self.session.login_encrypted(
             crypto,
-            &canonical_peer_host,
+            &login_username,
             password,
             preferred_codec,
             image_quality,
@@ -1455,6 +1707,153 @@ impl RustDeskConnector {
         self.set_connect_state(ConnState::Connected);
         eprintln!("[RustDesk-FFI] direct plain connection established");
         Ok(())
+    }
+
+    /// Shared channel layer, rendezvous route: rendezvous, relay or direct
+    /// TCP candidate, then the signed-identity key exchange. Nothing is sent
+    /// to the peer that a login would need; the caller logs in afterwards.
+    ///
+    /// Gate: for `RequireVerified` the route answer must carry the peer's
+    /// signed key and a signing key must be configured. That is checked right
+    /// after the route answer, so an unsigned route never opens a stream to
+    /// the peer or the relay.
+    pub(crate) fn dial_channel_rendezvous(
+        &mut self,
+        route: &ChannelRendezvousRoute<'_>,
+        conn_type: RendezvousConnType,
+        security: crate::channel::ChannelSecurity,
+    ) -> io::Result<(PeerStream, Option<VerifiedPeer>)> {
+        let strategy = route.strategy;
+        if !matches!(
+            strategy,
+            RustDeskConnectionStrategy::ForceRelay | RustDeskConnectionStrategy::Auto
+        ) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "channel rendezvous routes use force-relay or auto",
+            ));
+        }
+        let credentials = RendezvousCredentials::new(route.server_key, route.shared_access_key);
+        let rendezvous_secure = !route.shared_access_key
+            && !route.server_key.trim().is_empty()
+            && !route.api_token.trim().is_empty();
+        let route_deadline = route_deadline_for_strategy(strategy);
+        // No UDP mapping, no IPv6 candidate: those flags stay zero.
+        let nat_config = RustDeskNatTraversalConfig::default();
+
+        self.set_connect_state(ConnState::RendezvousConnecting);
+        let mut rd = RendezvousClient::new_with_connect_epoch(self.connect_epoch);
+        rd.connect_with_timeout(
+            route.host,
+            route.port,
+            route.server_key,
+            rendezvous_secure,
+            route_stage_timeout(
+                route_deadline,
+                Duration::from_secs(10),
+                self.connect_epoch,
+                "channel rendezvous connect",
+            )?,
+        )?;
+        let local_address = rd.local_address().ok();
+        let (route_options, udp_lease) = self.prepare_rendezvous_route(
+            route.host,
+            route.port,
+            &rd,
+            strategy,
+            nat_config,
+            route_deadline,
+        )?;
+
+        self.set_connect_state(ConnState::RequestingRelay);
+        let punch = rd.request_route_with_timeout(
+            route.peer_id,
+            credentials.access_key,
+            route.api_token,
+            conn_type,
+            route_options,
+            route_stage_timeout(
+                route_deadline,
+                Duration::from_secs(9),
+                self.connect_epoch,
+                "channel rendezvous route request",
+            )?,
+        )?;
+        eprintln!(
+            "[RustDesk-FFI] channel route response conn_type={:?} peer_candidates={} relay_endpoint={} relay_ticket={} signed_pk_len={}",
+            conn_type,
+            punch.peer_candidates.len(),
+            if punch.relay_server.is_empty() { "absent" } else { "present" },
+            if punch.relay_uuid.is_some() { "present" } else { "absent" },
+            punch.signed_pk.len()
+        );
+        // Gate 2 (see channel::route_gate): before the peer or the relay is contacted.
+        crate::channel::route_gate(
+            security,
+            credentials.server_public_key.is_some(),
+            &punch.signed_pk,
+        )
+        .map_err(|error| error.into_io())?;
+
+        let mut peer_stream = self.open_rendezvous_peer_stream(
+            rd,
+            &punch,
+            local_address,
+            udp_lease,
+            strategy,
+            route.host,
+            route.port,
+            route.relay_fallback_port,
+            route.relay_override_host,
+            route.server_key,
+            route.api_token,
+            route.peer_id,
+            &credentials,
+            rendezvous_secure,
+            conn_type,
+            route_deadline,
+        )?;
+        if matches!(peer_stream, PeerStream::Kcp(_)) {
+            let _ = peer_stream.shutdown(std::net::Shutdown::Both);
+            return Err(crate::channel::error::ChannelError::with_detail(
+                crate::channel::error::ChannelErrorCode::UnsupportedTransport,
+                "kcp",
+            )
+            .into_io());
+        }
+
+        self.set_connect_state(ConnState::KeyExchanging);
+        let verified = self.secure_peer_verified(
+            &mut peer_stream,
+            route.peer_id,
+            &punch.signed_pk,
+            credentials.server_public_key,
+        )?;
+        Ok((peer_stream, verified))
+    }
+
+    /// Shared channel layer, direct route: TCP to the peer's direct listener.
+    /// The listener sends its Hash at once and speaks plain protobuf; there
+    /// is no key exchange and no identity to verify. Returns the stream and
+    /// the `LoginRequest.username` the listener expects.
+    pub(crate) fn dial_channel_direct(
+        &mut self,
+        peer_host: &str,
+        peer_port: u16,
+    ) -> io::Result<(PeerStream, String)> {
+        self.set_connect_state(ConnState::ConnectingToPeer);
+        let canonical = net::canonicalize_tcp_host(peer_host, "channel direct")?;
+        let stream = net::connect_tcp_host_cancellable(
+            &canonical,
+            peer_port,
+            "channel direct",
+            Duration::from_secs(10),
+            self.connect_epoch,
+        )?;
+        stream.set_write_timeout(Some(Duration::from_secs(10)))?;
+        let _ = stream.set_nodelay(true);
+        let username = direct_login_username(&canonical, peer_port);
+        Ok((PeerStream::from(stream), username))
     }
 
     /// Open the dedicated RustDesk file-transfer session against a peer's
@@ -1499,9 +1898,10 @@ impl RustDeskConnector {
         })?;
         // RustDesk's direct listener expects its address as LoginRequest.username,
         // matching the main direct desktop connection.
+        let login_username = direct_login_username(&canonical_peer_host, peer_port);
         self.session.login_file_transfer_encrypted(
             crypto,
-            &canonical_peer_host,
+            &login_username,
             password,
             remote_dir,
             false,
@@ -1660,12 +2060,54 @@ impl RustDeskConnector {
     }
 
     /// Dedicated streaming upload. A successful return proves sender completion only.
+    ///
+    /// Resume (RDK-03): when an earlier attempt sent blocks of the same source (size and time) to the same peer
+    /// and path, the digest says so (`is_resume`, `transferred_size`). The receiver may then confirm an offset;
+    /// one beyond what this side sent, or any offset without such a record, fails the attempt and drops the
+    /// record, so the next attempt sends the whole file.
     pub(crate) fn upload_file_stream(
         &mut self,
         remote_path: &str,
         source: crate::file_transfer::UploadSource,
         job: &crate::file_transfer::TransferJob,
         overwrite: bool,
+    ) -> io::Result<()> {
+        use crate::file_resume::{Direction, RESUME_BLOCK};
+        let resume = match &source {
+            crate::file_transfer::UploadSource::File { .. } => self.file_resume.clone().map(|resume| {
+                let identity = resume.identity(Direction::Upload, remote_path, source.size(), source.modified());
+                (resume.store, identity)
+            }),
+            crate::file_transfer::UploadSource::Memory(_) => None,
+        };
+        let offered = resume.as_ref().and_then(|(store, identity)| store.upload_blocks(identity));
+        let result = self.upload_file_stream_inner(remote_path, source, job, overwrite, offered);
+        if let Some((store, identity)) = resume.as_ref() {
+            match &result {
+                Err(error) if job.remote_write_started()
+                    && !matches!(error.kind(), ErrorKind::PermissionDenied | ErrorKind::InvalidData) =>
+                {
+                    let sent = job.status.lock().map(|status| status.0.transferred_bytes).unwrap_or(0);
+                    if store.store_upload(identity, sent / RESUME_BLOCK).is_err() {
+                        store.clear(identity);
+                    }
+                }
+                // Nothing reached the peer this time: an earlier record still describes what it holds.
+                Err(error) if !job.remote_write_started()
+                    && !matches!(error.kind(), ErrorKind::InvalidData | ErrorKind::AlreadyExists) => {}
+                _ => store.clear(identity),
+            }
+        }
+        result
+    }
+
+    fn upload_file_stream_inner(
+        &mut self,
+        remote_path: &str,
+        source: crate::file_transfer::UploadSource,
+        job: &crate::file_transfer::TransferJob,
+        overwrite: bool,
+        offered: Option<u64>,
     ) -> io::Result<()> {
         job.check()?;
         if self.state != ConnState::Connected {
@@ -1683,6 +2125,7 @@ impl RustDeskConnector {
         // Login may have left an immediate file-channel revocation buffered.
         // Consume it before even publishing this attempt's source metadata.
         Self::drain_upload_control(crypto, job, self.file_job_id, Duration::ZERO, false)?;
+        source.validate_unchanged()?;
         crypto.set_read_timeout(Some(Duration::from_millis(250)))?;
         let (dir, name) = Self::split_remote_file_path(remote_path);
         if name.is_empty() || name == "." || name == ".." {
@@ -1722,12 +2165,19 @@ impl RustDeskConnector {
         digest.set_file_num(0);
         digest.set_file_size(source.size());
         digest.set_last_modified(modified);
-        digest.set_is_resume(false);
+        digest.set_is_resume(offered.is_some());
+        digest.set_transferred_size(offered.unwrap_or(0) * crate::file_resume::RESUME_BLOCK);
         let mut response = FileResponse::new();
         response.union = Some(FileResponse_oneof_union::digest(digest));
         let mut message = Message::new();
         message.union = Some(Message_oneof_union::file_response(response));
         Self::send_message_encrypted(crypto, &message)?;
+        // Only an offset this side has sent before, of this same source, may be continued from.
+        let verified_offset = |offset: u64| -> bool {
+            offered.is_some_and(|sent| offset <= sent)
+                && offset.saturating_mul(crate::file_resume::RESUME_BLOCK) < source.size()
+        };
+        let mut start_block = 0u64;
         let waiting = Instant::now();
         loop {
             job.check()?;
@@ -1781,7 +2231,25 @@ impl RustDeskConnector {
                                     let mut confirm = FileTransferSendConfirmRequest::new();
                                     confirm.set_id(id);
                                     confirm.set_file_num(0);
-                                    if overwrite {
+                                    // A partial copy of this same source that this side sent before: continue
+                                    // after its whole blocks.
+                                    let held = digest.get_transferred_size();
+                                    let resume_offer = offered.is_some()
+                                        && digest.get_file_size() == source.size()
+                                        && digest.get_last_modified() == modified
+                                        && held > 0
+                                        && held % crate::file_resume::RESUME_BLOCK == 0
+                                        && verified_offset(held / crate::file_resume::RESUME_BLOCK);
+                                    if resume_offer {
+                                        source.validate_unchanged()?;
+                                        job.check()?;
+                                        start_block = held / crate::file_resume::RESUME_BLOCK;
+                                        confirm.set_offset_blk(start_block as u32);
+                                    } else if overwrite {
+                                        // A zero-offset confirmation authorizes replacing the
+                                        // destination. Check the offered FD before sending it.
+                                        source.validate_unchanged()?;
+                                        job.check()?;
                                         confirm.set_offset_blk(0);
                                     } else {
                                         confirm.set_skip(true);
@@ -1792,7 +2260,7 @@ impl RustDeskConnector {
                                     let mut message = Message::new();
                                     message.union = Some(Message_oneof_union::file_action(action));
                                     Self::send_message_encrypted(crypto, &message)?;
-                                    if !overwrite {
+                                    if !overwrite && !resume_offer {
                                         return Err(io::Error::new(
                                             ErrorKind::AlreadyExists,
                                             "remote target exists",
@@ -1814,11 +2282,15 @@ impl RustDeskConnector {
                                             "remote target skipped",
                                         ));
                                     }
-                                    if confirm.get_offset_blk() != 0 {
-                                        return Err(io::Error::new(
-                                            ErrorKind::InvalidData,
-                                            "unverified resume offset",
-                                        ));
+                                    let offset = u64::from(confirm.get_offset_blk());
+                                    if offset != 0 {
+                                        if !verified_offset(offset) {
+                                            return Err(io::Error::new(
+                                                ErrorKind::InvalidData,
+                                                "unverified resume offset",
+                                            ));
+                                        }
+                                        start_block = offset;
                                     }
                                     break;
                                 }
@@ -1857,19 +2329,48 @@ impl RustDeskConnector {
         // SendConfirm. Checking only the desktop ControlInbox misses revocation.
         crypto.set_read_timeout(Some(Duration::from_millis(1)))?;
         Self::drain_upload_control(crypto, job, id, Duration::ZERO, false)?;
-        crate::file_transfer::pump_upload(&source, job, |index, data| {
+        // The source can change while the peer is deciding whether to accept it.
+        source.validate_unchanged()?;
+        // Keep the wire block index in 64 KiB units for old peers and resume offsets.
+        // Reuse the protobuf envelope and both data buffers across the transfer.
+        let extension = name.rsplit_once('.').map(|(_, ext)| ext.to_ascii_lowercase()).unwrap_or_default();
+        let already_compressed = matches!(extension.as_str(),
+            "zip" | "gz" | "7z" | "rar" | "zst" | "xz" | "bz2" | "mp4" | "mkv" | "mp3" |
+            "aac" | "ogg" | "jpg" | "jpeg" | "png" | "webp" | "pdf");
+        let mut compressor = if already_compressed { None } else { zstd::bulk::Compressor::new(1).ok() };
+        let mut retry_compression_at = 0;
+        let mut incompressible_skip = 1u32;
+        let mut upload = Message::new();
+        let block = upload.mut_file_response().mut_block();
+        block.set_id(id);
+        block.set_file_num(0);
+        crate::file_transfer::pump_upload_from(&source, job, start_block, |index, data| {
             Self::drain_upload_control(crypto, job, id, Duration::ZERO, false)?;
-            let mut block = FileTransferBlock::new();
-            block.set_id(id);
-            block.set_file_num(0);
-            block.set_data(data.to_vec());
+            let block = upload.mut_file_response().mut_block();
             block.set_blk_id(index);
-            block.set_compressed(false);
-            let mut response = FileResponse::new();
-            response.union = Some(FileResponse_oneof_union::block(block));
-            let mut message = Message::new();
-            message.union = Some(Message_oneof_union::file_response(response));
-            Self::send_message_encrypted(crypto, &message)?;
+            let mut compressed = false;
+            if let Some(encoder) = compressor.as_mut().filter(|_| index >= retry_compression_at) {
+                let output = block.mut_data();
+                output.clear();
+                output.reserve(zstd::zstd_safe::compress_bound(data.len()));
+                // Compression is optional on the wire. Keep the raw transfer working if
+                // the encoder cannot produce a block or cannot improve its size.
+                compressed = encoder.compress_to_buffer(data, output)
+                    .is_ok_and(|written| written < data.len());
+                if compressed {
+                    incompressible_skip = 1;
+                } else {
+                    // A binary region should not pay for compression on every block. Sample
+                    // again later so a change to compressible data can still be detected.
+                    retry_compression_at = index.saturating_add(incompressible_skip);
+                    incompressible_skip = (incompressible_skip * 2).min(32);
+                }
+            }
+            block.set_compressed(compressed);
+            if !compressed { std::mem::swap(block.mut_data(), data); }
+            let sent = Self::send_message_encrypted(crypto, &upload);
+            if !compressed { std::mem::swap(upload.mut_file_response().mut_block().mut_data(), data); }
+            sent?;
             job.mark_remote_write_started();
             Ok(())
         })?;
@@ -1975,6 +2476,10 @@ impl RustDeskConnector {
     }
 
     /// Starts a job on a reused file connection: a fresh wire id, nothing pending.
+    pub(crate) fn set_file_resume(&mut self, resume: Option<crate::file_resume::FileResumeContext>) {
+        self.file_resume = resume;
+    }
+
     pub(crate) fn begin_file_job(&mut self) {
         self.file_job_id = Self::next_file_action_id();
         self.file_replies_pending = false;
@@ -2048,6 +2553,11 @@ impl RustDeskConnector {
         const MAX_CONTROL_BYTES: usize = 1024 * 1024;
         let mut received = 0;
         loop {
+            // TLS/framing and KCP/WebSocket can already hold unread data even with no readable TCP fd.
+            // A quiet terminal acknowledgement window still waits as before.
+            if quiet_window.is_zero() && !crypto.read_ready()? {
+                return job.check();
+            }
             job.check()?;
             let result = crypto.recv_with_pump(|channel| {
                 job.check()?;
@@ -2847,6 +3357,33 @@ impl RustDeskConnector {
         mut sink: crate::file_transfer::DownloadSink,
         job: &crate::file_transfer::TransferJob,
     ) -> io::Result<()> {
+        use crate::file_resume::Direction;
+        let resume = self.file_resume.clone();
+        let result = self.download_file_stream_inner(path, &mut sink, job, resume.as_ref());
+        if let Some(resume) = resume.as_ref() {
+            let identity = resume.identity(Direction::Download, path, sink.expected_size, sink.modified);
+            match &result {
+                // A revoked permission or a contradicted offset never leaves a prefix to continue from.
+                Err(error) if error.kind() != ErrorKind::PermissionDenied && !sink.identity_failed()
+                    && sink.verified_blocks() > 0 =>
+                {
+                    if resume.store.store_download(&identity, sink.verified_blocks(), sink.stage()).is_err() {
+                        resume.store.clear(&identity);
+                    }
+                }
+                _ => resume.store.clear(&identity),
+            }
+        }
+        result
+    }
+
+    fn download_file_stream_inner(
+        &mut self,
+        path: &str,
+        sink: &mut crate::file_transfer::DownloadSink,
+        job: &crate::file_transfer::TransferJob,
+        resume: Option<&crate::file_resume::FileResumeContext>,
+    ) -> io::Result<()> {
         job.check()?;
         let id = self.file_job_id;
         let crypto = self.prepare_file_channel()?;
@@ -2862,9 +3399,20 @@ impl RustDeskConnector {
         Self::send_message_encrypted(crypto, &message)?;
         let mut metadata_received = false;
         let mut file_ended = false;
+        let mut progress_at = Instant::now();
         loop {
-            job.check()?;
-            match crypto.recv_with_pump(|_| job.check()) {
+            let check_progress = || -> io::Result<()> {
+                job.check()?;
+                let budget = if metadata_received {
+                    if cfg!(test) { Duration::from_millis(800) } else { Duration::from_secs(30) }
+                } else { Self::FILE_SERVICE_SILENCE };
+                if progress_at.elapsed() >= budget {
+                    return Err(io::Error::new(ErrorKind::TimedOut, "download made no progress"));
+                }
+                Ok(())
+            };
+            check_progress()?;
+            match crypto.recv_with_pump(|_| check_progress()) {
                 Ok(bytes) => {
                     let message: Message = protobuf::parse_from_bytes(&bytes)
                         .map_err(|e| io::Error::new(ErrorKind::InvalidData, e))?;
@@ -2905,6 +3453,7 @@ impl RustDeskConnector {
                                     ));
                                 }
                                 metadata_received = true;
+                                progress_at = Instant::now();
                             }
                             Some(FileResponse_oneof_union::digest(digest))
                                 if digest.get_id() == id =>
@@ -2920,10 +3469,21 @@ impl RustDeskConnector {
                                         "download digest differs from selected source",
                                     ));
                                 }
+                                // Same peer, path, size and time: continue after the verified prefix
+                                // of an earlier attempt, which the stage now holds.
+                                let offset = match resume {
+                                    Some(resume) => sink.restore(
+                                        &resume.store,
+                                        &resume.identity(crate::file_resume::Direction::Download, path,
+                                            sink.expected_size, sink.modified),
+                                        job,
+                                    )?,
+                                    None => 0,
+                                };
                                 let mut confirm = FileTransferSendConfirmRequest::new();
                                 confirm.set_id(id);
                                 confirm.set_file_num(0);
-                                confirm.set_offset_blk(0);
+                                confirm.set_offset_blk(offset as u32);
                                 let mut action = FileAction::new();
                                 action.union = Some(FileAction_oneof_union::send_confirm(confirm));
                                 let mut message = Message::new();
@@ -2940,7 +3500,11 @@ impl RustDeskConnector {
                                 if block.get_data().is_empty() {
                                     file_ended = true;
                                 }
-                                sink.write_block(block.get_data(), block.get_compressed(), job)?;
+                                if sink.write_wire_block(block.get_blk_id(), block.get_data(),
+                                    block.get_compressed(), job)? > 0
+                                {
+                                    progress_at = Instant::now();
+                                }
                             }
                             Some(FileResponse_oneof_union::done(done)) if done.get_id() == id => {
                                 if !metadata_received || !(0..=1).contains(&done.get_file_num()) {
@@ -3149,6 +3713,25 @@ impl RustDeskConnector {
         signed_id_pk: &[u8],
         server_public_key: Option<&str>,
     ) -> io::Result<Option<[u8; 32]>> {
+        Ok(self
+            .secure_peer_verified(stream, peer_id, signed_id_pk, server_public_key)?
+            .map(|verified| verified.key))
+    }
+
+    /// The key exchange behind `secure_peer_connection`, keeping what it
+    /// verified: `Some` only when the rendezvous server vouched for the peer's
+    /// identity key (`signed_id_pk`) and the peer's own SignedId verified
+    /// against it; `None` means the plain fallback (an empty setup message was
+    /// sent). `identity_pk` is the Ed25519 key the server signed, which is
+    /// stable across connections; `self.peer_pk` keeps the peer's per-connection
+    /// box key, which is not an identity.
+    pub(crate) fn secure_peer_verified(
+        &mut self,
+        stream: &mut PeerStream,
+        peer_id: &str,
+        signed_id_pk: &[u8],
+        server_public_key: Option<&str>,
+    ) -> io::Result<Option<VerifiedPeer>> {
         let Some(sign_pk) = self.decode_signed_peer_pk(peer_id, signed_id_pk, server_public_key)?
         else {
             self.send_empty_message(stream)?;
@@ -3213,7 +3796,7 @@ impl RustDeskConnector {
         wire::write_frame(stream, &bytes)?;
 
         self.peer_pk = Some(their_pk);
-        Ok(Some(key))
+        Ok(Some(VerifiedPeer { key, identity_pk: sign_pk }))
     }
 
     fn decode_signed_peer_pk(
@@ -3308,6 +3891,23 @@ impl RustDeskConnector {
                     Err(error) => return Err(error),
                 }
             }
+        }
+        Ok(())
+    }
+
+    /// Hand queued voice-call audio to the single writer. Frames stay in the voice call's drop-oldest queue while
+    /// the writer holds `VOICE_WRITER_DEPTH_LIMIT` writes, so audio never fills the queue that carries input.
+    fn pump_voice_audio(crypto: &mut CryptoChannel, voice: &crate::voice_call::VoiceCall) -> io::Result<()> {
+        if voice.state() != crate::voice_call::VOICE_CALL_ACTIVE {
+            return Ok(());
+        }
+        let budget = match crypto.streaming_control_depth() {
+            Some(depth) => crate::voice_call::VOICE_WRITER_DEPTH_LIMIT.saturating_sub(depth),
+            None => crate::voice_call::VOICE_SEND_BATCH,
+        }
+        .min(crate::voice_call::VOICE_SEND_BATCH);
+        for bytes in voice.take_outgoing(budget) {
+            crypto.send(&bytes)?;
         }
         Ok(())
     }
@@ -3467,14 +4067,6 @@ impl RustDeskConnector {
                 }
                 msg => {
                     let kind = Self::control_msg_kind(&msg);
-                    let pointer = match &msg {
-                        crate::ControlMsg::MouseEvent { x, y, .. }
-                        | crate::ControlMsg::MouseMove { x, y }
-                        | crate::ControlMsg::MouseWheel { x, y, .. }
-                        | crate::ControlMsg::MouseWheel2D { x, y }
-                        | crate::ControlMsg::MouseTrackpad { x, y } => Some((*x, *y)),
-                        _ => None,
-                    };
                     *sent_control_total += 1;
                     let control_number = *sent_control_total;
                     if kind == "mouse_move" {
@@ -3497,7 +4089,6 @@ impl RustDeskConnector {
                     let send_elapsed = send_started.elapsed();
                     if pointer_sample || send_elapsed >= Duration::from_millis(20) {
                         // No coordinates: clicks on an on-screen PIN pad would reveal the PIN.
-                        let _ = pointer;
                         eprintln!(
                             "[RustDesk-FFI] control send kind={} number={} dequeue_elapsed_ms={} send_elapsed_ms={} result={}",
                             kind,
@@ -3519,6 +4110,9 @@ impl RustDeskConnector {
                 }
             }
         }
+        // Voice audio goes after this turn's input, and only while the writer is shallow.
+        Self::pump_voice_audio(crypto, &controls.voice)?;
+        Self::pump_voice_incoming(crypto, &controls.voice)?;
         if quality_refresh.take_due(Instant::now()) {
             Session::send_refresh_video(crypto)?;
             crate::set_last_error(format!("send refresh video #{}", quality_refresh.sent()));
@@ -3551,7 +4145,7 @@ impl RustDeskConnector {
         mut on_display_state: DS,
     ) -> io::Result<()>
     where
-        VF: FnMut(&VideoFrame),
+        VF: FnMut(Option<&VideoFrame>) -> u32,
         AFF: FnMut(&AudioFormat),
         AF: FnMut(&AudioFrame),
         CF: FnMut(Option<&[u8]>),
@@ -3577,7 +4171,7 @@ impl RustDeskConnector {
         crypto.set_read_timeout(Some(Duration::from_millis(20)))?;
 
         let mut stream_options_reasserted = false;
-        let mut image_quality = image_quality.clamp(0, 2);
+        let mut image_quality = if crate::is_valid_image_quality(image_quality) { image_quality } else { 1 };
         // Codec and remote audio can change while connected (rustdesk_set_stream_options).
         let mut preferred_codec = preferred_codec;
         let mut audio_enabled = audio_enabled;
@@ -3600,7 +4194,8 @@ impl RustDeskConnector {
         let mut msg_stats: std::collections::HashMap<&'static str, u64> =
             std::collections::HashMap::new();
         let stream_started = Instant::now();
-        let mut last_video_at: Option<Instant> = None;
+        let mut last_wire_video_at: Option<Instant> = None;
+        let mut video_starvation = VideoStarvationWindow::default();
         let mut video_count: u64 = 0;
         let mut audio_count: u64 = 0;
         let mut keyframe_count: u64 = 0;
@@ -3613,9 +4208,6 @@ impl RustDeskConnector {
         let mut window_started = Instant::now();
         let mut window_video: u64 = 0;
         let mut window_audio: u64 = 0;
-        let mut last_video_starvation_refresh_at: Option<Instant> = None;
-        let mut frames_since_starvation_refresh: u32 = 0;
-        let mut starvation_refresh_count: u32 = 0;
         let mut last_control_diagnostic_at = Instant::now();
         let mut last_successful_receive_at = Instant::now();
         let mut last_cursor_position_at: Option<Instant> = None;
@@ -3680,7 +4272,7 @@ impl RustDeskConnector {
             let impl_key = privacy_impl_key;
             let message = Self::build_toggle_privacy_mode_message(&impl_key, true);
             match Self::send_message_encrypted(crypto, &message) {
-                Ok(()) => eprintln!("[RustDesk-FFI] privacy mode requested impl={}", impl_key),
+                Ok(()) => eprintln!("[RustDesk-FFI] privacy mode requested impl_code={}", crate::privacy_impl_code(&impl_key)),
                 Err(err) => eprintln!("[RustDesk-FFI] privacy mode request failed: {}", err),
             }
         }
@@ -3690,8 +4282,29 @@ impl RustDeskConnector {
             VIDEO_ACK_REQUIRED
         );
 
+        let mut rx_watchdog =
+            crate::rx_watchdog::RxWatchdog::new(Instant::now(), crypto.received_bytes());
+        // Upstream RustDesk hosts send TestDelay about once a second, so silence
+        // means a dead path.
+        let rx_silence_limit = crate::rx_watchdog::RX_SILENCE_LIMIT;
+        let mut peer_end = None;
         'streaming: while self.state == ConnState::Connected {
             let diagnostic_now = Instant::now();
+            let rx_verdict = rx_watchdog.observe(diagnostic_now, crypto.received_bytes());
+            match rx_verdict {
+                crate::rx_watchdog::RxVerdict::Alive => {}
+                crate::rx_watchdog::RxVerdict::Resumed { gap } => {
+                    eprintln!(
+                        "[RustDesk-FFI] streaming: loop resumed after {}ms pause, receive watchdog not charged",
+                        gap.as_millis()
+                    );
+                }
+                crate::rx_watchdog::RxVerdict::TimedOut { silent } => {
+                    let message = crate::rx_watchdog::rx_timeout_message_with_limit(silent, rx_silence_limit);
+                    eprintln!("[RustDesk-FFI] streaming: {}, exiting loop", message);
+                    return Err(io::Error::new(ErrorKind::TimedOut, message));
+                }
+            }
             if should_emit_control_diagnostics(last_control_diagnostic_at, diagnostic_now) {
                 let snapshot = controls.snapshot();
                 let cursor_position_count = msg_stats.get("cursor_position").copied().unwrap_or(0);
@@ -3699,9 +4312,11 @@ impl RustDeskConnector {
                     .map(|last| diagnostic_now.duration_since(last).as_millis())
                     .unwrap_or(0);
                 eprintln!(
-                    "[RustDesk-FFI] control diag reliable_depth={} max_reliable_depth={} coalesced_mouse={} coalesced_refresh={} coalesced_pressure={} coalesced_touch_scale={} coalesced_touch_pan={} touch_active={} touch_update_pending={} touch_barrier_wait={} batch_limit_hits={} receive_gap_ms={} sent_total={} sent_mouse_moves={} sent_mouse_buttons={} send_errors={} cursor_positions={} cursor_gap_ms={}",
+                    "[RustDesk-FFI] control diag reliable_depth={} max_reliable_depth={} queued_bytes={} rejected={} coalesced_mouse={} coalesced_refresh={} coalesced_pressure={} coalesced_touch_scale={} coalesced_touch_pan={} touch_active={} touch_update_pending={} touch_barrier_wait={} batch_limit_hits={} receive_gap_ms={} sent_total={} sent_mouse_moves={} sent_mouse_buttons={} send_errors={} cursor_positions={} cursor_gap_ms={}",
                     snapshot.reliable_depth,
                     snapshot.max_reliable_depth,
+                    snapshot.reliable_bytes,
+                    snapshot.reliable_rejections,
                     snapshot.coalesced_mouse_moves,
                     snapshot.coalesced_refreshes,
                     snapshot.coalesced_video_pressure,
@@ -3748,9 +4363,10 @@ impl RustDeskConnector {
                 return Err(err);
             }
 
-            if live_options.pending {
-                // Codec / remote audio changed while connected: the peer's encoder follows the new OptionMessage, and
-                // every later resend (pressure, codec reassertion) carries the new values.
+            let decoder_mask_changed = controls.av1_unavailable() && self.session.remove_av1_decoder();
+            if live_options.pending || decoder_mask_changed {
+                // Codec preference, audio and decoder availability share a full OptionMessage.
+                // Later resends keep the updated decoder capabilities.
                 live_options.pending = false;
                 preferred_codec = live_options.codec;
                 audio_enabled = live_options.audio_enabled;
@@ -3773,6 +4389,7 @@ impl RustDeskConnector {
                             preferred_codec, audio_enabled
                         );
                     }
+                    Err(err) if decoder_mask_changed => return Err(err),
                     Err(err) => eprintln!("[RustDesk-FFI] live stream options failed: {}", err),
                 }
             }
@@ -3825,479 +4442,13 @@ impl RustDeskConnector {
                 &mut awaiting_file_done,
             )?;
 
-            let plaintext = match crypto.recv_with_pump(|crypto| {
-                Self::pump_control_messages(
-                    crypto,
-                    controls.as_ref(),
-                    remote_upload_dir.as_deref(),
-                    &mut pending_file_uploads,
-                    &mut requested_pressure_level,
-                    &mut image_quality,
-                    &quality_state,
-                    &mut quality_refresh,
-                    &mut physical_modifiers,
-                    remote_keyboard_transport,
-                    stream_started,
-                    &mut sent_control_total,
-                    &mut sent_mouse_moves,
-                    &mut sent_mouse_buttons,
-                    &mut control_send_errors,
-                    &mut live_options,
-                )
-            }) {
-                Ok(plaintext) => {
-                    empty_reads = 0; // 重置空读计数
-                    last_successful_receive_at = Instant::now();
-                    plaintext
-                }
-                Err(err) if err.kind() == ErrorKind::Interrupted => {
-                    eprintln!("[RustDesk-FFI] streaming: shutdown requested, exiting loop");
-                    self.state = ConnState::Disconnected;
-                    break 'streaming;
-                }
-                Err(err)
-                    if err.kind() == ErrorKind::WouldBlock || err.kind() == ErrorKind::TimedOut =>
-                {
-                    empty_reads += 1;
-                    // A read timeout is not a dead peer: a large 4K keyframe arrives in
-                    // pieces and TestDelay is ~2 s apart on a slow relay. Forcing a
-                    // keyframe here rebuilt the server's encoder over and over.
-                    if empty_reads % 500 == 0 {
-                        eprintln!(
-                            "[RustDesk-FFI] streaming: {}s without a complete message",
-                            empty_reads / 50
-                        );
-                    }
-                    continue;
-                }
-                Err(err) => {
-                    eprintln!(
-                        "[RustDesk-FFI] streaming: recv error kind={:?} msg={}, exiting loop",
-                        err.kind(),
-                        err
-                    );
-                    return Err(err);
-                }
-            };
-            let msg: Message = protobuf::parse_from_bytes(&plaintext).map_err(|e| {
-                eprintln!(
-                    "[RustDesk-FFI] streaming: protobuf parse error: {}, exiting loop",
-                    e
-                );
-                io::Error::new(io::ErrorKind::InvalidData, e)
-            })?;
-
-            match msg.union {
-                Some(Message_oneof_union::video_frame(ref vf)) => {
-                    last_msg_kind = "video_frame";
-                    *msg_stats.entry("video_frame").or_default() += 1;
-                    video_count += 1;
-                    window_video += 1;
-                    // Track keyframes and subframe count
-                    let vf_keyframe = Self::video_frame_has_keyframe(vf);
-                    if vf_keyframe {
-                        keyframe_count += 1;
-                    }
-                    let subframe_count = Self::video_frame_subframe_count(vf);
-                    encoded_subframe_total += subframe_count;
-                    let encoded_bytes = Self::video_frame_bytes(vf);
-                    let now = Instant::now();
-                    if let Some(prev) = last_video_at {
-                        let gap_ms = now.duration_since(prev).as_millis() as u64;
-                        if gap_ms > 200 {
-                            cadence_gap_count += 1;
-                            if gap_ms > max_cadence_gap_ms {
-                                max_cadence_gap_ms = gap_ms;
-                            }
-                            if cadence_gap_count <= 8 || cadence_gap_count % 30 == 0 {
-                                eprintln!(
-                                    "[RustDesk-FFI] video cadence gap={}ms elapsed={}ms video={} keyframe={} subframes={} codec={} window_video={} window_audio={}",
-                                    gap_ms,
-                                    now.duration_since(stream_started).as_millis(),
-                                    video_count,
-                                    keyframe_count,
-                                    encoded_subframe_total,
-                                    Self::video_frame_codec_name(vf),
-                                    window_video,
-                                    window_audio
-                                );
-                            }
-                            if let Ok(mut stats) = stream_stats.lock() {
-                                stats.cadence_gaps = cadence_gap_count;
-                                stats.max_cadence_gap_ms = max_cadence_gap_ms;
-                            }
-                        }
-                    }
-                    last_video_at = Some(now);
-                    // Sustained video (not just the keyframe a starvation refresh produced)
-                    // renews the starvation budget for a later stall.
-                    frames_since_starvation_refresh = frames_since_starvation_refresh.saturating_add(1);
-                    if starvation_refresh_count > 0
-                        && frames_since_starvation_refresh >= VIDEO_STARVATION_BUDGET_RESET_FRAMES
-                    {
-                        starvation_refresh_count = 0;
-                    }
-                    let actual_codec = Self::video_frame_codec_preference(vf);
-                    let ffi_codec = Self::video_frame_ffi_codec(vf);
-                    active_video_codec = actual_codec;
-                    let (source_width, source_height) = display_state
-                        .lock()
-                        .map(|state| (state.width, state.height))
-                        .unwrap_or((0, 0));
-                    bounded_vp9_pressure = uses_bounded_vp9_pressure_targets(
-                        active_video_codec,
-                        source_width,
-                        source_height,
-                    );
-                    let next_stream_fps_ceiling = resolution_aware_fps_ceiling(
-                        active_video_codec,
-                        source_width,
-                        source_height,
-                        fps,
-                    );
-                    if next_stream_fps_ceiling != stream_fps_ceiling {
-                        stream_fps_ceiling = next_stream_fps_ceiling;
-                        let target_fps = pressure_target_fps(
-                            preferred_codec,
-                            active_video_codec,
-                            stream_fps_ceiling,
-                            applied_pressure_level,
-                            bounded_vp9_pressure,
-                        );
-                        eprintln!(
-                            "[RustDesk-FFI] resolution fps ceiling codec={} size={}x{} configured={} ceiling={} target={}",
-                            Self::video_frame_codec_name(vf),
-                            source_width,
-                            source_height,
-                            fps,
-                            stream_fps_ceiling,
-                            target_fps,
-                        );
-                        if target_fps != stream_options_fps {
-                            self.session.send_runtime_options(
-                                crypto,
-                                preferred_codec,
-                                image_quality,
-                                privacy_mode,
-                                audio_enabled,
-                                Some(target_fps),
-                            )?;
-                            if pressure_change_requires_refresh(preferred_codec, active_video_codec)
-                            {
-                                Session::send_refresh_video(crypto)?;
-                            }
-                            stream_options_fps = target_fps;
-                            stream_options_sent_count += 1;
-                        }
-                    }
-                    if let Ok(mut stats) = stream_stats.lock() {
-                        stats.video_messages = video_count;
-                        stats.video_frames = encoded_subframe_total;
-                        stats.keyframes = keyframe_count;
-                        stats.encoded_bytes = stats.encoded_bytes.saturating_add(encoded_bytes);
-                        // Keep the snapshot codec numbering identical to
-                        // FfiVideoFrame: H264=0, H265=1, VP8=2, VP9=3, AV1=4.
-                        // `actual_codec` above intentionally retains the
-                        // protocol/profile numbering used by pressure control.
-                        stats.actual_codec = ffi_codec;
-                        stats.cadence_gaps = cadence_gap_count;
-                        stats.max_cadence_gap_ms = max_cadence_gap_ms;
-                    }
-                    if !stream_options_reasserted
-                        && preferred_codec != 0
-                        && actual_codec != 0
-                        && actual_codec != preferred_codec
-                    {
-                        stream_options_sent_count += 1;
-                        let _ = self.session.send_stream_options(
-                            crypto,
-                            preferred_codec,
-                            image_quality,
-                            privacy_mode,
-                            audio_enabled,
-                            fps,
-                        );
-                        stream_options_reasserted = true;
-                    }
-                    let video_callback_started = Instant::now();
-                    on_video(vf);
-                    let video_callback_elapsed = video_callback_started.elapsed();
-                    if video_callback_elapsed >= SLOW_VIDEO_CALLBACK_WARN {
-                        eprintln!(
-                            "[RustDesk-FFI] video callback slow elapsed_ms={} video={} codec={}",
-                            video_callback_elapsed.as_millis(),
-                            video_count,
-                            Self::video_frame_codec_name(vf),
-                        );
-                    }
-
-                    if VIDEO_ACK_REQUIRED {
-                        let video_ack_started = Instant::now();
-                        let video_ack_result = Session::send_video_received(crypto);
-                        let video_ack_elapsed = video_ack_started.elapsed();
-                        if video_ack_elapsed >= SLOW_VIDEO_ACK_WARN {
-                            eprintln!(
-                                "[RustDesk-FFI] video ack slow elapsed_ms={} video={}",
-                                video_ack_elapsed.as_millis(),
-                                video_count,
-                            );
-                        }
-                        if let Err(err) = video_ack_result {
-                            eprintln!(
-                                "[RustDesk-FFI] streaming: video_received ack failed: {}, exiting",
-                                err
-                            );
-                            return Err(err);
-                        }
-                        video_received_ack_count += 1;
-                    }
-                }
-                Some(Message_oneof_union::audio_frame(ref af)) => {
-                    last_msg_kind = "audio_frame";
-                    *msg_stats.entry("audio_frame").or_default() += 1;
-                    audio_count += 1;
-                    window_audio += 1;
-                    if let Ok(mut stats) = stream_stats.lock() {
-                        stats.audio_frames = audio_count;
-                    }
-                    on_audio(af);
-                    if audio_count == 1 {
-                        eprintln!("[RustDesk-FFI] audio detected — async worker active");
-                    }
-                }
-                Some(Message_oneof_union::test_delay(test_delay)) => {
-                    last_msg_kind = "test_delay";
-                    test_delay_echo_count += 1;
-                    let last_delay_ms = test_delay.get_last_delay();
-                    let target_bitrate_kbps = test_delay.get_target_bitrate();
-                    if let Ok(mut stats) = stream_stats.lock() {
-                        stats.last_delay_ms = last_delay_ms;
-                        stats.target_bitrate_kbps = target_bitrate_kbps;
-                        stats.test_delay_count = test_delay_echo_count;
-                    }
-                    let count = msg_stats.entry("test_delay").or_default();
-                    *count += 1;
-                    eprintln!(
-                        "[RustDesk-FFI] streaming: test_delay #{} elapsed_ms={} last_delay_ms={} target_bitrate_kbps={} video={}",
-                        *count,
-                        Instant::now().duration_since(stream_started).as_millis(),
-                        last_delay_ms,
-                        target_bitrate_kbps,
-                        video_count
-                    );
-
-                    // 服务端依赖 TestDelay 往返来更新视频 QoS；流阶段也必须回包。
-                    let mut out = Message::new();
-                    out.union = Some(Message_oneof_union::test_delay(test_delay));
-                    Self::send_message_encrypted(crypto, &out)?;
-                }
-                Some(Message_oneof_union::misc(ref misc)) => {
-                    if let Some(Misc_oneof_union::supported_encoding(ref encoding)) = misc.union {
-                        if let Ok(mut evidence) = self.session.codec_evidence.lock() {
-                            evidence.record_peer_encoding(encoding);
-                        }
-                    }
-                    // 记录 misc 子类型
-                    let misc_key = match &misc.union {
-                        Some(Misc_oneof_union::audio_format(_)) => "misc/audio_format",
-                        Some(Misc_oneof_union::option(_)) => "misc/option",
-                        Some(Misc_oneof_union::close_reason(_)) => "misc/close_reason",
-                        Some(Misc_oneof_union::refresh_video(_)) => "misc/refresh_video",
-                        Some(Misc_oneof_union::video_received(_)) => "misc/video_received",
-                        Some(Misc_oneof_union::switch_display(_)) => "misc/switch_display",
-                        Some(Misc_oneof_union::capture_displays(_)) => "misc/capture_displays",
-                        Some(Misc_oneof_union::refresh_video_display(_)) => {
-                            "misc/refresh_video_display"
-                        }
-                        Some(Misc_oneof_union::permission_info(_)) => "misc/permission_info",
-                        Some(Misc_oneof_union::follow_current_display(_)) => {
-                            "misc/follow_current_display"
-                        }
-                        _ => "misc/other",
-                    };
-                    last_msg_kind = misc_key;
-                    *msg_stats.entry(misc_key).or_default() += 1;
-                    if let Some(Misc_oneof_union::audio_format(ref format)) = misc.union {
-                        on_audio_format(format);
-                    }
-                    if let Some(Misc_oneof_union::back_notification(ref note)) = misc.union {
-                        if let Some(BackNotification_oneof_union::privacy_mode_state(ref state)) = note.union {
-                            let value = *state as i32;
-                            if let Ok(mut display) = display_state.lock() {
-                                display.privacy_state = value;
-                                display.privacy_generation = display.privacy_generation.wrapping_add(1);
-                            }
-                            eprintln!(
-                                "[RustDesk-FFI] privacy mode state={} impl={} details={}",
-                                value,
-                                note.get_impl_key(),
-                                note.get_details()
-                            );
-                            on_display_state();
-                        }
-                    }
-                    if let Some(Misc_oneof_union::switch_display(ref display)) = misc.union {
-                        Self::apply_switch_display_geometry(&display_state, display, &stream_stats);
-                        on_display_state();
-                    }
-                    if let Some(Misc_oneof_union::permission_info(ref permission)) = misc.union {
-                        let permission_kind = permission.get_permission();
-                        let enabled = permission.get_enabled();
-                        controls.update_permission(permission_mask(permission_kind), enabled);
-                        eprintln!(
-                            "[RustDesk-FFI] remote permission {:?} enabled={}",
-                            permission_kind, enabled
-                        );
-                    }
-                    if let Some(Misc_oneof_union::follow_current_display(display)) = misc.union {
-                        Self::apply_follow_current_display(&display_state, display, &stream_stats);
-                        on_display_state();
-                    }
-                }
-                Some(Message_oneof_union::login_response(ref resp)) => {
-                    last_msg_kind = "login_response";
-                    *msg_stats.entry("login_response").or_default() += 1;
-                    if resp.has_error() {
-                        eprintln!(
-                            "[RustDesk-FFI] streaming: login_response error from peer: {}, exiting loop",
-                            resp.get_error()
-                        );
-                        break;
-                    }
-                }
-                Some(Message_oneof_union::cliprdr(ref clipboard)) => {
-                    last_msg_kind = "cliprdr";
-                    *msg_stats.entry("cliprdr").or_default() += 1;
-                    controls.file_clipboard.handle_message(clipboard);
-                }
-                Some(Message_oneof_union::clipboard(ref clipboard)) => {
-                    last_msg_kind = "clipboard";
-                    *msg_stats.entry("clipboard").or_default() += 1;
-                    let text = Self::decode_remote_clipboard_formats(std::slice::from_ref(clipboard));
-                    controls.file_clipboard.observe_text(text.as_deref());
-                    on_clipboard(text.as_deref());
-                }
-                Some(Message_oneof_union::multi_clipboards(ref clipboards)) => {
-                    last_msg_kind = "multi_clipboards";
-                    *msg_stats.entry("multi_clipboards").or_default() += 1;
-                    let text = Self::decode_remote_clipboard_formats(clipboards.get_clipboards());
-                    controls.file_clipboard.observe_text(text.as_deref());
-                    on_clipboard(text.as_deref());
-                }
-                // switch_display / message_query 等其他类型由 _ arm 统一处理
-                Some(Message_oneof_union::cursor_position(position)) => {
-                    last_msg_kind = "cursor_position";
-                    *msg_stats.entry("cursor_position").or_default() += 1;
-                    last_cursor_position_at = Some(Instant::now());
-                    // Global on the peer's desktop: back into the current display's own coordinates.
-                    let (origin_x, origin_y) = display_state
-                        .lock()
-                        .map(|state| crate::current_display_origin(&state))
-                        .unwrap_or((0, 0));
-                    let cursor_x = position.get_x().saturating_sub(origin_x);
-                    let cursor_y = position.get_y().saturating_sub(origin_y);
-                    if cursor_state.apply_position(cursor_x, cursor_y) {
-                        on_cursor(CursorStreamUpdate::Position {
-                            x: cursor_x,
-                            y: cursor_y,
-                        });
-                    }
-                }
-                Some(Message_oneof_union::cursor_data(data)) => {
-                    last_msg_kind = "cursor_data";
-                    *msg_stats.entry("cursor_data").or_default() += 1;
-                    let cursor_id = data.get_id();
-                    let cursor_width = data.get_width();
-                    let cursor_height = data.get_height();
-                    let cursor_hot_x = data.get_hotx();
-                    let cursor_hot_y = data.get_hoty();
-                    if cursor_state.apply_data(data) {
-                        if let Some(shape) = cursor_state.current_shape().cloned() {
-                            on_cursor(CursorStreamUpdate::Shape(shape));
-                            on_cursor(CursorStreamUpdate::Visibility(true));
-                        } else {
-                            eprintln!(
-                                "[RustDesk-FFI] cursor data cached id={} size={}x{} hot={},{} waiting_for_cursor_id",
-                                cursor_id,
-                                cursor_width,
-                                cursor_height,
-                                cursor_hot_x,
-                                cursor_hot_y,
-                            );
-                        }
-                    } else {
-                        eprintln!(
-                            "[RustDesk-FFI] cursor data rejected id={} size={}x{} hot={},{}",
-                            cursor_id, cursor_width, cursor_height, cursor_hot_x, cursor_hot_y,
-                        );
-                    }
-                }
-                Some(Message_oneof_union::cursor_id(id)) => {
-                    last_msg_kind = "cursor_id";
-                    *msg_stats.entry("cursor_id").or_default() += 1;
-                    match cursor_state.apply_id(id) {
-                        CursorIdResult::Selected(shape) => {
-                            on_cursor(CursorStreamUpdate::Shape(shape));
-                            on_cursor(CursorStreamUpdate::Visibility(true));
-                        }
-                        CursorIdResult::CacheMiss { id, reason } => {
-                            eprintln!(
-                                "[RustDesk-FFI] cursor id pending id={} cache_miss=true reason={:?} preserve_previous=true",
-                                id,
-                                reason,
-                            );
-                            if reason == CursorCacheMissReason::BudgetEvicted {
-                                eprintln!(
-                                    "[RustDesk-FFI] cursor cache exhausted id={} recovery=protocol_data_required",
-                                    id,
-                                );
-                            }
-                            // Keep the current shape and visibility.  The
-                            // next CursorData for this id will select and
-                            // publish the real bitmap.
-                            on_cursor(CursorStreamUpdate::CacheMiss { id, reason });
-                        }
-                    }
-                }
-                Some(Message_oneof_union::peer_info(ref info)) => {
-                    last_msg_kind = "peer_info";
-                    *msg_stats.entry("peer_info").or_default() += 1;
-                    // A display update (a monitor or virtual display came or went) has no version or platform: it
-                    // must not replace the login PeerInfo (keyboard transport, file clipboard capability).
-                    if !info.get_version().is_empty() || !info.get_platform().is_empty() {
-                        controls.file_clipboard.update_peer(info);
-                        self.session.update_peer_info(info.clone());
-                    }
-                    Self::apply_peer_info_geometry(&display_state, info, &stream_stats);
-                    on_display_state();
-                }
-                Some(Message_oneof_union::file_response(ref resp)) => {
-                    last_msg_kind = Self::file_response_kind(resp);
-                    *msg_stats.entry(last_msg_kind).or_default() += 1;
-                    Self::handle_file_response(
-                        crypto,
-                        resp,
-                        &mut pending_file_uploads,
-                        &mut awaiting_file_done,
-                    )?;
-                }
-                Some(Message_oneof_union::file_action(ref action)) => {
-                    last_msg_kind = Self::file_action_kind(action);
-                    *msg_stats.entry(last_msg_kind).or_default() += 1;
-                    Self::handle_file_action(
-                        crypto,
-                        action,
-                        &mut pending_file_uploads,
-                        &mut awaiting_file_done,
-                    )?;
-                }
-                _ => {
-                    last_msg_kind = "other";
-                    *msg_stats.entry("other").or_default() += 1;
-                }
-            }
+            // Tick before receiving. A WouldBlock/timeout takes the same
+            // maintenance path as a stream delivering messages.
             let now = Instant::now();
             if now.duration_since(window_started) >= Duration::from_secs(1) {
+                // The queue can have a lost recovery refresh even while the
+                // peer sends no additional deltas.
+                on_video(None);
                 let (next_applied_pressure_level, next_recovery_windows) =
                     advance_applied_pressure_level(
                         preferred_codec,
@@ -4447,27 +4598,14 @@ impl RustDeskConnector {
                         }
                     }
                 }
-                let last_video_age_ms = last_video_at.map(|at| now.duration_since(at).as_millis());
-                let last_refresh_age_ms =
-                    last_video_starvation_refresh_at.map(|at| now.duration_since(at).as_millis());
-                if should_refresh_for_video_starvation(
-                    video_count,
-                    window_video,
-                    last_video_age_ms,
-                    last_refresh_age_ms,
-                    starvation_refresh_count,
-                ) {
-                    starvation_refresh_count += 1;
-                    frames_since_starvation_refresh = 0;
+                if let Some(last_video_age_ms) = video_starvation.tick(now, &mut quality_refresh) {
                     eprintln!(
-                        "[RustDesk-FFI] VIDEO STARVATION video_window=0 audio_window={} total_video={} total_audio={} last_video_age={}ms -> refresh_video",
+                        "[RustDesk-FFI] VIDEO STARVATION accepted_video_window=0 audio_window={} total_video={} total_audio={} last_video_age={}ms -> refresh_video",
                         window_audio,
                         video_count,
                         audio_count,
-                        last_video_age_ms.unwrap_or(0)
+                        last_video_age_ms
                     );
-                    let _ = Session::send_refresh_video(crypto);
-                    last_video_starvation_refresh_at = Some(now);
                 }
                 if video_count > 0 && (window_video < 5 || consecutive_overload_windows > 0) {
                     eprintln!(
@@ -4485,6 +4623,494 @@ impl RustDeskConnector {
                 window_video = 0;
                 window_audio = 0;
             }
+
+            let plaintext = match crypto.recv_with_pump(|crypto| {
+                Self::pump_control_messages(
+                    crypto,
+                    controls.as_ref(),
+                    remote_upload_dir.as_deref(),
+                    &mut pending_file_uploads,
+                    &mut requested_pressure_level,
+                    &mut image_quality,
+                    &quality_state,
+                    &mut quality_refresh,
+                    &mut physical_modifiers,
+                    remote_keyboard_transport,
+                    stream_started,
+                    &mut sent_control_total,
+                    &mut sent_mouse_moves,
+                    &mut sent_mouse_buttons,
+                    &mut control_send_errors,
+                    &mut live_options,
+                )
+            }) {
+                Ok(plaintext) => {
+                    empty_reads = 0; // 重置空读计数
+                    last_successful_receive_at = Instant::now();
+                    plaintext
+                }
+                Err(err) if err.kind() == ErrorKind::Interrupted => {
+                    eprintln!("[RustDesk-FFI] streaming: shutdown requested, exiting loop");
+                    self.state = ConnState::Disconnected;
+                    break 'streaming;
+                }
+                Err(err) if is_streaming_read_poll_timeout(&err) => {
+                    empty_reads += 1;
+                    // A read timeout is not a dead peer: a large 4K keyframe arrives in
+                    // pieces and TestDelay is ~2 s apart on a slow relay. Forcing a
+                    // keyframe here rebuilt the server's encoder over and over.
+                    if empty_reads % 500 == 0 {
+                        eprintln!(
+                            "[RustDesk-FFI] streaming: {}s without a complete message",
+                            empty_reads / 50
+                        );
+                    }
+                    continue;
+                }
+                Err(err) => {
+                    eprintln!(
+                        "[RustDesk-FFI] streaming: recv error kind={:?} msg={}, exiting loop",
+                        err.kind(),
+                        err
+                    );
+                    return Err(err);
+                }
+            };
+            let msg: Message = protobuf::parse_from_bytes(&plaintext).map_err(|e| {
+                eprintln!(
+                    "[RustDesk-FFI] streaming: protobuf parse error: {}, exiting loop",
+                    e
+                );
+                io::Error::new(io::ErrorKind::InvalidData, e)
+            })?;
+
+            match msg.union {
+                Some(Message_oneof_union::video_frame(ref vf)) => {
+                    last_msg_kind = "video_frame";
+                    *msg_stats.entry("video_frame").or_default() += 1;
+                    video_count += 1;
+                    window_video += 1;
+                    // Track keyframes and subframe count
+                    let vf_keyframe = Self::video_frame_has_keyframe(vf);
+                    if vf_keyframe {
+                        keyframe_count += 1;
+                    }
+                    let subframe_count = Self::video_frame_subframe_count(vf);
+                    encoded_subframe_total += subframe_count;
+                    let encoded_bytes = Self::video_frame_bytes(vf);
+                    let now = Instant::now();
+                    if let Some(prev) = last_wire_video_at {
+                        let gap_ms = now.duration_since(prev).as_millis() as u64;
+                        if gap_ms > 200 {
+                            cadence_gap_count += 1;
+                            if gap_ms > max_cadence_gap_ms {
+                                max_cadence_gap_ms = gap_ms;
+                            }
+                            if cadence_gap_count <= 8 || cadence_gap_count % 30 == 0 {
+                                eprintln!(
+                                    "[RustDesk-FFI] video cadence gap={}ms elapsed={}ms video={} keyframe={} subframes={} codec={} window_video={} window_audio={}",
+                                    gap_ms,
+                                    now.duration_since(stream_started).as_millis(),
+                                    video_count,
+                                    keyframe_count,
+                                    encoded_subframe_total,
+                                    Self::video_frame_codec_name(vf),
+                                    window_video,
+                                    window_audio
+                                );
+                            }
+                            if let Ok(mut stats) = stream_stats.lock() {
+                                stats.cadence_gaps = cadence_gap_count;
+                                stats.max_cadence_gap_ms = max_cadence_gap_ms;
+                            }
+                        }
+                    }
+                    last_wire_video_at = Some(now);
+                    let actual_codec = Self::video_frame_codec_preference(vf);
+                    let ffi_codec = Self::video_frame_ffi_codec(vf);
+                    active_video_codec = actual_codec;
+                    let (source_width, source_height) = display_state
+                        .lock()
+                        .map(|state| (state.width, state.height))
+                        .unwrap_or((0, 0));
+                    bounded_vp9_pressure = uses_bounded_vp9_pressure_targets(
+                        active_video_codec,
+                        source_width,
+                        source_height,
+                    );
+                    let next_stream_fps_ceiling = resolution_aware_fps_ceiling(
+                        active_video_codec,
+                        source_width,
+                        source_height,
+                        fps,
+                    );
+                    if next_stream_fps_ceiling != stream_fps_ceiling {
+                        stream_fps_ceiling = next_stream_fps_ceiling;
+                        let target_fps = pressure_target_fps(
+                            preferred_codec,
+                            active_video_codec,
+                            stream_fps_ceiling,
+                            applied_pressure_level,
+                            bounded_vp9_pressure,
+                        );
+                        eprintln!(
+                            "[RustDesk-FFI] resolution fps ceiling codec={} size={}x{} configured={} ceiling={} target={}",
+                            Self::video_frame_codec_name(vf),
+                            source_width,
+                            source_height,
+                            fps,
+                            stream_fps_ceiling,
+                            target_fps,
+                        );
+                        if target_fps != stream_options_fps {
+                            self.session.send_runtime_options(
+                                crypto,
+                                preferred_codec,
+                                image_quality,
+                                privacy_mode,
+                                audio_enabled,
+                                Some(target_fps),
+                            )?;
+                            if pressure_change_requires_refresh(preferred_codec, active_video_codec)
+                            {
+                                Session::send_refresh_video(crypto)?;
+                            }
+                            stream_options_fps = target_fps;
+                            stream_options_sent_count += 1;
+                        }
+                    }
+                    if let Ok(mut stats) = stream_stats.lock() {
+                        stats.video_messages = video_count;
+                        stats.video_frames = encoded_subframe_total;
+                        stats.keyframes = keyframe_count;
+                        stats.encoded_bytes = stats.encoded_bytes.saturating_add(encoded_bytes);
+                        // Keep the snapshot codec numbering identical to
+                        // FfiVideoFrame: H264=0, H265=1, VP8=2, VP9=3, AV1=4.
+                        // `actual_codec` above intentionally retains the
+                        // protocol/profile numbering used by pressure control.
+                        stats.actual_codec = ffi_codec;
+                        stats.cadence_gaps = cadence_gap_count;
+                        stats.max_cadence_gap_ms = max_cadence_gap_ms;
+                    }
+                    if !stream_options_reasserted
+                        && preferred_codec != 0
+                        && actual_codec != 0
+                        && actual_codec != preferred_codec
+                    {
+                        stream_options_sent_count += 1;
+                        let _ = self.session.send_stream_options(
+                            crypto,
+                            preferred_codec,
+                            image_quality,
+                            privacy_mode,
+                            audio_enabled,
+                            fps,
+                        );
+                        stream_options_reasserted = true;
+                    }
+                    let video_callback_started = Instant::now();
+                    let accepted = on_video(Some(vf));
+                    video_starvation.accepted(accepted, now);
+                    let video_callback_elapsed = video_callback_started.elapsed();
+                    if video_callback_elapsed >= SLOW_VIDEO_CALLBACK_WARN {
+                        eprintln!(
+                            "[RustDesk-FFI] video callback slow elapsed_ms={} video={} codec={}",
+                            video_callback_elapsed.as_millis(),
+                            video_count,
+                            Self::video_frame_codec_name(vf),
+                        );
+                    }
+
+                    if VIDEO_ACK_REQUIRED {
+                        let video_ack_started = Instant::now();
+                        let video_ack_result = Session::send_video_received(crypto);
+                        let video_ack_elapsed = video_ack_started.elapsed();
+                        if video_ack_elapsed >= SLOW_VIDEO_ACK_WARN {
+                            eprintln!(
+                                "[RustDesk-FFI] video ack slow elapsed_ms={} video={}",
+                                video_ack_elapsed.as_millis(),
+                                video_count,
+                            );
+                        }
+                        if let Err(err) = video_ack_result {
+                            eprintln!(
+                                "[RustDesk-FFI] streaming: video_received ack failed: {}, exiting",
+                                err
+                            );
+                            return Err(err);
+                        }
+                        video_received_ack_count += 1;
+                    }
+                }
+                Some(Message_oneof_union::audio_frame(ref af)) => {
+                    last_msg_kind = "audio_frame";
+                    *msg_stats.entry("audio_frame").or_default() += 1;
+                    audio_count += 1;
+                    window_audio += 1;
+                    if let Ok(mut stats) = stream_stats.lock() {
+                        stats.audio_frames = audio_count;
+                    }
+                    on_audio(af);
+                    if audio_count == 1 {
+                        eprintln!("[RustDesk-FFI] audio detected — async worker active");
+                    }
+                }
+                Some(Message_oneof_union::test_delay(test_delay)) => {
+                    last_msg_kind = "test_delay";
+                    test_delay_echo_count += 1;
+                    let last_delay_ms = test_delay.get_last_delay();
+                    let target_bitrate_kbps = test_delay.get_target_bitrate();
+                    if let Ok(mut stats) = stream_stats.lock() {
+                        stats.last_delay_ms = last_delay_ms;
+                        stats.target_bitrate_kbps = target_bitrate_kbps;
+                        stats.test_delay_count = test_delay_echo_count;
+                    }
+                    let count = msg_stats.entry("test_delay").or_default();
+                    *count += 1;
+                    eprintln!(
+                        "[RustDesk-FFI] streaming: test_delay #{} elapsed_ms={} last_delay_ms={} target_bitrate_kbps={} video={}",
+                        *count,
+                        Instant::now().duration_since(stream_started).as_millis(),
+                        last_delay_ms,
+                        target_bitrate_kbps,
+                        video_count
+                    );
+
+                    // 服务端依赖 TestDelay 往返来更新视频 QoS；流阶段也必须回包。
+                    let mut out = Message::new();
+                    out.union = Some(Message_oneof_union::test_delay(test_delay));
+                    Self::send_message_encrypted(crypto, &out)?;
+                }
+                Some(Message_oneof_union::misc(ref misc)) => {
+                    if let Some(Misc_oneof_union::supported_encoding(ref encoding)) = misc.union {
+                        if let Ok(mut evidence) = self.session.codec_evidence.lock() {
+                            evidence.record_peer_encoding(encoding);
+                        }
+                    }
+                    // 记录 misc 子类型
+                    let misc_key = match &misc.union {
+                        Some(Misc_oneof_union::audio_format(_)) => "misc/audio_format",
+                        Some(Misc_oneof_union::option(_)) => "misc/option",
+                        Some(Misc_oneof_union::close_reason(_)) => "misc/close_reason",
+                        Some(Misc_oneof_union::refresh_video(_)) => "misc/refresh_video",
+                        Some(Misc_oneof_union::video_received(_)) => "misc/video_received",
+                        Some(Misc_oneof_union::switch_display(_)) => "misc/switch_display",
+                        Some(Misc_oneof_union::capture_displays(_)) => "misc/capture_displays",
+                        Some(Misc_oneof_union::refresh_video_display(_)) => {
+                            "misc/refresh_video_display"
+                        }
+                        Some(Misc_oneof_union::permission_info(_)) => "misc/permission_info",
+                        Some(Misc_oneof_union::follow_current_display(_)) => {
+                            "misc/follow_current_display"
+                        }
+                        _ => "misc/other",
+                    };
+                    last_msg_kind = misc_key;
+                    *msg_stats.entry(misc_key).or_default() += 1;
+                    if matches!(misc.union, Some(Misc_oneof_union::close_reason(_))) {
+                        peer_end = Some(PeerStreamEnd::SessionEnded);
+                        break 'streaming;
+                    }
+                    if let Some(Misc_oneof_union::audio_format(ref format)) = misc.union {
+                        on_audio_format(format);
+                    }
+                    if let Some(Misc_oneof_union::back_notification(ref note)) = misc.union {
+                        if let Some(BackNotification_oneof_union::privacy_mode_state(ref state)) = note.union {
+                            let value = *state as i32;
+                            if let Ok(mut display) = display_state.lock() {
+                                display.privacy_state = value;
+                                display.privacy_answer_impl = note.get_impl_key().chars().take(64).collect();
+                                display.privacy_details = note.get_details().chars().take(160).collect();
+                                display.privacy_generation = display.privacy_generation.wrapping_add(1);
+                            }
+                            eprintln!(
+                                "[RustDesk-FFI] privacy mode state={} impl={} details={}",
+                                value,
+                                note.get_impl_key(),
+                                note.get_details()
+                            );
+                            on_display_state();
+                        }
+                    }
+                    if let Some(Misc_oneof_union::switch_display(ref display)) = misc.union {
+                        Self::apply_switch_display_geometry(&display_state, display, &stream_stats);
+                        on_display_state();
+                    }
+                    if let Some(Misc_oneof_union::permission_info(ref permission)) = misc.union {
+                        let permission_kind = permission.get_permission();
+                        let enabled = permission.get_enabled();
+                        controls.update_permission(permission_mask(permission_kind), enabled);
+                        eprintln!(
+                            "[RustDesk-FFI] remote permission {:?} enabled={}",
+                            permission_kind, enabled
+                        );
+                    }
+                    if let Some(Misc_oneof_union::follow_current_display(display)) = misc.union {
+                        Self::apply_follow_current_display(&display_state, display, &stream_stats);
+                        on_display_state();
+                    }
+                    if let Some(Misc_oneof_union::chat_message(ref chat)) = misc.union {
+                        controls.chat.push(chat.get_text());
+                        eprintln!("[RustDesk-FFI] chat message received bytes={}", chat.get_text().len());
+                    }
+                }
+                Some(Message_oneof_union::login_response(ref resp)) => {
+                    last_msg_kind = "login_response";
+                    *msg_stats.entry("login_response").or_default() += 1;
+                    if resp.has_error() {
+                        peer_end = Some(PeerStreamEnd::LoginRejected);
+                        break 'streaming;
+                    }
+                }
+                Some(Message_oneof_union::cliprdr(ref clipboard)) => {
+                    last_msg_kind = "cliprdr";
+                    *msg_stats.entry("cliprdr").or_default() += 1;
+                    controls.file_clipboard.handle_message(clipboard);
+                }
+                Some(Message_oneof_union::clipboard(ref clipboard)) => {
+                    last_msg_kind = "clipboard";
+                    *msg_stats.entry("clipboard").or_default() += 1;
+                    let text = Self::decode_remote_clipboard_formats(std::slice::from_ref(clipboard));
+                    controls.file_clipboard.observe_text(text.as_deref());
+                    on_clipboard(text.as_deref());
+                }
+                Some(Message_oneof_union::multi_clipboards(ref clipboards)) => {
+                    last_msg_kind = "multi_clipboards";
+                    *msg_stats.entry("multi_clipboards").or_default() += 1;
+                    let text = Self::decode_remote_clipboard_formats(clipboards.get_clipboards());
+                    controls.file_clipboard.observe_text(text.as_deref());
+                    on_clipboard(text.as_deref());
+                }
+                // switch_display / message_query 等其他类型由 _ arm 统一处理
+                Some(Message_oneof_union::cursor_position(position)) => {
+                    last_msg_kind = "cursor_position";
+                    *msg_stats.entry("cursor_position").or_default() += 1;
+                    last_cursor_position_at = Some(Instant::now());
+                    // Global on the peer's desktop: back into the current display's own coordinates.
+                    let (origin_x, origin_y) = display_state
+                        .lock()
+                        .map(|state| crate::current_display_origin(&state))
+                        .unwrap_or((0, 0));
+                    let cursor_x = position.get_x().saturating_sub(origin_x);
+                    let cursor_y = position.get_y().saturating_sub(origin_y);
+                    if cursor_state.apply_position(cursor_x, cursor_y) {
+                        on_cursor(CursorStreamUpdate::Position {
+                            x: cursor_x,
+                            y: cursor_y,
+                        });
+                    }
+                }
+                Some(Message_oneof_union::cursor_data(data)) => {
+                    last_msg_kind = "cursor_data";
+                    *msg_stats.entry("cursor_data").or_default() += 1;
+                    let cursor_id = data.get_id();
+                    let cursor_width = data.get_width();
+                    let cursor_height = data.get_height();
+                    let cursor_hot_x = data.get_hotx();
+                    let cursor_hot_y = data.get_hoty();
+                    if cursor_state.apply_data(data) {
+                        if let Some(shape) = cursor_state.current_shape().cloned() {
+                            on_cursor(CursorStreamUpdate::Shape(shape));
+                            on_cursor(CursorStreamUpdate::Visibility(true));
+                        } else {
+                            eprintln!(
+                                "[RustDesk-FFI] cursor data cached id={} size={}x{} hot={},{} waiting_for_cursor_id",
+                                cursor_id,
+                                cursor_width,
+                                cursor_height,
+                                cursor_hot_x,
+                                cursor_hot_y,
+                            );
+                        }
+                    } else {
+                        // Counted in the message stats that reach hilog, so a peer whose every shape is rejected
+                        // is visible in diagnostics instead of only on stderr.
+                        *msg_stats.entry("cursor_data_rejected").or_default() += 1;
+                        eprintln!(
+                            "[RustDesk-FFI] cursor data rejected id={} size={}x{} hot={},{}",
+                            cursor_id, cursor_width, cursor_height, cursor_hot_x, cursor_hot_y,
+                        );
+                    }
+                }
+                Some(Message_oneof_union::cursor_id(id)) => {
+                    last_msg_kind = "cursor_id";
+                    *msg_stats.entry("cursor_id").or_default() += 1;
+                    match cursor_state.apply_id(id) {
+                        CursorIdResult::Selected(shape) => {
+                            on_cursor(CursorStreamUpdate::Shape(shape));
+                            on_cursor(CursorStreamUpdate::Visibility(true));
+                        }
+                        CursorIdResult::CacheMiss { id, reason } => {
+                            eprintln!(
+                                "[RustDesk-FFI] cursor id pending id={} cache_miss=true reason={:?} preserve_previous=true",
+                                id,
+                                reason,
+                            );
+                            if reason == CursorCacheMissReason::BudgetEvicted {
+                                eprintln!(
+                                    "[RustDesk-FFI] cursor cache exhausted id={} recovery=protocol_data_required",
+                                    id,
+                                );
+                            }
+                            // Keep the current shape and visibility.  The
+                            // next CursorData for this id will select and
+                            // publish the real bitmap.
+                            on_cursor(CursorStreamUpdate::CacheMiss { id, reason });
+                        }
+                    }
+                }
+                Some(Message_oneof_union::peer_info(ref info)) => {
+                    last_msg_kind = "peer_info";
+                    *msg_stats.entry("peer_info").or_default() += 1;
+                    // A display update (a monitor or virtual display came or went) has no version or platform: it
+                    // must not replace the login PeerInfo (keyboard transport, file clipboard capability).
+                    if !info.get_version().is_empty() || !info.get_platform().is_empty() {
+                        controls.file_clipboard.update_peer(info);
+                        self.session.update_peer_info(info.clone());
+                    }
+                    Self::apply_peer_info_geometry(&display_state, info, &stream_stats);
+                    on_display_state();
+                }
+                Some(Message_oneof_union::file_response(ref resp)) => {
+                    last_msg_kind = Self::file_response_kind(resp);
+                    *msg_stats.entry(last_msg_kind).or_default() += 1;
+                    Self::handle_file_response(
+                        crypto,
+                        resp,
+                        &mut pending_file_uploads,
+                        &mut awaiting_file_done,
+                    )?;
+                }
+                Some(Message_oneof_union::file_action(ref action)) => {
+                    last_msg_kind = Self::file_action_kind(action);
+                    *msg_stats.entry(last_msg_kind).or_default() += 1;
+                    Self::handle_file_action(
+                        crypto,
+                        action,
+                        &mut pending_file_uploads,
+                        &mut awaiting_file_done,
+                    )?;
+                }
+                Some(Message_oneof_union::voice_call_response(ref resp)) => {
+                    last_msg_kind = "voice_call_response";
+                    *msg_stats.entry("voice_call_response").or_default() += 1;
+                    controls.voice.on_response(resp.get_accepted(), resp.get_req_timestamp());
+                }
+                Some(Message_oneof_union::voice_call_request(ref req)) => {
+                    last_msg_kind = "voice_call_request";
+                    *msg_stats.entry("voice_call_request").or_default() += 1;
+                    if let Some(refused) =
+                        controls.voice.on_peer_request(req.get_is_connect(), req.get_req_timestamp(), Instant::now())
+                    {
+                        Self::send_voice_call_response(crypto, false, refused)?;
+                    }
+                }
+                _ => {
+                    last_msg_kind = "other";
+                    *msg_stats.entry("other").or_default() += 1;
+                }
+            }
+
         }
 
         // 格式化消息统计 — 存储在 connector 中供 lib.rs 上报到 hilog
@@ -4507,7 +5133,10 @@ impl RustDeskConnector {
         if let Ok(mut stats) = stream_stats.lock() {
             stats.state = 0;
         }
-        Ok(())
+        match peer_end {
+            Some(end) => Err(end.into_error()),
+            None => Ok(()),
+        }
     }
 
     fn build_display_resolution_message(display: i32, width: i32, height: i32) -> Message {
@@ -4576,6 +5205,50 @@ impl RustDeskConnector {
         message
     }
 
+    pub(crate) fn build_restart_remote_message() -> Message {
+        let mut misc = Misc::new();
+        misc.set_restart_remote_device(true);
+        let mut message = Message::new();
+        message.union = Some(Message_oneof_union::misc(misc));
+        message
+    }
+
+    /// The official client's "block-input" / "unblock-input" toggle: an OptionMessage with block_input Yes/No.
+    pub(crate) fn build_block_input_message(on: bool) -> Message {
+        use crate::protocol::message_proto::{OptionMessage, OptionMessage_BoolOption};
+        let mut option = OptionMessage::new();
+        option.set_block_input(if on { OptionMessage_BoolOption::Yes } else { OptionMessage_BoolOption::No });
+        let mut misc = Misc::new();
+        misc.set_option(option);
+        let mut message = Message::new();
+        message.union = Some(Message_oneof_union::misc(misc));
+        message
+    }
+
+    fn send_voice_call_response(crypto: &mut CryptoChannel, accepted: bool, req_timestamp: i64) -> io::Result<()> {
+        let message = crate::voice_call::voice_call_response_message(
+            req_timestamp,
+            accepted,
+            crate::voice_call::now_millis(),
+        );
+        let result = Self::send_message_encrypted(crypto, &message);
+        eprintln!(
+            "[RustDesk-FFI] voice call answer sent accepted={} ts={} result={}",
+            accepted,
+            req_timestamp,
+            if result.is_ok() { "ok" } else { "error" }
+        );
+        result
+    }
+
+    /// Refuse a peer-initiated voice call that nobody answered in time.
+    fn pump_voice_incoming(crypto: &mut CryptoChannel, voice: &crate::voice_call::VoiceCall) -> io::Result<()> {
+        if let Some(req_timestamp) = voice.expire_incoming(Instant::now()) {
+            Self::send_voice_call_response(crypto, false, req_timestamp)?;
+        }
+        Ok(())
+    }
+
     fn build_touch_scale_message(scale: i32) -> Message {
         let mut update = TouchScaleUpdate::new();
         update.set_scale(scale);
@@ -4637,6 +5310,11 @@ impl RustDeskConnector {
                 // Coalesced and rate limited by the streaming loop (see pump_control_messages).
                 Ok(())
             }
+            crate::ControlMsg::SelectWindowsSession { sid } => {
+                let message = Session::build_selected_sid_message(sid);
+                crate::set_last_error("select windows session");
+                Self::send_message_encrypted(crypto, &message)
+            }
             crate::ControlMsg::CtrlAltDel => {
                 let message = Self::build_ctrl_alt_del_message(remote_keyboard_transport);
                 crate::set_last_error("send ctrl+alt+del");
@@ -4676,6 +5354,49 @@ impl RustDeskConnector {
             crate::ControlMsg::VideoPressure { .. } => Ok(()),
             // Adopted by the streaming loop (pump_control_messages records it).
             crate::ControlMsg::SetStreamOptions { .. } => Ok(()),
+            crate::ControlMsg::VoiceCall { connect, req_timestamp } => {
+                let message = crate::voice_call::voice_call_request_message(req_timestamp, connect);
+                let result = Self::send_message_encrypted(crypto, &message);
+                eprintln!(
+                    "[RustDesk-FFI] voice call request sent connect={} ts={} result={}",
+                    connect,
+                    req_timestamp,
+                    if result.is_ok() { "ok" } else { "error" }
+                );
+                result
+            }
+            crate::ControlMsg::VoiceCallResponse { accepted, req_timestamp } => {
+                Self::send_voice_call_response(crypto, accepted, req_timestamp)
+            }
+            crate::ControlMsg::ChatMessage { text } => {
+                let message = crate::peer_chat::chat_message(&text);
+                let result = Self::send_message_encrypted(crypto, &message);
+                eprintln!(
+                    "[RustDesk-FFI] chat message sent bytes={} result={}",
+                    text.len(),
+                    if result.is_ok() { "ok" } else { "error" }
+                );
+                result
+            }
+            crate::ControlMsg::RestartRemote => {
+                let message = Self::build_restart_remote_message();
+                let result = Self::send_message_encrypted(crypto, &message);
+                eprintln!(
+                    "[RustDesk-FFI] remote restart requested result={}",
+                    if result.is_ok() { "ok" } else { "error" }
+                );
+                result
+            }
+            crate::ControlMsg::ToggleBlockInput { on } => {
+                let message = Self::build_block_input_message(on);
+                let result = Self::send_message_encrypted(crypto, &message);
+                eprintln!(
+                    "[RustDesk-FFI] block input on={} result={}",
+                    on,
+                    if result.is_ok() { "ok" } else { "error" }
+                );
+                result
+            }
             crate::ControlMsg::TogglePrivacyMode { impl_key, on } => {
                 let message = Self::build_toggle_privacy_mode_message(&impl_key, on);
                 let result = Self::send_message_encrypted(crypto, &message);
@@ -4710,17 +5431,18 @@ impl RustDeskConnector {
                 physical_modifiers,
                 remote_keyboard_transport,
             ),
+            crate::ControlMsg::SetLockState { flags } => {
+                physical_modifiers.set_lock_state_for_transport(flags, remote_keyboard_transport);
+                Ok(())
+            }
             crate::ControlMsg::MouseEvent {
                 x,
                 y,
                 button,
                 pressed,
             } => {
-                let button_mask = match button {
-                    0 => 0x01,
-                    1 => 0x04,
-                    2 => 0x02,
-                    _ => 0x01,
+                let Some(button_mask) = Self::mouse_button_mask_for_protocol(button) else {
+                    return Ok(());
                 };
                 let messages = Self::build_mouse_button_messages(
                     x,
@@ -4790,6 +5512,7 @@ impl RustDeskConnector {
             crate::ControlMsg::Shutdown => "shutdown",
             crate::ControlMsg::AndroidPhone { .. } => "android_phone",
             crate::ControlMsg::RefreshVideo => "refresh_video",
+            crate::ControlMsg::SelectWindowsSession { .. } => "select_windows_session",
             crate::ControlMsg::CtrlAltDel => "ctrl_alt_del",
             crate::ControlMsg::SwitchDisplay { .. } => "switch_display",
             crate::ControlMsg::DisplaySwitch { .. } => "display_switch",
@@ -4799,9 +5522,15 @@ impl RustDeskConnector {
             crate::ControlMsg::SetImageQuality { .. } => "image_quality",
             crate::ControlMsg::SetCustomFps { .. } => "custom_fps",
             crate::ControlMsg::SetStreamOptions { .. } => "stream_options",
+            crate::ControlMsg::VoiceCall { .. } => "voice_call",
+            crate::ControlMsg::VoiceCallResponse { .. } => "voice_call_response",
+            crate::ControlMsg::ChatMessage { .. } => "chat_message",
+            crate::ControlMsg::RestartRemote => "restart_remote",
+            crate::ControlMsg::ToggleBlockInput { .. } => "block_input",
             crate::ControlMsg::TogglePrivacyMode { .. } => "privacy_mode",
             crate::ControlMsg::ToggleVirtualDisplay { .. } => "virtual_display",
             crate::ControlMsg::KeyEvent { .. } => "key",
+            crate::ControlMsg::SetLockState { .. } => "lock_state",
             crate::ControlMsg::MouseEvent { .. } => "mouse",
             crate::ControlMsg::MouseMove { .. } => "mouse_move",
             crate::ControlMsg::MouseWheel { .. } => "mouse_wheel",
@@ -5344,6 +6073,103 @@ impl RustDeskConnector {
         Self::build_map_key_message(keycode, pressed)
     }
 
+    /// A Map key carrying the Caps Lock state, as the official client sends it: the server's LockModesHandler
+    /// brings its Caps Lock to match before simulating the key.
+    fn build_map_key_message_with_caps(keycode: u32, pressed: bool, caps_lock_on: bool) -> Message {
+        let mut msg = Self::build_map_key_message(keycode, pressed);
+        if caps_lock_on {
+            if let Some(Message_oneof_union::key_event(ref mut key)) = msg.union {
+                key.modifiers.push(ControlKey::CapsLock.into());
+            }
+        }
+        msg
+    }
+
+    /// Map key carrying full toggle-key states for Windows/Linux peers (CapsLock + NumLock + Scroll).
+    /// macOS peers do not use NumLock/ScrollLock and continue to use `build_map_key_message_with_caps`.
+    fn build_map_key_message_with_locks(
+        keycode: u32,
+        pressed: bool,
+        state: &PhysicalModifierState,
+    ) -> Message {
+        let mut msg = Self::build_map_key_message_with_caps(keycode, pressed, state.caps_lock_on);
+        if let Some(Message_oneof_union::key_event(ref mut key)) = msg.union {
+            if state.num_lock_on {
+                key.modifiers.push(ControlKey::NumLock.into());
+            }
+            if state.scroll_lock_on {
+                key.modifiers.push(ControlKey::Scroll.into());
+            }
+        }
+        msg
+    }
+
+    /// Map protocol_adapter.h MouseButton (0=Left, 1=Middle, 2=Right, 4=Back, 5=Forward) to RustDesk mask.
+    fn mouse_button_mask_for_protocol(button: u32) -> Option<i32> {
+        match button {
+            0 => Some(0x01), // Left
+            1 => Some(0x04), // Wheel / Middle
+            2 => Some(0x02), // Right
+            4 => Some(0x08), // Back (X1)
+            5 => Some(0x10), // Forward (X2)
+            _ => None,
+        }
+    }
+
+    /// The Caps Lock key on a Mac: held this long it locks capitals; a shorter tap switches the input source.
+    const MACOS_CAPS_LOCK_HOLD: Duration = Duration::from_millis(500);
+
+    /// Caps Lock for a macOS Map peer, as a Mac keyboard behaves with 「用大写锁定键切换 ABC 输入法」:
+    /// - Caps Lock on: the press switches it off at once (key up, no CapsLock), the release sends nothing;
+    /// - Caps Lock off, released before MACOS_CAPS_LOCK_HOLD: the input source switch. macOS only turns a
+    ///   hardware Caps Lock tap into that switch; a simulated Caps Lock key only toggles capitals (device log
+    ///   2026-10-17: a tap locked capitals), so a tap sends ⌃Space, the system's 「选择上一个输入法」;
+    /// - Caps Lock off, held at least that long: locked on (key down carrying CapsLock), sent at the release.
+    /// The peer keeps Caps Lock by the CapsLock modifier every key carries, so its physical down/up alone never
+    /// locked it. Auto-repeated downs are ignored.
+    fn build_macos_caps_lock_events(
+        pressed: bool,
+        now: Instant,
+        state: &mut PhysicalModifierState,
+    ) -> Vec<Message> {
+        if pressed {
+            if state.caps_key_held {
+                return Vec::new();
+            }
+            state.caps_key_held = true;
+            if state.caps_lock_on {
+                state.caps_lock_on = false;
+                state.caps_press_turned_off = true;
+                state.caps_down_at = None;
+                return vec![Self::build_map_key_message_with_caps(0x39, false, false)];
+            }
+            state.caps_press_turned_off = false;
+            state.caps_down_at = Some(now);
+            return Vec::new();
+        }
+        if !state.caps_key_held {
+            return Vec::new();
+        }
+        state.caps_key_held = false;
+        let down_at = state.caps_down_at.take();
+        if std::mem::take(&mut state.caps_press_turned_off) {
+            return Vec::new();
+        }
+        let held = down_at.map(|at| now.saturating_duration_since(at)).unwrap_or_default();
+        if held >= Self::MACOS_CAPS_LOCK_HOLD {
+            state.caps_lock_on = true;
+            vec![Self::build_map_key_message_with_caps(0x39, true, true)]
+        } else {
+            // kVK_Control 0x3B, kVK_Space 0x31.
+            vec![
+                Self::build_map_key_message_with_caps(0x3B, true, false),
+                Self::build_map_key_message_with_caps(0x31, true, false),
+                Self::build_map_key_message_with_caps(0x31, false, false),
+                Self::build_map_key_message_with_caps(0x3B, false, false),
+            ]
+        }
+    }
+
     fn explicit_macos_harmony_keycode(scancode: u32) -> Option<u32> {
         (scancode & Self::EXPLICIT_MACOS_MAP_FLAG != 0)
             .then_some(scancode & !Self::EXPLICIT_MACOS_MAP_FLAG)
@@ -5358,7 +6184,7 @@ impl RustDeskConnector {
         let macos_keycode = Self::harmony_keycode_to_macos_keycode(harmony_keycode)?;
         physical_modifiers.update(harmony_keycode, pressed);
         Some((
-            Self::build_macos_map_message(macos_keycode, pressed),
+            Self::build_map_key_message_with_caps(macos_keycode, pressed, physical_modifiers.caps_lock_on),
             harmony_keycode,
             macos_keycode,
         ))
@@ -5721,23 +6547,13 @@ impl RustDeskConnector {
         Some(linux_evdev_code + 8)
     }
 
-    fn parse_version_component(component: Option<&str>) -> u32 {
-        component
-            .unwrap_or_default()
-            .chars()
-            .take_while(|ch| ch.is_ascii_digit())
-            .collect::<String>()
-            .parse::<u32>()
-            .unwrap_or(0)
-    }
-
     fn peer_supports_map_mode(version: &str) -> bool {
         let normalized = version.trim_start_matches(|ch: char| ch == 'v' || ch == 'V');
         let mut components = normalized.split('.');
         let actual = (
-            Self::parse_version_component(components.next()),
-            Self::parse_version_component(components.next()),
-            Self::parse_version_component(components.next()),
+            components.next().and_then(crate::protocol::numeric_version_component).unwrap_or(0),
+            components.next().and_then(crate::protocol::numeric_version_component).unwrap_or(0),
+            components.next().and_then(crate::protocol::numeric_version_component).unwrap_or(0),
         );
         actual >= (1, 2, 0)
     }
@@ -5845,6 +6661,21 @@ impl RustDeskConnector {
         remote_keyboard_transport: RemoteKeyboardTransport,
     ) -> io::Result<()> {
         let explicit_macos = remote_keyboard_transport == RemoteKeyboardTransport::MacosMap;
+        if explicit_macos {
+            let harmony = Self::explicit_macos_harmony_keycode(scancode).unwrap_or(scancode);
+            if Self::should_use_macos_caps_lock_map(harmony, remote_keyboard_transport) {
+                let messages = Self::build_macos_caps_lock_events(pressed, Instant::now(), physical_modifiers);
+                if !messages.is_empty() {
+                    eprintln!("[RustDesk-FFI] macos caps lock events={} on={}", messages.len(),
+                        physical_modifiers.caps_lock_on);
+                    Self::note_key_sent("macos-caps");
+                }
+                for msg in messages {
+                    Self::send_message_encrypted(crypto, &msg)?;
+                }
+                return Ok(());
+            }
+        }
         if let Some((msg, harmony_keycode, macos_keycode)) = explicit_macos
             .then(|| Self::build_explicit_macos_map_message(scancode, pressed, physical_modifiers))
             .flatten()
@@ -5856,16 +6687,6 @@ impl RustDeskConnector {
         // An explicitly marked but currently unsupported key falls back using
         // its original Harmony code, never the private marker value.
         let scancode = Self::explicit_macos_harmony_keycode(scancode).unwrap_or(scancode);
-        if Self::should_use_macos_caps_lock_map(scancode, remote_keyboard_transport) {
-            let msg = Self::build_macos_map_message(0x39, pressed);
-            let status = format!(
-                "send macos caps lock pressed={} mode=map keycode=0x39",
-                pressed,
-            );
-            crate::set_last_error(status.clone());
-            eprintln!("[RustDesk-FFI] {}", status);
-            return Self::send_message_encrypted(crypto, &msg);
-        }
         // The macOS input-source Caps Lock is a plain Caps Lock for every other peer
         // (Map-mode chr 0x39 would be Space on Windows).
         let scancode = if scancode == Self::MACOS_CAPS_LOCK_RAW_SCANCODE { 2074 } else { scancode };
@@ -5881,8 +6702,15 @@ impl RustDeskConnector {
         }
         if remote_keyboard_transport == RemoteKeyboardTransport::LinuxMap {
             physical_modifiers.update(scancode, pressed);
+            if scancode == 2074 {
+                physical_modifiers.note_caps_key(pressed);
+            } else if scancode == 2102 {
+                physical_modifiers.note_num_key(pressed);
+            } else if scancode == 2075 {
+                physical_modifiers.note_scroll_key(pressed);
+            }
             if let Some(keycode) = Self::harmony_keycode_to_linux_xkb_keycode(scancode) {
-                let msg = Self::build_linux_map_message(keycode, pressed);
+                let msg = Self::build_map_key_message_with_locks(keycode, pressed, physical_modifiers);
                 Self::note_key_sent("linux-map");
                 return Self::send_message_encrypted(crypto, &msg);
             }
@@ -5909,8 +6737,15 @@ impl RustDeskConnector {
                 Self::log_key_message(scancode, pressed, physical_modifiers);
                 return Self::send_message_encrypted(crypto, &msg);
             }
+            if scancode == 2074 {
+                physical_modifiers.note_caps_key(pressed);
+            } else if scancode == 2102 {
+                physical_modifiers.note_num_key(pressed);
+            } else if scancode == 2075 {
+                physical_modifiers.note_scroll_key(pressed);
+            }
             if let Some(keycode) = Self::harmony_keycode_to_windows_scancode(scancode) {
-                let msg = Self::build_windows_map_message(keycode, pressed);
+                let msg = Self::build_map_key_message_with_locks(keycode, pressed, physical_modifiers);
                 Self::note_key_sent("windows-map");
                 return Self::send_message_encrypted(crypto, &msg);
             }
@@ -5922,7 +6757,7 @@ impl RustDeskConnector {
         if remote_keyboard_transport == RemoteKeyboardTransport::MacosMap {
             if let Some(keycode) = Self::harmony_keycode_to_macos_keycode(scancode) {
                 physical_modifiers.update(scancode, pressed);
-                let msg = Self::build_macos_map_message(keycode, pressed);
+                let msg = Self::build_map_key_message_with_caps(keycode, pressed, physical_modifiers.caps_lock_on);
                 Self::note_key_sent("macos-map");
                 return Self::send_message_encrypted(crypto, &msg);
             }
@@ -6340,6 +7175,26 @@ impl RustDeskConnector {
             // Only a server running as SYSTEM can capture and drive Winlogon (lock screen, UAC).
             state.peer_sas_state = if info.get_sas_enabled() { 1 } else { 2 };
             state.peer_scroll_wire = Self::peer_scroll_wire(info.get_platform(), info.get_version());
+            let sessions = info.get_windows_sessions();
+            state.windows_current_sid = sessions.get_current_sid();
+            let listed = sessions.get_sessions();
+            state.windows_sessions = listed
+                .iter()
+                .take(crate::RUSTDESK_MAX_WINDOWS_SESSIONS)
+                .map(|session| {
+                    (session.get_sid(), crate::windows_session_display_name(session.get_name()))
+                })
+                .collect();
+            // The current session has to survive the limit: selecting it is what starts the stream.
+            if let Some(current) = listed
+                .iter()
+                .skip(crate::RUSTDESK_MAX_WINDOWS_SESSIONS)
+                .find(|session| session.get_sid() == sessions.get_current_sid())
+            {
+                if let Some(last) = state.windows_sessions.last_mut() {
+                    *last = (current.get_sid(), crate::windows_session_display_name(current.get_name()));
+                }
+            }
         }
         let previous_displays = state.displays.clone();
         let previous_geometry = (
@@ -6523,6 +7378,35 @@ impl RustDeskConnector {
         changed
     }
 
+    /// Whether a display's rectangle contains the desktop origin (0,0).
+    fn display_covers_origin(info: &crate::RustDeskDisplayInfoState) -> bool {
+        info.width > 0
+            && info.height > 0
+            && info.x <= 0
+            && info.y <= 0
+            && i64::from(info.x) + i64::from(info.width) > 0
+            && i64::from(info.y) + i64::from(info.height) > 0
+    }
+
+    /// Whether a SwitchDisplay origin replaces the catalog origin. Some peers send SwitchDisplay with only
+    /// size/rotation and x=y=0; that must not wipe a known secondary origin. A secondary display that really
+    /// moved to (0,0) is accepted when the message is a complete geometry update (it carries the protobuf
+    /// original_resolution or the resolution list, which such peers never send without the origin), or when
+    /// no other online display in the PeerInfo catalog occupies the origin, so (0,0) cannot be an omission.
+    pub(crate) fn switch_display_origin_applies(
+        display_index: i32,
+        received: (i32, i32),
+        current: (i32, i32),
+        explicit_geometry: bool,
+        origin_occupied_by_other: bool,
+    ) -> bool {
+        display_index == 0
+            || received != (0, 0)
+            || current == (0, 0)
+            || explicit_geometry
+            || !origin_occupied_by_other
+    }
+
     fn apply_switch_display_geometry(
         display_state: &Arc<Mutex<crate::RustDeskDisplayState>>,
         display: &SwitchDisplay,
@@ -6547,19 +7431,22 @@ impl RustDeskConnector {
         let resolutions = Self::collect_resolutions(display.get_resolutions());
         let legacy_scale_milli = state.scale_milli;
         let legacy_current_display = state.current_display;
+        let explicit_geometry = display.has_original_resolution() || !resolutions.is_empty();
+        let origin_occupied_by_other = state.displays.iter().any(|info| {
+            info.display != display_index && info.online && Self::display_covers_origin(info)
+        });
         if let Some(target) = state
             .displays
             .iter_mut()
             .find(|info| info.display == display_index)
         {
-            // SwitchDisplay is also used by peers that omit the desktop
-            // origin.  Preserve a previously authenticated secondary origin
-            // when the update only carries size/rotation information.
-            if display_index == 0
-                || display.get_x() != 0
-                || display.get_y() != 0
-                || (target.x == 0 && target.y == 0)
-            {
+            if Self::switch_display_origin_applies(
+                display_index,
+                (display.get_x(), display.get_y()),
+                (target.x, target.y),
+                explicit_geometry,
+                origin_occupied_by_other,
+            ) {
                 target.x = display.get_x();
                 target.y = display.get_y();
             }
@@ -6677,6 +7564,44 @@ impl RustDeskConnector {
     }
 }
 
+/// A streaming read that only hit the socket's short read timeout.
+///
+/// SO_RCVTIMEO surfaces as `WouldBlock` on Unix (and `TimedOut` on some
+/// platforms and on the KCP/WebSocket adapters). A kernel `ETIMEDOUT` is
+/// different: TCP keepalive or TCP_USER_TIMEOUT declared the connection dead,
+/// so it must end the session instead of being retried as an empty read.
+fn is_streaming_read_poll_timeout(err: &io::Error) -> bool {
+    match err.kind() {
+        ErrorKind::WouldBlock => true,
+        ErrorKind::TimedOut => {
+            #[cfg(unix)]
+            {
+                err.raw_os_error() != Some(libc::ETIMEDOUT)
+            }
+            #[cfg(not(unix))]
+            {
+                true
+            }
+        }
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod streaming_read_poll_timeout_tests {
+    use super::is_streaming_read_poll_timeout;
+    use std::io::{self, ErrorKind};
+
+    #[test]
+    fn read_timeouts_are_polls_but_kernel_etimedout_is_fatal() {
+        assert!(is_streaming_read_poll_timeout(&io::Error::from(ErrorKind::WouldBlock)));
+        assert!(is_streaming_read_poll_timeout(&io::Error::new(ErrorKind::TimedOut, "kcp read timeout")));
+        assert!(is_streaming_read_poll_timeout(&io::Error::from_raw_os_error(libc::EAGAIN)));
+        assert!(!is_streaming_read_poll_timeout(&io::Error::from_raw_os_error(libc::ETIMEDOUT)));
+        assert!(!is_streaming_read_poll_timeout(&io::Error::from(ErrorKind::UnexpectedEof)));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -6701,6 +7626,280 @@ mod tests {
             connect_profile: profile,
             connect_image_quality: quality,
         }
+    }
+
+    #[test]
+    fn av1_failure_is_renegotiated_by_the_active_stream_loop() {
+        use crate::control_inbox::ControlInbox;
+        use crate::protocol::message_proto::{OptionMessage_BoolOption, SupportedDecoding_PreferCodec};
+        use std::net::{TcpListener, TcpStream};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut peer, _) = listener.accept().unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+
+        let controls = Arc::new(ControlInbox::default());
+        let stream_controls = Arc::clone(&controls);
+        let playback = std::thread::spawn(move || {
+            let mut connector = RustDeskConnector::new();
+            connector.crypto_channel = Some(CryptoChannel::new_plain(stream));
+            connector.state = super::ConnState::Connected;
+            connector.run_streaming(
+                3, 1, false, false, 25, 25, RustDeskProfile::Custom, stream_controls,
+                Arc::new(Mutex::new(crate::RustDeskStreamStats::default())),
+                Arc::new(Mutex::new(crate::RustDeskQualityState::default())),
+                Arc::new(Mutex::new(crate::RustDeskDisplayState::default())),
+                |_| 0, |_| {}, |_| {}, |_| {}, |_| {}, || {},
+            )
+        });
+        let mut read = || -> Message {
+            protobuf::parse_from_bytes(&wire::read_frame(&mut peer).unwrap()).unwrap()
+        };
+
+        let first = read();
+        assert_eq!(first.get_misc().get_option().get_supported_decoding().get_ability_av1(), 1);
+        assert!(controls.report_av1_unavailable());
+        let fallback = read();
+        let option = fallback.get_misc().get_option();
+        let decoding = option.get_supported_decoding();
+        assert_eq!(decoding.get_ability_av1(), 0);
+        assert_eq!(decoding.get_prefer(), SupportedDecoding_PreferCodec::H264);
+        assert_eq!(decoding.get_ability_vp9(), 1);
+        assert_eq!(option.get_custom_fps(), 25);
+        assert_eq!(option.get_disable_audio(), OptionMessage_BoolOption::Yes);
+        assert!(matches!(read().get_misc().union, Some(Misc_oneof_union::refresh_video(true))));
+        assert!(!controls.report_av1_unavailable());
+        controls.request_shutdown();
+        playback.join().unwrap().unwrap();
+    }
+
+    /// A streaming loop over loopback TCP with a plain channel, as in the AV1 test above.
+    fn spawn_test_stream() -> (
+        Arc<crate::control_inbox::ControlInbox>,
+        std::net::TcpStream,
+        std::thread::JoinHandle<std::io::Result<()>>,
+    ) {
+        use std::net::{TcpListener, TcpStream};
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (peer, _) = listener.accept().unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let controls = Arc::new(crate::control_inbox::ControlInbox::default());
+        let stream_controls = Arc::clone(&controls);
+        let playback = std::thread::spawn(move || {
+            let mut connector = RustDeskConnector::new();
+            connector.crypto_channel = Some(CryptoChannel::new_plain(stream));
+            connector.state = super::ConnState::Connected;
+            connector.run_streaming(
+                3, 1, false, false, 25, 25, RustDeskProfile::Custom, stream_controls,
+                Arc::new(Mutex::new(crate::RustDeskStreamStats::default())),
+                Arc::new(Mutex::new(crate::RustDeskQualityState::default())),
+                Arc::new(Mutex::new(crate::RustDeskDisplayState::default())),
+                |_| 0, |_| {}, |_| {}, |_| {}, |_| {}, || {},
+            )
+        });
+        (controls, peer, playback)
+    }
+
+    fn read_until<F: Fn(&Message) -> bool>(peer: &mut std::net::TcpStream, wanted: F) -> Message {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            assert!(Instant::now() < deadline, "expected message never arrived");
+            let message: Message = protobuf::parse_from_bytes(&wire::read_frame(peer).unwrap()).unwrap();
+            if wanted(&message) {
+                return message;
+            }
+        }
+    }
+
+    fn send_to_client(peer: &mut std::net::TcpStream, message: &Message) {
+        wire::write_frame(peer, &message.write_to_bytes().unwrap()).unwrap();
+    }
+
+    fn wait_for<F: Fn() -> bool>(condition: F) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !condition() {
+            assert!(Instant::now() < deadline, "condition never became true");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn stream_loop_carries_chat_both_ways_answers_peer_calls_and_sends_restart_and_block_input() {
+        let (controls, mut peer, playback) = spawn_test_stream();
+
+        // Peer -> client chat lands in the inbox; client -> peer chat goes out as Misc.chat_message.
+        send_to_client(&mut peer, &crate::peer_chat::chat_message("from peer"));
+        let mut buffer = [0u8; 64];
+        wait_for(|| controls.chat.take_into(&mut [0u8; 0]) != crate::peer_chat::ChatTake::Empty);
+        assert_eq!(controls.chat.take_into(&mut buffer), crate::peer_chat::ChatTake::Taken(9));
+        assert_eq!(&buffer[..9], b"from peer");
+        assert!(controls.enqueue(crate::ControlMsg::ChatMessage { text: "from client".to_string() }));
+        let chat = read_until(&mut peer, |m| matches!(m.get_misc().union, Some(Misc_oneof_union::chat_message(_))));
+        assert_eq!(chat.get_misc().get_chat_message().get_text(), "from client");
+
+        // A peer call waits for the user; accepting answers with the peer's timestamp and makes the call active.
+        let mut request = Message::new();
+        request.union = Some(Message_oneof_union::voice_call_request({
+            let mut r = crate::protocol::message_proto::VoiceCallRequest::new();
+            r.set_is_connect(true);
+            r.set_req_timestamp(7_007);
+            r
+        }));
+        send_to_client(&mut peer, &request);
+        wait_for(|| controls.voice.incoming_request() == Some(7_007));
+        let (timestamp, accepted) = controls.voice.answer_incoming(true, 0).unwrap();
+        assert!(controls.enqueue(crate::ControlMsg::VoiceCallResponse { accepted, req_timestamp: timestamp }));
+        let answer = read_until(&mut peer, |m| m.has_voice_call_response());
+        assert!(answer.get_voice_call_response().get_accepted());
+        assert_eq!(answer.get_voice_call_response().get_req_timestamp(), 7_007);
+        assert_eq!(controls.voice.state(), crate::voice_call::VOICE_CALL_ACTIVE);
+
+        // A second peer request while that call runs is refused at once.
+        let mut second = request.clone();
+        second.mut_voice_call_request().set_req_timestamp(8_008);
+        send_to_client(&mut peer, &second);
+        let refused = read_until(&mut peer, |m| m.has_voice_call_response());
+        assert!(!refused.get_voice_call_response().get_accepted());
+        assert_eq!(refused.get_voice_call_response().get_req_timestamp(), 8_008);
+
+        assert!(controls.enqueue(crate::ControlMsg::RestartRemote));
+        let restart = read_until(&mut peer, |m| matches!(m.get_misc().union, Some(Misc_oneof_union::restart_remote_device(_))));
+        assert!(restart.get_misc().get_restart_remote_device());
+        assert!(controls.enqueue(crate::ControlMsg::ToggleBlockInput { on: true }));
+        let block = read_until(&mut peer, |m| {
+            m.get_misc().has_option() &&
+                m.get_misc().get_option().get_block_input() != crate::protocol::message_proto::OptionMessage_BoolOption::NotSet
+        });
+        assert_eq!(
+            block.get_misc().get_option().get_block_input(),
+            crate::protocol::message_proto::OptionMessage_BoolOption::Yes
+        );
+        controls.request_shutdown();
+        playback.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn stream_loop_refuses_an_unseen_peer_call_after_5s() {
+        let (controls, mut peer, playback) = spawn_test_stream();
+        let mut request = Message::new();
+        request.union = Some(Message_oneof_union::voice_call_request({
+            let mut r = crate::protocol::message_proto::VoiceCallRequest::new();
+            r.set_is_connect(true);
+            r.set_req_timestamp(9_009);
+            r
+        }));
+        let sent_at = Instant::now();
+        send_to_client(&mut peer, &request);
+        let refused = read_until(&mut peer, |m| m.has_voice_call_response());
+        let waited = sent_at.elapsed();
+        assert!(!refused.get_voice_call_response().get_accepted());
+        assert_eq!(refused.get_voice_call_response().get_req_timestamp(), 9_009);
+        assert!(waited >= crate::voice_call::VOICE_INCOMING_UNSEEN_TIMEOUT, "refused too early: {:?}", waited);
+        assert!(waited < Duration::from_secs(8), "refused too late: {:?}", waited);
+        assert_eq!(controls.voice.incoming_request(), None);
+        assert_eq!(controls.voice.state(), crate::voice_call::VOICE_CALL_IDLE);
+        controls.request_shutdown();
+        playback.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn auto_direct_race_is_capped_at_1800ms_only_with_a_relay_fallback() {
+        assert_eq!(
+            RustDeskConnector::auto_direct_race_timeout(Duration::from_secs(5), true),
+            Duration::from_millis(1800)
+        );
+        assert_eq!(
+            RustDeskConnector::auto_direct_race_timeout(Duration::from_secs(1), true),
+            Duration::from_secs(1)
+        );
+        assert_eq!(
+            RustDeskConnector::auto_direct_race_timeout(Duration::from_secs(5), false),
+            Duration::from_secs(5)
+        );
+    }
+
+    #[test]
+    fn secondary_display_origin_may_return_to_zero_with_explicit_geometry_or_a_free_origin() {
+        // Peers that omit the origin: a known secondary origin survives while display 0 holds (0,0).
+        assert!(!RustDeskConnector::switch_display_origin_applies(1, (0, 0), (1920, 0), false, true));
+        // Explicit protobuf geometry (original_resolution / resolutions) is a complete update.
+        assert!(RustDeskConnector::switch_display_origin_applies(1, (0, 0), (1920, 0), true, true));
+        // No other online display occupies (0,0): the secondary really moved there.
+        assert!(RustDeskConnector::switch_display_origin_applies(1, (0, 0), (1920, 0), false, false));
+        // Display 0, non-zero origins and an unknown current origin always apply.
+        assert!(RustDeskConnector::switch_display_origin_applies(0, (0, 0), (5, 5), false, true));
+        assert!(RustDeskConnector::switch_display_origin_applies(1, (-1920, 0), (1920, 0), false, true));
+        assert!(RustDeskConnector::switch_display_origin_applies(1, (0, 0), (0, 0), false, true));
+    }
+
+    #[test]
+    fn switch_display_geometry_zeroes_a_secondary_origin_from_the_peer_info_catalog() {
+        let display_info = |display: i32, x: i32, y: i32| crate::RustDeskDisplayInfoState {
+            display,
+            x,
+            y,
+            width: 1920,
+            height: 1080,
+            online: true,
+            scale_milli: 1000,
+            ..Default::default()
+        };
+        let switch = |display: i32, explicit: bool| {
+            let mut message = SwitchDisplay::new();
+            message.set_display(display);
+            message.set_width(1920);
+            message.set_height(1080);
+            if explicit {
+                let mut original = Resolution::new();
+                original.set_width(1920);
+                original.set_height(1080);
+                message.set_original_resolution(original);
+            }
+            message
+        };
+        let stats = Arc::new(Mutex::new(crate::RustDeskStreamStats::default()));
+        let origin_of = |state: &Arc<Mutex<crate::RustDeskDisplayState>>, display: i32| {
+            let state = state.lock().unwrap();
+            let info = state.displays.iter().find(|info| info.display == display).unwrap();
+            (info.x, info.y)
+        };
+
+        // Display 0 at the origin: a bare (0,0) for display 1 is an omission and keeps 1920.
+        let state = Arc::new(Mutex::new(crate::RustDeskDisplayState {
+            displays: vec![display_info(0, 0, 0), display_info(1, 1920, 0)],
+            ..Default::default()
+        }));
+        RustDeskConnector::apply_switch_display_geometry(&state, &switch(1, false), &stats);
+        assert_eq!(origin_of(&state, 1), (1920, 0));
+        // The same update with explicit geometry moves it to (0,0).
+        RustDeskConnector::apply_switch_display_geometry(&state, &switch(1, true), &stats);
+        assert_eq!(origin_of(&state, 1), (0, 0));
+
+        // The catalog has display 0 left of the origin: (0,0) is free, so display 1 may sit there.
+        let state = Arc::new(Mutex::new(crate::RustDeskDisplayState {
+            displays: vec![display_info(0, -1920, 0), display_info(1, 1920, 0)],
+            ..Default::default()
+        }));
+        RustDeskConnector::apply_switch_display_geometry(&state, &switch(1, false), &stats);
+        assert_eq!(origin_of(&state, 1), (0, 0));
+    }
+
+    #[test]
+    fn silent_windows_request_recovery_without_counting_rejected_video() {
+        let now = std::time::Instant::now();
+        let mut window = super::VideoStarvationWindow::default();
+        let mut refresh = super::QualityRefreshGate::default();
+        window.accepted(1, now);
+        assert!(window.tick(now + std::time::Duration::from_secs(1), &mut refresh).is_none());
+        window.accepted(0, now + std::time::Duration::from_secs(8));
+        assert!(window.tick(now + std::time::Duration::from_secs(9), &mut refresh).is_none());
+        let due = now + std::time::Duration::from_secs(10);
+        assert_eq!(window.tick(due, &mut refresh), Some(10_000));
+        assert!(refresh.take_due(due));
+        assert!(!refresh.take_due(due));
+        assert!(window.tick(due + std::time::Duration::from_secs(1), &mut refresh).is_none());
     }
 
     #[test]
@@ -7384,6 +8583,107 @@ mod tests {
             },
             _ => panic!("display refresh must use a Misc message"),
         }
+    }
+
+    fn peer_with_windows_sessions() -> PeerInfo {
+        let mut peer = PeerInfo::new();
+        peer.set_version("1.4.0".into());
+        peer.set_platform("Windows".into());
+        for (sid, name) in [(1u32, "Console: alice (running)"), (3u32, "RDP:\tbob\nextra")] {
+            let mut session = crate::protocol::message_proto::WindowsSession::new();
+            session.set_sid(sid);
+            session.set_name(name.into());
+            peer.mut_windows_sessions().mut_sessions().push(session);
+        }
+        peer.mut_windows_sessions().set_current_sid(3);
+        peer
+    }
+
+    #[test]
+    fn login_peer_info_lists_windows_sessions_on_clean_lines() {
+        let mut state = RustDeskDisplayState::default();
+        RustDeskConnector::populate_display_state(&mut state, &peer_with_windows_sessions());
+        assert_eq!(state.windows_current_sid, 3);
+        assert_eq!(
+            crate::format_windows_sessions(&state),
+            "3\n1\tConsole: alice (running)\n3\tRDP: bob extra"
+        );
+    }
+
+    #[test]
+    fn display_update_keeps_windows_sessions_and_later_login_info_replaces_them() {
+        let mut state = RustDeskDisplayState::default();
+        RustDeskConnector::populate_display_state(&mut state, &peer_with_windows_sessions());
+        // A display update has no version or platform and no session list.
+        RustDeskConnector::populate_display_state(&mut state, &PeerInfo::new());
+        assert_eq!(state.windows_sessions.len(), 2);
+        let mut plain = PeerInfo::new();
+        plain.set_version("1.4.0".into());
+        RustDeskConnector::populate_display_state(&mut state, &plain);
+        assert!(state.windows_sessions.is_empty());
+        assert_eq!(crate::format_windows_sessions(&state), "");
+    }
+
+    #[test]
+    fn windows_session_names_and_count_are_bounded() {
+        let mut peer = PeerInfo::new();
+        peer.set_version("1.4.0".into());
+        for sid in 0..40u32 {
+            let mut session = crate::protocol::message_proto::WindowsSession::new();
+            session.set_sid(sid);
+            session.set_name("名".repeat(500));
+            peer.mut_windows_sessions().mut_sessions().push(session);
+        }
+        let mut state = RustDeskDisplayState::default();
+        RustDeskConnector::populate_display_state(&mut state, &peer);
+        assert_eq!(state.windows_sessions.len(), crate::RUSTDESK_MAX_WINDOWS_SESSIONS);
+        assert!(crate::format_windows_sessions(&state).len() < 8192);
+        // Sid 30 is past the limit and current: it stays listed, the last place makes room.
+        peer.mut_windows_sessions().set_current_sid(30);
+        RustDeskConnector::populate_display_state(&mut state, &peer);
+        assert_eq!(state.windows_sessions.len(), crate::RUSTDESK_MAX_WINDOWS_SESSIONS);
+        assert_eq!(state.windows_sessions.last().map(|session| session.0), Some(30));
+        assert_eq!(crate::current_windows_session_to_confirm(&state), Some(30));
+    }
+
+    #[test]
+    fn recovery_confirms_only_when_the_peer_asked() {
+        let mut state = RustDeskDisplayState::default();
+        assert_eq!(crate::current_windows_session_to_confirm(&state), None);
+        RustDeskConnector::populate_display_state(&mut state, &peer_with_windows_sessions());
+        assert_eq!(crate::current_windows_session_to_confirm(&state), Some(3));
+    }
+
+    #[test]
+    fn selected_sid_message_uses_the_official_misc_field() {
+        let message = crate::protocol::session::Session::build_selected_sid_message(7);
+        let Some(Message_oneof_union::misc(misc)) = message.union else {
+            panic!("expected misc");
+        };
+        assert!(matches!(misc.union, Some(Misc_oneof_union::selected_sid(7))));
+    }
+
+    #[test]
+    fn file_connection_confirms_the_current_session_only_when_asked() {
+        use std::net::{TcpListener, TcpStream};
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut peer, _) = listener.accept().unwrap();
+        let mut channel = CryptoChannel::new_plain(client);
+        let mut session = crate::protocol::session::Session::new();
+
+        // Nothing goes out for a peer that did not ask.
+        session.update_peer_info(PeerInfo::new());
+        session.confirm_windows_session_on_file_connection(&mut channel).unwrap();
+        session.update_peer_info(peer_with_windows_sessions());
+        session.confirm_windows_session_on_file_connection(&mut channel).unwrap();
+
+        let frame = crate::protocol::wire::read_frame(&mut peer).unwrap();
+        let message: Message = protobuf::parse_from_bytes(&frame).unwrap();
+        let Some(Message_oneof_union::misc(misc)) = message.union else {
+            panic!("expected misc");
+        };
+        assert!(matches!(misc.union, Some(Misc_oneof_union::selected_sid(3))));
     }
 
     #[test]
@@ -8361,6 +9661,77 @@ mod tests {
     }
 
     #[test]
+    fn windows_and_linux_map_carry_num_lock_by_default_and_toggle() {
+        let has_lock = |msg: &Message, lock: ControlKey| match &msg.union {
+            Some(Message_oneof_union::key_event(key)) => key.modifiers.iter().any(|m| *m == lock),
+            _ => false,
+        };
+        let mut state = PhysicalModifierState::default();
+        assert!(state.num_lock_on);
+        assert!(!state.caps_lock_on);
+        assert!(!state.scroll_lock_on);
+
+        let numpad8 = RustDeskConnector::build_map_key_message_with_locks(0x48, true, &state);
+        assert!(has_lock(&numpad8, ControlKey::NumLock));
+        assert!(!has_lock(&numpad8, ControlKey::CapsLock));
+        assert!(!has_lock(&numpad8, ControlKey::Scroll));
+
+        // Auto-repeat Downs must not toggle twice.
+        assert!(state.note_num_key(true));
+        assert!(!state.note_num_key(true));
+        assert!(!state.note_num_key(false));
+        assert!(!state.num_lock_on);
+        let nav8 = RustDeskConnector::build_map_key_message_with_locks(0x48, true, &state);
+        assert!(!has_lock(&nav8, ControlKey::NumLock));
+
+        // Explicit SetLockState flags: SCROLL=0x01, NUM=0x02, CAPS=0x04.
+        state.set_lock_state_for_transport(0x07, RemoteKeyboardTransport::WindowsMap);
+        let all_on = RustDeskConnector::build_map_key_message_with_locks(0x48, true, &state);
+        assert!(has_lock(&all_on, ControlKey::NumLock));
+        assert!(has_lock(&all_on, ControlKey::CapsLock));
+        assert!(has_lock(&all_on, ControlKey::Scroll));
+
+        // macOS Map peers ignore SetLockState so local CapsLock taps never force remote macOS CapsLock on.
+        let mut mac_state = PhysicalModifierState::default();
+        assert!(!mac_state.caps_lock_on);
+        mac_state.set_lock_state_for_transport(0x07, RemoteKeyboardTransport::MacosMap);
+        assert!(!mac_state.caps_lock_on);
+        let mac_a = RustDeskConnector::build_map_key_message_with_caps(0x00, true, mac_state.caps_lock_on);
+        assert!(!has_lock(&mac_a, ControlKey::CapsLock));
+        assert!(!has_lock(&mac_a, ControlKey::NumLock));
+
+        // macOS Map messages only carry CapsLock, never NumLock.
+        let mac_msg = RustDeskConnector::build_map_key_message_with_caps(0x5B, true, state.caps_lock_on);
+        assert!(has_lock(&mac_msg, ControlKey::CapsLock));
+        assert!(!has_lock(&mac_msg, ControlKey::NumLock));
+    }
+
+    #[test]
+    fn mouse_button_mask_supports_side_buttons_and_drops_unknown() {
+        assert_eq!(RustDeskConnector::mouse_button_mask_for_protocol(0), Some(0x01));
+        assert_eq!(RustDeskConnector::mouse_button_mask_for_protocol(1), Some(0x04));
+        assert_eq!(RustDeskConnector::mouse_button_mask_for_protocol(2), Some(0x02));
+        assert_eq!(RustDeskConnector::mouse_button_mask_for_protocol(4), Some(0x08));
+        assert_eq!(RustDeskConnector::mouse_button_mask_for_protocol(5), Some(0x10));
+        assert_eq!(RustDeskConnector::mouse_button_mask_for_protocol(3), None);
+        assert_eq!(RustDeskConnector::mouse_button_mask_for_protocol(99), None);
+
+        let modifiers = PhysicalModifierState::default();
+        let back_down = RustDeskConnector::build_mouse_button_messages(10, 20, 0x08, true, &modifiers);
+        assert_eq!(back_down.len(), 2);
+        match &back_down[1].union {
+            Some(Message_oneof_union::mouse_event(ev)) => assert_eq!(ev.mask, (0x08 << 3) | 1),
+            other => panic!("expected mouse event, got {:?}", other),
+        }
+        let fwd_up = RustDeskConnector::build_mouse_button_messages(10, 20, 0x10, false, &modifiers);
+        assert_eq!(fwd_up.len(), 1);
+        match &fwd_up[0].union {
+            Some(Message_oneof_union::mouse_event(ev)) => assert_eq!(ev.mask, (0x10 << 3) | 2),
+            other => panic!("expected mouse event, got {:?}", other),
+        }
+    }
+
+    #[test]
     fn caps_lock_preserves_physical_hold_duration() {
         let mut modifiers = PhysicalModifierState::default();
         let down = RustDeskConnector::build_key_message(2074, true, &mut modifiers).unwrap();
@@ -8379,6 +9750,59 @@ mod tests {
                 _ => panic!("caps lock must be a key event"),
             }
         }
+    }
+
+    #[test]
+    fn macos_caps_lock_tap_switches_input_source_and_hold_locks() {
+        let mut state = PhysicalModifierState::default();
+        let t0 = Instant::now();
+        let ms = |n: u64| t0 + Duration::from_millis(n);
+        let view = |message: &Message| -> (bool, bool, u32) {
+            match message.union {
+                Some(Message_oneof_union::key_event(ref key)) => (
+                    key.down,
+                    key.modifiers.iter().any(|m| *m == ControlKey::CapsLock),
+                    match key.union {
+                        Some(KeyEvent_oneof_union::chr(code)) => code,
+                        _ => panic!("macOS keys are Map chr"),
+                    },
+                ),
+                _ => panic!("a key event"),
+            }
+        };
+        // A tap: nothing on the down; ⌃Space without CapsLock on the release (the Mac switches 中/英).
+        assert!(RustDeskConnector::build_macos_caps_lock_events(true, ms(0), &mut state).is_empty());
+        let tap = RustDeskConnector::build_macos_caps_lock_events(false, ms(120), &mut state);
+        assert_eq!(
+            tap.iter().map(view).collect::<Vec<_>>(),
+            vec![(true, false, 0x3B), (true, false, 0x31), (false, false, 0x31), (false, false, 0x3B)]
+        );
+        assert!(!state.caps_lock_on);
+        // A hold: locked on at the release; repeats while held are ignored.
+        assert!(RustDeskConnector::build_macos_caps_lock_events(true, ms(1000), &mut state).is_empty());
+        assert!(RustDeskConnector::build_macos_caps_lock_events(true, ms(1200), &mut state).is_empty());
+        let hold = RustDeskConnector::build_macos_caps_lock_events(false, ms(1600), &mut state);
+        assert_eq!(hold.iter().map(view).collect::<Vec<_>>(), vec![(true, true, 0x39)]);
+        assert!(state.caps_lock_on);
+        // Every key while it is on carries CapsLock, so the peer keeps it locked.
+        let letter = RustDeskConnector::build_explicit_macos_map_message(
+            RustDeskConnector::EXPLICIT_MACOS_MAP_FLAG | 2017, true, &mut state).unwrap().0;
+        assert!(view(&letter).1);
+        // While on, a press switches it off at once; its release sends nothing.
+        let off = RustDeskConnector::build_macos_caps_lock_events(true, ms(3000), &mut state);
+        assert_eq!(off.iter().map(view).collect::<Vec<_>>(), vec![(false, false, 0x39)]);
+        assert!(!state.caps_lock_on);
+        assert!(RustDeskConnector::build_macos_caps_lock_events(false, ms(3900), &mut state).is_empty());
+        let letter = RustDeskConnector::build_explicit_macos_map_message(
+            RustDeskConnector::EXPLICIT_MACOS_MAP_FLAG | 2017, false, &mut state).unwrap().0;
+        assert!(!view(&letter).1);
+        // Windows/Linux Map peers: each press toggles (the key itself toggles there), repeats do not.
+        let mut win = PhysicalModifierState::default();
+        assert!(win.note_caps_key(true));
+        assert!(!win.note_caps_key(true));
+        assert!(!win.note_caps_key(false));
+        assert!(win.caps_lock_on);
+        assert!(view(&RustDeskConnector::build_map_key_message_with_caps(0x1E, true, win.caps_lock_on)).1);
     }
 
     #[test]
@@ -8601,20 +10025,53 @@ mod tests {
             .expect("listener address missing")
             .port();
         let accept_thread = thread::spawn(move || {
-            let _ = listener
-                .accept()
-                .expect("direct hostname connection was not accepted");
+            let _ = accept_direct_test_peer(listener);
         });
 
-        let error = RustDeskConnector::new()
+        let reservation = crate::ConnectEpochReservation::new(0x71090021);
+        let error = RustDeskConnector::new_with_connection_id(0x71090021, reservation.epoch())
             .connect_direct("localhost", port, "", "", 0, 1, false, false, 30)
             .expect_err("fake peer should fail after TCP connect, not during endpoint parsing");
+        assert_ne!(error.kind(), std::io::ErrorKind::Interrupted);
         assert_ne!(
             error.kind(),
             std::io::ErrorKind::InvalidInput,
             "hostname should be resolved before the direct protocol is read"
         );
         accept_thread.join().expect("accept thread panicked");
+    }
+
+    fn accept_direct_test_peer(listener: TcpListener) -> TcpStream {
+        listener.set_nonblocking(true).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    stream.set_nonblocking(false).unwrap();
+                    stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+                    stream.set_write_timeout(Some(Duration::from_secs(3))).unwrap();
+                    return stream;
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < deadline => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(err) => panic!("direct test peer was not connected within 3s: {err}"),
+            }
+        }
+    }
+
+    #[test]
+    fn direct_login_username_keeps_ips_and_adds_the_port_to_hostnames() {
+        // The peer's common::is_direct_ip_access accepts ip, ip:port and
+        // domain:port; a bare domain gets "Offline".
+        assert_eq!(super::direct_login_username("192.168.1.8", 21118), "192.168.1.8");
+        assert_eq!(super::direct_login_username("203.0.113.7", 40000), "203.0.113.7");
+        assert_eq!(super::direct_login_username("2408:8207::1", 21118), "2408:8207::1");
+        assert_eq!(super::direct_login_username("fe80::1%wlan0", 21118), "fe80::1");
+        assert_eq!(
+            super::direct_login_username("home.example.net", 40000),
+            "home.example.net:40000"
+        );
     }
 
     #[test]
@@ -8625,7 +10082,7 @@ mod tests {
             .expect("listener address missing")
             .port();
         let accept_thread = thread::spawn(move || {
-            let (mut stream, _) = listener.accept().expect("direct connection missing");
+            let mut stream = accept_direct_test_peer(listener);
             let mut hash = Hash::new();
             hash.set_salt("salt".to_string());
             hash.set_challenge("challenge".to_string());
@@ -8653,7 +10110,8 @@ mod tests {
             wire::read_frame(&mut stream).unwrap();
         });
 
-        RustDeskConnector::new()
+        let reservation = crate::ConnectEpochReservation::new(0x71090022);
+        RustDeskConnector::new_with_connection_id(0x71090022, reservation.epoch())
             .connect_direct("127.0.0.1", port, "peer-123", "", 0, 1, false, false, 30)
             .expect("official direct login should accept a plain Hash challenge");
         accept_thread.join().expect("accept thread panicked");
@@ -9420,6 +10878,17 @@ mod tests {
         }
     }
 
+    include!("connector_file_stream_tests.rs");
+    include!("connector_file_resume_tests.rs");
+
+    fn decoded_upload_block(block: &crate::protocol::message_proto::FileTransferBlock) -> Vec<u8> {
+        if block.get_compressed() {
+            zstd::bulk::decompress(block.get_data(), 65536).expect("valid independent upload block")
+        } else {
+            block.get_data().to_vec()
+        }
+    }
+
     #[test]
     fn file_transfer_empty_upload_creates_a_block_and_cleanup_uses_its_job_id() {
         use crate::file_transfer::{TransferRegistry, UploadSource};
@@ -9506,7 +10975,8 @@ mod tests {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let address = listener.local_addr().unwrap();
             let mut registry = TransferRegistry::default();
-            let job = registry.insert(1, 3).unwrap();
+            let size = if scenario == "resume" { 2 * 65536 + 3 } else { 3 };
+            let job = registry.insert(1, size as u64).unwrap();
             let peer_job = job.clone();
             let peer = thread::spawn(move || {
                 let (mut socket, _) = listener.accept().unwrap();
@@ -9541,7 +11011,8 @@ mod tests {
                     "resume" => {
                         let mut confirm = FileTransferSendConfirmRequest::new();
                         confirm.set_id(1);
-                        confirm.set_offset_blk(99);
+                        // This block exists in the source, but no verified resume was requested.
+                        confirm.set_offset_blk(1);
                         let mut action = FileAction::new();
                         action.union = Some(FileAction_oneof_union::send_confirm(confirm));
                         message.union = Some(Message_oneof_union::file_action(action));
@@ -9561,7 +11032,7 @@ mod tests {
             let error = connector
                 .upload_file_stream(
                     "/tmp/file.bin",
-                    UploadSource::Memory(vec![1; 3]),
+                    UploadSource::Memory(vec![1; size]),
                     &job,
                     false,
                 )
@@ -9623,7 +11094,7 @@ mod tests {
                 if let Some(Message_oneof_union::file_response(response)) = message.union {
                     match response.union {
                         Some(FileResponse_oneof_union::block(block)) => {
-                            sent += block.get_data().len()
+                            sent += decoded_upload_block(&block).len()
                         }
                         Some(FileResponse_oneof_union::done(_)) => break,
                         _ => {}
@@ -9741,7 +11212,7 @@ mod tests {
                     if let Some(Message_oneof_union::file_response(response)) = message.union {
                         match response.union {
                             Some(FileResponse_oneof_union::block(block)) => {
-                                sent += block.get_data().len();
+                                sent += decoded_upload_block(&block).len();
                                 if scenario.starts_with("mid_") && !sent_control {
                                     socket.write_all(&control_frame).unwrap();
                                     sent_control = true;
@@ -9861,10 +11332,12 @@ mod tests {
                     match response.union {
                         Some(FileResponse_oneof_union::block(block)) => {
                             assert_eq!(block.get_blk_id(), blocks);
-                            assert!(block.get_data().len() <= 65536);
-                            assert!(block.get_data().iter().all(|b| *b == 13));
+                            let decoded = decoded_upload_block(&block);
+                            assert!(block.get_compressed(), "repeated bytes should use bounded compression");
+                            assert!(decoded.len() <= 65536);
+                            assert!(decoded.iter().all(|b| *b == 13));
                             blocks += 1;
-                            bytes += block.get_data().len();
+                            bytes += decoded.len();
                         }
                         Some(FileResponse_oneof_union::done(done)) => {
                             assert_eq!(done.get_id(), 1);
@@ -9954,5 +11427,75 @@ mod tests {
             .connect_file_transfer_direct("127.0.0.1", port, "", r"C:\Users\Public\Documents")
             .expect("direct file transfer should use the peer login protocol");
         accept_thread.join().expect("accept thread panicked");
+    }
+
+    // ------------------------------------------------------------------
+    // Shared channel layer: the verified key exchange behind the desktop and
+    // file entries must be the very same exchange.
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn secure_peer_connection_is_a_thin_wrapper_over_the_verified_exchange() {
+        use crate::channel_test_support::{
+            new_signing_key, public_key_base64, server_signed_pk, spawn_peer,
+        };
+        for wrapper in [true, false] {
+            let server = new_signing_key();
+            let identity = new_signing_key();
+            let signed = server_signed_pk(&server, "peer-kx", &identity);
+            let identity_pk = identity.verifying_key().to_bytes();
+            let (address, peer) = spawn_peer(move |mut io| {
+                io.key_exchange("peer-kx", &identity).expect("controlled-side exchange");
+                io.send(&crate::channel_test_support::test_delay_message(5));
+                io
+            });
+            let mut stream = PeerStream::from(TcpStream::connect(address).unwrap());
+            let reservation = crate::ConnectEpochReservation::new(0x7109_00f1);
+            let mut connector =
+                RustDeskConnector::new_with_connection_id(0x7109_00f1, reservation.epoch());
+            let server_key = public_key_base64(&server);
+            let key = if wrapper {
+                connector
+                    .secure_peer_connection(&mut stream, "peer-kx", &signed, Some(&server_key))
+                    .expect("exchange")
+                    .expect("verified key")
+            } else {
+                let verified = connector
+                    .secure_peer_verified(&mut stream, "peer-kx", &signed, Some(&server_key))
+                    .expect("exchange")
+                    .expect("verified peer");
+                // The identity is the key the server signed: stable, not the
+                // per-connection box key kept in `peer_pk`.
+                assert_eq!(verified.identity_pk, identity_pk);
+                assert_ne!(Some(verified.identity_pk), connector.peer_pk);
+                verified.key
+            };
+            let _io = peer.join().unwrap();
+            // The returned key opens what the controlled side encrypted.
+            let mut channel = CryptoChannel::new(stream, &key, &key);
+            channel.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let frame = channel.recv().expect("frame under the agreed key");
+            let message: Message = protobuf::parse_from_bytes(&frame).unwrap();
+            assert!(matches!(message.union, Some(Message_oneof_union::test_delay(_))));
+        }
+    }
+
+    #[test]
+    fn unsigned_or_keyless_exchange_still_falls_back_to_plain_with_an_empty_setup_message() {
+        use crate::channel_test_support::spawn_peer;
+        for (signed_pk, key) in [(Vec::new(), Some("")), (vec![1, 2, 3], None)] {
+            let (address, peer) = spawn_peer(|mut io| {
+                io.accept_plain_setup().expect("empty setup message");
+            });
+            let mut stream = PeerStream::from(TcpStream::connect(address).unwrap());
+            let reservation = crate::ConnectEpochReservation::new(0x7109_00f2);
+            let mut connector =
+                RustDeskConnector::new_with_connection_id(0x7109_00f2, reservation.epoch());
+            assert!(connector
+                .secure_peer_verified(&mut stream, "peer", &signed_pk, key)
+                .expect("plain fallback")
+                .is_none());
+            peer.join().unwrap();
+        }
     }
 }

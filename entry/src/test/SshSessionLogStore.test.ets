@@ -1,5 +1,6 @@
 import { describe, it, expect } from '@ohos/hypium';
 import { common } from '@kit.AbilityKit';
+import { SshStoreCryptoRow, SshStoreCryptoRowKind } from '../main/ets/services/ssh/SshStoreCryptoReceipt';
 import {
   SshSessionLogCryptoPort,
   SshSessionLogPersistencePort,
@@ -42,7 +43,10 @@ class MemoryLogPersistence implements SshSessionLogPersistencePort {
 class FakeLogCrypto implements SshSessionLogCryptoPort {
   available: boolean = true;
   failEncrypt: boolean = false;
+  setupComplete: boolean = true;
   ready(): boolean { return this.available; }
+  configured(): boolean { return this.setupComplete; }
+  ownerScope(): string { return 'owner-one'; }
   encrypt(value: string): string {
     if (this.failEncrypt) { throw new Error('encrypt failed'); }
     return 'cipher<' + value.split('').reverse().join('') + '>';
@@ -137,6 +141,96 @@ export default function sshSessionLogStoreTest(): void {
       expect(restored.init(context)).assertTrue();
       expect(persistence.chunks.has(longOrphanId)).assertFalse();
       expect(persistence.chunks.size).assertEqual(1);
+    });
+
+    it('should_keep_a_chunk_the_current_key_cannot_open', 0, (): void => {
+      const persistence = new MemoryLogPersistence();
+      const crypto = new FakeLogCrypto();
+      const context: common.Context = {} as common.Context;
+      const store = new SshSessionLogStore(persistence, crypto);
+      expect(store.init(context)).assertTrue();
+      const settings: SshSessionLogSettingsV1 = store.settingsSnapshot();
+      settings.enabled = true;
+      expect(store.setSettings(settings)).assertTrue();
+      expect(store.append(logRecord('one', 'keep me'))).assertTrue();
+      const id: string = Array.from(persistence.chunks.keys())[0];
+      persistence.chunks.set(id, 'other-key-ciphertext');
+
+      // Twice: the first init repairs the index, the second sees the row as an orphan.
+      const first = new SshSessionLogStore(persistence, crypto);
+      expect(first.init(context)).assertTrue();
+      expect(persistence.chunks.get(id)).assertEqual('other-key-ciphertext');
+      const second = new SshSessionLogStore(persistence, crypto);
+      expect(second.init(context)).assertTrue();
+      expect(persistence.chunks.get(id)).assertEqual('other-key-ciphertext');
+      expect(second.unreadableChunkCount()).assertEqual(1);
+      expect(second.clearAll()).assertTrue();
+      expect(persistence.chunks.size).assertEqual(0);
+    });
+
+    it('should_stage_ciphertext_and_survive_turning_encryption_off_and_on_again', 0, async (): Promise<void> => {
+      const persistence = new MemoryLogPersistence();
+      const crypto = new FakeLogCrypto();
+      const context: common.Context = {} as common.Context;
+      const store = new SshSessionLogStore(persistence, crypto);
+      expect(store.init(context)).assertTrue();
+      const settings: SshSessionLogSettingsV1 = store.settingsSnapshot();
+      settings.enabled = true;
+      expect(store.setSettings(settings)).assertTrue();
+      expect(store.append(logRecord('one', 'needle'))).assertTrue();
+      const originalIndex: string | null = persistence.index;
+      const rows: SshStoreCryptoRow[] = [];
+      const staged: boolean = await store.stageCryptoTransition(context,
+        (kind: SshStoreCryptoRowKind, id: string, value: string, sourceHash: string): boolean => {
+          rows.push({ kind: kind, id: id, value: value, sourceHash: sourceHash });
+          return true;
+        }, (): boolean => true);
+      expect(staged).assertTrue();
+      expect(persistence.index).assertEqual(originalIndex);
+      const id: string = Array.from(persistence.chunks.keys())[0];
+      expect((persistence.chunks.get(id) as string).startsWith('cipher<')).assertTrue();
+      expect(store.promoteCryptoTransition(context, 'owner-one', false, rows[0])).assertFalse();
+
+      const reopened = new SshSessionLogStore(persistence, crypto);
+      expect(reopened.init(context)).assertTrue();
+      expect(reopened.search('needle').length).assertEqual(1);
+
+      crypto.available = false;
+      crypto.setupComplete = false;
+      for (let index: number = 0; index < rows.length; index++) {
+        expect(store.promoteCryptoTransition(context, 'owner-one', false, rows[index])).assertTrue();
+      }
+      expect((persistence.chunks.get(id) as string).startsWith('plain:v1:')).assertTrue();
+      const off = new SshSessionLogStore(persistence, crypto);
+      expect(off.init(context)).assertTrue();
+      expect(off.readOnly()).assertTrue();
+      expect(off.search('needle').length).assertEqual(1);
+      expect(off.append(logRecord('two', 'not recorded'))).assertFalse();
+
+      crypto.available = true;
+      crypto.setupComplete = true;
+      const again = new SshSessionLogStore(persistence, crypto);
+      expect(again.init(context)).assertTrue();
+      expect(again.search('needle').length).assertEqual(1);
+      expect(again.append(logRecord('three', 'recorded'))).assertTrue();
+    });
+
+    it('should_explain_why_and_start_over_after_a_discard', 0, (): void => {
+      const persistence = new MemoryLogPersistence();
+      const crypto = new FakeLogCrypto();
+      const context: common.Context = {} as common.Context;
+      persistence.index = 'other-key-index';
+      persistence.chunks.set('old', 'other-key-chunk');
+      const store = new SshSessionLogStore(persistence, crypto);
+      expect(store.init(context)).assertFalse();
+      expect(store.unavailableReason()).assertEqual('unreadable');
+      expect(persistence.chunks.has('old')).assertTrue();
+      crypto.available = false;
+      expect(store.unavailableReason()).assertEqual('locked');
+      crypto.available = true;
+      expect(store.discardUnreadable(context)).assertTrue();
+      expect(persistence.chunks.size).assertEqual(0);
+      expect(store.init(context)).assertTrue();
     });
 
     it('should_not_replace_a_missing_index_when_chunk_rows_still_exist', 0, (): void => {

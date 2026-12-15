@@ -2,6 +2,7 @@
  * vnc_transport.cpp - bounded POSIX/TLS/WebSocket VNC transports.
  */
 #include "vnc_transport.h"
+#include "vnc_vencrypt.h"
 #include "vnc_certificate_probe.h"
 #include "vnc_rfb_protocol.h"
 #include "vnc_transport_policy.h"
@@ -29,6 +30,7 @@
 #include <limits>
 #include <sstream>
 
+#include <openssl/crypto.h>
 #include <openssl/rand.h>
 #include <openssl/sha.h>
 #include <openssl/err.h>
@@ -136,10 +138,21 @@ std::string errnoMessage(const char* operation) {
     return result;
 }
 
+Clock::time_point limitedDeadline(Clock::time_point deadline, const std::function<uint64_t()>* provider) {
+    if (provider && *provider) {
+        const auto limit = (*provider)();
+        if (limit && limit < static_cast<uint64_t>(std::numeric_limits<int64_t>::max()))
+            deadline = std::min(deadline, Clock::time_point(std::chrono::milliseconds(limit)));
+    }
+    return deadline;
+}
+
 bool waitForFd(int fd, short events, const TransportDeadline& deadline,
                std::string& error,
                const std::shared_ptr<std::atomic_bool>& cancelled = nullptr,
-               uint64_t networkGeneration = 0) {
+               uint64_t networkGeneration = 0,
+               const std::function<uint64_t()>* provider = nullptr,
+               const std::function<bool(std::string&)>* readService = nullptr) {
     if (fd < 0) {
         error = "socket is closed";
         return false;
@@ -154,13 +167,16 @@ bool waitForFd(int fd, short events, const TransportDeadline& deadline,
             return false;
         }
         int remainingMs = 0;
-        if (!hasTimeRemaining(deadline, remainingMs)) {
-            error = "socket operation timed out";
+        if (!hasTimeRemaining(TransportDeadline{limitedDeadline(deadline.value, provider)}, remainingMs)) {
+            error = VncTransport::kWaitReadableTimeout;
             return false;
         }
         const int pollMs = std::min(remainingMs, 50);
         const int result = ::poll(&pollFd, 1, pollMs);
         if (result > 0) {
+            // A peer may close after writing a final complete RFB update.
+            // Drain readable buffered bytes before reporting its hangup.
+            if ((pollFd.revents & events) != 0) return true;
             if ((pollFd.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0) {
                 error = "socket closed while waiting";
                 return false;
@@ -168,6 +184,7 @@ bool waitForFd(int fd, short events, const TransportDeadline& deadline,
             return (pollFd.revents & events) != 0;
         }
         if (result == 0) {
+            if (readService && *readService && !(*readService)(error)) return false;
             continue;
         }
         if (errno != EINTR) {
@@ -179,12 +196,13 @@ bool waitForFd(int fd, short events, const TransportDeadline& deadline,
 
 bool waitForFd(int fd, short events, int timeoutMs, std::string& error,
                const std::shared_ptr<std::atomic_bool>& cancelled = nullptr,
-               uint64_t networkGeneration = 0) {
+               uint64_t networkGeneration = 0,
+               const std::function<uint64_t()>* provider = nullptr) {
     const int boundedTimeout = timeoutMs <= 0 ? kDefaultTimeoutMs : timeoutMs;
     const TransportDeadline deadline {
         Clock::now() + std::chrono::milliseconds(boundedTimeout)};
     return waitForFd(fd, events, deadline, error, cancelled,
-                     networkGeneration);
+                     networkGeneration, provider);
 }
 
 std::string trimAscii(std::string value) {
@@ -215,12 +233,21 @@ void setTlsIoError(std::string& error, bool writing, const std::string& waitErro
 
 VncTransport::VncTransport() = default;
 
+void VncTransport::setDeadlineProvider(std::function<uint64_t()> provider) {
+    deadlineProvider_ = std::move(provider);
+}
+
+void VncTransport::setDirectWriteAdmission(std::function<bool()> admission) {
+    directWriteAdmission_ = std::move(admission);
+}
+
 VncTransport::~VncTransport() {
     close();
 }
 
 bool VncTransport::connect(const VncTransportConfig& config, std::string& error) {
     close();
+    directWriteAdmission_ = {};
     cancelled_ = config.cancelled;
     networkGeneration_ = config.networkGeneration;
 #if defined(RDP_TESTS_ONLY)
@@ -262,10 +289,38 @@ bool VncTransport::connect(const VncTransportConfig& config, std::string& error)
         close();
         return false;
     }
-    if (config.tls && !enableTls(config, deadline, error)) {
-        close();
-        return false;
+    const bool canUpgrade = config.tls && config.allowRfbTlsUpgrade && config.transport == "direct_tcp";
+    if (canUpgrade) {
+        std::string probeError;
+        const TransportDeadline greeting{VncVeNCrypt::GreetingDeadline(deadline)};
+        tlsUpgradeRequired_ = waitForFd(socketFd_, POLLIN, greeting, probeError,
+            config.cancelled, config.networkGeneration) && VncVeNCrypt::HasRfbGreetingPrefix(socketFd_);
     }
+    if (config.tls && !tlsUpgradeRequired_) {
+        bool unexpectedFraming = false;
+        if (!enableTls(config, deadline, error, &unexpectedFraming)) {
+            close();
+            if (!canUpgrade || !unexpectedFraming) return false;
+            // A slow server-first greeting can reach the direct TLS attempt too late.
+            // Restart the transport only for a framing error before any TLS peer identity.
+            std::string retryError;
+#if defined(RDP_TESTS_ONLY)
+            afterConnectRestoreForTesting_ = config.afterConnectRestoreForTesting;
+#endif
+            if (!connectTcp(config.host, config.port, deadline, config.cancelled,
+                    config.networkGeneration, retryError) ||
+                !waitForFd(socketFd_, POLLIN, TransportDeadline{deadline}, retryError,
+                    config.cancelled, config.networkGeneration) ||
+                !VncVeNCrypt::HasRfbGreetingPrefix(socketFd_)) {
+                close();
+                if (isCancelled(config.cancelled, config.networkGeneration)) error = "E-VNC-CERT-CANCELLED";
+                return false;
+            }
+            tlsUpgradeRequired_ = true;
+            error.clear();
+        }
+    }
+    tlsUpgradeDeadline_ = deadline;
     websocket_ = config.transport == "websocket_gateway";
     if (websocket_ && !websocketHandshake(config, error)) {
         close();
@@ -275,7 +330,22 @@ bool VncTransport::connect(const VncTransportConfig& config, std::string& error)
         close();
         return false;
     }
+    directTcp_ = config.transport == "direct_tcp" && !config.tls;
+    ++connectionSerial_;
     open_ = true;
+    return true;
+}
+
+bool VncTransport::upgradeToTls(const VncTransportConfig& config, std::string& error) {
+    if (!isOpen() || !tlsUpgradeRequired_ || !config.tls) {
+        error = "unexpected VeNCrypt TLS upgrade [E-VNC-VENCRYPT-STATE]";
+        return false;
+    }
+    if (!enableTls(config, tlsUpgradeDeadline_, error)) {
+        close();
+        return false;
+    }
+    tlsUpgradeRequired_ = false;
     return true;
 }
 
@@ -286,6 +356,16 @@ bool VncTransport::connectTcp(const std::string& host, int port,
                               std::string& error) {
     const TransportDeadline deadline {deadlineValue};
     const std::string portText = std::to_string(port);
+    remotedesk::net::ConnectOptions options;
+    options.deadline = deadlineValue;
+    options.cancelled = [cancelled, networkGeneration]() {
+        return isCancelled(cancelled, networkGeneration);
+    };
+    options.restoreBlocking = false;
+#if defined(RDP_TESTS_ONLY)
+    options.afterRestoreForTest = afterConnectRestoreForTesting_;
+#endif
+    remotedesk::net::ConnectResult connection;
     std::vector<remotedesk::net::ResolvedAddress> addresses;
     int lookup = EAI_FAIL;
     const TransportWaitStatus resolveStatus = resolveTransportAddresses(
@@ -305,18 +385,7 @@ bool VncTransport::connectTcp(const std::string& host, int port,
         error += gai_strerror(lookup);
         return false;
     }
-
-    remotedesk::net::ConnectOptions options;
-    options.deadline = deadlineValue;
-    options.cancelled = [cancelled, networkGeneration]() {
-        return isCancelled(cancelled, networkGeneration);
-    };
-    options.restoreBlocking = false;
-#if defined(RDP_TESTS_ONLY)
-    options.afterRestoreForTest = afterConnectRestoreForTesting_;
-#endif
-    const remotedesk::net::ConnectResult connection =
-        remotedesk::net::ConnectTcpCandidates(addresses, options);
+    connection = remotedesk::net::ConnectTcpCandidates(addresses, options);
     if (connection.status == remotedesk::net::ConnectStatus::Cancelled) {
         error = "E-VNC-CERT-CANCELLED";
         return false;
@@ -341,12 +410,27 @@ bool VncTransport::connectTcp(const std::string& host, int port,
     const int receiveBufferBytes = 4 * 1024 * 1024;
     (void)::setsockopt(socketFd_, SOL_SOCKET, SO_RCVBUF,
                        &receiveBufferBytes, sizeof(receiveBufferBytes));
+    // A session may legitimately wait a long time for pixels, so a host that vanished must be found
+    // by the socket rather than by a first-frame deadline.
+    const int keepAlive = 1;
+    (void)::setsockopt(socketFd_, SOL_SOCKET, SO_KEEPALIVE, &keepAlive, sizeof(keepAlive));
+#if defined(TCP_KEEPIDLE) && defined(TCP_KEEPINTVL) && defined(TCP_KEEPCNT)
+    const int keepIdleSeconds = 60, keepIntervalSeconds = 20, keepProbes = 6;
+    (void)::setsockopt(socketFd_, IPPROTO_TCP, TCP_KEEPIDLE, &keepIdleSeconds, sizeof(keepIdleSeconds));
+    (void)::setsockopt(socketFd_, IPPROTO_TCP, TCP_KEEPINTVL, &keepIntervalSeconds, sizeof(keepIntervalSeconds));
+    (void)::setsockopt(socketFd_, IPPROTO_TCP, TCP_KEEPCNT, &keepProbes, sizeof(keepProbes));
+#endif
+#ifdef TCP_USER_TIMEOUT
+    // Long enough to ride out a Wi-Fi handover or a short outage, which used to keep the session.
+    const unsigned int userTimeoutMs = 180000;
+    (void)::setsockopt(socketFd_, IPPROTO_TCP, TCP_USER_TIMEOUT, &userTimeoutMs, sizeof(userTimeoutMs));
+#endif
     return true;
 }
 
 bool VncTransport::enableTls(const VncTransportConfig& config,
                              std::chrono::steady_clock::time_point deadlineValue,
-                             std::string& error) {
+                             std::string& error, bool* unexpectedFraming) {
     const TransportDeadline deadline {deadlineValue};
     const SSL_METHOD* method = TLS_client_method();
     SSL_CTX* context = SSL_CTX_new(method);
@@ -460,6 +544,9 @@ bool VncTransport::enableTls(const VncTransportConfig& config,
         X509* partialCertificate = SSL_get_peer_certificate(ssl);
         const bool noPeerCertificate = partialCertificate == nullptr;
         if (partialCertificate != nullptr) X509_free(partialCertificate);
+        if (unexpectedFraming != nullptr && noPeerCertificate) {
+            *unexpectedFraming = VncVeNCrypt::UnexpectedTlsFraming(handshakeError);
+        }
         if (isCancelled(config.cancelled, config.networkGeneration)) {
             error = "E-VNC-CERT-CANCELLED";
         } else if (tlsHandshakeErrorIsVersionFailure(handshakeError)) {
@@ -623,27 +710,190 @@ bool VncTransport::readExact(uint8_t* destination, size_t size, int timeoutMs, s
         error = "invalid read destination";
         return false;
     }
+    readDeadline_ = Clock::now() + std::chrono::milliseconds(timeoutMs <= 0 ? kDefaultTimeoutMs : timeoutMs);
+    if (tlsUpgradeRequired_) readDeadline_ = std::min(readDeadline_, tlsUpgradeDeadline_);
+    struct ResetDeadline {
+        Clock::time_point& value;
+        ~ResetDeadline() { value = Clock::time_point::max(); }
+    } resetDeadline {readDeadline_};
+    if (streamCipher_) {
+        return readCipherBytes(destination, size, timeoutMs, error);
+    }
+    return readLayerBytes(destination, size, timeoutMs, error);
+}
+
+bool VncTransport::readLayerBytes(uint8_t* destination, size_t size, int timeoutMs, std::string& error) {
     if (websocket_) {
         return readWebSocketBytes(destination, size, timeoutMs, error);
     }
     return readRaw(destination, size, timeoutMs, error);
 }
 
-bool VncTransport::writeAll(const uint8_t* source, size_t size, std::string& error) {
+// Pulls whole records from the layer below and hands out their plaintext as
+// one ordered stream; record boundaries carry no RFB meaning.
+bool VncTransport::readCipherBytes(uint8_t* destination, size_t size, int timeoutMs, std::string& error) {
+    size_t offset = 0;
+    while (offset < size) {
+        if (cipherIncomingOffset_ < cipherIncoming_.size()) {
+            const size_t copySize = std::min(cipherIncoming_.size() - cipherIncomingOffset_, size - offset);
+            std::memcpy(destination + offset, cipherIncoming_.data() + cipherIncomingOffset_, copySize);
+            offset += copySize;
+            cipherIncomingOffset_ += copySize;
+            if (cipherIncomingOffset_ == cipherIncoming_.size()) {
+                OPENSSL_cleanse(cipherIncoming_.data(), cipherIncoming_.size());
+                cipherIncoming_.clear();
+                cipherIncomingOffset_ = 0;
+            }
+            continue;
+        }
+        uint8_t header[16] = {0};
+        const size_t headerBytes = streamCipher_->headerBytes();
+        size_t body = 0;
+        if (headerBytes == 0 || headerBytes > sizeof(header) ||
+            !readLayerBytes(header, headerBytes, timeoutMs, error)) {
+            if (error.empty()) error = "E-VNC-RA2-FRAME: invalid record header";
+            return false;
+        }
+        if (!streamCipher_->bodyBytes(header, body, error)) return false;
+        cipherRecord_.resize(body);
+        if (body > 0 && !readLayerBytes(cipherRecord_.data(), body, timeoutMs, error)) return false;
+        cipherIncoming_.clear();
+        cipherIncomingOffset_ = 0;
+        if (!streamCipher_->open(header, cipherRecord_.data(), body, cipherIncoming_, error)) {
+            cipherIncoming_.clear();
+            return false;
+        }
+    }
+    return true;
+}
+
+void VncTransport::setStreamCipher(std::unique_ptr<VncStreamCipher> cipher) {
+    std::lock_guard<std::timed_mutex> lock(writeMutex_);
+    resetStreamCipher();
+    streamCipher_ = std::move(cipher);
+}
+
+bool VncTransport::clearStreamCipher(std::string& error) {
+    std::lock_guard<std::timed_mutex> lock(writeMutex_);
+    const bool drained = cipherIncomingOffset_ >= cipherIncoming_.size();
+    resetStreamCipher();
+    if (!drained) {
+        error = "E-VNC-RA2-FRAME: encrypted bytes remained when the session switched to plaintext";
+        return false;
+    }
+    return true;
+}
+
+void VncTransport::resetStreamCipher() {
+    streamCipher_.reset();
+    if (!cipherIncoming_.empty()) OPENSSL_cleanse(cipherIncoming_.data(), cipherIncoming_.size());
+    cipherIncoming_.clear();
+    cipherIncoming_.shrink_to_fit();
+    cipherIncomingOffset_ = 0;
+    if (!cipherRecord_.empty()) OPENSSL_cleanse(cipherRecord_.data(), cipherRecord_.size());
+    cipherRecord_.clear();
+    cipherRecord_.shrink_to_fit();
+}
+
+bool VncTransport::readStream(uint8_t* destination, size_t size, int stallTimeoutMs, std::string& error) {
+    rearmReadOnProgress_ = true;
+    struct ResetRearm {
+        bool& value;
+        ~ResetRearm() { value = false; }
+    } resetRearm {rearmReadOnProgress_};
+    return readExact(destination, size, stallTimeoutMs, error);
+}
+
+bool VncTransport::socketWritableNow() const {
+    pollfd fd{socketFd_, POLLOUT, 0};
+    return socketFd_ >= 0 && ::poll(&fd, 1, 0) > 0 && (fd.revents & POLLOUT) != 0;
+}
+
+bool VncTransport::waitReadable(int timeoutMs, std::string& error) {
+    if (isCancelled(cancelled_, networkGeneration_)) { error = "E-VNC-CERT-CANCELLED"; return false; }
+    if ((streamCipher_ && cipherIncomingOffset_ < cipherIncoming_.size()) ||
+        websocketIncomingOffset_ < websocketIncoming_.size() ||
+        (tls_ && ssl_ && SSL_pending(static_cast<SSL*>(ssl_)) > 0)) return true;
+    return waitForFd(socketFd_, POLLIN, timeoutMs, error, cancelled_, networkGeneration_, &deadlineProvider_);
+}
+
+bool VncTransport::acquireWrite(std::unique_lock<std::timed_mutex>& lock,
+    Clock::time_point deadline, std::string& error) {
+    for (;;) {
+        if (isCancelled(cancelled_, networkGeneration_)) { error = "E-VNC-CERT-CANCELLED"; return false; }
+        const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
+            limitedDeadline(deadline, &deadlineProvider_) - Clock::now()).count();
+        if (remaining <= 0) { error = kWriteLockTimeout; return false; }
+        if (lock.try_lock_for(std::chrono::milliseconds(std::min<int64_t>(remaining, 25)))) return true;
+    }
+}
+
+bool VncTransport::writeAll(const uint8_t* source, size_t size, std::string& error, int timeoutMs,
+                            const std::function<bool()>& admitDirectWrite,
+                            const std::function<bool()>& admitMessage) {
     if (source == nullptr && size != 0) {
         error = "invalid write source";
         return false;
     }
-    std::lock_guard<std::mutex> lock(writeMutex_);
-    if (websocket_) {
-        return writeWebSocketFrame(0x2, source, size, error);
+    const auto deadline = Clock::now() + std::chrono::milliseconds(timeoutMs > 0 ? timeoutMs : kDefaultTimeoutMs);
+    std::unique_lock<std::timed_mutex> lock(writeMutex_, std::defer_lock);
+    if (!acquireWrite(lock, deadline, error)) return false;
+    if (admitMessage && !admitMessage()) {
+        error = kWriteAdmissionRevoked;
+        return false;
     }
-    return writeRaw(source, size, error);
+    writeDeadline_ = tlsUpgradeRequired_ ? std::min(deadline, tlsUpgradeDeadline_) : deadline;
+    struct Reset { Clock::time_point& value; ~Reset() { value = Clock::time_point::max(); } } reset {writeDeadline_};
+    if ((admitDirectWrite || directWriteAdmission_) && !directTcp_) {
+        error = "direct TCP required for admitted write";
+        return false;
+    }
+    if (streamCipher_) {
+        const size_t chunk = std::max<size_t>(1, streamCipher_->maxPlainChunk());
+        std::vector<uint8_t> record;
+        const std::function<bool()> noAdmission;
+        for (size_t offset = 0; offset < size;) {
+            const size_t count = std::min(chunk, size - offset);
+            record.clear();
+            if (!streamCipher_->seal(source + offset, count, record, error)) return false;
+            if (!writeLayerBytes(record.data(), record.size(), error, admitDirectWrite,
+                                 offset == 0 ? admitMessage : noAdmission)) {
+                if (error == kWriteAdmissionRevoked) {
+                    // Sealing consumed a stream record. Continuing would skip its nonce.
+                    ::shutdown(socketFd_, SHUT_RDWR);
+                    error = "VNC encrypted write interrupted after admission revoked";
+                }
+                return false;
+            }
+            offset += count;
+        }
+        return true;
+    }
+    return writeLayerBytes(source, size, error, admitDirectWrite, admitMessage);
+}
+
+bool VncTransport::writeLayerBytes(const uint8_t* source, size_t size, std::string& error,
+                                   const std::function<bool()>& admitDirectWrite,
+                                   const std::function<bool()>& admitMessage) {
+    if (websocket_) {
+        return writeWebSocketFrame(0x2, source, size, error, admitMessage);
+    }
+    return writeRaw(source, size, error, admitDirectWrite, admitMessage);
 }
 
 bool VncTransport::readRaw(uint8_t* destination, size_t size, int timeoutMs, std::string& error) {
+    const auto budget = std::chrono::milliseconds(timeoutMs <= 0 ? kDefaultTimeoutMs : timeoutMs);
+    auto deadline = std::min(readDeadline_, Clock::now() + budget);
+    const auto noteProgress = [&] {
+        if (!rearmReadOnProgress_) return;
+        readDeadline_ = Clock::now() + budget;
+        deadline = readDeadline_;
+    };
     size_t offset = 0;
     while (offset < size) {
+        const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
+            limitedDeadline(deadline, &deadlineProvider_) - Clock::now()).count();
+        if (remaining <= 0) { error = kReadExactTimeout; return false; }
         if (isCancelled(cancelled_, networkGeneration_)) {
             error = "E-VNC-CERT-CANCELLED";
             return false;
@@ -658,14 +908,17 @@ bool VncTransport::readRaw(uint8_t* destination, size_t size, int timeoutMs, std
                                         static_cast<int>(std::min<size_t>(size - offset, INT_MAX)));
             if (result > 0) {
                 offset += static_cast<size_t>(result);
+                noteProgress();
+                if (readService_ && !readService_(error)) return false;
                 continue;
             }
             const int sslError = SSL_get_error(ssl, result);
             if (sslError == SSL_ERROR_WANT_READ || sslError == SSL_ERROR_WANT_WRITE) {
                 std::string waitError;
                 if (!waitForFd(socketFd_, sslError == SSL_ERROR_WANT_WRITE ? POLLOUT : POLLIN,
-                               timeoutMs, waitError, cancelled_,
-                               networkGeneration_)) {
+                               TransportDeadline{deadline}, waitError, cancelled_,
+                               networkGeneration_, &deadlineProvider_,
+                               sslError == SSL_ERROR_WANT_READ ? &readService_ : nullptr)) {
                     setTlsIoError(error, false, waitError);
                     return false;
                 }
@@ -677,6 +930,8 @@ bool VncTransport::readRaw(uint8_t* destination, size_t size, int timeoutMs, std
         const ssize_t result = ::recv(socketFd_, destination + offset, size - offset, 0);
         if (result > 0) {
             offset += static_cast<size_t>(result);
+            noteProgress();
+            if (readService_ && !readService_(error)) return false;
             continue;
         }
         if (result == 0) {
@@ -687,8 +942,8 @@ bool VncTransport::readRaw(uint8_t* destination, size_t size, int timeoutMs, std
             continue;
         }
         if (errno == EAGAIN || errno == EWOULDBLOCK) {
-            if (!waitForFd(socketFd_, POLLIN, timeoutMs, error, cancelled_,
-                           networkGeneration_)) {
+            if (!waitForFd(socketFd_, POLLIN, TransportDeadline{deadline}, error, cancelled_,
+                           networkGeneration_, &deadlineProvider_, &readService_)) {
                 return false;
             }
             continue;
@@ -700,11 +955,28 @@ bool VncTransport::readRaw(uint8_t* destination, size_t size, int timeoutMs, std
     return true;
 }
 
-bool VncTransport::writeRaw(const uint8_t* source, size_t size, std::string& error) {
+bool VncTransport::writeRaw(const uint8_t* source, size_t size, std::string& error,
+                            const std::function<bool()>& admitDirectWrite,
+                            const std::function<bool()>& admitMessage) {
+    const auto deadline = std::min(writeDeadline_, Clock::now() + std::chrono::milliseconds(kDefaultTimeoutMs));
     size_t offset = 0;
+    bool tlsWritePending = false;
     while (offset < size) {
+        const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
+            limitedDeadline(deadline, &deadlineProvider_) - Clock::now()).count();
+        if (remaining <= 0) { error = kWriteTimeout; return false; }
         if (isCancelled(cancelled_, networkGeneration_)) {
             error = "E-VNC-CERT-CANCELLED";
+            return false;
+        }
+        if (offset == 0 && admitMessage && !admitMessage()) {
+            if (tlsWritePending) {
+                // OpenSSL may have buffered ciphertext and needs an identical retry.
+                ::shutdown(socketFd_, SHUT_RDWR);
+                error = "VNC TLS write interrupted after admission revoked";
+            } else {
+                error = kWriteAdmissionRevoked;
+            }
             return false;
         }
         if (tls_) {
@@ -721,16 +993,22 @@ bool VncTransport::writeRaw(const uint8_t* source, size_t size, std::string& err
             }
             const int sslError = SSL_get_error(ssl, result);
             if (sslError == SSL_ERROR_WANT_READ || sslError == SSL_ERROR_WANT_WRITE) {
+                tlsWritePending = true;
                 std::string waitError;
                 if (!waitForFd(socketFd_, sslError == SSL_ERROR_WANT_READ ? POLLIN : POLLOUT,
-                               kDefaultTimeoutMs, waitError, cancelled_,
-                               networkGeneration_)) {
+                               TransportDeadline{deadline}, waitError, cancelled_,
+                               networkGeneration_, &deadlineProvider_)) {
                     setTlsIoError(error, true, waitError);
                     return false;
                 }
                 continue;
             }
             setTlsIoError(error, true);
+            return false;
+        }
+        if ((admitDirectWrite && !admitDirectWrite()) ||
+            (directWriteAdmission_ && !directWriteAdmission_())) {
+            error = "direct TCP write admission revoked";
             return false;
         }
         const ssize_t result = ::send(socketFd_, source + offset, size - offset, MSG_NOSIGNAL);
@@ -742,8 +1020,8 @@ bool VncTransport::writeRaw(const uint8_t* source, size_t size, std::string& err
             continue;
         }
         if (result < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-            if (!waitForFd(socketFd_, POLLOUT, kDefaultTimeoutMs, error,
-                           cancelled_, networkGeneration_)) {
+            if (!waitForFd(socketFd_, POLLOUT, TransportDeadline{deadline}, error,
+                           cancelled_, networkGeneration_, &deadlineProvider_)) {
                 return false;
             }
             continue;
@@ -839,7 +1117,10 @@ bool VncTransport::readWebSocketFrame(std::vector<uint8_t>& payload, uint8_t& op
             return false;
         }
         if (frameOpcode == 0x9) {
-            std::lock_guard<std::mutex> lock(writeMutex_);
+            std::unique_lock<std::timed_mutex> lock(writeMutex_, std::defer_lock);
+            if (!acquireWrite(lock, readDeadline_, error)) return false;
+            writeDeadline_ = std::min(readDeadline_, Clock::now()+std::chrono::milliseconds(kDefaultTimeoutMs));
+            struct Reset { Clock::time_point& value; ~Reset() { value = Clock::time_point::max(); } } reset {writeDeadline_};
             if (!writeWebSocketFrame(0xA, frame.data(), frame.size(), error)) return false;
             continue;
         }
@@ -873,7 +1154,7 @@ bool VncTransport::readWebSocketFrame(std::vector<uint8_t>& payload, uint8_t& op
 }
 
 bool VncTransport::writeWebSocketFrame(uint8_t opcode, const uint8_t* source, size_t size,
-                                       std::string& error) {
+                                       std::string& error, const std::function<bool()>& admitMessage) {
     if (size > kMaxWebSocketFrameBytes) {
         error = "WebSocket write exceeds VNC limit";
         return false;
@@ -900,15 +1181,19 @@ bool VncTransport::writeWebSocketFrame(uint8_t opcode, const uint8_t* source, si
     }
     frame.insert(frame.end(), mask.begin(), mask.end());
     for (size_t index = 0; index < size; ++index) frame.push_back(source[index] ^ mask[index % 4]);
-    return writeRaw(frame.data(), frame.size(), error);
+    return writeRaw(frame.data(), frame.size(), error, {}, admitMessage);
 }
 
 void VncTransport::close() {
-    std::lock_guard<std::mutex> lock(writeMutex_);
+    // Teardown never frees a TLS object while an admitted writer still owns it.
+    std::lock_guard<std::timed_mutex> lock(writeMutex_);
     open_ = false;
+    directTcp_ = false;
+    tlsUpgradeRequired_ = false;
     websocket_ = false;
     websocketIncoming_.clear();
     websocketIncomingOffset_ = 0;
+    resetStreamCipher();
     if (ssl_ != nullptr) {
         SSL* ssl = static_cast<SSL*>(ssl_);
         SSL_shutdown(ssl);
@@ -925,8 +1210,10 @@ void VncTransport::close() {
         ::close(socketFd_);
         socketFd_ = -1;
     }
-    cancelled_.reset();
-    networkGeneration_ = 0;
+    // Writers waiting to acquire writeMutex_ inspect these connection owners
+    // outside that mutex. Keep them immutable through close so cancelled
+    // admitted waiters can leave without racing a shared_ptr reset/generation
+    // write. Only an owner-serialized new connect replaces them after drain.
 #if defined(RDP_TESTS_ONLY)
     afterConnectRestoreForTesting_ = nullptr;
 #endif
@@ -936,12 +1223,26 @@ bool VncTransport::isOpen() const {
     return open_ && socketFd_ >= 0;
 }
 
+int VncTransport::borrowDirectTcpSocket(uint64_t networkGeneration) const {
+    return isOpen() && directTcp_ && networkGeneration != 0 &&
+        networkGeneration == networkGeneration_ && !isCancelled(cancelled_, networkGeneration_)
+        ? socketFd_ : -1;
+}
+
 #if defined(RDP_NATIVE_CALLBACK_TESTING)
 void VncTransport::adoptConnectedSocketForTesting(
-    int socketFd, uint64_t networkGeneration) {
+    int socketFd, uint64_t networkGeneration, std::shared_ptr<std::atomic_bool> cancelled) {
     close();
     socketFd_ = socketFd;
     networkGeneration_ = networkGeneration;
+    cancelled_ = std::move(cancelled);
+    // Match connectTcp's restoreBlocking=false contract; tests must exercise
+    // the same deadline-aware poll loops rather than an uninterruptible send.
+    const int flags = socketFd_ >= 0 ? ::fcntl(socketFd_, F_GETFL, 0) : -1;
+    if (flags < 0 || ::fcntl(socketFd_, F_SETFL, flags | O_NONBLOCK) != 0) {
+        if (socketFd_ >= 0) ::close(socketFd_);
+        socketFd_ = -1;
+    }
     open_ = socketFd_ >= 0;
 }
 #endif

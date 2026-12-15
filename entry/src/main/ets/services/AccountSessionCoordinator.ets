@@ -1,4 +1,6 @@
 import { common } from '@kit.AbilityKit';
+import { authentication } from '@kit.AccountKit';
+import { util } from '@kit.ArkTS';
 import { preferences } from '@kit.ArkData';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import {
@@ -10,6 +12,7 @@ import {
   AccountScopeToken,
   ACCOUNT_CLOUD_STORE_IDENTITY,
   accountLocalCompatibilityScopeToken,
+  accountScopeIdentityVerification,
   accountStoreIdentity,
   cloudAccountBindingForScope,
   accountScopeToken,
@@ -18,9 +21,14 @@ import {
 } from './AccountScopePolicy';
 import { AuthService } from './AuthService';
 import { CloudStore } from './CloudStore';
+import { recoverSshStoreCryptoTransition } from './ssh/SshStoreCryptoTransition';
 import { HostSyncService } from './HostSyncService';
 import { KeyVaultService } from './KeyVaultService';
 import { SensitiveDataBarrier } from './SensitiveDataBarrier';
+import {
+  notifyActiveOwnerScopeChanged,
+  setActiveOwnerScopeProvider
+} from './ActiveOwnerScopeBridge';
 import { RustDeskProCredentialStore } from './RustDeskProCredentialStore';
 import { ActiveRemoteSessionRegistry } from './ActiveRemoteSessionRegistry';
 import { UserAccountJSON } from '../model/UserAccount';
@@ -43,6 +51,7 @@ import { MoonlightDataLifecycleRuntime } from './MoonlightDataLifecycleRuntime';
 import { AppCloneContext } from './AppCloneContext';
 import { RemoteSessionWindowCoordinator } from './RemoteSessionWindowCoordinator';
 import { ExtensionLoader } from './ExtensionLoader';
+import { RustDeskTunnelHostService } from './rustdesktunnel/RustDeskTunnelHostService';
 import {
   RemoteSessionTransitionGate,
   RemoteSessionTransitionLease
@@ -60,6 +69,7 @@ import {
   cloudBindingRecoverySourceAuthorityInspect,
   cloudBindingRecoverySourceAuthorityValue
 } from './CloudBindingRecoveryPolicy';
+import { t } from './i18n/I18nService';
 
 export interface AccountLoginIdentity extends CredentialParams {
   avatarUrl: string;
@@ -71,6 +81,13 @@ export interface AccountTransitionOptions {
    * cloud-first bootstrap finish after the entry page is visible.
    */
   deferCloudBootstrap?: boolean;
+  /**
+   * True only when this process verified the Huawei account online. Offline
+   * restore reuses a cached UnionID, so it must open the canonical store
+   * locally without registering cloud tables: the next online silent login
+   * upgrades the same owner to an account-kit cloud binding.
+   */
+  onlineIdentityVerified?: boolean;
 }
 
 export interface AccountTransitionResult {
@@ -124,6 +141,7 @@ export class AccountSessionCoordinator {
     if (this.initialized) { return true; }
     if (this.initPromise !== null) { return await this.initPromise; }
     this.context = context;
+    setActiveOwnerScopeProvider((): string => this.current.ownerScopeId, (): number => this.current.generation);
     AppCloneContext.getInstance().init(context);
     SensitiveDataBarrier.getInstance().init(context as common.UIAbilityContext);
     MoonlightDataLifecycleBarrier.getInstance().registerPort(
@@ -183,6 +201,13 @@ export class AccountSessionCoordinator {
     return this.cloneScope(this.current);
   }
 
+  /** True once startup account hydration has settled and is not mid-authentication/switch (P1-27). */
+  isStartupSettled(): boolean {
+    return this.initialized &&
+      this.current.sessionState !== 'authenticating' &&
+      this.current.sessionState !== 'switching';
+  }
+
   /**
    * Retry only the permission-dialog race recorded by the preceding account
    * transition. An explicit user denial never enters this path. Rebinding is
@@ -197,11 +222,21 @@ export class AccountSessionCoordinator {
       this.cloudBindingRecoveryState = 'idle';
       return true;
     }
+    const verification = accountScopeIdentityVerification(this.current);
+    const offlineNeedsSilentUpgrade: boolean = verification === 'none';
+    const accountKitNeedsCanonicalRebind: boolean =
+      verification === 'account_kit' &&
+      this.current.storeIdentity !== ACCOUNT_CLOUD_STORE_IDENTITY &&
+      cloudBindingRecoveryIsPending(this.cloudBindingRecoveryState);
+    const platformRecoveryPending: boolean =
+      verification === 'platform' &&
+      cloudBindingRecoveryIsPending(this.cloudBindingRecoveryState);
     if (!this.initialized || this.context === null ||
         this.current.kind !== 'huawei_account' ||
         this.current.sessionState !== 'ready' ||
-        !cloudBindingRecoveryIsPending(
-          this.cloudBindingRecoveryState)) {
+        (!offlineNeedsSilentUpgrade &&
+          !accountKitNeedsCanonicalRebind &&
+          !platformRecoveryPending)) {
       return false;
     }
     if (this.remoteSessionBlocksCloudIdentityRecovery()) {
@@ -271,13 +306,15 @@ export class AccountSessionCoordinator {
       if (!AppCloneContext.getInstance().accountKitAllowed()) {
         return this.result(false, 'local_only',
           AppCloneContext.getInstance().snapshot().statusText +
-          '，华为账号登录与云同步不可用');
+          t('nav_hosts.accountsessioncoordinator.f0c508', undefined, '，华为账号登录与云同步不可用'));
       }
       if (!(await this.whenReady())) {
-        return this.result(false, 'blocked', '账号生命周期初始化失败');
+        return this.result(false, 'blocked', t('nav_hosts.accountsessioncoordinator.772711', undefined, '账号服务启动失败，请重启应用后重试'));
       }
       return await this.serialize((): Promise<AccountTransitionResult> =>
-        this.doTransitionToAccount(identity, intentGeneration, options.deferCloudBootstrap === true));
+        this.doTransitionToAccount(identity, intentGeneration,
+          options.deferCloudBootstrap === true,
+          options.onlineIdentityVerified !== false));
     });
   }
 
@@ -285,7 +322,7 @@ export class AccountSessionCoordinator {
     const intentGeneration: number = ++this.transitionIntentGeneration;
     return await this.trackTransitionActivity(async (): Promise<AccountTransitionResult> => {
       if (!(await this.whenReady())) {
-        return this.result(false, 'blocked', '账号生命周期初始化失败');
+        return this.result(false, 'blocked', t('nav_hosts.accountsessioncoordinator.772711', undefined, '账号服务启动失败，请重启应用后重试'));
       }
       return await this.serialize((): Promise<AccountTransitionResult> =>
         this.doTransitionToOffline(reason, intentGeneration));
@@ -369,7 +406,7 @@ export class AccountSessionCoordinator {
     let result: AccountTransitionResult = {
       ok: false,
       state: 'blocked',
-      message: '账号切换未执行',
+      message: t('nav_hosts.accountsessioncoordinator.f0455f', undefined, '账号没有切换'),
       scope: this.cloneScope(this.current)
     };
     const previous: Promise<void> = this.transitionTail;
@@ -393,11 +430,16 @@ export class AccountSessionCoordinator {
 
   private async doTransitionToAccount(identity: AccountLoginIdentity,
     intentGeneration: number,
-    deferCloudBootstrap: boolean): Promise<AccountTransitionResult> {
+    deferCloudBootstrap: boolean,
+    onlineIdentityVerified: boolean): Promise<AccountTransitionResult> {
     if (this.context === null || !this.initialized) {
-      return this.result(false, 'blocked', '账号生命周期尚未初始化');
+      return this.result(false, 'blocked', t('nav_hosts.accountsessioncoordinator.bfb1ec', undefined, '账号服务尚未就绪，请稍后重试'));
     }
     const generation: number = this.current.generation + 1;
+    // Read-only: never raises the distributed-data permission dialog. When the
+    // optional permission was granted the proof upgrades the binding to the
+    // stronger platform mode; otherwise the verified Account Kit identity binds
+    // the canonical cloud store so cloud sync stays enabled by default.
     const platformProof: PlatformCloudIdentityProof =
       await PlatformCloudIdentityService.getInstance()
         .proveCurrentCloudAccount(
@@ -405,9 +447,9 @@ export class AccountSessionCoordinator {
     const requested: AccountScopeToken | null =
       accountScopeToken(
         identity.unionID, generation, 'switching', 'validating',
-        platformProof);
+        platformProof, onlineIdentityVerified);
     if (requested === null) {
-      return this.result(false, 'blocked', '账号没有返回稳定的 UnionID');
+      return this.result(false, 'blocked', t('nav_hosts.accountsessioncoordinator.610041', undefined, '华为账号没有返回账号标识，请重新登录'));
     }
     const expectedLocalStoreIdentity: string =
       accountStoreIdentity(requested.ownerScopeId);
@@ -424,26 +466,27 @@ export class AccountSessionCoordinator {
     const previousAuth: UserAccountJSON =
       AuthService.getInstance().sessionSnapshot();
     if (!this.intentIsCurrent(intentGeneration)) {
-      return this.result(false, 'superseded', '登录请求已被更新的账号操作替代');
+      return this.result(false, 'superseded', t('nav_hosts.accountsessioncoordinator.e7c60c', undefined, '登录请求已被更新的账号操作取代'));
     }
 
     const store: CloudStore = CloudStore.getInstance();
     if (!store.closeMutationGate()) {
-      return this.result(false, 'blocked', '账号数据写入闸门关闭失败');
+      return this.result(false, 'blocked', t('nav_hosts.accountsessioncoordinator.dd8778', undefined, '无法暂停账号数据写入，账号没有切换'));
     }
-    if (!(await SensitiveDataBarrier.getInstance().drain('account-switch'))) {
+    if (!(await SensitiveDataBarrier.getInstance().drain(
+      'account-switch', previousScope.ownerScopeId, switching.ownerScopeId))) {
       store.activateScope(this.current);
-      return this.result(false, 'blocked', '远程会话仍在安全退出，账号切换已停止');
+      return this.result(false, 'blocked', t('nav_hosts.accountsessioncoordinator.e4120a', undefined, '远程会话还在退出，账号没有切换'));
     }
     if (!(await store.quiesceCurrentScope())) {
       this.current.sessionState = 'blocked';
       this.publish();
-      return this.result(false, 'blocked', '旧账号云任务状态不确定，请重启应用后再切换账号');
+      return this.result(false, 'blocked', t('nav_hosts.accountsessioncoordinator.6d5087', undefined, '无法确认之前账号的云同步状态，请重启应用后再切换账号'));
     }
     if (!this.intentIsCurrent(intentGeneration)) {
       return await this.restorePreviousScope(
         previousScope, previousCredential, previousAuth,
-        generation + 1, '登录请求已被更新的账号操作替代');
+        generation + 1, t('nav_hosts.accountsessioncoordinator.e7c60c', undefined, '登录请求已被更新的账号操作取代'));
     }
     HostSyncService.getInstance().clearForScopeTransition();
     KeyVaultService.getInstance().clearForScopeTransition();
@@ -452,7 +495,7 @@ export class AccountSessionCoordinator {
       return await this.restorePreviousScope(
         previousScope, previousCredential, previousAuth,
         generation + 1,
-        '旧账号 RustDesk Pro 凭据未能从 Asset Store 安全清除');
+        t('nav_hosts.accountsessioncoordinator.20d8f0', undefined, '未能安全清除之前账号的 RustDesk Pro 凭据'));
     }
 
     let rebound: boolean = await store.rebindScope(
@@ -478,7 +521,7 @@ export class AccountSessionCoordinator {
     if (!rebound) {
       return await this.restorePreviousScope(
         previousScope, previousCredential, previousAuth,
-        generation + 1, '账号物理数据域打开失败');
+        generation + 1, t('nav_hosts.accountsessioncoordinator.63134d', undefined, '无法打开账号数据'));
     }
 
     const currentScope: AccountScopeToken = store.currentScope();
@@ -520,7 +563,7 @@ export class AccountSessionCoordinator {
     if (!this.intentIsCurrent(intentGeneration)) {
       return await this.restorePreviousScope(
         previousScope, previousCredential, previousAuth,
-        generation + 1, '登录请求已被更新的账号操作替代');
+        generation + 1, t('nav_hosts.accountsessioncoordinator.e7c60c', undefined, '登录请求已被更新的账号操作取代'));
     }
 
     let startupBootstrapDeferred: boolean = false;
@@ -563,6 +606,18 @@ export class AccountSessionCoordinator {
       !store.isCloudAvailable()) {
       hilog.warn(0x0001, 'AccountSession',
         '华为账号本地登录成功，但云端存储不可用（setDistributedTables 失败或云空间未开通），跳过 cloud-first，保持本地可用');
+    } else if (accountScopeIdentityVerification(currentScope) === 'none') {
+      // Offline restore reuses a cached UnionID: the local canonical store is
+      // available but no cloud identity was verified in this process, so the
+      // cloud tables stay unregistered until the next online silent login.
+      hilog.info(0x0001, 'AccountSession',
+        '已离线恢复华为账号：本机数据可用，云同步等待下次联网校验');
+    } else if (platformProof.state === 'permission_not_requested') {
+      // Expected for the default-on cloud path: the optional distributed-data
+      // permission is not requested by login, and an online account-kit login
+      // can still bind cloud once registration succeeds.
+      hilog.info(0x0001, 'AccountSession',
+        '未申请分布式数据权限；云同步按 Account Kit 身份运行，云端注册未完成时保持本地可用');
     } else if (platformProof.state === 'permission_denied' ||
       platformProof.state === 'permission_dialog_blocked' ||
       platformProof.state === 'permission_unavailable' ||
@@ -579,24 +634,24 @@ export class AccountSessionCoordinator {
       return await this.restorePreviousScope(
         previousScope, previousCredential, previousAuth,
         generation + 1,
-        '登录请求已被更新的账号操作替代');
+        t('nav_hosts.accountsessioncoordinator.e7c60c', undefined, '登录请求已被更新的账号操作取代'));
     }
 
     if (!(await accountKit.init(this.context)) || !(await accountKit.saveCredential(identity))) {
       return await this.restorePreviousScope(
         previousScope, previousCredential, previousAuth,
-        generation + 1, '账号凭据未能安全保存');
+        generation + 1, t('nav_hosts.accountsessioncoordinator.6c44b6', undefined, '账号凭据未能安全保存'));
     }
     if (!this.intentIsCurrent(intentGeneration)) {
       return await this.restorePreviousScope(
         previousScope, previousCredential, previousAuth,
-        generation + 1, '登录请求已被更新的账号操作替代');
+        generation + 1, t('nav_hosts.accountsessioncoordinator.e7c60c', undefined, '登录请求已被更新的账号操作取代'));
     }
     if (!AuthService.getInstance().setLoginResult(
       identity.unionID, identity.displayName, identity.avatarUrl, identity.openID)) {
       return await this.restorePreviousScope(
         previousScope, previousCredential, previousAuth,
-        generation + 1, '账号身份无效');
+        generation + 1, t('nav_hosts.accountsessioncoordinator.e0e974', undefined, '账号身份无效'));
     }
     let recoverySourceAuthorityValue: string = '';
     if (currentScope.storeIdentity !== ACCOUNT_CLOUD_STORE_IDENTITY) {
@@ -621,7 +676,7 @@ export class AccountSessionCoordinator {
       recoverySourceAuthorityValue)) {
       return await this.restorePreviousScope(
         previousScope, previousCredential, previousAuth,
-        generation + 1, '登录状态未能持久化');
+        generation + 1, t('nav_hosts.accountsessioncoordinator.0cc2a2', undefined, '登录状态未能保存'));
     }
 
     this.current = currentScope;
@@ -641,7 +696,7 @@ export class AccountSessionCoordinator {
     if (!store.activateScope(this.current)) {
       return await this.restorePreviousScope(
         previousScope, previousCredential, previousAuth,
-        generation + 1, '账号数据域状态发布失败');
+        generation + 1, t('nav_hosts.accountsessioncoordinator.9b4925', undefined, '账号状态更新失败'));
     }
     if (!store.releaseSelectionReenableBarriers()) {
       hilog.warn(0x0001, 'AccountSession',
@@ -655,15 +710,63 @@ export class AccountSessionCoordinator {
     return this.result(true, 'ready', '');
   }
 
+  /**
+   * P1-16 / D-027: Silent Account Kit re-verification on foreground resume after
+   * an offline cold start (forceAuthorization=false, zero UI dialog, never
+   * requests DISTRIBUTED_DATASYNC).
+   */
+  private async verifyAccountKitSilently(
+    context: common.Context,
+    expectedUnionId: string
+  ): Promise<boolean> {
+    if (expectedUnionId.trim().length === 0) { return false; }
+    let timeoutId: number = -1;
+    try {
+      const request: authentication.AuthorizationWithHuaweiIDRequest =
+        new authentication.HuaweiIDProvider().createAuthorizationWithHuaweiIDRequest();
+      request.forceAuthorization = false;
+      request.scopes = ['openid', 'profile'];
+      request.permissions = ['serviceauthcode'];
+      request.state = util.generateRandomUUID();
+      const controller: authentication.AuthenticationController =
+        new authentication.AuthenticationController(context);
+      const response: authentication.AuthorizationWithHuaweiIDResponse | null =
+        await Promise.race([
+          controller.executeRequest(request),
+          new Promise<null>((resolve: (value: null) => void): void => {
+            timeoutId = setTimeout((): void => { resolve(null); }, 5000) as number;
+          })
+        ]);
+      if (timeoutId >= 0) { clearTimeout(timeoutId); }
+      const returnedUnionId: string =
+        response !== null && response.data && response.data.unionID
+          ? response.data.unionID.trim() : '';
+      return returnedUnionId.length > 0 && returnedUnionId === expectedUnionId.trim();
+    } catch (_err) {
+      if (timeoutId >= 0) { clearTimeout(timeoutId); }
+      return false;
+    }
+  }
+
   private async doResumePendingCloudBinding(
     intentGeneration: number
   ): Promise<AccountTransitionResult> {
+    const verification = accountScopeIdentityVerification(this.current);
+    const offlineNeedsSilentUpgrade: boolean = verification === 'none';
+    const accountKitNeedsCanonicalRebind: boolean =
+      verification === 'account_kit' &&
+      this.current.storeIdentity !== ACCOUNT_CLOUD_STORE_IDENTITY &&
+      cloudBindingRecoveryIsPending(this.cloudBindingRecoveryState);
+    const platformRecoveryPending: boolean =
+      verification === 'platform' &&
+      cloudBindingRecoveryIsPending(this.cloudBindingRecoveryState);
     if (this.context === null || !this.initialized ||
         !this.intentIsCurrent(intentGeneration) ||
-        !cloudBindingRecoveryIsPending(
-          this.cloudBindingRecoveryState)) {
+        (!offlineNeedsSilentUpgrade &&
+          !accountKitNeedsCanonicalRebind &&
+          !platformRecoveryPending)) {
       return this.result(false, this.current.sessionState,
-        '平台云身份恢复条件已变化');
+        t('nav_hosts.accountsessioncoordinator.7c7aac', undefined, '账号状态已变化，云同步未恢复'));
     }
     const accountKit: AccountKitService =
       AccountKitService.getInstance();
@@ -681,49 +784,80 @@ export class AccountSessionCoordinator {
         'identity_mismatch';
       this.cloudBindingRecoveryState = 'blocked';
       return this.result(false, this.current.sessionState,
-        '当前账号凭据与本地数据域不一致');
+        t('nav_hosts.accountsessioncoordinator.d021f2', undefined, '当前账号凭据与本机数据不一致'));
     }
     if (this.remoteSessionBlocksCloudIdentityRecovery()) {
       return this.result(false, this.current.sessionState,
-        '远程会话结束后再恢复云同步');
+        t('nav_hosts.accountsessioncoordinator.b64b9e', undefined, '远程会话结束后会恢复云同步'));
     }
-    const proof: PlatformCloudIdentityProof =
-      await PlatformCloudIdentityService.getInstance()
+    let proof: PlatformCloudIdentityProof =
+      unavailablePlatformCloudIdentityProof('permission_not_requested');
+    let nextOnlineVerified: boolean = true;
+    if (offlineNeedsSilentUpgrade) {
+      // P1-16: Cold start restored cached account offline (identityVerification='none').
+      // Silently verify Account Kit once network returns and upgrade to account_kit cloud binding.
+      const silentVerified: boolean =
+        await this.verifyAccountKitSilently(this.context, credential.unionID);
+      if (!this.intentIsCurrent(intentGeneration)) {
+        return this.result(false, 'superseded',
+          t('nav_hosts.accountsessioncoordinator.47bbdb', undefined, '云同步恢复已被新的账号操作取代'));
+      }
+      if (!silentVerified) {
+        hilog.info(0x0001, 'AccountSession',
+          '前台静默 Account Kit 复验暂未通过，保持离线本地库等待下次前台重试');
+        return this.result(false, this.current.sessionState,
+          t('nav_hosts.accountsessioncoordinator.777bd9', undefined, '已离线恢复华为账号：本机数据可用，云同步等待下次联网校验'));
+      }
+      proof = unavailablePlatformCloudIdentityProof('permission_not_requested');
+      nextOnlineVerified = true;
+    } else if (accountKitNeedsCanonicalRebind) {
+      // P1-16: Account Kit binding previously fell back to local hashed store on a
+      // transient canonical open error. Rebind to canonical remotedesktop.db without
+      // touching the OS distributed-data permission path.
+      proof = unavailablePlatformCloudIdentityProof('permission_not_requested');
+      nextOnlineVerified = true;
+    } else if (platformRecoveryPending) {
+      proof = await PlatformCloudIdentityService.getInstance()
         .proveCurrentCloudAccount(
           this.context, credential.unionID);
-    if (!this.intentIsCurrent(intentGeneration)) {
-      return this.result(false, 'superseded',
-        '云身份恢复已被新的账号操作替代');
-    }
-    if (!platformCloudIdentityProofIsValid(proof)) {
-      const repeatedBlockedDialog: boolean =
-        cloudBindingRecoveryRepeatedDialogBlocked(
-          this.platformCloudIdentityState,
-          proof.state);
-      this.platformCloudIdentityState = proof.state;
-      this.cloudBindingRecoveryState =
-        repeatedBlockedDialog
-          ? 'blocked'
-          : cloudBindingRecoveryAfterProof(proof.state);
-      if (repeatedBlockedDialog) {
-        this.platformCloudIdentityState =
-          'permission_denied';
+      if (!this.intentIsCurrent(intentGeneration)) {
+        return this.result(false, 'superseded',
+          t('nav_hosts.accountsessioncoordinator.47bbdb', undefined, '云同步恢复已被新的账号操作取代'));
       }
-      hilog.warn(0x0001, 'AccountSession',
-        '前台平台云身份恢复未完成 state=' +
-        proof.state);
+      if (!platformCloudIdentityProofIsValid(proof)) {
+        const repeatedBlockedDialog: boolean =
+          cloudBindingRecoveryRepeatedDialogBlocked(
+            this.platformCloudIdentityState,
+            proof.state);
+        this.platformCloudIdentityState = proof.state;
+        this.cloudBindingRecoveryState =
+          repeatedBlockedDialog
+            ? 'blocked'
+            : cloudBindingRecoveryAfterProof(proof.state);
+        if (repeatedBlockedDialog) {
+          this.platformCloudIdentityState =
+            'permission_denied';
+        }
+        hilog.warn(0x0001, 'AccountSession',
+          '前台平台云身份恢复未完成 state=' +
+          proof.state);
+        return this.result(false, this.current.sessionState,
+          repeatedBlockedDialog
+            ? t('nav_hosts.accountsessioncoordinator.d6141f', undefined, '系统仍未显示权限窗口，已停止自动重试；请重新登录后授权')
+            : this.platformIdentityFailureMessage(proof));
+      }
+    } else {
+      this.cloudBindingRecoveryState = 'idle';
       return this.result(false, this.current.sessionState,
-        repeatedBlockedDialog
-          ? '系统仍未展示权限窗口，已停止自动重试；请重新登录后授权'
-          : this.platformIdentityFailureMessage(proof));
+        t('nav_hosts.accountsessioncoordinator.39718f', undefined, '当前账号的云同步无需恢复'));
     }
-    // Permission proof may have displayed a system surface. Re-check the
+    // Permission proof or silent check may have yielded. Re-check the
     // session boundary immediately before closing the mutation gate; a remote
-    // connection started while awaiting that UI must never be drained by a
+    // connection started while awaiting must never be drained by a
     // background cloud repair.
     if (this.remoteSessionBlocksCloudIdentityRecovery()) {
       return this.result(false, this.current.sessionState,
-        '远程会话结束后再恢复云同步');
+        t('nav_hosts.accountsessioncoordinator.b64b9e', undefined, '远程会话结束后会恢复云同步'));
     }
     const remoteTransitionGate: RemoteSessionTransitionGate =
       RemoteSessionTransitionGate.getInstance();
@@ -732,50 +866,52 @@ export class AccountSessionCoordinator {
       remoteTransitionGate.tryAcquire();
     if (remoteTransitionLease === null) {
       return this.result(false, this.current.sessionState,
-        '远程会话正在启动，稍后再恢复云同步');
+        t('nav_hosts.accountsessioncoordinator.1ce517', undefined, '远程会话正在启动，稍后再恢复云同步'));
     }
     try {
       // Acquisition synchronously closes native/window admission. This second
       // idle proof is therefore stable for the entire destructive barrier.
       if (this.remoteSessionBlocksCloudIdentityRecovery()) {
         return this.result(false, this.current.sessionState,
-          '远程会话正在启动，稍后再恢复云同步');
+          t('nav_hosts.accountsessioncoordinator.1ce517', undefined, '远程会话正在启动，稍后再恢复云同步'));
       }
     this.platformCloudIdentityState = proof.state;
     this.cloudBindingRecoveryState =
-      cloudBindingRecoveryAfterProof(proof.state);
+      platformRecoveryPending
+        ? cloudBindingRecoveryAfterProof(proof.state)
+        : 'idle';
     const previousScope: AccountScopeToken =
       this.cloneScope(this.current);
     const target: AccountScopeToken | null =
       accountScopeToken(
         credential.unionID,
         previousScope.generation + 1,
-        'switching', 'validating', proof);
+        'switching', 'validating', proof, nextOnlineVerified);
     if (target === null) {
       this.platformCloudIdentityState =
         'identity_mismatch';
       this.cloudBindingRecoveryState = 'blocked';
       return this.result(false, this.current.sessionState,
-        '当前账号无法建立云数据域');
+        t('nav_hosts.accountsessioncoordinator.c03136', undefined, '当前账号无法使用云同步'));
     }
     const store: CloudStore = CloudStore.getInstance();
     if (!store.closeMutationGate()) {
       return this.result(false, this.current.sessionState,
-        '云身份恢复时数据写入闸门关闭失败');
+        t('nav_hosts.accountsessioncoordinator.b36651', undefined, '无法暂停数据写入，云同步未恢复'));
     }
     if (!(await SensitiveDataBarrier.getInstance()
-        .drain('cloud-identity-recovery'))) {
+        .drain('cloud-identity-recovery', previousScope.ownerScopeId, target.ownerScopeId))) {
       store.activateScope(this.current);
       return this.result(false, this.current.sessionState,
-        '云身份恢复等待当前任务结束');
+        t('nav_hosts.accountsessioncoordinator.33f774', undefined, '正在等待当前任务结束，之后恢复云同步'));
     }
     if (!(await store.quiesceCurrentScope()) ||
         !this.intentIsCurrent(intentGeneration)) {
       store.activateScope(this.current);
       return this.result(false, this.current.sessionState,
         this.intentIsCurrent(intentGeneration)
-          ? '旧数据域云任务尚未结束'
-          : '云身份恢复已被新的账号操作替代');
+          ? t('nav_hosts.accountsessioncoordinator.0774f8', undefined, '之前账号的云同步任务还没结束，请稍后重试')
+          : t('nav_hosts.accountsessioncoordinator.47bbdb', undefined, '云同步恢复已被新的账号操作取代'));
     }
     HostSyncService.getInstance().clearForScopeTransition();
     KeyVaultService.getInstance().clearForScopeTransition();
@@ -796,16 +932,17 @@ export class AccountSessionCoordinator {
       if (!retryable && this.intentIsCurrent(intentGeneration)) {
         this.platformCloudIdentityState =
           rebindFailure === 'identity_conflict'
-            ? 'identity_mismatch' : 'verified';
+            ? 'identity_mismatch'
+            : (platformRecoveryPending ? 'verified' : proof.state);
       }
       return await this.restorePendingCloudBindingScope(
         previousScope, credential.unionID, proof,
         target.generation + 1,
         !this.intentIsCurrent(intentGeneration)
-          ? '云身份恢复已被新的账号操作替代'
+          ? t('nav_hosts.accountsessioncoordinator.47bbdb', undefined, '云同步恢复已被新的账号操作取代')
           : rebindFailure === 'source_changed'
-            ? '本地兼容数据域在迁移后仍有新修改，已拒绝自动切库以保护数据'
-            : '规范云数据域打开失败',
+            ? t('nav_hosts.accountsessioncoordinator.d89e9d', undefined, '旧版本机数据在迁移后又有新修改，为保护数据没有自动切换')
+            : t('nav_hosts.accountsessioncoordinator.0bf139', undefined, '无法打开账号的云同步数据'),
         retryable);
     }
     const recovered: AccountScopeToken =
@@ -818,15 +955,16 @@ export class AccountSessionCoordinator {
         store.lastScopeRebindFailureKind() === 'transient';
       this.platformCloudIdentityState = retryable ||
         store.lastScopeRebindFailureKind() === 'source_changed'
-        ? 'verified' : 'identity_mismatch';
+        ? (platformRecoveryPending ? 'verified' : proof.state)
+        : 'identity_mismatch';
       return await this.restorePendingCloudBindingScope(
         previousScope, credential.unionID, proof,
         recovered.generation + 1,
-        '平台账号已验证，但规范云数据域未能安全绑定',
+        t('nav_hosts.accountsessioncoordinator.59d6c3', undefined, '账号已验证，但云同步数据未能安全关联'),
         retryable);
     }
     this.current = recovered;
-    this.platformCloudIdentityState = 'verified';
+    this.platformCloudIdentityState = platformRecoveryPending ? 'verified' : proof.state;
     this.cloudBindingRecoveryState = 'idle';
     this.reloadScopeServices();
     this.publish();
@@ -876,7 +1014,7 @@ export class AccountSessionCoordinator {
       this.current.sessionState = 'blocked';
       this.publish();
       return this.result(false, 'blocked',
-        message + '；原本地数据域恢复失败');
+        message + t('nav_hosts.accountsessioncoordinator.de91ad', undefined, '；原有本机数据恢复失败'));
     }
     this.current = store.currentScope();
     this.current.sessionState = 'ready';
@@ -886,7 +1024,7 @@ export class AccountSessionCoordinator {
       this.current.sessionState = 'blocked';
       this.publish();
       return this.result(false, 'blocked',
-        message + '；原本地数据域激活失败');
+        message + t('nav_hosts.accountsessioncoordinator.d97001', undefined, '；原有本机数据启用失败'));
     }
     this.cloudBindingRecoveryState =
       cloudBindingRecoveryAfterRollback(true, retryable);
@@ -939,7 +1077,7 @@ export class AccountSessionCoordinator {
   private async doTransitionToOffline(reason: string,
     intentGeneration: number): Promise<AccountTransitionResult> {
     if (this.context === null || !this.initialized) {
-      return this.result(false, 'blocked', '账号生命周期尚未初始化');
+      return this.result(false, 'blocked', t('nav_hosts.accountsessioncoordinator.bfb1ec', undefined, '账号服务尚未就绪，请稍后重试'));
     }
     const previousScope: AccountScopeToken = this.cloneScope(this.current);
     this.transitionLoginModeSnapshot = this.readLoginMode();
@@ -949,26 +1087,27 @@ export class AccountSessionCoordinator {
     const previousAuth: UserAccountJSON =
       AuthService.getInstance().sessionSnapshot();
     if (!this.intentIsCurrent(intentGeneration)) {
-      return this.result(false, 'superseded', '离线请求已被更新的账号操作替代');
+      return this.result(false, 'superseded', t('nav_hosts.accountsessioncoordinator.bf940f', undefined, '离线请求已被更新的账号操作取代'));
     }
     const next: AccountScopeToken = deviceLocalScopeToken(this.current.generation + 1);
     const store: CloudStore = CloudStore.getInstance();
     if (!store.closeMutationGate()) {
-      return this.result(false, 'blocked', '账号数据写入闸门关闭失败');
+      return this.result(false, 'blocked', t('nav_hosts.accountsessioncoordinator.dd8778', undefined, '无法暂停账号数据写入，账号没有切换'));
     }
-    if (!(await SensitiveDataBarrier.getInstance().drain(reason))) {
+    if (!(await SensitiveDataBarrier.getInstance().drain(
+      reason, previousScope.ownerScopeId, next.ownerScopeId))) {
       store.activateScope(this.current);
-      return this.result(false, 'blocked', '远程会话仍在安全退出，离线切换已停止');
+      return this.result(false, 'blocked', t('nav_hosts.accountsessioncoordinator.f24780', undefined, '远程会话还在退出，没有切换到离线模式'));
     }
     if (!(await store.quiesceCurrentScope())) {
       this.current.sessionState = 'blocked';
       this.publish();
-      return this.result(false, 'blocked', '旧账号云任务状态不确定，请重启应用后再退出账号');
+      return this.result(false, 'blocked', t('nav_hosts.accountsessioncoordinator.f7a37f', undefined, '无法确认之前账号的云同步状态，请重启应用后再退出账号'));
     }
     if (!this.intentIsCurrent(intentGeneration)) {
       return await this.restorePreviousScope(
         previousScope, previousCredential, previousAuth,
-        next.generation + 1, '离线请求已被更新的账号操作替代');
+        next.generation + 1, t('nav_hosts.accountsessioncoordinator.bf940f', undefined, '离线请求已被更新的账号操作取代'));
     }
     HostSyncService.getInstance().clearForScopeTransition();
     KeyVaultService.getInstance().clearForScopeTransition();
@@ -977,28 +1116,28 @@ export class AccountSessionCoordinator {
       return await this.restorePreviousScope(
         previousScope, previousCredential, previousAuth,
         next.generation + 1,
-        'RustDesk Pro 凭据未能从 Asset Store 安全清除');
+        t('nav_hosts.accountsessioncoordinator.3bf3eb', undefined, '未能安全清除 RustDesk Pro 凭据'));
     }
     const rebound: boolean = await store.rebindScope(this.context, next);
     if (!rebound) {
       return await this.restorePreviousScope(
         previousScope, previousCredential, previousAuth,
-        next.generation + 1, '离线数据域打开失败');
+        next.generation + 1, t('nav_hosts.accountsessioncoordinator.754286', undefined, '无法打开离线数据'));
     }
     if (!this.intentIsCurrent(intentGeneration)) {
       return await this.restorePreviousScope(
         previousScope, previousCredential, previousAuth,
-        next.generation + 1, '离线请求已被更新的账号操作替代');
+        next.generation + 1, t('nav_hosts.accountsessioncoordinator.bf940f', undefined, '离线请求已被更新的账号操作取代'));
     }
     if (!(await accountKit.clearCredential())) {
       return await this.restorePreviousScope(
         previousScope, previousCredential, previousAuth,
-        next.generation + 1, '账号凭据清除失败');
+        next.generation + 1, t('nav_hosts.accountsessioncoordinator.cf4195', undefined, '账号凭据清除失败'));
     }
     if (!this.intentIsCurrent(intentGeneration)) {
       return await this.restorePreviousScope(
         previousScope, previousCredential, previousAuth,
-        next.generation + 1, '离线请求已被更新的账号操作替代');
+        next.generation + 1, t('nav_hosts.accountsessioncoordinator.bf940f', undefined, '离线请求已被更新的账号操作取代'));
     }
     await AuthService.getInstance().logout();
     const nextLoginMode: string =
@@ -1006,7 +1145,7 @@ export class AccountSessionCoordinator {
     if (!this.persistLoginMode(nextLoginMode)) {
       return await this.restorePreviousScope(
         previousScope, previousCredential, previousAuth,
-        next.generation + 1, '离线登录状态未能持久化');
+        next.generation + 1, t('nav_hosts.accountsessioncoordinator.c196a5', undefined, '离线登录状态未能保存'));
     }
     this.current = store.currentScope();
     this.current.sessionState = 'offline';
@@ -1016,7 +1155,7 @@ export class AccountSessionCoordinator {
     if (!store.activateScope(this.current)) {
       return await this.restorePreviousScope(
         previousScope, previousCredential, previousAuth,
-        next.generation + 1, '离线数据域状态发布失败');
+        next.generation + 1, t('nav_hosts.accountsessioncoordinator.e27f12', undefined, '离线状态更新失败'));
     }
     this.reloadScopeServices();
     this.publish();
@@ -1047,7 +1186,13 @@ export class AccountSessionCoordinator {
     const store: CloudStore = CloudStore.getInstance();
     let previousPlatformProof: PlatformCloudIdentityProof =
       unavailablePlatformCloudIdentityProof();
-    if (rollback.kind === 'huawei_account') {
+    // Only a platform-verified scope must re-prove the OS distributed account.
+    // An account-kit scope was verified by the Account Kit authorization that
+    // produced `previousUnionId`; requiring a platform proof here would roll a
+    // valid account back to device-local merely because the user never granted
+    // the optional distributed-data permission.
+    if (rollback.kind === 'huawei_account' &&
+      accountScopeIdentityVerification(rollback) === 'platform') {
       previousPlatformProof =
         await PlatformCloudIdentityService.getInstance()
           .proveCurrentCloudAccount(
@@ -1058,7 +1203,7 @@ export class AccountSessionCoordinator {
           rollback.platformIdentityFingerprint) {
         return await this.recoverDeviceLocal(
           rollback.generation + 1,
-          message + '；平台云账号已变化，旧账号不可安全回滚');
+          message + t('nav_hosts.accountsessioncoordinator.3eda0a', undefined, '；系统登录的华为账号已变化，无法安全恢复之前的账号'));
       }
     }
     const rebound: boolean = await store.rebindScope(
@@ -1071,12 +1216,12 @@ export class AccountSessionCoordinator {
         .restoreCredentialSnapshot(previousCredential);
     if (!rebound || !credentialRestored) {
       return await this.recoverDeviceLocal(
-        rollback.generation + 1, message + '；旧账号回滚失败');
+        rollback.generation + 1, message + t('nav_hosts.accountsessioncoordinator.c29071', undefined, '；恢复之前的账号失败'));
     }
     AuthService.getInstance().restoreSessionSnapshot(previousAuth);
     if (!this.persistLoginMode(this.transitionLoginModeSnapshot)) {
       return await this.recoverDeviceLocal(
-        rollback.generation + 1, message + '；登录状态回滚失败');
+        rollback.generation + 1, message + t('nav_hosts.accountsessioncoordinator.185904', undefined, '；登录状态恢复失败'));
     }
     this.current = store.currentScope();
     this.current.sessionState = rollback.sessionState;
@@ -1084,7 +1229,7 @@ export class AccountSessionCoordinator {
       previousPlatformProof.state;
     if (!store.activateScope(this.current)) {
       return await this.recoverDeviceLocal(
-        rollback.generation + 1, message + '；旧账号数据域恢复失败');
+        rollback.generation + 1, message + t('nav_hosts.accountsessioncoordinator.0cf2c3', undefined, '；之前账号的数据恢复失败'));
     }
     this.reloadScopeServices();
     this.publish();
@@ -1100,6 +1245,7 @@ export class AccountSessionCoordinator {
     ActiveRemoteSessionRegistry.getInstance()
       .bindScope(this.current.ownerScopeId, this.current.generation);
     this.bindMoonlightScope();
+    RustDeskTunnelHostService.getInstance().reloadForScopeTransition();
   }
 
   private bindMoonlightScope(): void {
@@ -1257,7 +1403,9 @@ export class AccountSessionCoordinator {
       schemaRevision: scope.schemaRevision,
       selectionRevision: scope.selectionRevision,
       platformIdentityFingerprint:
-        scope.platformIdentityFingerprint
+        scope.platformIdentityFingerprint,
+      identityVerification:
+        accountScopeIdentityVerification(scope)
     };
   }
 
@@ -1265,25 +1413,33 @@ export class AccountSessionCoordinator {
     proof: PlatformCloudIdentityProof
   ): string {
     if (proof.state === 'permission_denied') {
-      return '未授权分布式数据访问，无法验证当前华为云账号';
+      return t('nav_hosts.accountsessioncoordinator.e90574', undefined, '未授权分布式数据访问，无法验证当前华为账号');
+    }
+    if (proof.state === 'permission_not_requested') {
+      return t('nav_hosts.accountsessioncoordinator.50fb5b', undefined, '未申请分布式数据访问权限；云同步使用华为账号，打开跨设备接续时会单独申请');
     }
     if (proof.state === 'permission_unavailable') {
-      return '系统权限窗口暂不可用，回到应用前台后将自动恢复云同步';
+      return t('nav_hosts.accountsessioncoordinator.68df57', undefined, '系统权限窗口暂不可用，回到应用前台后将自动恢复云同步');
     }
     if (proof.state === 'permission_dialog_blocked') {
-      return '系统权限窗口暂未展示，回到应用前台后将重试一次';
+      return t('nav_hosts.accountsessioncoordinator.3a942b', undefined, '系统权限窗口暂未显示，回到应用后会再试一次');
     }
     if (proof.state === 'not_logged_in') {
-      return '系统当前没有已登录的分布式华为账号';
+      return t('nav_hosts.accountsessioncoordinator.ac2377', undefined, '系统当前没有登录华为账号');
     }
     if (proof.state === 'identity_mismatch') {
-      return 'Account Kit 账号与系统云账号无法建立可信对应，云同步已停止';
+      return t('nav_hosts.accountsessioncoordinator.8b6fc4', undefined, '无法确认应用登录的华为账号与系统账号一致，云同步已停止');
     }
-    return '无法独立验证当前平台云账号，云同步已安全停止';
+    return t('nav_hosts.accountsessioncoordinator.d4e107', undefined, '无法单独验证系统登录的华为账号，云同步已安全停止');
   }
 
   private publish(): void {
     const snapshot: AccountScopeToken = this.cloneScope(this.current);
+    notifyActiveOwnerScopeChanged(snapshot.ownerScopeId);
+    if (this.context !== null && (snapshot.sessionState === 'ready' || snapshot.sessionState === 'offline' ||
+      snapshot.sessionState === 'bound')) {
+      void recoverSshStoreCryptoTransition(this.context);
+    }
     const listeners: Array<(scope: AccountScopeToken) => void> = this.listeners.slice();
     for (let i = 0; i < listeners.length; i++) {
       try { listeners[i](this.cloneScope(snapshot)); } catch (_err) { /* isolate listeners */ }

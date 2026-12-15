@@ -6,6 +6,13 @@
  * into a closed three-way verdict: changed, unchanged, or not reported.
  */
 
+import {
+  RUSTDESK_CUSTOM_QUALITY_STANDARD_MAX_PERCENT,
+  rustDeskCustomQualityPercent,
+  rustDeskImageQualityLabel
+} from './RustDeskImageQualityPolicy';
+import { t } from './i18n/I18nService';
+
 export type RustDeskQualityVerdict =
   'pending' | 'send_failed' | 'bitrate_raised' | 'bitrate_lowered' |
   'bitrate_unchanged' | 'not_reported';
@@ -131,10 +138,9 @@ export function evaluateRustDeskQualityConfirmation(state: RustDeskQualityConfir
   return result;
 }
 
+/** `quality` is the value that was sent (already effective), so 「更高画质」 is taken as on. */
 export function rustDeskQualityName(quality: number): string {
-  if (quality === 0) { return '速度优先'; }
-  if (quality === 2) { return '画质优先'; }
-  return '平衡';
+  return rustDeskImageQualityLabel(quality, true);
 }
 
 function formatKbps(value: number): string {
@@ -148,19 +154,23 @@ function formatKbps(value: number): string {
 export function rustDeskQualityVerdictMessage(quality: number,
   evaluation: RustDeskQualityEvaluation): string {
   const name: string = rustDeskQualityName(quality);
+  // Above 100% the peer starts at the full ratio, then its network-delay ABR cuts it on the first congestion and
+  // climbs back only ~150 kbps per 3 s while the screen changes: the reported rate is what the link allows.
+  const abrNote: string = rustDeskCustomQualityPercent(quality) > RUSTDESK_CUSTOM_QUALITY_STANDARD_MAX_PERCENT ?
+    t('rustdesk.rustdeskqualityconfirmationp.b4f425', undefined, '；实际码率受网络自适应限制，画面变化时逐步回升') : '';
   switch (evaluation.verdict) {
     case 'bitrate_raised':
     case 'bitrate_lowered':
-      return name + '：远端码率 ' + formatKbps(evaluation.baselineBitrateKbps) + ' → ' +
-        formatKbps(evaluation.currentBitrateKbps);
+      return name + t('rustdesk.rustdeskqualityconfirmationp.ee5711', undefined, '：远端码率 ') + formatKbps(evaluation.baselineBitrateKbps) + ' → ' +
+        formatKbps(evaluation.currentBitrateKbps) + abrNote;
     case 'bitrate_unchanged':
-      return name + '已送达，远端码率未变化（可能受网络自适应或远端编码器限制）';
+      return name + t('rustdesk.rustdeskqualityconfirmationp.81509d', undefined, '已送达，远端码率未变化（可能受网络自适应或远端编码器限制）');
     case 'not_reported':
-      return name + '已发送，远端未报告码率，无法确认是否生效';
+      return name + t('rustdesk.rustdeskqualityconfirmationp.029623', undefined, '已发送，远端未报告码率，无法确认是否生效');
     case 'send_failed':
-      return name + '发送失败，下次连接时生效';
+      return name + t('rustdesk.rustdeskqualityconfirmationp.97e5bc', undefined, '发送失败，下次连接时生效');
     default:
-      return name + '：等待远端码率报告';
+      return name + t('rustdesk.rustdeskqualityconfirmationp.accd4c', undefined, '：等待远端码率报告');
   }
 }
 

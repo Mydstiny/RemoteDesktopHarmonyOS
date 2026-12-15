@@ -151,3 +151,29 @@ RDP_TEST_CASE(rdp_display_layout_policy_preserves_an_in_flight_request_when_foll
     RDP_ASSERT(idle.width == 2880);
     RDP_ASSERT(idle.height == 1800);
 }
+
+RDP_TEST_CASE(rdp_display_layout_policy_completion_requires_exact_session_channel_and_decision) {
+    int carrier = 0;
+    int otherCarrier = 0;
+    const RdpDisplayLayoutPolicy::SendTicket started { &carrier, 5, 11, 24 };
+    RDP_ASSERT(RdpDisplayLayoutPolicy::CanCompleteSend(started, started, true));
+    RDP_ASSERT(!RdpDisplayLayoutPolicy::CanCompleteSend(started, started, false));
+    RDP_ASSERT(!RdpDisplayLayoutPolicy::CanCompleteSend(started, { &otherCarrier, 5, 11, 24 }, true));
+    // A DVC can reopen at the same public interface address.
+    RDP_ASSERT(!RdpDisplayLayoutPolicy::CanCompleteSend(started, { &carrier, 5, 12, 24 }, true));
+    RDP_ASSERT(!RdpDisplayLayoutPolicy::CanCompleteSend(started, { &carrier, 6, 11, 24 }, true));
+    RDP_ASSERT(!RdpDisplayLayoutPolicy::CanCompleteSend(started, { &carrier, 5, 11, 25 }, true));
+}
+
+RDP_TEST_CASE(rdp_display_layout_policy_queued_decision_cannot_settle_before_admission) {
+    int carrier = 0;
+    const RdpDisplayLayoutPolicy::SendTicket queued { &carrier, 5, 11, 24 };
+    const RdpDisplayLayoutPolicy::SendTicket followUp { &carrier, 5, 11, 25 };
+
+    RDP_ASSERT(!RdpDisplayLayoutPolicy::CanCompleteSend(queued, queued, false));
+    RDP_ASSERT(!RdpDisplayLayoutPolicy::ShouldResolveResizeAsRequest(false, false));
+    RDP_ASSERT(!RdpDisplayLayoutPolicy::MatchesSendTicket(queued, followUp));
+    RDP_ASSERT(RdpDisplayLayoutPolicy::ShouldResolveResizeAsRequest(true, false));
+    RDP_ASSERT(RdpDisplayLayoutPolicy::CanCompleteSend(queued, queued, true));
+    RDP_ASSERT(!RdpDisplayLayoutPolicy::CanCompleteSend(queued, followUp, true));
+}

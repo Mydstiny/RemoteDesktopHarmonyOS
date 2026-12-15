@@ -5,6 +5,7 @@
  * R2: 从 Mock 迁移到真实 OH_AVCodec API (OH_VideoDecoder_*)
  */
 
+#include "rustdesk_decoder_probe_cache.h"
 #include "hw_decoder.h"
 #include "decoder_recovery_policy.h"
 #include "software_decoder.h"
@@ -37,6 +38,7 @@
 #include <multimedia/player_framework/native_avformat.h>
 #include <multimedia/player_framework/native_avbuffer.h>
 #include <multimedia/player_framework/native_avbuffer_info.h>
+#include <EGL/egl.h>
 #include <GLES3/gl3.h>
 #include <GLES2/gl2ext.h>  // GL_TEXTURE_EXTERNAL_OES
 #if defined(__OHOS__)
@@ -215,19 +217,39 @@ public:
         }
     }
 
-    bool done() const {
-        std::lock_guard<std::mutex> lock(mutex_);
-        return workerDone_;
-    }
-
     void enqueue(std::shared_ptr<void> keepAlive, std::function<bool()> step) {
         if (!keepAlive || !step) {
             return;
         }
+        std::thread staleWorker;
+        struct JoinGuard {
+            std::thread& worker;
+            ~JoinGuard() {
+                if (worker.joinable()) {
+                    worker.join();
+                }
+            }
+        } staleJoin {staleWorker};
         {
             std::lock_guard<std::mutex> lock(mutex_);
             pending_.push_back(DecoderRetireJob {
                 std::move(keepAlive), std::move(step)});
+            if (workerDone_ || !worker_.joinable()) {
+                if (worker_.joinable()) {
+                    if (worker_.get_id() == std::this_thread::get_id()) {
+                        worker_.detach();
+                    } else {
+                        staleWorker = std::move(worker_);
+                    }
+                }
+                workerDone_ = false;
+                try {
+                    worker_ = std::thread([this]() { run(); });
+                } catch (...) {
+                    workerDone_ = true;
+                    throw;
+                }
+            }
         }
         cv_.notify_one();
     }
@@ -280,16 +302,9 @@ private:
 };
 
 DecoderRetireOwner& decoderRetireOwner() {
-    static std::mutex ownerMutex;
-    static DecoderRetireOwner* owner = nullptr;
-    std::lock_guard<std::mutex> lock(ownerMutex);
-    if (owner != nullptr && owner->done()) {
-        delete owner;
-        owner = nullptr;
-    }
-    if (owner == nullptr) {
-        owner = new DecoderRetireOwner();
-    }
+    // Immortal singleton: never delete while callers may hold a reference, and
+    // lazily respawn its idle worker inside enqueue() under mutex_.
+    static DecoderRetireOwner* owner = new DecoderRetireOwner();
     return *owner;
 }
 
@@ -362,11 +377,13 @@ void HardwareDecoder::OnStreamChanged(OH_AVCodec* codec, OH_AVFormat* format, vo
     context->invokeAfterAcquireHookForTesting();
 #endif
     if (format) {
-        int32_t width = 0, height = 0, pixelFormat = -1;
+        int32_t width = 0, height = 0, pictureWidth = 0, pictureHeight = 0, pixelFormat = -1;
         int32_t stride = -1, sliceHeight = -1, rotation = -1, transformType = -1;
         int32_t cropTop = -1, cropBottom = -1, cropLeft = -1, cropRight = -1;
         OH_AVFormat_GetIntValue(format, OH_MD_KEY_WIDTH, &width);
         OH_AVFormat_GetIntValue(format, OH_MD_KEY_HEIGHT, &height);
+        OH_AVFormat_GetIntValue(format, OH_MD_KEY_VIDEO_PIC_WIDTH, &pictureWidth);
+        OH_AVFormat_GetIntValue(format, OH_MD_KEY_VIDEO_PIC_HEIGHT, &pictureHeight);
         OH_AVFormat_GetIntValue(format, OH_MD_KEY_PIXEL_FORMAT, &pixelFormat);
         OH_AVFormat_GetIntValue(format, OH_MD_KEY_VIDEO_STRIDE, &stride);
         OH_AVFormat_GetIntValue(format, OH_MD_KEY_VIDEO_SLICE_HEIGHT, &sliceHeight);
@@ -376,10 +393,15 @@ void HardwareDecoder::OnStreamChanged(OH_AVCodec* codec, OH_AVFormat* format, vo
         OH_AVFormat_GetIntValue(format, OH_MD_KEY_VIDEO_CROP_BOTTOM, &cropBottom);
         OH_AVFormat_GetIntValue(format, OH_MD_KEY_VIDEO_CROP_LEFT, &cropLeft);
         OH_AVFormat_GetIntValue(format, OH_MD_KEY_VIDEO_CROP_RIGHT, &cropRight);
+        const auto picture = Render::ResolveDecoderPicture({pictureWidth, pictureHeight}, {width, height},
+            cropLeft, cropTop, cropRight, cropBottom);
+        if (Render::IsDecoderPictureSize(picture)) {
+            target.decoder->streamPicture_.store(picture, std::memory_order_release);
+        }
         Render::DecoderAttemptDiagnostics::Instance().update(target.decoder->callbackOwner_,
             target.decoder->diagnosticAttemptSerial_, [=](Render::DecoderAttemptDiagnostic& value) {
-                value.outputWidth = width;
-                value.outputHeight = height;
+                value.outputWidth = picture.width;
+                value.outputHeight = picture.height;
                 value.outputPixelFormat = pixelFormat;
                 value.outputStride = stride;
                 value.outputSliceHeight = sliceHeight;
@@ -391,8 +413,8 @@ void HardwareDecoder::OnStreamChanged(OH_AVCodec* codec, OH_AVFormat* format, vo
                 value.outputCropRight = cropRight;
             });
         OH_LOG_INFO(LOG_APP,
-                    "[Decoder] output description size=%{public}dx%{public}d pixfmt=%{public}d stride=%{public}d slice=%{public}d rotation=%{public}d transformType=%{public}d crop=%{public}d,%{public}d,%{public}d,%{public}d desktop=%{public}d",
-                    width, height, pixelFormat, stride, sliceHeight, rotation, transformType,
+                    "[Decoder] output description size=%{public}dx%{public}d picture=%{public}dx%{public}d pixfmt=%{public}d stride=%{public}d slice=%{public}d rotation=%{public}d transformType=%{public}d crop=%{public}d,%{public}d,%{public}d,%{public}d desktop=%{public}d",
+                    width, height, picture.width, picture.height, pixelFormat, stride, sliceHeight, rotation, transformType,
                     cropTop, cropBottom, cropLeft, cropRight,
                     target.decoder->desktopSurfaceCompatibility_ ? 1 : 0);
     }
@@ -619,6 +641,51 @@ const char* HardwareDecoder::GetMimeType(CodecType codec) {
     }
 }
 
+static OH_AVCapability* RustDeskAv1HardwareCapability() {
+    auto* capability = OH_AVCodec_GetCapabilityByCategory(
+        OH_AVCODEC_MIMETYPE_VIDEO_AV1, false, HARDWARE);
+    return capability && OH_AVCapability_IsHardware(capability) ? capability : nullptr;
+}
+
+static const char* RustDeskAv1HardwareName(OH_AVCapability* capability) {
+    const char* name = capability ? OH_AVCapability_GetName(capability) : nullptr;
+    return name && name[0] ? name : nullptr;
+}
+
+namespace {
+RustDeskDecoderProbeCache& Av1Probe() {
+    static RustDeskDecoderProbeCache cache;
+    return cache;
+}
+
+bool CanCreateRustDeskAv1(const char* name) {
+    // Reconnects may share a recent success. Hardware slot availability can change at runtime.
+    return Av1Probe().verify(name, RustDeskDecoderProbeCache::Clock::now(), [name]() {
+        OH_AVCodec* probe = OH_VideoDecoder_CreateByName(name);
+        return probe && OH_VideoDecoder_Destroy(probe) == AV_ERR_OK;
+    });
+}
+} // namespace
+
+uint32_t HardwareDecoder::RustDeskDecoderMask(bool verifyAv1Creation) {
+    static std::atomic<uint32_t> advertised{0};
+    uint32_t mask = advertised.load(std::memory_order_relaxed);
+    for (const auto codec : {CodecType::H264, CodecType::H265, CodecType::VP8, CodecType::VP9}) {
+        const uint32_t bit = 1u << static_cast<unsigned>(codec);
+        if ((mask & bit) == 0 && (OH_AVCodec_GetCapability(GetMimeType(codec), false) ||
+            (SoftwareDecoder::BackendAvailable() && SoftwareDecoder::Supports(codec)))) {
+            mask |= bit;
+        }
+    }
+    advertised.fetch_or(mask, std::memory_order_relaxed);
+    if (const char* name = RustDeskAv1HardwareName(RustDeskAv1HardwareCapability())) {
+        if (!verifyAv1Creation || CanCreateRustDeskAv1(name)) {
+            mask |= 1u << static_cast<unsigned>(CodecType::AV1);
+        }
+    }
+    return mask;
+}
+
 void HardwareDecoder::recordAttempt(Render::DecoderAttemptStage stage, int result, int32_t code) {
     Render::DecoderAttemptDiagnostics::Instance().update(callbackOwner_, diagnosticAttemptSerial_,
         [=](Render::DecoderAttemptDiagnostic& value) {
@@ -641,7 +708,8 @@ int HardwareDecoder::Init(int width, int height, CodecType codec, int64_t render
     diagnosticAttemptSerial_ = Render::DecoderAttemptDiagnostics::Instance().begin(
         callbackOwner_, static_cast<int>(codec), width, height, diagnosticDecoderGeneration_);
     diagnosticFirstOutput_.store(false, std::memory_order_release);
-    OH_AVCapability* diagnosticCapability = OH_AVCodec_GetCapability(GetMimeType(codec), false);
+    OH_AVCapability* diagnosticCapability = codec == CodecType::AV1 ?
+        RustDeskAv1HardwareCapability() : OH_AVCodec_GetCapability(GetMimeType(codec), false);
     Render::DecoderAttemptDiagnostics::Instance().update(callbackOwner_, diagnosticAttemptSerial_,
         [=](Render::DecoderAttemptDiagnostic& value) {
             if (diagnosticCapability) {
@@ -659,8 +727,8 @@ int HardwareDecoder::Init(int width, int height, CodecType codec, int64_t render
         callbackContext_ = std::make_shared<Render::CallbackAdmissionContext>();
     }
 
-    width_ = width;
-    height_ = height;
+    retainedPicture_ = {width, height};
+    streamPicture_.store(retainedPicture_, std::memory_order_release);
     codecType_ = codec;
     desktopSurfaceCompatibility_ = desktopSurfaceCompatibility;
     presentationMode_.store(presentationMode, std::memory_order_release);
@@ -708,10 +776,11 @@ int HardwareDecoder::Init(int width, int height, CodecType codec, int64_t render
         consecutiveSurfaceUpdateFailures_ = 0;
     }
     auto releaseTexture = [this]() {
-        if (textureId_ != 0) {
+        if (textureId_ != 0 && textureContext_ != EGL_NO_CONTEXT && eglGetCurrentContext() == textureContext_) {
             glDeleteTextures(1, &textureId_);
-            textureId_ = 0;
         }
+        textureId_ = 0;
+        textureContext_ = EGL_NO_CONTEXT;
     };
 
     bool initContextCurrent = false;
@@ -764,10 +833,18 @@ int HardwareDecoder::Init(int width, int height, CodecType codec, int64_t render
 #endif
 
     // 1. 创建解码器
-    decoder_ = OH_VideoDecoder_CreateByMime(GetMimeType(codec));
+    if (codec == CodecType::AV1) {
+        const char* name = RustDeskAv1HardwareName(diagnosticCapability);
+        decoder_ = name ? OH_VideoDecoder_CreateByName(name) : nullptr;
+        if (!decoder_) {
+            Av1Probe().invalidate(name);
+        }
+    } else {
+        decoder_ = OH_VideoDecoder_CreateByMime(GetMimeType(codec));
+    }
     if (!decoder_) {
-        OH_LOG_ERROR(LOG_APP, "[Decoder] OH_VideoDecoder_CreateByMime 失败");
-        return retireInitResources(-1);
+        OH_LOG_ERROR(LOG_APP, "[Decoder] create decoder failed codec=%{public}s", GetMimeType(codec));
+        return retireInitResources(kInitCreateFailed);
     }
 
     // 2. 注册回调 (必须在 Configure 之前)
@@ -795,9 +872,11 @@ int HardwareDecoder::Init(int width, int height, CodecType codec, int64_t render
             OH_LOG_ERROR(LOG_APP, "[Decoder] renderer owner is not active before GL init");
             return retireInitResources(-9);
         }
-        RendererNapi::MakeCurrent(rendererHandle, callbackOwner_);
-        initContextCurrent = true;
+        initContextCurrent = RendererNapi::MakeCurrent(rendererHandle, callbackOwner_);
+        if (!initContextCurrent) { return retireInitResources(-9); }
     }
+    textureContext_ = eglGetCurrentContext();
+    if (textureContext_ == EGL_NO_CONTEXT) { return retireInitResources(-9); }
     recordAttempt(Render::DecoderAttemptStage::Texture);
     glGenTextures(1, &textureId_);
     glBindTexture(GL_TEXTURE_EXTERNAL_OES, textureId_);
@@ -848,32 +927,45 @@ int HardwareDecoder::Init(int width, int height, CodecType codec, int64_t render
 
     // 4. 配置解码器参数
     recordAttempt(Render::DecoderAttemptStage::Configure);
-    OH_AVFormat* format = OH_AVFormat_Create();
-    if (!format) return retireInitResources(-6);
-    OH_AVFormat_SetIntValue(format, OH_MD_KEY_WIDTH, width);
-    OH_AVFormat_SetIntValue(format, OH_MD_KEY_HEIGHT, height);
-    lowLatencyEnabled_ = false;
-    if (codec == CodecType::H264 || codec == CodecType::H265) {
-        OH_AVCapability* capability = OH_AVCodec_GetCapability(GetMimeType(codec), false);
-        const bool supported = capability != nullptr &&
-            OH_AVCapability_IsFeatureSupported(capability, VIDEO_LOW_LATENCY);
-        if (supported) {
-            lowLatencyEnabled_ = OH_AVFormat_SetIntValue(
-                format, OH_MD_KEY_VIDEO_ENABLE_LOW_LATENCY, 1);
+    const bool lowLatencyCodec = codec == CodecType::H264 || codec == CodecType::H265;
+    const bool supportsLowLatency = lowLatencyCodec && diagnosticCapability != nullptr &&
+        OH_AVCapability_IsFeatureSupported(diagnosticCapability, VIDEO_LOW_LATENCY);
+    bool inputCapacityConfigured = false;
+    auto configure = [&](int inputCapacity) {
+        OH_AVFormat* format = OH_AVFormat_Create();
+        if (!format) return AV_ERR_NO_MEMORY;
+        OH_AVFormat_SetIntValue(format, OH_MD_KEY_WIDTH, width);
+        OH_AVFormat_SetIntValue(format, OH_MD_KEY_HEIGHT, height);
+        lowLatencyEnabled_ = supportsLowLatency &&
+            OH_AVFormat_SetIntValue(format, OH_MD_KEY_VIDEO_ENABLE_LOW_LATENCY, 1);
+        inputCapacityConfigured = inputCapacity > 0 &&
+            OH_AVFormat_SetIntValue(format, OH_MD_KEY_MAX_INPUT_SIZE, inputCapacity);
+        const auto result = OH_VideoDecoder_Configure(decoder_, format);
+        OH_AVFormat_Destroy(format);
+        return result;
+    };
+    ret = configure(Render::DecoderInputCapacityHint({width, height}));
+    if (inputCapacityConfigured && (ret == AV_ERR_INVALID_VAL || ret == AV_ERR_UNSUPPORT)) {
+        // Some platform decoders reject the optional capacity hint. Restore
+        // the original configuration before considering this decoder unusable.
+        OH_LOG_WARN(LOG_APP, "[Decoder] input capacity hint rejected: %{public}d", ret);
+        ret = OH_VideoDecoder_Reset(decoder_);
+        if (ret == AV_ERR_OK) {
+            ret = OH_VideoDecoder_RegisterCallback(decoder_, cb, callbackContext_.get());
         }
+        if (ret == AV_ERR_OK) {
+            ret = configure(0);
+        }
+    }
+    if (lowLatencyCodec) {
         OH_LOG_INFO(LOG_APP,
                     "[Decoder] low-latency capability=%{public}s configured=%{public}s codec=%{public}s",
-                    supported ? "yes" : "no",
-                    lowLatencyEnabled_ ? "yes" : "no",
-                    GetMimeType(codec));
+                    supportsLowLatency ? "yes" : "no",
+                    lowLatencyEnabled_ ? "yes" : "no", GetMimeType(codec));
     }
-    // Surface 模式不需要 OH_MD_KEY_PIXEL_FORMAT
-
-    ret = OH_VideoDecoder_Configure(decoder_, format);
-    OH_AVFormat_Destroy(format);
     if (ret != AV_ERR_OK) {
         OH_LOG_ERROR(LOG_APP, "[Decoder] Configure 失败: %{public}d", ret);
-        return retireInitResources(-6, ret);
+        return retireInitResources(kInitConfigureFailed, ret);
     }
 #if defined(RDP_NATIVE_CALLBACK_TESTING)
     if (const int injected = failAtStage(5, -105); injected != 0) return injected;
@@ -1047,6 +1139,12 @@ int HardwareDecoder::DecodeOwned(
                 }
             }
             droppedIncomingForKeyframe = true;
+            // Ask the peer for the keyframe now and again every second while it is missing: the
+            // dropped frames are reported as success otherwise, and a RustDesk host that never gets
+            // the request keeps the picture frozen until it sends a keyframe on its own.
+            requestKeyframe = backpressure_.takeWaitKeyframeRefresh(static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now().time_since_epoch()).count()));
             std::lock_guard<std::mutex> telemetryLock(telemetryMutex_);
             waitDroppedTotal = SaturatingAdd(waitKeyframeDropCount_, 1);
         } else {
@@ -1112,8 +1210,13 @@ int HardwareDecoder::DecodeOwned(
                         size,
                         static_cast<unsigned long long>(timestamp));
         }
+        if (requestKeyframe) {
+            OH_LOG_WARN(LOG_APP,
+                        "[Decoder] wait-keyframe asking peer for keyframe drops=%{public}llu",
+                        static_cast<unsigned long long>(waitDroppedTotal));
+        }
         ownedAdmission = HardwareDecodeAdmission::Backpressure;
-        return 0;
+        return requestKeyframe ? kDecodeKeyframeRequired : 0;
     }
     if (droppedIncomingForCapacity) {
         if (droppedTotal <= 16 || droppedTotal % 60 == 0) {
@@ -1207,7 +1310,7 @@ void HardwareDecoder::recordOutputLatency(int64_t timestamp) {
     }
 }
 
-void HardwareDecoder::drainInputBuffers() {
+void HardwareDecoder::drainInputBuffers(Render::DecoderInputTruncationRun& truncation) {
     // This function is owned by inputLoop(). In particular, no codec IPC is
     // allowed to run on the Harmony codec callback thread or the GL thread.
     auto enterRecovery = [this](const char* operation, uint32_t index, int32_t error) {
@@ -1226,13 +1329,11 @@ void HardwareDecoder::drainInputBuffers() {
                     index,
                     static_cast<unsigned long long>(failures),
                     droppedQueued);
-        if (codecType_ == CodecType::H264 || codecType_ == CodecType::H265) {
-            // The failed index has unknown platform ownership. Do not submit it
-            // a second time. Recreate the codec at the next keyframe instead.
-            errorCallbackGate_.Invoke(
-                DecoderError::INPUT_FAILED,
-                std::string("OH_VideoDecoder_PushInputBuffer failed: ") + operation);
-        }
+        // The failed index has unknown platform ownership. Recreate the codec
+        // at the next keyframe through the current owner's recovery callback.
+        errorCallbackGate_.Invoke(
+            DecoderError::INPUT_FAILED,
+            std::string("OH_VideoDecoder_PushInputBuffer failed: ") + operation);
     };
     while (true) {
         if (inputThreadStop_.load(std::memory_order_acquire)) {
@@ -1310,8 +1411,12 @@ void HardwareDecoder::drainInputBuffers() {
                         static_cast<unsigned long long>(recoveryCount));
             const OH_AVErrCode recycleRet = ReturnEmptyInputBuffer(
                 decoder, input.index, input.buffer, frame.timestamp);
+            const bool repeatedTruncation = truncation.RecordTruncation();
             if (recycleRet != AV_ERR_OK) {
                 enterRecovery("truncated-input-recycle", input.index, recycleRet);
+            } else if (repeatedTruncation) {
+                errorCallbackGate_.Invoke(DecoderError::INPUT_FAILED,
+                    "decoder input buffer too small for three consecutive access units");
             }
             delete[] frame.data;
             continue;
@@ -1362,6 +1467,7 @@ void HardwareDecoder::drainInputBuffers() {
             delete[] frame.data;
             return;
         } else {
+            truncation.RecordAcceptedInput();
             inputPushFailureCount_.store(0, std::memory_order_release);
             uint64_t count = 0;
             {
@@ -1386,6 +1492,7 @@ void HardwareDecoder::drainInputBuffers() {
 void HardwareDecoder::inputLoop() {
     DecoderThreadQosScope qos;
     OH_LOG_INFO(LOG_APP, "[Decoder] input thread started");
+    Render::DecoderInputTruncationRun truncation;
     while (!inputThreadStop_.load(std::memory_order_acquire)) {
         std::unique_lock<std::mutex> lk(mutex_);
         inputCv_.wait_for(lk, std::chrono::milliseconds(50), [this]() {
@@ -1396,7 +1503,7 @@ void HardwareDecoder::inputLoop() {
             break;
         }
         lk.unlock();
-        drainInputBuffers();
+        drainInputBuffers(truncation);
     }
     {
         std::lock_guard<std::mutex> lk(inputThreadMutex_);
@@ -1419,7 +1526,8 @@ bool HardwareDecoder::waitForRenderRequest(bool& hasNewFrame,
                                            uint64_t& frameSequence) {
     std::unique_lock<std::mutex> lk(mutex_);
     for (;;) {
-        if (renderThreadStop_.load() || !initialized_) {
+        if (renderThreadStop_.load() || !initialized_ ||
+            presentationPaused_.load(std::memory_order_acquire)) {
             return false;
         }
         const auto now = std::chrono::steady_clock::now();
@@ -1482,7 +1590,25 @@ void HardwareDecoder::handleOutputBuffer(uint32_t /*index*/) {
         return;
     }
 
-    makeCurrentCallbackGate_.Invoke();
+    bool current = false;
+    makeCurrentCallbackGate_.Invoke(current);
+    if (!current) {
+        if (!hasNewFrame && !hasPendingSurfaceUpdate) { return; }
+        bool requestRecovery = false;
+        {
+            std::lock_guard<std::mutex> lk(mutex_);
+            ++consecutiveSurfaceUpdateFailures_;
+            requestRecovery = Render::ShouldRequestNativeImageRecovery(consecutiveSurfaceUpdateFailures_) &&
+                !surfaceRecoveryBlocked_.exchange(true, std::memory_order_acq_rel);
+            surfaceUpdatePending_ = !requestRecovery;
+            surfaceRetryAt_ = requestRecovery ? std::chrono::steady_clock::time_point::min() :
+                std::chrono::steady_clock::now() + std::chrono::milliseconds(20);
+        }
+        if (requestRecovery) {
+            errorCallbackGate_.Invoke(DecoderError::OUTPUT_FAILED, "decoder EGL binding repeatedly failed");
+        }
+        return;
+    }
 
     if (!nativeImageContextAttached_) {
         int32_t attachRet = OH_NativeImage_AttachContext(nativeImage_, textureId_);
@@ -1630,6 +1756,7 @@ void HardwareDecoder::handleOutputBuffer(uint32_t /*index*/) {
                 Render::NativeImageUpdateRetryDelayMs(retryCount)));
         }
         if (updated) {
+            retainedPicture_ = streamPicture_.load(std::memory_order_acquire);
             surfaceImageReady_ = true;
             // This runs on the existing GL owner thread, after a successful
             // UpdateSurfaceImage. AtTime scheduling is a separate timestamp.
@@ -1767,7 +1894,7 @@ void HardwareDecoder::handleOutputBuffer(uint32_t /*index*/) {
         return;
     }
     // 通知渲染器: 纹理就绪
-    frameCallbackGate_.Invoke(textureId_, width_, height_, textureTransform_,
+    frameCallbackGate_.Invoke(textureId_, retainedPicture_.width, retainedPicture_.height, textureTransform_,
                               std::atomic_load(&phoneRetainedFrame_));
     uint64_t count = 0;
     {
@@ -1779,8 +1906,8 @@ void HardwareDecoder::handleOutputBuffer(uint32_t /*index*/) {
                     "[Decoder] output frame #%{public}llu texture=%{public}u size=%{public}dx%{public}d drops=%{public}llu waitDrops=%{public}llu trunc=%{public}llu renderFail=%{public}llu updateFail=%{public}llu",
                     static_cast<unsigned long long>(count),
                     textureId_,
-                    width_,
-                    height_,
+                    retainedPicture_.width,
+                    retainedPicture_.height,
                     static_cast<unsigned long long>(inputDropCount_.load()),
                     static_cast<unsigned long long>(waitKeyframeDropCount_.load()),
                     static_cast<unsigned long long>(inputTruncatedCount_.load()),
@@ -1963,10 +2090,65 @@ bool HardwareDecoder::stopRenderThread() {
     return true;
 }
 
+void HardwareDecoder::PausePresentation() {
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        presentationPaused_.store(true, std::memory_order_release);
+    }
+    frameAvailableCv_.notify_all();
+    if (!renderThread_.joinable() || std::this_thread::get_id() == renderThread_.get_id()) {
+        return;
+    }
+    std::unique_lock<std::mutex> lock(mutex_);
+    presentationPauseCv_.wait_for(lock, std::chrono::milliseconds(200), [this]() {
+        return presentationPauseAck_ ||
+            renderThreadStop_.load(std::memory_order_acquire) ||
+            renderThreadExited_.load(std::memory_order_acquire);
+    });
+}
+
+bool HardwareDecoder::OutputStalled() {
+    if (presentationPaused_.load(std::memory_order_acquire)) {
+        outputStall_.reset();
+        return false;
+    }
+    const auto nowMs = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count());
+    return outputStall_.observe(inputPushCount_.load(std::memory_order_acquire),
+                                RenderedOutputCount(), nowMs);
+}
+
+void HardwareDecoder::ResumePresentation() {
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        presentationPaused_.store(false, std::memory_order_release);
+        presentationPauseAck_ = false;
+    }
+    frameAvailableCv_.notify_all();
+}
+
 void HardwareDecoder::renderLoop() {
     DecoderThreadQosScope qos;
+    renderThreadExited_.store(false, std::memory_order_release);
     OH_LOG_INFO(LOG_APP, "[Decoder] render thread started");
     while (!renderThreadStop_.load()) {
+        if (presentationPaused_.load(std::memory_order_acquire)) {
+            if (nativeImageContextAttached_ && nativeImage_ != nullptr) {
+                (void)OH_NativeImage_DetachContext(nativeImage_);
+                nativeImageContextAttached_ = false;
+            }
+            releaseCurrentCallbackGate_.Invoke();
+            std::unique_lock<std::mutex> lock(mutex_);
+            presentationPauseAck_ = true;
+            presentationPauseCv_.notify_all();
+            frameAvailableCv_.wait(lock, [this]() {
+                return renderThreadStop_.load(std::memory_order_acquire) ||
+                    !presentationPaused_.load(std::memory_order_acquire);
+            });
+            presentationPauseAck_ = false;
+            continue;
+        }
         if (surfaceRecoveryBlocked_.load(std::memory_order_acquire)) {
             std::unique_lock<std::mutex> lock(mutex_);
             frameAvailableCv_.wait(lock, [this]() {
@@ -1985,6 +2167,11 @@ void HardwareDecoder::renderLoop() {
     }
     releaseCurrentCallbackGate_.Invoke();
     nativeImageContextAttached_ = false;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        renderThreadExited_.store(true, std::memory_order_release);
+    }
+    presentationPauseCv_.notify_all();
     {
         std::lock_guard<std::mutex> lock(renderThreadMutex_);
         renderThreadDone_ = true;
@@ -2042,25 +2229,38 @@ void HardwareDecoder::RequestRedraw() {
 void HardwareDecoder::Flush() {
     Render::ClearPhoneFrameTracker(phoneFrameTracker_);
     std::atomic_store(&phoneRetainedFrame_, Render::PhoneDecodedFramePtr());
-    const bool restartInput = inputThread_.joinable() &&
+    bool restartInput = inputThread_.joinable() &&
         !inputThreadStop_.load(std::memory_order_acquire);
     if (restartInput && !stopInputThread()) {
         waitForInputThreadForDeferredDestroy();
     }
+    OH_AVErrCode result = AV_ERR_OK;
     if (initialized_ && decoder_) {
         OH_LOG_INFO(LOG_APP, "[Decoder] Flush");
-        OH_VideoDecoder_Flush(decoder_);
-        std::lock_guard<std::mutex> lk(mutex_);
-        clearInputQueueLocked();
-        pendingInputBuffers_.clear();
-        backpressure_.reset();
-        redrawRequested_ = false;
-        surfaceUpdatePending_ = false;
-        frameConsumeCount_ = frameAvailableCount_;
-        surfaceRetryAt_ = std::chrono::steady_clock::time_point::min();
-        consecutiveSurfaceUpdateFailures_ = 0;
+        result = OH_VideoDecoder_Flush(decoder_);
+        if (result == AV_ERR_OK) {
+            {
+                std::lock_guard<std::mutex> lk(mutex_);
+                clearInputQueueLocked();
+                pendingInputBuffers_.clear();
+                backpressure_.reset();
+                redrawRequested_ = false;
+                surfaceUpdatePending_ = false;
+                frameConsumeCount_ = frameAvailableCount_;
+                surfaceRetryAt_ = std::chrono::steady_clock::time_point::min();
+                consecutiveSurfaceUpdateFailures_ = 0;
+            }
+            ResetTelemetryCounters();
+            // Start may synchronously deliver new indexes. All invalidated
+            // indexes have already been removed, and mutex_ is unlocked.
+            result = OH_VideoDecoder_Start(decoder_);
+            if (result != AV_ERR_OK) { restartInput = false; }
+        }
     }
-    ResetTelemetryCounters();
+    if (result != AV_ERR_OK) {
+        errorCallbackGate_.Invoke(DecoderError::INPUT_FAILED,
+            "decoder flush or restart failed: " + std::to_string(result));
+    }
     if (restartInput && initialized_ && !renderThreadStop_.load(std::memory_order_acquire)) {
         startInputThread();
     }
@@ -2230,10 +2430,14 @@ void HardwareDecoder::Destroy() {
         decoder_ = nullptr;
         nativeImage_ = nullptr;
         if (textureId_ != 0) {
-            makeCurrentCallbackGate_.Invoke();
-            glDeleteTextures(1, &textureId_);
+            bool current = false;
+            makeCurrentCallbackGate_.Invoke(current);
+            if (textureContext_ != EGL_NO_CONTEXT && eglGetCurrentContext() == textureContext_) {
+                glDeleteTextures(1, &textureId_);
+            }
+            if (current) { releaseCurrentCallbackGate_.Invoke(); }
             textureId_ = 0;
-            releaseCurrentCallbackGate_.Invoke();
+            textureContext_ = EGL_NO_CONTEXT;
         }
         nativeWindow_ = nullptr;
         initialized_ = false;
@@ -2338,12 +2542,15 @@ namespace {
 struct SoftQueuedFrame {
     std::vector<uint8_t> data;
     VideoFrame frame;
+    bool preferNativeOutput = false;
 };
 
 struct DecoderContext {
     std::shared_ptr<HardwareDecoder> decoder;
     std::shared_ptr<SoftwareDecoder> softwareDecoder;
     bool useSoftware = false;
+    // Held under pipelineMutex. The renderer stays bound while waiting for the replacement codec.
+    bool av1Unavailable = false;
     // Explicitly set only for RustDesk sessions running in the PC layout.
     // Phone/Pad keep their released output scheduling and texture orientation.
     bool desktopSurfaceCompatibility = false;
@@ -2395,6 +2602,8 @@ struct DecoderContext {
     std::atomic<uint64_t> softDropped {0};
     std::atomic<uint64_t> softSkippedPresent {0};
     std::atomic<bool> recoveryRequested {false};
+    /** When a frame dropped while waiting for the recovery keyframe last asked the peer for one. */
+    std::atomic<uint64_t> recoveryRefreshAtMs {0};
     std::atomic<uint32_t> recoveryAttempts {0};
     std::atomic<bool> recoveryTerminal {false};
     // 0 = no deferred destroy, 1 = waiting for a prior pipeline transition,
@@ -2648,6 +2857,7 @@ void StartSoftwareWorkerIfNeeded(DecoderContext* ctx) {
     const DecoderSessionIdentity owner = ctx->owner;
     ctx->softThread = std::thread([ctx, owner]() {
         OH_LOG_INFO(LOG_APP, "[Decoder] software decode worker started");
+        Render::SoftwareDecodeOutputPolicy outputPolicy;
         while (true) {
             SoftQueuedFrame item;
             size_t queueLeft = 0;
@@ -2693,9 +2903,12 @@ void StartSoftwareWorkerIfNeeded(DecoderContext* ctx) {
             if (!presentOutput) {
                 skippedPresent = ctx->softSkippedPresent.fetch_add(1, std::memory_order_acq_rel) + 1;
             }
+            const bool nativeOutput = outputPolicy.allowNative1080p(item.preferNativeOutput, queueLeft,
+                Render::SoftwareDecodeOutputPolicy::Clock::now());
             const int ret = ctx->softwareDecoder->Decode(item.frame.data, item.frame.size,
                                                          item.frame.timestamp, item.frame.isKeyFrame,
-                                                         presentOutput, item.frame.phonePresentation);
+                                                         presentOutput, item.frame.phonePresentation,
+                                                         nativeOutput);
             const uint64_t decoded = ctx->softDecoded.fetch_add(1) + 1;
             const bool skippedLogDue = !presentOutput &&
                 (skippedPresent <= 8 || skippedPresent % 120 == 0);
@@ -2721,7 +2934,7 @@ void StartSoftwareWorkerIfNeeded(DecoderContext* ctx) {
     });
 }
 
-int QueueSoftwareFrame(DecoderContext* ctx, const VideoFrame& frame) {
+int QueueSoftwareFrame(DecoderContext* ctx, const VideoFrame& frame, bool preferNativeOutput) {
     if (!ctx || !ctx->softwareDecoder || !ctx->softwareDecoder->IsInitialized() || !frame.data || frame.size == 0) {
         return -1;
     }
@@ -2733,6 +2946,7 @@ int QueueSoftwareFrame(DecoderContext* ctx, const VideoFrame& frame) {
     item.frame = frame;
     item.frame.data = nullptr;
     item.frame.size = item.data.size();
+    item.preferNativeOutput = preferNativeOutput;
 
     size_t queueSize = 0;
     uint64_t dropped = 0;
@@ -2840,8 +3054,9 @@ bool ConfigurePipeline(const std::shared_ptr<DecoderContext>& ctx,
         ctx->softwareDecoder->SetFrameCallback(
             [owner, weakContext, rendererHandle, phoneDecoderGeneration, phoneRendererGeneration](
                 const uint8_t* data, size_t size, int width, int height, int stride,
-                const Render::PhoneDecodedFramePtr& phoneFrame) {
-            const int result = RendererNapi::RenderRawBgraActive(owner, data, size, width, height, stride);
+                const Render::PhoneDecodedFramePtr& phoneFrame, Render::PresentationGeometrySize decodedSize) {
+            const int result = RendererNapi::RenderRawBgraActive(
+                owner, data, size, width, height, stride, decodedSize);
             if (phoneFrame && result == static_cast<int>(RdpPresentResult::Presented) &&
                 phoneRendererGeneration != 0) {
                 if (const auto context = weakContext.lock()) {
@@ -2927,8 +3142,8 @@ bool ConfigurePipeline(const std::shared_ptr<DecoderContext>& ctx,
             }
         }
     });
-    ctx->decoder->SetMakeCurrentCallback([rendererHandle, owner]() {
-        RendererNapi::MakeCurrent(rendererHandle, owner);
+    ctx->decoder->SetMakeCurrentCallback([rendererHandle, owner](bool& current) {
+        current = RendererNapi::MakeCurrent(rendererHandle, owner);
     });
     ctx->decoder->SetReleaseCurrentCallback([rendererHandle, owner]() {
         RendererNapi::ReleaseCurrent(rendererHandle, owner);
@@ -2940,7 +3155,7 @@ bool ConfigurePipeline(const std::shared_ptr<DecoderContext>& ctx,
             const Render::NativeImageTransform& textureTransform,
             const Render::PhoneDecodedFramePtr& phoneFrame) {
             const RdpPresentMetrics present = RendererNapi::PresentNative(
-                rendererHandle, owner, textureId, textureTransform);
+                rendererHandle, owner, textureId, textureTransform, {width, height}, rendererGeneration);
             if (!present.presented() || present.generation != rendererGeneration) {
                 return;
             }
@@ -2982,9 +3197,11 @@ bool ConfigurePipeline(const std::shared_ptr<DecoderContext>& ctx,
     return true;
 }
 
-bool RecreateDecoderForFrame(const std::shared_ptr<DecoderContext>& ctx, const VideoFrame& frame) {
+enum class DecoderRecreationResult { Ready, Failed, Av1Unavailable };
+
+DecoderRecreationResult RecreateDecoderForFrame(const std::shared_ptr<DecoderContext>& ctx, const VideoFrame& frame) {
     if (!ctx || frame.width <= 0 || frame.height <= 0) {
-        return false;
+        return DecoderRecreationResult::Failed;
     }
 
     const DecoderSessionIdentity owner = ctx->owner;
@@ -3005,7 +3222,7 @@ bool RecreateDecoderForFrame(const std::shared_ptr<DecoderContext>& ctx, const V
         if (!StopHardwarePipeline(ctx->decoder, true)) {
             OH_LOG_ERROR(LOG_APP,
                          "[Decoder] recovery cannot stop previous hardware pipeline");
-            return false;
+            return DecoderRecreationResult::Failed;
         }
         ctx->decoder->Destroy();
         ctx->decoder.reset();
@@ -3019,7 +3236,7 @@ bool RecreateDecoderForFrame(const std::shared_ptr<DecoderContext>& ctx, const V
     auto decoder = std::shared_ptr<HardwareDecoder>(new HardwareDecoder());
     if (!decoder->SetCallbackIdentity(ctx->registryHandle, owner,
                                       ctx->decoderGeneration)) {
-        return false;
+        return DecoderRecreationResult::Failed;
     }
     // Publish the strong decoder reference before Init registers platform
     // callbacks. The callback admission helper accepts the current decoder
@@ -3049,12 +3266,12 @@ bool RecreateDecoderForFrame(const std::shared_ptr<DecoderContext>& ctx, const V
         if (!ConfigurePipeline(ctx)) {
             ctx->decoder->Destroy();
             ctx->decoder.reset();
-            return false;
+            return DecoderRecreationResult::Failed;
         }
         OH_LOG_INFO(LOG_APP,
                     "[Decoder] native pipeline recreated with hardware codec=%{public}s size=%{public}dx%{public}d",
                     SoftwareDecoder::CodecName(frame.codec), frame.width, frame.height);
-        return true;
+        return DecoderRecreationResult::Ready;
     }
 
     // Init registered a platform callback context even when codec creation or
@@ -3076,32 +3293,40 @@ bool RecreateDecoderForFrame(const std::shared_ptr<DecoderContext>& ctx, const V
                 ctx->softwareDecoder->Destroy();
                 ctx->softwareDecoder.reset();
                 ctx->useSoftware = false;
-                return false;
+                return DecoderRecreationResult::Failed;
             }
             OH_LOG_INFO(LOG_APP,
                         "[Decoder] native pipeline recreated with software codec=%{public}s size=%{public}dx%{public}d hw=%{public}d",
                         SoftwareDecoder::CodecName(frame.codec), frame.width, frame.height, result);
-            return true;
+            return DecoderRecreationResult::Ready;
         }
         OH_LOG_ERROR(LOG_APP,
                      "[Decoder] native pipeline recreate failed codec=%{public}s hw=%{public}d soft=%{public}d",
                      SoftwareDecoder::CodecName(frame.codec), result, softResult);
-        return false;
+        return DecoderRecreationResult::Failed;
     }
 
     OH_LOG_ERROR(LOG_APP,
                  "[Decoder] native pipeline recreate failed codec=%{public}s hw=%{public}d soft=unsupported",
                  SoftwareDecoder::CodecName(frame.codec), result);
-    return false;
+    if (frame.codec == CodecType::AV1 &&
+        (result == HardwareDecoder::kInitCreateFailed || result == HardwareDecoder::kInitConfigureFailed)) {
+        return DecoderRecreationResult::Av1Unavailable;
+    }
+    return DecoderRecreationResult::Failed;
 }
 
 int DecodeNativeLocked(const std::shared_ptr<DecoderContext>& ctx, const VideoFrame& frame,
                        std::unique_lock<std::mutex>& pipelineLock,
-                       HardwareDecodeAdmission* ownedHardwareAdmission = nullptr) {
+                       HardwareDecodeAdmission* ownedHardwareAdmission,
+                       bool preferNativeSoftwareOutput, bool allowAv1Fallback) {
     if (!ctx || !ctx->videoPipelineAttached ||
         ctx->pipelineTransitioning.load(std::memory_order_acquire)) {
         OH_LOG_WARN(LOG_APP, "[Decoder] native decode skipped: video pipeline detached");
         return -1;
+    }
+    if (allowAv1Fallback && ctx->av1Unavailable && frame.codec == CodecType::AV1) {
+        return DecoderNapi::kDecodeAv1Unavailable;
     }
     if (frame.codec != CodecType::H264 && frame.codec != CodecType::H265 &&
         frame.codec != CodecType::VP8 && frame.codec != CodecType::VP9 &&
@@ -3120,6 +3345,20 @@ int DecodeNativeLocked(const std::shared_ptr<DecoderContext>& ctx, const VideoFr
                             "[Decoder] recovery waiting keyframe software drop total=%{public}llu",
                             static_cast<unsigned long long>(dropped));
             }
+        }
+        // Nothing else asks the peer for that keyframe; without it the picture stays frozen until the
+        // host sends one by itself. Ask now and then once per refresh interval while still waiting.
+        const uint64_t nowMs = static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now().time_since_epoch()).count());
+        uint64_t previous = ctx->recoveryRefreshAtMs.load(std::memory_order_acquire);
+        if ((previous == 0 || nowMs < previous ||
+             nowMs - previous >= Render::kWaitKeyframeRefreshIntervalMs) &&
+            ctx->recoveryRefreshAtMs.compare_exchange_strong(
+                previous, nowMs, std::memory_order_acq_rel, std::memory_order_acquire)) {
+            OH_LOG_WARN(LOG_APP, "[Decoder] recovery waiting keyframe: asking peer for keyframe");
+            return ctx->useSoftware ? DecoderNapi::kDecodeSoftwareKeyframeRequired :
+                DecoderNapi::kDecodeHardwareKeyframeRequired;
         }
         return 0;
     }
@@ -3151,8 +3390,9 @@ int DecodeNativeLocked(const std::shared_ptr<DecoderContext>& ctx, const VideoFr
         ctx->videoPipelineAttached.store(false, std::memory_order_release);
         ctx->pipelineTransitioning.store(true, std::memory_order_release);
         pipelineLock.unlock();
-        const bool recreated = RecreateDecoderForFrame(ctx, frame);
+        const auto recreation = RecreateDecoderForFrame(ctx, frame);
         pipelineLock.lock();
+        const bool recreated = recreation == DecoderRecreationResult::Ready;
         if (recreated && ctx->decoder) {
             // A platform update may arrive while recreation owns the decoder
             // outside pipelineMutex. Reapply the latest atomic value before
@@ -3163,6 +3403,11 @@ int DecodeNativeLocked(const std::shared_ptr<DecoderContext>& ctx, const VideoFr
         }
         ctx->pipelineTransitioning.store(false, std::memory_order_release);
         ctx->pipelineTransitionCv.notify_all();
+        if (allowAv1Fallback && recreation == DecoderRecreationResult::Av1Unavailable) {
+            ctx->av1Unavailable = true;
+            ctx->videoPipelineAttached.store(true, std::memory_order_release);
+            return DecoderNapi::kDecodeAv1Unavailable;
+        }
         if (!recreated) {
             ctx->recoveryRequested.store(false, std::memory_order_release);
             ctx->recoveryTerminal.store(true, std::memory_order_release);
@@ -3187,7 +3432,9 @@ int DecodeNativeLocked(const std::shared_ptr<DecoderContext>& ctx, const VideoFr
         Render::ShouldRecreateDecoderForFrameGeometry(
             ctx->width, ctx->height,
             frame.width, frame.height);
-    if (frame.codec != currentCodec || frameGeometryChanged) {
+    const bool awaitingFallback = allowAv1Fallback && ctx->av1Unavailable &&
+        !ctx->decoder && !ctx->softwareDecoder;
+    if (frame.codec != currentCodec || frameGeometryChanged || awaitingFallback) {
         OH_LOG_WARN(LOG_APP,
                     "[Decoder] native pipeline change: decoderCodec=%{public}d frameCodec=%{public}d oldSize=%{public}dx%{public}d frameSize=%{public}dx%{public}d bytes=%{public}zu key=%{public}s geometryChanged=%{public}s",
                     static_cast<int>(currentCodec), static_cast<int>(frame.codec),
@@ -3200,14 +3447,20 @@ int DecodeNativeLocked(const std::shared_ptr<DecoderContext>& ctx, const VideoFr
         ctx->videoPipelineAttached.store(false, std::memory_order_release);
         ctx->pipelineTransitioning.store(true, std::memory_order_release);
         pipelineLock.unlock();
-        const bool recreated = RecreateDecoderForFrame(ctx, frame);
+        const auto recreation = RecreateDecoderForFrame(ctx, frame);
         pipelineLock.lock();
+        const bool recreated = recreation == DecoderRecreationResult::Ready;
         if (recreated && ctx->decoder) {
             ctx->decoder->SetNativeImagePresentationMode(
                 ctx->presentationMode.load(std::memory_order_acquire));
         }
         ctx->pipelineTransitioning.store(false, std::memory_order_release);
         ctx->pipelineTransitionCv.notify_all();
+        if (allowAv1Fallback && recreation == DecoderRecreationResult::Av1Unavailable) {
+            ctx->av1Unavailable = true;
+            ctx->videoPipelineAttached.store(true, std::memory_order_release);
+            return DecoderNapi::kDecodeAv1Unavailable;
+        }
         if (!recreated) {
             return -3;
         }
@@ -3227,7 +3480,7 @@ int DecodeNativeLocked(const std::shared_ptr<DecoderContext>& ctx, const VideoFr
         // Queueing is not a sink write. The software worker's renderer
         // callback validates and leases the exact owner before presentation;
         // no owner gate is acquired while pipelineMutex is held here.
-        return QueueSoftwareFrame(ctx.get(), frame);
+        return QueueSoftwareFrame(ctx.get(), frame, preferNativeSoftwareOutput);
     }
     if (!ctx->decoder || !ctx->decoder->IsInitialized()) {
         OH_LOG_WARN(LOG_APP, "[Decoder] native decode skipped: decoder not ready");
@@ -3254,9 +3507,37 @@ struct OwnedDecodeOutcome final {
         DecoderNapi::OwnedSubmitStatus::Stale;
 };
 
+// pipelineMutex must be held. Arms a rebuild from the next keyframe when the
+// codec has silently stopped producing pictures; true means ask for one now.
+bool RecoverStalledOutputLocked(DecoderContext& ctx) {
+    if (!ctx.decoder) {
+        return false;
+    }
+    if (ctx.recoveryAttempts.load(std::memory_order_acquire) != 0U &&
+        ctx.decoder->RenderedOutputCount() >= Render::kDecoderRecoveryProvenOutputs) {
+        ctx.recoveryAttempts.store(0, std::memory_order_release);
+        ctx.recoveryTerminal.store(false, std::memory_order_release);
+    }
+    if (!ctx.decoder->OutputStalled()) {
+        return false;
+    }
+    const bool allowed = Render::CanStartDecoderRecovery(
+        ctx.recoveryAttempts.load(std::memory_order_acquire),
+        ctx.recoveryTerminal.load(std::memory_order_acquire));
+    OH_LOG_WARN(LOG_APP,
+                "[Decoder] output stalled while input continues; rebuild=%{public}s",
+                allowed ? "yes" : "no");
+    if (!allowed) {
+        return false;
+    }
+    ctx.recoveryRequested.store(true, std::memory_order_release);
+    return true;
+}
+
 OwnedDecodeOutcome DecodeNativeForOwnerOutcome(
     int64_t handle, const DecoderSessionIdentity& owner,
-    const VideoFrame& frame, uint64_t expectedDecoderGeneration = 0U) {
+    const VideoFrame& frame, uint64_t expectedDecoderGeneration = 0U,
+    bool preferNativeSoftwareOutput = false, bool allowAv1Fallback = false) {
     if (!owner.valid()) {
         return {};
     }
@@ -3286,30 +3567,28 @@ OwnedDecodeOutcome DecodeNativeForOwnerOutcome(
     // decoder transition that is waiting for a worker callback.
     sinkLease = {};
 
-    // The RustDesk stream callback is a transport-facing path. A decoder
-    // transition may take the same mutex while stopping/recreating workers;
-    // waiting here would turn that transition into a network receive stall.
-    // Keep its legacy immediate try-lock behavior.
+    // Both the RustDesk stream callback and Moonlight enter here from a
+    // transport-facing thread. A decoder transition may take the same mutex
+    // while stopping/recreating workers; waiting for it would turn that
+    // transition into a network receive stall.
     //
-    // Moonlight also enters through this helper, but supplies an exact decoder
-    // generation. Codec input/output callbacks briefly take pipelineMutex to
-    // prove that generation. Dropping a HEVC access unit merely because it
-    // arrived during that tiny callback window breaks the reference chain and
-    // produces a visible hitch. Give only this exact-owned path a 1 ms bounded
-    // retry window. A real bind/recovery transition still exceeds the budget
-    // and returns backpressure without stalling the receive thread.
+    // Codec input/output callbacks and telemetry reads briefly take
+    // pipelineMutex too. Dropping an inter frame merely because it arrived
+    // during that tiny window breaks the reference chain: on 2026-12-09 a
+    // single RustDesk P-frame dropped here froze a Pad session for minutes
+    // because the host sends an IDR only on request. Give every path a 1 ms
+    // bounded retry window. A real bind/recovery transition still exceeds
+    // the budget and returns backpressure without stalling the receive thread.
     std::unique_lock<std::mutex> pipelineLock(
         decoderLease->pipelineMutex, std::defer_lock);
-    if (expectedDecoderGeneration != 0U) {
-        constexpr auto kOwnedFrameLockBudget = std::chrono::microseconds(1000);
+    {
+        constexpr auto kFrameLockBudget = std::chrono::microseconds(1000);
         const auto deadline = std::chrono::steady_clock::now() +
-            kOwnedFrameLockBudget;
+            kFrameLockBudget;
         while (!pipelineLock.try_lock() &&
                std::chrono::steady_clock::now() < deadline) {
             std::this_thread::yield();
         }
-    } else {
-        (void)pipelineLock.try_lock();
     }
     if (!pipelineLock.owns_lock()) {
         OH_LOG_DEBUG(LOG_APP,
@@ -3339,10 +3618,14 @@ OwnedDecodeOutcome DecodeNativeForOwnerOutcome(
     HardwareDecodeAdmission hardwareAdmission = HardwareDecodeAdmission::Failed;
     const int result = DecodeNativeLocked(
         decoderLease.shared(), frame, pipelineLock,
-        expectedDecoderGeneration != 0U ? &hardwareAdmission : nullptr);
+        expectedDecoderGeneration != 0U ? &hardwareAdmission : nullptr,
+        preferNativeSoftwareOutput, allowAv1Fallback);
     if (expectedDecoderGeneration != 0U && !decoderLease->useSoftware) {
         switch (hardwareAdmission) {
             case HardwareDecodeAdmission::Queued:
+                if (RecoverStalledOutputLocked(*decoderLease.shared())) {
+                    return {result, DecoderNapi::OwnedSubmitStatus::NeedKeyframe};
+                }
                 return {result, DecoderNapi::OwnedSubmitStatus::Accepted};
             case HardwareDecodeAdmission::Backpressure:
                 return {result, DecoderNapi::OwnedSubmitStatus::Backpressure};
@@ -3630,14 +3913,14 @@ void DestroyCallbackTestDecoder(
  * NAPI: initDecoder(width: number, height: number, codec: number,
  *                   rendererHandle?: number,
  *                   desktopSurfaceCompatibility?: boolean,
- *                   ownerSessionId?: number): number
+ *                   ownerSessionId?: number, rustDeskBootstrap?: boolean): number
  *
  * ownerSessionId names the picture session the decoder belongs to; required once several sessions are live (without
  * it the only live session is used, as before; a negative id fails closed).
  */
 napi_value NapiInitDecoder(napi_env env, napi_callback_info info) {
-    size_t argc = 6;
-    napi_value args[6] = {nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
+    size_t argc = 7;
+    napi_value args[7] = {};
     napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
 
     int32_t width, height, codecInt;
@@ -3661,6 +3944,25 @@ napi_value NapiInitDecoder(napi_env env, napi_callback_info info) {
     }
 
     CodecType codec = static_cast<CodecType>(codecInt);
+    bool rustDeskBootstrap = false;
+    if (argc >= 7 && args[6] != nullptr) {
+        napi_get_value_bool(env, args[6], &rustDeskBootstrap);
+    }
+    if (rustDeskBootstrap) {
+        // Use a compatible placeholder for a saved AV1 preference. An AV1
+        // decoder is created for the actual keyframe and its actual dimensions.
+        const uint32_t mask = HardwareDecoder::RustDeskDecoderMask();
+        if (codecInt < 0 || codecInt >= static_cast<int>(CodecType::AV1) ||
+            (mask & (1u << codecInt)) == 0) {
+            for (const auto candidate : {CodecType::H264, CodecType::VP9, CodecType::VP8,
+                                         CodecType::H265, CodecType::AV1}) {
+                if (mask & (1u << static_cast<unsigned>(candidate))) {
+                    codec = candidate;
+                    break;
+                }
+            }
+        }
+    }
 
     // Register the opaque context before starting OH_AVCodec so every
     // callback can resolve token -> owner/generation -> strong decoder lease.
@@ -4093,7 +4395,8 @@ bool DecoderNapi::IsActiveDisplayFrame(const DecoderSessionIdentity& owner,
 }
 
 int DecoderNapi::DecodeActiveNative(const DecoderSessionIdentity& owner,
-                                    const VideoFrame& frame) {
+                                    const VideoFrame& frame, bool preferNativeSoftwareOutput,
+                                    bool allowAv1Fallback) {
     int activeDisplay = -1;
     int64_t handle = 0;
     {
@@ -4112,7 +4415,8 @@ int DecoderNapi::DecodeActiveNative(const DecoderSessionIdentity& owner,
         OH_LOG_WARN(LOG_APP, "[Decoder] native decode skipped: no active video pipeline");
         return -1;
     }
-    return DecodeNativeForOwner(handle, owner, frame);
+    return DecodeNativeForOwnerOutcome(handle, owner, frame, 0U, preferNativeSoftwareOutput,
+                                       allowAv1Fallback).legacy;
 }
 
 DecoderNapi::OwnedSubmitStatus DecoderNapi::DecodeOwnedNative(
@@ -4575,8 +4879,8 @@ OwnedDecoderCreationResult DecoderNapi::CreateOwnedAuxHardwareDecoder(
                 current->display, static_cast<int>(error), message.c_str());
         }
     });
-    decoder->SetMakeCurrentCallback([rendererHandle, owner]() {
-        RendererNapi::MakeCurrent(rendererHandle, owner);
+    decoder->SetMakeCurrentCallback([rendererHandle, owner](bool& current) {
+        current = RendererNapi::MakeCurrent(rendererHandle, owner);
     });
     decoder->SetReleaseCurrentCallback([rendererHandle, owner]() {
         RendererNapi::ReleaseCurrent(rendererHandle, owner);
@@ -4588,7 +4892,7 @@ OwnedDecoderCreationResult DecoderNapi::CreateOwnedAuxHardwareDecoder(
                             const Render::NativeImageTransform& textureTransform,
                             const Render::PhoneDecodedFramePtr& phoneFrame) {
             const RdpPresentMetrics present = RendererNapi::PresentNative(
-                rendererHandle, owner, textureId, textureTransform);
+                rendererHandle, owner, textureId, textureTransform, {width, height}, rendererGeneration);
             if (!present.presented() || present.generation != rendererGeneration) {
                 return;
             }
@@ -5198,6 +5502,31 @@ bool DecoderNapi::RequestDecoderRecovery(
                 alreadyRequested ? "coalesced" : "armed",
                 static_cast<long long>(decoderHandle),
                 static_cast<long long>(decoderLease->rendererHandle));
+    return true;
+}
+
+bool DecoderNapi::SetActivePresentationPaused(const DecoderSessionIdentity& owner, bool paused) {
+    auto sinkLease = Render::SharedSessionSinkOwnerLease().acquire(owner);
+    if (!sinkLease) {
+        return false;
+    }
+    DecoderHandleLease decoderLease;
+    {
+        std::lock_guard<std::mutex> ownerLock(g_activeDecoderOwnerMutex);
+        const ActiveDecoderSlot* slot = ActiveDecoderSlotLocked(owner);
+        if (slot == nullptr) {
+            return false;
+        }
+        decoderLease = g_decoderRegistry.acquire(slot->handle, owner);
+    }
+    if (!decoderLease || !decoderLease->decoder) {
+        return false;
+    }
+    if (paused) {
+        decoderLease->decoder->PausePresentation();
+    } else {
+        decoderLease->decoder->ResumePresentation();
+    }
     return true;
 }
 

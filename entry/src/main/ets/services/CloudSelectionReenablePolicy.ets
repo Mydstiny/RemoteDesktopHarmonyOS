@@ -44,6 +44,21 @@ export function cloudSelectionBarriersAfterAuthoritativePull(
   return result;
 }
 
+/**
+ * Barrier tables an automatic cloud-first pull can still advance. A barrier
+ * for a table the runtime selection does not admit (an optional schema that
+ * is not registered, or Moonlight held by its restore quarantine) stays
+ * durable and keeps that table fail-closed, but no automatic pull will ever
+ * include it; counting it would hold every other table's promotion forever.
+ */
+export function cloudSelectionActionableBarrierTables(
+  barriers: Record<string, string>,
+  runtimeAdmittedTables: string[]
+): string[] {
+  return Object.keys(barriers).filter((table: string): boolean =>
+    runtimeAdmittedTables.indexOf(table) >= 0);
+}
+
 export function cloudSelectionAfterLocalPromotion(
   phase: CloudSelectionReenablePhase
 ): CloudSelectionReenablePhase {

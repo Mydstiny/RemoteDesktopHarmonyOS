@@ -347,6 +347,10 @@ RDP_TEST_CASE(moonlight_secure_identity_matches_official_certificate_contract) {
                       &serial, X509_get0_serialNumber(certificate)),
                   1);
     RDP_ASSERT(serial != 0U);
+    // A host whose clock runs well behind ours must still see a valid certificate.
+    std::time_t laggingHostClock =
+        static_cast<std::time_t>(TEST_NOW_MS / 1000ULL) - 30 * 24 * 60 * 60;
+    RDP_ASSERT(X509_cmp_time(X509_get0_notBefore(certificate), &laggingHostClock) < 0);
     char commonName[64] {};
     RDP_ASSERT_EQ(X509_NAME_get_text_by_NID(
                       X509_get_subject_name(certificate), NID_commonName,

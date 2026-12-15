@@ -3,6 +3,15 @@
 #include "rdp/rdp_clipboard_publication_queue.h"
 #include "test_runner.h"
 #include <thread>
+
+namespace {
+void SubmitRequest(RdpClipboardState& state) {
+    const auto ticket = state.readyToSubmit().ticket;
+    RDP_ASSERT(state.beginSubmission(ticket));
+    RDP_ASSERT(state.finishSubmission(ticket, RdpClipboardFormatSubmission::Submitted));
+}
+} // namespace
+
 RDP_TEST_CASE(rdp_rich_offer_change_rejects_stale_responses) {
     RdpClipboardFormatQueue queue;queue.offer({1,{{RdpClipboardFormat::Html,901}}});
     const auto id=queue.request(1,RdpClipboardFormat::Html);RDP_ASSERT(id);
@@ -14,6 +23,7 @@ RDP_TEST_CASE(rdp_rich_release_inflight_preserves_lane_tombstone_and_progress) {
     RdpClipboardState lane;lane.formatList(false,false,false,true);const auto seq=lane.snapshot().sequence;
     RdpClipboardFormatQueue queue;queue.offer({seq,{{RdpClipboardFormat::Html,901},{RdpClipboardFormat::Rtf,902}}});
     const auto first=queue.request(seq,RdpClipboardFormat::Html);RDP_ASSERT(lane.requestRich(seq,901,first));
+    SubmitRequest(lane);
     RDP_ASSERT(queue.release(first));lane.cancelQueuedRichRequest(first);
     const auto second=queue.request(seq,RdpClipboardFormat::Rtf);RDP_ASSERT(lane.requestRich(seq,902,second));
     RDP_ASSERT_EQ(lane.pendingRequest().richRequestId,first);queue.response(first,true,nullptr,0);
@@ -25,6 +35,7 @@ RDP_TEST_CASE(rdp_rich_timeout_does_not_allow_untagged_response_reassignment) {
     RdpClipboardState lane;lane.formatList(false,false,false,true);const auto seq=lane.snapshot().sequence;
     RdpClipboardFormatQueue queue;queue.offer({seq,{{RdpClipboardFormat::Html,901}}});
     const auto old=queue.request(seq,RdpClipboardFormat::Html,now);lane.requestRich(seq,901,old);
+    SubmitRequest(lane);
     RDP_ASSERT(queue.result(old,now+std::chrono::seconds(16)).state=="timeout");
     const auto latest=queue.request(seq,RdpClipboardFormat::Html,now+std::chrono::seconds(16));lane.requestRich(seq,901,latest);
     RDP_ASSERT_EQ(lane.pendingRequest().richRequestId,old);lane.response(false,"");RDP_ASSERT_EQ(lane.pendingRequest().richRequestId,latest);
@@ -32,15 +43,22 @@ RDP_TEST_CASE(rdp_rich_timeout_does_not_allow_untagged_response_reassignment) {
 }
 RDP_TEST_CASE(rdp_rich_text_files_and_rich_share_exactly_one_lane) {
     RdpClipboardState lane;lane.formatList(true,false,false);const auto old=lane.pendingRequest().sequence;
+    SubmitRequest(lane);
     lane.formatList(true,true,false,true);const auto seq=lane.snapshot().sequence;
     RDP_ASSERT(lane.requestFiles(seq,800));RDP_ASSERT(lane.requestRich(seq,900,44));RDP_ASSERT_EQ(lane.pendingRequest().sequence,old);
     lane.response(true,"old text");RDP_ASSERT(lane.pendingRequest().files);
+    SubmitRequest(lane);
     lane.response(false,"");RDP_ASSERT_EQ(lane.pendingRequest().richRequestId,44U);
+    SubmitRequest(lane);
     lane.invalidate();lane.response(false,"");RDP_ASSERT_EQ(lane.pendingRequest().sequence,0U);
 }
-RDP_TEST_CASE(rdp_rich_failed_send_and_disable_drain_until_new_carrier) {
+RDP_TEST_CASE(rdp_rich_ambiguous_send_and_disable_drain_until_new_carrier) {
     RdpClipboardState lane;lane.formatList(false,false,false,true);auto seq=lane.snapshot().sequence;
-    lane.requestRich(seq,800,1);lane.requestFailed(seq);RDP_ASSERT_EQ(lane.pendingRequest().richRequestId,1U);
+    RDP_ASSERT(lane.requestRich(seq, 800, 1));
+    const auto ticket = lane.readyToSubmit().ticket;
+    RDP_ASSERT(lane.beginSubmission(ticket));
+    RDP_ASSERT(lane.finishSubmission(ticket, RdpClipboardFormatSubmission::PossiblySubmitted));
+    RDP_ASSERT_EQ(lane.waitingForResponse().richRequestId, 1U);
     lane.invalidate();RDP_ASSERT_EQ(lane.pendingRequest().richRequestId,1U);
     lane.invalidate(true);RDP_ASSERT_EQ(lane.pendingRequest().richRequestId,0U);
 }

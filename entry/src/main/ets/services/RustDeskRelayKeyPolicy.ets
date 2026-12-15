@@ -8,6 +8,7 @@
  * silently transformed into a (different) public key.
  */
 import { util } from '@kit.ArkTS';
+import { t } from './i18n/I18nService';
 
 export type RustDeskRelayKeyMode = 'auto' | 'server_public_key' | 'shared_access_key';
 
@@ -120,13 +121,13 @@ export function normalizeRustDeskServerPublicKey(value: string): string | null {
 
 function sharedAccessKeyError(value: string, required: boolean): string {
   if (value.length === 0) {
-    return required ? '自定义共享准入 Key 不能为空' : '';
+    return required ? t('rustdesk.rustdeskrelaykeypolicy.e7889d', undefined, '共享密钥不能为空') : '';
   }
   if (value.indexOf('\0') >= 0) {
-    return '自定义共享准入 Key 不能包含 NUL 字符';
+    return t('rustdesk.rustdeskrelaykeypolicy.773608', undefined, '共享密钥不能包含空字符（NUL）');
   }
   if (utf8Length(value) > RUSTDESK_SHARED_ACCESS_KEY_MAX_UTF8_BYTES) {
-    return '自定义共享准入 Key 超过 4 KB 协议限制';
+    return t('rustdesk.rustdeskrelaykeypolicy.e15ca8', undefined, '共享密钥超过 4 KB 上限');
   }
   return '';
 }
@@ -152,8 +153,8 @@ export function resolveRustDeskRelayKey(value: string, requestedMode: RustDeskRe
   if (requestedMode === RUSTDESK_RELAY_KEY_MODE_PUBLIC) {
     if (normalized === null) {
       const keyPairError: string = analysis.detection === 'server_keypair_reference'
-        ? 'RustDesk 的 -k - 或 -k _ 只是服务器加载密钥对的标记，请粘贴 id_ed25519.pub 中的公钥'
-        : 'RustDesk 中继服务器公钥格式无效，应为 Base64 编码的 32 字节 Ed25519 公钥或服务器生成的 64 字节密钥材料';
+        ? t('rustdesk.rustdeskrelaykeypolicy.4e310b', undefined, 'RustDesk 的 -k - 或 -k _ 只是服务器加载密钥对的标记，请粘贴 id_ed25519.pub 中的公钥')
+        : t('rustdesk.rustdeskrelaykeypolicy.efdf36', undefined, 'RustDesk 中继服务器公钥格式无效，应为 Base64 编码的 32 字节 Ed25519 公钥或服务器生成的 64 字节密钥材料');
       return {
         ok: false, mode: RUSTDESK_RELAY_KEY_MODE_PUBLIC, value: '',
         error: keyPairError, requiresInsecureConnectionWarning: false,
@@ -162,7 +163,7 @@ export function resolveRustDeskRelayKey(value: string, requestedMode: RustDeskRe
     }
     if (normalized.length === 0 && required) {
       return {
-        ok: false, mode: RUSTDESK_RELAY_KEY_MODE_PUBLIC, value: '', error: 'Server Pro 中继缺少服务器密钥',
+        ok: false, mode: RUSTDESK_RELAY_KEY_MODE_PUBLIC, value: '', error: t('rustdesk.rustdeskrelaykeypolicy.f78274', undefined, 'Server Pro 中继缺少服务器密钥'),
         requiresInsecureConnectionWarning: false, detection: analysis.detection,
         ambiguousWithSharedKey: false
       };
@@ -183,7 +184,7 @@ export function resolveRustDeskRelayKey(value: string, requestedMode: RustDeskRe
   if (normalized !== null) {
     if (normalized.length === 0 && required) {
       return {
-        ok: false, mode: RUSTDESK_RELAY_KEY_MODE_PUBLIC, value: '', error: 'Server Pro 中继缺少服务器密钥',
+        ok: false, mode: RUSTDESK_RELAY_KEY_MODE_PUBLIC, value: '', error: t('rustdesk.rustdeskrelaykeypolicy.f78274', undefined, 'Server Pro 中继缺少服务器密钥'),
         requiresInsecureConnectionWarning: false, detection: analysis.detection,
         ambiguousWithSharedKey: false
       };
@@ -198,16 +199,63 @@ export function resolveRustDeskRelayKey(value: string, requestedMode: RustDeskRe
   if (analysis.detection === 'server_keypair_reference') {
     return {
       ok: false, mode: RUSTDESK_RELAY_KEY_MODE_PUBLIC, value: '',
-      error: 'RustDesk 的 -k - 或 -k _ 只是服务器加载密钥对的标记，请粘贴 id_ed25519.pub 中的公钥',
+      error: t('rustdesk.rustdeskrelaykeypolicy.4e310b', undefined, 'RustDesk 的 -k - 或 -k _ 只是服务器加载密钥对的标记，请粘贴 id_ed25519.pub 中的公钥'),
       requiresInsecureConnectionWarning: false, detection: analysis.detection,
       ambiguousWithSharedKey: false
     };
   }
-  const sharedError: string = sharedAccessKeyError(raw, required);
+  // The official client trims its Key field before sending it, so an hbbs
+  // `-k` value can never rely on edge whitespace. A copied line break or space
+  // is the common accident that turns into LICENSE_MISMATCH; the explicit
+  // shared mode above remains the exact-text escape hatch.
+  const shared: string = trimRustDeskKeyEdges(raw);
+  const sharedError: string = sharedAccessKeyError(shared, required);
   return {
-    ok: sharedError === '', mode: RUSTDESK_RELAY_KEY_MODE_SHARED, value: raw, error: sharedError,
+    ok: sharedError === '', mode: RUSTDESK_RELAY_KEY_MODE_SHARED, value: shared, error: sharedError,
     requiresInsecureConnectionWarning: sharedError === '', detection: 'shared_access_key',
     ambiguousWithSharedKey: false
+  };
+}
+
+function trimRustDeskKeyEdges(value: string): string {
+  return value.replace(/^[\s\uFEFF\u200B-\u200D]+/, '').replace(/[\s\uFEFF\u200B-\u200D]+$/, '');
+}
+
+/** The exact licence_key and C ABI mode one connection sends for a stored relay key. */
+export interface RustDeskRelayConnectionKey {
+  key: string;
+  /** 1 = public key (identity verified), 2 = shared access text. */
+  ffiMode: number;
+  /** True when nothing is sent: hbbs/hbbr started with a key reject it as LICENSE_MISMATCH. */
+  empty: boolean;
+  /** Legacy auto row still holding DataCrypto text: data is locked, there is no key to send. */
+  locked: boolean;
+}
+
+/**
+ * Resolve a stored key into what the native core sends. Rows saved before
+ * save-time normalisation, imported or cloud-synced from older builds may
+ * still hold the pasted text (edge whitespace, `key=`, URL-safe Base64, the
+ * 64-byte server secret); hbbs compares licence_key verbatim, so sending that
+ * text instead of the canonical public key is a guaranteed key mismatch.
+ */
+export function rustDeskRelayKeyForConnection(value: string, mode: RustDeskRelayKeyMode): RustDeskRelayConnectionKey {
+  // A legacy auto record that still looks like DataCrypto stays locked: the
+  // native core reports it as an encrypted key instead of sending it.
+  if (mode === RUSTDESK_RELAY_KEY_MODE_AUTO && value.trimStart().startsWith('1:')) {
+    return { key: value, ffiMode: 1, empty: false, locked: true };
+  }
+  const resolved: RustDeskRelayKeyResolution = resolveRustDeskRelayKey(value, mode, false);
+  if (!resolved.ok) {
+    // Invalid text keeps its native validation error rather than being sent.
+    return { key: value, ffiMode: resolved.mode === RUSTDESK_RELAY_KEY_MODE_SHARED ? 2 : 1, empty: false,
+      locked: false };
+  }
+  return {
+    key: resolved.value,
+    ffiMode: resolved.mode === RUSTDESK_RELAY_KEY_MODE_SHARED ? 2 : 1,
+    empty: resolved.value.length === 0,
+    locked: false
   };
 }
 
@@ -215,9 +263,7 @@ export function resolveRustDeskRelayKey(value: string, requestedMode: RustDeskRe
 export function rustDeskRelayKeyModeForFfi(value: string, mode: RustDeskRelayKeyMode): number {
   // Do not promote a legacy auto record that still looks like DataCrypto to
   // shared mode. New shared `1:` values are enveloped and carry explicit mode.
-  if (mode === RUSTDESK_RELAY_KEY_MODE_AUTO && value.trimStart().startsWith('1:')) { return 1; }
-  const resolved: RustDeskRelayKeyResolution = resolveRustDeskRelayKey(value, mode, false);
-  return resolved.mode === RUSTDESK_RELAY_KEY_MODE_SHARED ? 2 : 1;
+  return rustDeskRelayKeyForConnection(value, mode).ffiMode;
 }
 
 /**

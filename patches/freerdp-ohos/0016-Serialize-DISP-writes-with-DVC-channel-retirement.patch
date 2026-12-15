@@ -1,0 +1,372 @@
+Subject: [PATCH] Serialize DISP writes with dynamic-channel retirement
+
+Publish a new monitor layout generation after each DISP Open. Resolve and
+pin the live DVC under the same native table lock as server close, check
+the saved generation, and write without holding the DISP state lock.
+Allow the application to admit a layout at that checked write boundary.
+Keep the legacy display interface and the normal async DVC dispatch.
+
+diff --git a/channels/disp/client/disp_main.c b/channels/disp/client/disp_main.c
+index 107788676..a1bebfade 100644
+--- a/channels/disp/client/disp_main.c
++++ b/channels/disp/client/disp_main.c
+@@ -48,31 +48,51 @@ typedef struct
+ 	GENERIC_DYNVC_PLUGIN base;
+ 
+ 	DispClientContext* context;
+-	UINT32 MaxNumMonitors;
+-	UINT32 MaxMonitorAreaFactorA;
+-	UINT32 MaxMonitorAreaFactorB;
+ 	CRITICAL_SECTION lock;
++	IWTSVirtualChannelManager* manager;
++	IWTSVirtualChannel* channel;
++	UINT32 channelId;
++	UINT64 generation;
++	UINT32 maxNumMonitors;
+ } DISP_PLUGIN;
+ 
++typedef struct
++{
++	DISP_PLUGIN* disp;
++	UINT64 generation;
++	pcDispSendAdmission admit;
++	void* custom;
++} DISP_WRITE_CHECK;
++
++static BOOL disp_can_write(IWTSVirtualChannel* channel, const void* context)
++{
++	const DISP_WRITE_CHECK* check = context;
++	DISP_PLUGIN* disp = check->disp;
++
++	EnterCriticalSection(&disp->lock);
++	const BOOL current = (disp->generation == check->generation) && (disp->channel == channel);
++	LeaveCriticalSection(&disp->lock);
++	return current && (!check->admit || check->admit(check->custom));
++}
++
+ /**
+  * Function description
+  *
+  * @return 0 on success, otherwise a Win32 error code
+  */
+ static UINT
+-disp_send_display_control_monitor_layout_pdu(GENERIC_CHANNEL_CALLBACK* callback, UINT32 NumMonitors,
++disp_send_display_control_monitor_layout_pdu(DISP_PLUGIN* disp, IWTSVirtualChannelManager* manager,
++                                             UINT32 channelId, const DISP_WRITE_CHECK* check,
++                                             UINT32 NumMonitors,
+                                              const DISPLAY_CONTROL_MONITOR_LAYOUT* Monitors)
+ {
+ 	const DWORD level = WLOG_DEBUG;
+-	UINT status = 0;
+ 
+-	WINPR_ASSERT(callback);
+ 	WINPR_ASSERT(Monitors || (NumMonitors == 0));
+ 
+-	DISP_PLUGIN* disp = (DISP_PLUGIN*)callback->plugin;
+-	WINPR_ASSERT(disp);
+-
+ 	const UINT32 MonitorLayoutSize = DISPLAY_CONTROL_MONITOR_LAYOUT_SIZE;
++	if (NumMonitors > ((UINT32_MAX - 16) / MonitorLayoutSize))
++		return ERROR_INVALID_PARAMETER;
+ 	const DISPLAY_CONTROL_HEADER header = { .length = 8 + 8 + (NumMonitors * MonitorLayoutSize),
+ 		                                    .type = DISPLAY_CONTROL_PDU_TYPE_MONITOR_LAYOUT };
+ 
+@@ -84,16 +104,15 @@ disp_send_display_control_monitor_layout_pdu(GENERIC_CHANNEL_CALLBACK* callback,
+ 		return CHANNEL_RC_NO_MEMORY;
+ 	}
+ 
+-	if ((status = disp_write_header(s, &header)))
++	const UINT headerStatus = disp_write_header(s, &header);
++	if (headerStatus != CHANNEL_RC_OK)
+ 	{
+ 		WLog_Print(disp->base.log, WLOG_ERROR, "Failed to write header with error %" PRIu32 "!",
+-		           status);
+-		goto out;
++		           headerStatus);
++		Stream_Free(s, TRUE);
++		return headerStatus;
+ 	}
+ 
+-	if (NumMonitors > disp->MaxNumMonitors)
+-		NumMonitors = disp->MaxNumMonitors;
+-
+ 	Stream_Write_UINT32(s, MonitorLayoutSize); /* MonitorLayoutSize (4 bytes) */
+ 	Stream_Write_UINT32(s, NumMonitors);       /* NumMonitors (4 bytes) */
+ 	WLog_Print(disp->base.log, level, "NumMonitors=%" PRIu32 "", NumMonitors);
+@@ -140,10 +159,9 @@ disp_send_display_control_monitor_layout_pdu(GENERIC_CHANNEL_CALLBACK* callback,
+ 		           current.DesktopScaleFactor, current.DeviceScaleFactor);
+ 	}
+ 
+-out:
+ 	Stream_SealLength(s);
+-	status = callback->channel->Write(callback->channel, (UINT32)Stream_Length(s), Stream_Buffer(s),
+-	                                  nullptr);
++	const UINT status = manager->WriteChannelById(manager, channelId, (UINT32)Stream_Length(s),
++	                                              Stream_Buffer(s), disp_can_write, check);
+ 	Stream_Free(s, TRUE);
+ 	return status;
+ }
+@@ -171,13 +189,21 @@ static UINT disp_recv_display_control_caps_pdu(GENERIC_CHANNEL_CALLBACK* callbac
+ 	if (!Stream_CheckAndLogRequiredLength(TAG, s, 12))
+ 		return ERROR_INVALID_DATA;
+ 
+-	Stream_Read_UINT32(s, disp->MaxNumMonitors);        /* MaxNumMonitors (4 bytes) */
+-	Stream_Read_UINT32(s, disp->MaxMonitorAreaFactorA); /* MaxMonitorAreaFactorA (4 bytes) */
+-	Stream_Read_UINT32(s, disp->MaxMonitorAreaFactorB); /* MaxMonitorAreaFactorB (4 bytes) */
++	const UINT32 maxNumMonitors = Stream_Get_UINT32(s);
++	const UINT32 maxMonitorAreaFactorA = Stream_Get_UINT32(s);
++	const UINT32 maxMonitorAreaFactorB = Stream_Get_UINT32(s);
++
++	EnterCriticalSection(&disp->lock);
++	const BOOL current = disp->channel == callback->channel;
++	if (current)
++		disp->maxNumMonitors = maxNumMonitors;
++	LeaveCriticalSection(&disp->lock);
++	if (!current)
++		return CHANNEL_RC_NOT_OPEN;
+ 
+ 	if (context->DisplayControlCaps)
+-		ret = context->DisplayControlCaps(context, disp->MaxNumMonitors,
+-		                                  disp->MaxMonitorAreaFactorA, disp->MaxMonitorAreaFactorB);
++		ret = context->DisplayControlCaps(context, maxNumMonitors, maxMonitorAreaFactorA,
++		                                  maxMonitorAreaFactorB);
+ 
+ 	return ret;
+ }
+@@ -233,6 +259,31 @@ static UINT disp_on_data_received(IWTSVirtualChannelCallback* pChannelCallback,
+ 	return disp_recv_pdu(callback, data);
+ }
+ 
++static UINT disp_on_open(IWTSVirtualChannelCallback* pChannelCallback)
++{
++	GENERIC_CHANNEL_CALLBACK* callback = (GENERIC_CHANNEL_CALLBACK*)pChannelCallback;
++	DISP_PLUGIN* disp = (DISP_PLUGIN*)callback->plugin;
++	IWTSVirtualChannelManager* manager = callback->channel_mgr;
++
++	if (!manager->WriteChannelById)
++		return ERROR_INVALID_FUNCTION;
++	const UINT32 channelId = manager->GetChannelId(callback->channel);
++
++	EnterCriticalSection(&disp->lock);
++	if (disp->generation == UINT64_MAX)
++	{
++		LeaveCriticalSection(&disp->lock);
++		return ERROR_ARITHMETIC_OVERFLOW;
++	}
++	++disp->generation;
++	disp->manager = manager;
++	disp->channel = callback->channel;
++	disp->channelId = channelId;
++	disp->maxNumMonitors = 16;
++	LeaveCriticalSection(&disp->lock);
++	return CHANNEL_RC_OK;
++}
++
+ /**
+  * Function description
+  *
+@@ -247,12 +298,16 @@ static UINT disp_on_close(IWTSVirtualChannelCallback* pChannelCallback)
+ 		DISP_PLUGIN* disp = (DISP_PLUGIN*)callback->plugin;
+ 		WINPR_ASSERT(disp);
+ 
+-		/* Lock here to ensure that no disp_send_monitor_layout is in progress. */
+ 		EnterCriticalSection(&disp->lock);
++		if (disp->channel == callback->channel)
++		{
++			disp->channel = nullptr;
++			disp->manager = nullptr;
++		}
++		LeaveCriticalSection(&disp->lock);
+ 		if (disp->base.listener_callback->channel_callback == callback)
+ 			disp->base.listener_callback->channel_callback = nullptr;
+ 		free(callback);
+-		LeaveCriticalSection(&disp->lock);
+ 	}
+ 	return CHANNEL_RC_OK;
+ }
+@@ -266,25 +321,47 @@ static UINT disp_on_close(IWTSVirtualChannelCallback* pChannelCallback)
+  *
+  * @return 0 on success, otherwise a Win32 error code
+  */
+-static UINT disp_send_monitor_layout(DispClientContext* context, UINT32 NumMonitors,
+-                                     DISPLAY_CONTROL_MONITOR_LAYOUT* Monitors)
++UINT64 freerdp_disp_get_channel_generation(DispClientContext* context)
+ {
+-	DISP_PLUGIN* disp = nullptr;
+-	GENERIC_CHANNEL_CALLBACK* callback = nullptr;
+-
+ 	WINPR_ASSERT(context);
++	DISP_PLUGIN* disp = (DISP_PLUGIN*)context->handle;
++	WINPR_ASSERT(disp);
+ 
+-	disp = (DISP_PLUGIN*)context->handle;
++	EnterCriticalSection(&disp->lock);
++	const UINT64 generation = disp->channel ? disp->generation : 0;
++	LeaveCriticalSection(&disp->lock);
++	return generation;
++}
++
++UINT freerdp_disp_send_monitor_layout_for_generation(
++    DispClientContext* context, UINT64 generation, UINT32 monitorCount,
++    const DISPLAY_CONTROL_MONITOR_LAYOUT* monitors, pcDispSendAdmission admit, void* custom)
++{
++	WINPR_ASSERT(context);
++	DISP_PLUGIN* disp = (DISP_PLUGIN*)context->handle;
+ 	WINPR_ASSERT(disp);
+ 
+-	UINT rc = CHANNEL_RC_NOT_OPEN;
+ 	EnterCriticalSection(&disp->lock);
+-	callback = disp->base.listener_callback->channel_callback;
+-	/* The channel might have been closed by the server in the meantime */
+-	if (callback)
+-		rc = disp_send_display_control_monitor_layout_pdu(callback, NumMonitors, Monitors);
++	IWTSVirtualChannelManager* manager = (disp->generation == generation) ? disp->manager : nullptr;
++	const UINT32 channelId = disp->channelId;
++	const UINT32 maxNumMonitors = disp->maxNumMonitors;
+ 	LeaveCriticalSection(&disp->lock);
+-	return rc;
++	if (!manager || !generation)
++		return CHANNEL_RC_NOT_OPEN;
++
++	/* The manager pins a live matching channel after PDU preparation. No
++	 * DISP lock is taken across Write or any application callback. */
++	const DISP_WRITE_CHECK check = { disp, generation, admit, custom };
++	const UINT32 count = (monitorCount > maxNumMonitors) ? maxNumMonitors : monitorCount;
++	return disp_send_display_control_monitor_layout_pdu(disp, manager, channelId, &check, count,
++	                                                    monitors);
++}
++
++static UINT disp_send_monitor_layout(DispClientContext* context, UINT32 NumMonitors,
++                                     DISPLAY_CONTROL_MONITOR_LAYOUT* Monitors)
++{
++	return freerdp_disp_send_monitor_layout_for_generation(
++	    context, freerdp_disp_get_channel_generation(context), NumMonitors, Monitors, nullptr, nullptr);
+ }
+ 
+ /**
+@@ -300,9 +377,6 @@ static UINT disp_plugin_initialize(GENERIC_DYNVC_PLUGIN* base,
+ 	DISP_PLUGIN* disp = (DISP_PLUGIN*)base;
+ 
+ 	WINPR_ASSERT(disp);
+-	disp->MaxNumMonitors = 16;
+-	disp->MaxMonitorAreaFactorA = 8192;
+-	disp->MaxMonitorAreaFactorB = 8192;
+ 	InitializeCriticalSection(&disp->lock);
+ 
+ 	context = (DispClientContext*)calloc(1, sizeof(DispClientContext));
+@@ -330,8 +404,7 @@ static void disp_plugin_terminated(GENERIC_DYNVC_PLUGIN* base)
+ 	free(disp->context);
+ }
+ 
+-static const IWTSVirtualChannelCallback disp_callbacks = { disp_on_data_received,
+-	                                                       nullptr, /* Open */
++static const IWTSVirtualChannelCallback disp_callbacks = { disp_on_data_received, disp_on_open,
+ 	                                                       disp_on_close, nullptr };
+ 
+ /**
+diff --git a/channels/drdynvc/client/drdynvc_main.c b/channels/drdynvc/client/drdynvc_main.c
+index c88c17992..da6305b1f 100644
+--- a/channels/drdynvc/client/drdynvc_main.c
++++ b/channels/drdynvc/client/drdynvc_main.c
+@@ -77,6 +77,11 @@ static void dvcman_channel_free(DVCMAN_CHANNEL* channel);
+ static UINT dvcman_channel_close(DVCMAN_CHANNEL* channel, BOOL perRequest, BOOL fromHashTableFn);
+ static void dvcman_free(drdynvcPlugin* drdynvc, IWTSVirtualChannelManager* pChannelMgr);
+ 
++WINPR_ATTR_NODISCARD
++static UINT dvcman_write_channel_by_id(IWTSVirtualChannelManager* manager, UINT32 id, ULONG size,
++                                      const BYTE* data, pDvcChannelWriteCheck check,
++                                      const void* context);
++
+ WINPR_ATTR_NODISCARD
+ static UINT drdynvc_write_data(drdynvcPlugin* drdynvc, UINT32 ChannelId, UINT32 tunnelType,
+                                const BYTE* data, UINT32 dataSize, BOOL* close,
+@@ -372,6 +377,7 @@ static IWTSVirtualChannelManager* dvcman_new(drdynvcPlugin* plugin)
+ 	dvcman->iface.FindChannelById = dvcman_find_channel_by_id;
+ 	dvcman->iface.GetChannelId = dvcman_get_channel_id;
+ 	dvcman->iface.GetChannelName = dvcman_get_channel_name;
++	dvcman->iface.WriteChannelById = dvcman_write_channel_by_id;
+ 	dvcman->drdynvc = plugin;
+ 	dvcman->channelsById = HashTable_New(TRUE);
+ 
+@@ -812,6 +818,30 @@ static UINT dvcman_write_channel(IWTSVirtualChannel* pChannel, ULONG cbSize, con
+ 	return status;
+ }
+ 
++static UINT dvcman_write_channel_by_id(IWTSVirtualChannelManager* manager, UINT32 id, ULONG size,
++                                      const BYTE* data, pDvcChannelWriteCheck check,
++                                      const void* context)
++{
++	DVCMAN* dvcman = (DVCMAN*)manager;
++	WINPR_ASSERT(dvcman);
++	WINPR_ASSERT(check);
++
++	/* Match under the same table lock as create, receive and server close.
++	 * Hold a reference across Write, which may close the channel itself.
++	 * Write releases channel->lock before it can reenter close/unref. */
++	DVCMAN_CHANNEL* channel = dvcman_get_channel_by_id(manager, id, TRUE);
++	if (!channel)
++		return CHANNEL_RC_NOT_OPEN;
++
++	UINT rc = CHANNEL_RC_NOT_OPEN;
++	if ((channel->state == DVC_CHANNEL_RUNNING) && check(&channel->iface, context))
++		rc = dvcman_write_channel(&channel->iface, size, data, nullptr);
++
++	dvcman_channel_unref(channel);
++	HashTable_Unlock(dvcman->channelsById);
++	return rc;
++}
++
+ /**
+  * Function description
+  *
+diff --git a/include/freerdp/client/disp.h b/include/freerdp/client/disp.h
+index e19869261..4a1150091 100644
+--- a/include/freerdp/client/disp.h
++++ b/include/freerdp/client/disp.h
+@@ -45,6 +45,20 @@ extern "C"
+ 		WINPR_ATTR_NODISCARD pcDispSendMonitorLayout SendMonitorLayout;
+ 	};
+ 
++	/* A zero generation means no open display channel. Each DVC open gets a
++	 * different generation for the lifetime of this client context. */
++	WINPR_ATTR_NODISCARD
++	FREERDP_API UINT64 freerdp_disp_get_channel_generation(DispClientContext* context);
++
++	/* Optional synchronous admission, called at most once with the matching
++	 * DVC pinned immediately before Write. It must not wait on DVC activity.
++	 * A stale generation or rejected admission returns CHANNEL_RC_NOT_OPEN. */
++	typedef BOOL (*pcDispSendAdmission)(void* custom);
++	WINPR_ATTR_NODISCARD
++	FREERDP_API UINT freerdp_disp_send_monitor_layout_for_generation(
++	    DispClientContext* context, UINT64 generation, UINT32 monitorCount,
++	    const DISPLAY_CONTROL_MONITOR_LAYOUT* monitors, pcDispSendAdmission admit, void* custom);
++
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/include/freerdp/dvc.h b/include/freerdp/dvc.h
+index d40692fdd..e3234dd0e 100644
+--- a/include/freerdp/dvc.h
++++ b/include/freerdp/dvc.h
+@@ -70,6 +70,8 @@ extern "C"
+ 	typedef struct s_IWTSListenerCallback IWTSListenerCallback;
+ 	typedef struct s_IWTSVirtualChannelCallback IWTSVirtualChannelCallback;
+ 
++	typedef BOOL (*pDvcChannelWriteCheck)(IWTSVirtualChannel* channel, const void* context);
++
+ 	struct s_IWTSListener
+ 	{
+ 		/* Retrieves the listener-specific configuration. */
+@@ -102,6 +104,12 @@ extern "C"
+ 		    IWTSVirtualChannelManager* pChannelMgr, UINT32 ChannelId);
+ 		WINPR_ATTR_NODISCARD const char* (*GetChannelName)(IWTSVirtualChannel* channel);
+ 		UINT (*DestroyListener)(IWTSVirtualChannelManager* pChannelMgr, IWTSListener* ppListener);
++
++		/* Check a running channel and write while it remains in the channel table.
++		 * The check runs under the table lock and must not retain the channel. */
++		WINPR_ATTR_NODISCARD UINT (*WriteChannelById)(
++		    IWTSVirtualChannelManager* pChannelMgr, UINT32 channelId, ULONG size, const BYTE* data,
++		    pDvcChannelWriteCheck check, const void* context);
+ 	};
+ 
+ 	struct s_IWTSPlugin

@@ -1,7 +1,13 @@
 version = 1
 
 [[annotations]]
-path = ["AppScope/**", "entry/src/**", "rustdesk_ffi/src/**", "scripts/**", "docs/**", "*.json5", "*.ts", "*.md"]
+path = "entry/src/main/resources/rawfile/vnc-jpeg-notices.txt"
+precedence = "override"
+SPDX-FileCopyrightText = "libjpeg-turbo and bundled upstream authors; see the complete original notices"
+SPDX-License-Identifier = "BSD-3-Clause AND IJG AND Zlib AND BSD-2-Clause AND libpng-2.0 AND MIT AND LicenseRef-ICC-Profile-2015"
+
+[[annotations]]
+path = ["AppScope/**", "entry/src/**", "rustdesk_ffi/src/**", "scripts/**", "docs/**", "i18n/**", "*.json5", "*.ts", "*.md"]
 precedence = "aggregate"
 SPDX-FileCopyrightText = "2026 Li Jiong and contributors"
 SPDX-License-Identifier = "AGPL-3.0-or-later"
@@ -13,16 +19,16 @@ SPDX-FileCopyrightText = "Moonlight Game Streaming Project contributors"
 SPDX-License-Identifier = "GPL-3.0-only"
 
 [[annotations]]
-path = ["freerdp/**", "patches/freerdp-ohos/**", "patches/libfido2-ohos/**", "libs/**", "rustdesk_vendor/**", "LICENSES/**"]
+path = ["freerdp/**", "patches/freerdp-ohos/**", "libs/**", "rustdesk_vendor/**", "LICENSES/**"]
 precedence = "aggregate"
 SPDX-FileCopyrightText = "Upstream authors; see THIRD_PARTY_NOTICES.md"
 SPDX-License-Identifier = "LicenseRef-ThirdParty"
 
 [[annotations]]
-path = "entry/src/main/cpp/rdp/rdpewa/rdpewa*"
-precedence = "aggregate"
-SPDX-FileCopyrightText = "FreeRDP contributors; RemoteDesk modifications; see THIRD_PARTY_NOTICES.md"
-SPDX-License-Identifier = "Apache-2.0"
+path = ["libs/libssh2/source/**", "scripts/patches/libssh2/**"]
+precedence = "override"
+SPDX-FileCopyrightText = "libssh2 contributors and RemoteDesk modifications"
+SPDX-License-Identifier = "BSD-3-Clause"
 
 [[annotations]]
 path = "entry/src/main/resources/rawfile/ssh-terminal/fonts/**"

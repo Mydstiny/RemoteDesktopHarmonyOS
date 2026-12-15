@@ -1,11 +1,14 @@
 /**
  * vnc_adapter.cpp - VNC protocol adapter
  *
- * VNC 协议：默认端口 5900+N (display N)，支持 bounded ZRLE、Raw、
- * CopyRect、Cursor 和 DesktopSize；Tight/ContinuousUpdates 未启用。
+ * VNC 协议：默认端口 5900+N (display N)，支持 bounded ZRLE、Hextile、Raw、
+ * Tight/JPEG、CopyRect、Cursor 和 DesktopSize；ContinuousUpdates 未启用。
  */
 
 #include "vnc_adapter.h"
+#include "vnc_engine_factory.h"
+#include "vnc_engine_lifecycle.h"
+#include "vnc_rfb_engine.h"
 #include "common/network_generation_fence.h"
 #include "common/safe_log.h"
 #include "extensions/extension_registry.h"
@@ -97,11 +100,6 @@ public:
         clearLocked();
     }
 
-    bool viewOnly() const {
-        std::lock_guard<std::mutex> lock(mutex_);
-        return token_ != 0 && config_.vncViewOnly;
-    }
-
 #ifdef RDP_NATIVE_CALLBACK_TESTING
     bool retainsCredentialMaterial() const {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -133,8 +131,9 @@ struct VncCallbackState {
     VideoFrameCallback videoCallback;
     AudioDataCallback audioCallback;
     ConnectionStateCallback stateCallback;
+    VncAdapter::PresentationTelemetryCallback presentationTelemetry;
     ConnectionState state = ConnectionState::DISCONNECTED;
-    std::weak_ptr<VncRfbEngine> activeEngine;
+    std::weak_ptr<VncEngine> activeEngine;
     Render::DecoderSessionIdentity owner;
     RemoteCursorStore cursorStore;
     size_t callbackInFlight = 0;
@@ -148,10 +147,58 @@ struct VncCallbackState {
         videoCallback = nullptr;
         audioCallback = nullptr;
         stateCallback = nullptr;
+        presentationTelemetry = nullptr;
+    }
+
+    // An engine that presents on its own (Mac 高性能) reports each picture's
+    // canvas here, since its frames never pass through videoCallback.
+    void reportPresentation(uint64_t expectedSerial, const std::shared_ptr<VncEngine>& expectedEngine,
+                            int width, int height) {
+        if (!beginCallback(expectedSerial, expectedEngine)) {
+            return;
+        }
+        VncAdapter::PresentationTelemetryCallback callback;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            callback = presentationTelemetry;
+        }
+        try {
+            if (callback) callback(width, height);
+        } catch (...) {
+            OH_LOG_ERROR(LOG_APP, "[VNC] presentation telemetry callback threw");
+        }
+        endCallback();
+    }
+
+    // The Mac 高性能 engine decodes the Mac's audio itself and hands PCM here.
+    void reportAudio(uint64_t expectedSerial, const std::shared_ptr<VncEngine>& expectedEngine,
+                     const int16_t* pcm, size_t frames, int sampleRate, int channels) {
+        if (pcm == nullptr || frames == 0 || channels <= 0 || !beginCallback(expectedSerial, expectedEngine)) {
+            return;
+        }
+        AudioDataCallback callback;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            callback = audioCallback;
+        }
+        try {
+            if (callback) {
+                AudioData audio;
+                audio.data = reinterpret_cast<const uint8_t*>(pcm);
+                audio.size = frames * static_cast<size_t>(channels) * sizeof(int16_t);
+                audio.sampleRate = sampleRate;
+                audio.channels = channels;
+                audio.interactive = true;
+                callback(audio);
+            }
+        } catch (...) {
+            OH_LOG_ERROR(LOG_APP, "[VNC] audio callback threw");
+        }
+        endCallback();
     }
 
     bool beginCallback(uint64_t expectedSerial,
-                       const std::shared_ptr<VncRfbEngine>& expectedEngine) {
+                       const std::shared_ptr<VncEngine>& expectedEngine) {
         std::lock_guard<std::mutex> lock(mutex);
         if (!active.load(std::memory_order_relaxed) ||
             (expectedSerial != 0 &&
@@ -201,7 +248,8 @@ struct VncCallbackState {
     bool dispatchVideo(const VideoFrame& frame,
                        const Render::DecoderSessionIdentity& capturedOwner,
                        uint64_t expectedSerial = 0,
-                       const std::shared_ptr<VncRfbEngine>& expectedEngine = nullptr) {
+                       const std::shared_ptr<VncEngine>& expectedEngine = nullptr,
+                       bool* consumerFailed = nullptr) {
         if (!active.load(std::memory_order_acquire)) return false;
         // Acquire the shared owner lease before taking the callback snapshot.
         // S1->S2 activation therefore cannot complete between validation and
@@ -216,7 +264,14 @@ struct VncCallbackState {
             std::lock_guard<std::mutex> lock(mutex);
             callback = videoCallback;
         }
-        if (callback) callback(frame);
+        try {
+            if (callback) callback(frame);
+        } catch (...) {
+            endCallback();
+            if (consumerFailed) *consumerFailed = true;
+            OH_LOG_ERROR(LOG_APP, "[VNC] video callback threw");
+            return false;
+        }
         endCallback();
         return static_cast<bool>(callback);
     }
@@ -252,14 +307,17 @@ public:
     bool enqueue(
         const std::shared_ptr<std::recursive_mutex>& operationMutex,
         uint64_t serial, ConnectionState state,
-        const std::string& message) {
+        const std::string& message, Render::DecoderSessionIdentity owner = {}) {
         if (!operationMutex) {
             return false;
         }
         try {
             std::lock_guard<std::mutex> lock(mutex_);
+            if (owner.valid() && callbackState_->serial.load(std::memory_order_acquire) != serial) {
+                return true;
+            }
             pending_ = Notification {
-                operationMutex, serial, state, message};
+                operationMutex, serial, state, message, owner};
             maxPending_ = std::max(maxPending_, static_cast<size_t>(1));
             if (draining_) {
                 return true;
@@ -312,6 +370,7 @@ private:
         uint64_t serial = 0;
         ConnectionState state = ConnectionState::DISCONNECTED;
         std::string message;
+        Render::DecoderSessionIdentity owner;
     };
 
     void drain() {
@@ -344,9 +403,13 @@ private:
             const auto operationMutex = notification->operationMutex;
             std::lock_guard<std::recursive_mutex> operationLock(
                 *operationMutex);
-            callbackState_->dispatchState(
-                notification->serial, notification->state,
-                notification->message);
+            auto lease = notification->owner.valid()
+                ? Render::SharedSessionSinkOwnerLease().acquire(notification->owner)
+                : Render::SessionSinkOwnerLease::Lease{};
+            if (!notification->owner.valid() || lease) {
+                callbackState_->dispatchState(
+                    notification->serial, notification->state, notification->message);
+            }
         }
     }
 
@@ -364,17 +427,20 @@ private:
 
 struct VncAdapter::NetworkRecoveryJob {
     VncNetworkRecoveryAction action;
-    std::shared_ptr<VncRfbEngine> retiringEngine;
-    std::shared_ptr<VncRfbEngine> retiringStartingEngine;
+    std::shared_ptr<VncEngine> retiringEngine;
+    std::shared_ptr<VncEngine> retiringStartingEngine;
     bool performRecovery = true;
 };
 
 struct VncAdapter::Impl {
     ConnectionState state = ConnectionState::DISCONNECTED;
+    bool viewOnly = false;
     VideoFrameCallback videoCallback;
     AudioDataCallback audioCallback;
     ConnectionStateCallback stateCallback;
-    std::shared_ptr<VncRfbEngine> engine;
+    std::function<std::optional<WorkspaceRfbFrameTarget>()> workspaceFrameTarget;
+    std::shared_ptr<VncEngine> engine;
+    std::function<bool()> clipboardReceiveAuthority;
     std::shared_ptr<StartingSlot> startingSlot;
 #ifdef RDP_NATIVE_CALLBACK_TESTING
     std::function<int(VncRfbEngine&)> engineStartHook;
@@ -405,6 +471,9 @@ struct VncAdapter::Impl {
     bool recoveryWorkerStopping = false;
     bool recoveryWorkerReady = false;
     std::thread recoveryWorker;
+    std::mutex redrawMutex;
+    std::shared_ptr<VncRedrawPump> redrawPump;
+    uint64_t redrawToken = 0;
 };
 
 struct VncAdapter::StartingSlot {
@@ -414,7 +483,7 @@ struct VncAdapter::StartingSlot {
     };
 
     uint64_t serial = 0;
-    std::shared_ptr<VncRfbEngine> engine;
+    std::shared_ptr<VncEngine> engine;
     std::shared_ptr<VncCallbackState> callbackState;
     std::atomic<bool> cancelled {false};
     // `cancelled` also gates frame/state delivery after a sink-owner loss.
@@ -457,6 +526,13 @@ VncAdapter::~VncAdapter() {
         impl_->afterNetworkDetachHook = nullptr;
 #endif
     }
+    (void)releaseRetainedRedraw();
+    std::shared_ptr<VncRedrawPump> redrawPump;
+    {
+        std::lock_guard<std::mutex> lock(impl_->redrawMutex);
+        redrawPump = std::move(impl_->redrawPump);
+    }
+    if (redrawPump) redrawPump->stop();
     disconnect();
     stopNetworkRecoveryWorker();
     OH_LOG_INFO(LOG_APP, "[VNC] VncAdapter 已销毁");
@@ -485,7 +561,7 @@ void VncAdapter::setSessionOwner(const Render::DecoderSessionIdentity& owner) {
 
 RemoteCursorSnapshot VncAdapter::getRemoteCursorSnapshot(bool includePixels) {
     RemoteCursorSnapshot snapshot = impl_->callbackState->cursorStore.snapshot(includePixels);
-    std::shared_ptr<VncRfbEngine> engine;
+    std::shared_ptr<VncEngine> engine;
     {
         std::lock_guard<std::mutex> lock(impl_->mutex);
         engine = impl_->engine;
@@ -499,6 +575,10 @@ RemoteCursorSnapshot VncAdapter::getRemoteCursorSnapshot(bool includePixels) {
 }
 
 int VncAdapter::connect(const ConnectionConfig& cfg) {
+    return connectUserAttempt(cfg);
+}
+
+int VncAdapter::connectUserAttempt(const ConnectionConfig& cfg) {
     const auto operationMutex = impl_->operationMutex;
     std::lock_guard<std::recursive_mutex> operationLock(
         *operationMutex);
@@ -551,8 +631,8 @@ bool VncAdapter::waitForNetworkRetirementWithin(
 }
 
 bool VncAdapter::retireEnginesBeforeReplacement(
-    std::shared_ptr<VncRfbEngine>& engine,
-    std::shared_ptr<VncRfbEngine>& startingEngine) {
+    std::shared_ptr<VncEngine>& engine,
+    std::shared_ptr<VncEngine>& startingEngine) {
     if (!engine && !startingEngine) {
         return true;
     }
@@ -562,7 +642,7 @@ bool VncAdapter::retireEnginesBeforeReplacement(
     const auto deadline =
         std::chrono::steady_clock::now() + kVncExactRetirementBudget;
     auto retireWithinDeadline = [&deadline](
-        std::shared_ptr<VncRfbEngine>& target) {
+        std::shared_ptr<VncEngine>& target) {
         if (!target) return;
         if (target->isWorkerThread()) return;
         const auto now = std::chrono::steady_clock::now();
@@ -595,11 +675,11 @@ bool VncAdapter::retireEnginesBeforeReplacement(
         impl_->retirementFenceBroken = true;
     }
     if (retirementJob.retiringEngine) {
-        VncRfbEngine::deferStopAndJoin(
+        VncEngineLifecycle::deferStopAndJoin(
             std::move(retirementJob.retiringEngine));
     }
     if (retirementJob.retiringStartingEngine) {
-        VncRfbEngine::deferStopAndJoin(
+        VncEngineLifecycle::deferStopAndJoin(
             std::move(retirementJob.retiringStartingEngine));
     }
     impl_->recoveryCv.notify_all();
@@ -617,8 +697,8 @@ int VncAdapter::connectInternal(
     auto callbackState = impl_->callbackState;
     callbackState->active.store(true, std::memory_order_release);
     callbackState->serial.store(connectionSerial, std::memory_order_release);
-    std::shared_ptr<VncRfbEngine> previousEngine;
-    std::shared_ptr<VncRfbEngine> previousStartingEngine;
+    std::shared_ptr<VncEngine> previousEngine;
+    std::shared_ptr<VncEngine> previousStartingEngine;
     bool startingBoundaryActive = false;
     {
         std::lock_guard<std::mutex> lifecycleLock(lifecycleMutex_);
@@ -655,6 +735,7 @@ int VncAdapter::connectInternal(
     {
         std::lock_guard<std::mutex> lock(impl_->mutex);
         impl_->reconnectConfig->replace(expectedToken, cfg);
+        impl_->viewOnly = cfg.vncViewOnly;
         impl_->state = ConnectionState::CONNECTING;
         if (impl_->cursorGeneration == 0) {
             impl_->cursorGeneration =
@@ -673,9 +754,11 @@ int VncAdapter::connectInternal(
         callbackState->state = ConnectionState::CONNECTING;
     }
     Render::DecoderSessionIdentity capturedOwner;
+    std::function<std::optional<WorkspaceRfbFrameTarget>()> workspaceFrameTarget;
     {
         std::lock_guard<std::mutex> lock(impl_->mutex);
         capturedOwner = impl_->owner;
+        workspaceFrameTarget = impl_->workspaceFrameTarget;
     }
 
     const auto slot = std::make_shared<StartingSlot>();
@@ -685,9 +768,14 @@ int VncAdapter::connectInternal(
     const auto reconnectConfig = impl_->reconnectConfig;
     const auto operationMutex = impl_->operationMutex;
     auto frameCallback = [callbackState, slot, capturedOwner](const VideoFrame& frame) {
-        if (!callbackState->dispatchVideo(frame, capturedOwner, slot->serial, slot->engine)) {
+        bool failed = false;
+        const bool accepted = callbackState->dispatchVideo(frame, capturedOwner, slot->serial, slot->engine, &failed);
+        if (!accepted && !failed) {
             slot->cancelled.store(true, std::memory_order_release);
         }
+        return VncOperationResult {accepted ? VncOperationStatus::Accepted :
+            (failed ? VncOperationStatus::Failed : VncOperationStatus::StaleGeneration),
+            accepted ? "VNC-CONSUMER-ACCEPTED" : (failed ? "E-VNC-PRESENT-CONSUMER" : "E-VNC-PRESENT-STALE")};
     };
     auto stateCallback = [callbackState, slot, capturedOwner,
                           networkRecovery, reconnectConfig, operationMutex,
@@ -753,9 +841,33 @@ int VncAdapter::connectInternal(
         callbackState->applyProtocolCursor(cursorGeneration, cursor);
         callbackState->endCallback();
     };
-    slot->engine = std::make_shared<VncRfbEngine>(
-        cfg, std::move(frameCallback), std::move(stateCallback),
-        std::move(cursorCallback), expectedNetworkGeneration);
+    {
+        VncEngineCallbacks callbacks {nullptr, std::move(stateCallback), std::move(cursorCallback)};
+        callbacks.workspaceFrameTarget = std::move(workspaceFrameTarget);
+        if (capturedOwner.valid()) {
+            callbacks.rawScope.owner = capturedOwner;
+            callbacks.rawScope.connection = connectionSerial;
+            callbacks.rawScope.network = expectedNetworkGeneration;
+            callbacks.rawScope.stream = callbacks.rawScope.display = callbacks.rawScope.decoder =
+                callbacks.rawScope.presentation = 1;
+            callbacks.ownedRawVideo = [deliver = std::move(frameCallback)](
+                std::shared_ptr<const VncMedia::RawFrameLease> frame) {
+                return frame ? deliver(frame->borrowedView()) :
+                    VncOperationResult {VncOperationStatus::Failed, "E-VNC-PRESENT-EMPTY"};
+            };
+        } else {
+            // An owner-less fixture keeps the old synchronous callback contract.
+            // The shared owner lease still rejects it before any external sink.
+            callbacks.borrowedVideo = std::move(frameCallback);
+        }
+        auto created = VncEngineFactory::create(VncEngineKind::StandardRfb, cfg,
+            std::move(callbacks), expectedNetworkGeneration);
+        slot->engine = std::move(created.engine);
+    }
+    if (!slot->engine) {
+        reconnectConfig->clearIfOwnedBy(expectedToken);
+        return -95;
+    }
     {
         std::lock_guard<std::mutex> lifecycleLock(lifecycleMutex_);
         if (connectionSerial_.load(std::memory_order_acquire) != connectionSerial ||
@@ -771,8 +883,8 @@ int VncAdapter::connectInternal(
     if (slot->cancelled.load(std::memory_order_acquire)) {
         slot->suppressTerminalRetirement.store(
             true, std::memory_order_release);
-        std::shared_ptr<VncRfbEngine> cancelledEngine = slot->engine;
-        std::shared_ptr<VncRfbEngine> noStartingEngine;
+        std::shared_ptr<VncEngine> cancelledEngine = slot->engine;
+        std::shared_ptr<VncEngine> noStartingEngine;
         (void)retireEnginesBeforeReplacement(
             cancelledEngine, noStartingEngine);
         return -16;
@@ -785,14 +897,15 @@ int VncAdapter::connectInternal(
         std::lock_guard<std::mutex> lock(impl_->mutex);
         startHook = impl_->engineStartHook;
     }
-    result = startHook ? startHook(*slot->engine) : slot->engine->start();
+    result = startHook && slot->engine->kind() == VncEngineKind::StandardRfb
+        ? startHook(*std::static_pointer_cast<VncRfbEngine>(slot->engine)) : slot->engine->start();
 #else
     result = slot->engine->start();
 #endif
     slot->startFinished.store(true, std::memory_order_release);
 
     bool install = false;
-    std::shared_ptr<VncRfbEngine> staleEngine;
+    std::shared_ptr<VncEngine> staleEngine;
     {
         std::lock_guard<std::mutex> lifecycleLock(lifecycleMutex_);
         if (impl_->startingSlot == slot) {
@@ -804,6 +917,9 @@ int VncAdapter::connectInternal(
                 std::lock_guard<std::mutex> lock(impl_->mutex);
                 if (!impl_->engine) {
                     impl_->engine = slot->engine;
+                    if (auto* rfb = dynamic_cast<VncRfbEngine*>(impl_->engine.get())) {
+                        rfb->setClipboardReceiveAuthority(impl_->clipboardReceiveAuthority);
+                    }
                     {
                         std::lock_guard<std::mutex> stateLock(callbackState->mutex);
                         callbackState->activeEngine = slot->engine;
@@ -827,7 +943,7 @@ int VncAdapter::connectInternal(
         }
     }
     if (staleEngine) {
-        std::shared_ptr<VncRfbEngine> noStartingEngine;
+        std::shared_ptr<VncEngine> noStartingEngine;
         if (!retireEnginesBeforeReplacement(
                 staleEngine, noStartingEngine)) {
             return -16;
@@ -850,7 +966,7 @@ int VncAdapter::connectInternal(
     if (connectingCallback) {
         try {
             connectingCallback(
-                ConnectionState::CONNECTING, "VNC 正在连接");
+                ConnectionState::CONNECTING, "[S-VNC-CONNECTING]");
         } catch (...) {
             OH_LOG_ERROR(LOG_APP, "[VNC] connecting callback threw");
         }
@@ -877,8 +993,8 @@ void VncAdapter::disconnect() {
 void VncAdapter::disconnectInternal(bool publishDisconnected) {
     const uint64_t serial = connectionSerial_.fetch_add(1, std::memory_order_acq_rel) + 1;
     impl_->callbackState->serial.store(serial, std::memory_order_release);
-    std::shared_ptr<VncRfbEngine> engine;
-    std::shared_ptr<VncRfbEngine> startingEngine;
+    std::shared_ptr<VncEngine> engine;
+    std::shared_ptr<VncEngine> startingEngine;
     ConnectionStateCallback callback;
     {
         std::lock_guard<std::mutex> lifecycleLock(lifecycleMutex_);
@@ -910,11 +1026,11 @@ void VncAdapter::disconnectInternal(bool publishDisconnected) {
                 impl_->retirementFenceBroken = true;
             }
             if (retirementJob.retiringEngine) {
-                VncRfbEngine::deferStopAndJoin(
+                VncEngineLifecycle::deferStopAndJoin(
                     std::move(retirementJob.retiringEngine));
             }
             if (retirementJob.retiringStartingEngine) {
-                VncRfbEngine::deferStopAndJoin(
+                VncEngineLifecycle::deferStopAndJoin(
                     std::move(retirementJob.retiringStartingEngine));
             }
             impl_->recoveryCv.notify_all();
@@ -922,7 +1038,7 @@ void VncAdapter::disconnectInternal(bool publishDisconnected) {
     }
     if (publishDisconnected && callback) {
         try {
-            callback(ConnectionState::DISCONNECTED, "VNC 已断开");
+            callback(ConnectionState::DISCONNECTED, "[S-VNC-DISCONNECTED]");
         } catch (...) {
             OH_LOG_ERROR(LOG_APP, "[VNC] disconnect callback threw");
         }
@@ -938,13 +1054,13 @@ void VncAdapter::onNetworkChanged(
     const auto operationMutex = impl_->operationMutex;
     std::lock_guard<std::recursive_mutex> operationLock(
         *operationMutex);
+    const auto previousNetwork = impl_->networkRecovery->networkGeneration();
     const VncNetworkRecoveryAction action =
         impl_->networkRecovery->onNetworkChanged(
             available, networkGeneration);
-    if (!action.accepted ||
-        !impl_->networkRecovery->isCurrent(action.token)) {
-        return;
-    }
+    if (networkGeneration == 0 || networkGeneration <= previousNetwork) return;
+
+    if (!action.accepted || !impl_->networkRecovery->isCurrent(action.token)) return;
     if (!impl_->reconnectConfig->rebind(action.token)) {
         failNetworkRecoveryIfCurrent(
             action.token,
@@ -996,11 +1112,11 @@ void VncAdapter::onNetworkChanged(
             impl_->retirementFenceBroken = true;
         }
         if (job.retiringEngine) {
-            VncRfbEngine::deferStopAndJoin(
+            VncEngineLifecycle::deferStopAndJoin(
                 std::move(job.retiringEngine));
         }
         if (job.retiringStartingEngine) {
-            VncRfbEngine::deferStopAndJoin(
+            VncEngineLifecycle::deferStopAndJoin(
                 std::move(job.retiringStartingEngine));
         }
         impl_->recoveryCv.notify_all();
@@ -1116,6 +1232,11 @@ void VncAdapter::failNetworkRecoveryIfCurrent(
         return;
     }
     impl_->reconnectConfig->clearIfOwnedBy(token);
+    publishNetworkFailure(message);
+}
+
+void VncAdapter::publishNetworkFailure(const std::string& message) {
+    const auto operationMutex = impl_->operationMutex;
     const auto callbackState = impl_->callbackState;
     const auto stateCallbackCarrier = impl_->stateCallbackCarrier;
     const uint64_t serial = callbackState->serial.load(
@@ -1148,11 +1269,11 @@ bool VncAdapter::isNetworkRecoveryWorkerThread() const {
 void VncAdapter::runNetworkRecoveryWorker() {
     auto deferJobEngines = [](NetworkRecoveryJob& job) {
         if (job.retiringEngine) {
-            VncRfbEngine::deferStopAndJoin(
+            VncEngineLifecycle::deferStopAndJoin(
                 std::move(job.retiringEngine));
         }
         if (job.retiringStartingEngine) {
-            VncRfbEngine::deferStopAndJoin(
+            VncEngineLifecycle::deferStopAndJoin(
                 std::move(job.retiringStartingEngine));
         }
     };
@@ -1189,12 +1310,12 @@ void VncAdapter::runNetworkRecoveryWorker() {
         }
 
         bool stopWorker = false;
-        std::shared_ptr<VncRfbEngine>* retiringEngines[] = {
+        std::shared_ptr<VncEngine>* retiringEngines[] = {
             &job.retiringEngine,
             &job.retiringStartingEngine,
         };
-        for (std::shared_ptr<VncRfbEngine>* engineSlot : retiringEngines) {
-            std::shared_ptr<VncRfbEngine>& engine = *engineSlot;
+        for (std::shared_ptr<VncEngine>* engineSlot : retiringEngines) {
+            std::shared_ptr<VncEngine>& engine = *engineSlot;
             if (!engine) {
                 continue;
             }
@@ -1202,7 +1323,7 @@ void VncAdapter::runNetworkRecoveryWorker() {
             while (!engine->stopWithin(std::chrono::milliseconds(50))) {
                 std::lock_guard<std::mutex> lock(impl_->recoveryMutex);
                 if (impl_->recoveryWorkerStopping) {
-                    VncRfbEngine::deferStopAndJoin(std::move(engine));
+                    VncEngineLifecycle::deferStopAndJoin(std::move(engine));
                     stopWorker = true;
                     break;
                 }
@@ -1322,9 +1443,9 @@ void VncAdapter::stopNetworkRecoveryWorker() {
     impl_->recoveryWorker.join();
 }
 
-std::shared_ptr<VncRfbEngine> VncAdapter::detachEngineLocked(
+std::shared_ptr<VncEngine> VncAdapter::detachEngineLocked(
     ConnectionStateCallback* callback, ConnectionState detachedState) {
-    std::shared_ptr<VncRfbEngine> engine;
+    std::shared_ptr<VncEngine> engine;
     {
         std::lock_guard<std::mutex> lock(impl_->mutex);
         // A std::function copy may allocate. Complete it before moving the
@@ -1343,7 +1464,7 @@ std::shared_ptr<VncRfbEngine> VncAdapter::detachEngineLocked(
     return engine;
 }
 
-std::shared_ptr<VncRfbEngine> VncAdapter::detachStartingEngineLocked() {
+std::shared_ptr<VncEngine> VncAdapter::detachStartingEngineLocked() {
     if (!impl_->startingSlot) {
         return nullptr;
     }
@@ -1395,7 +1516,7 @@ void VncAdapter::sendMouse(int x, int y, MouseButton button, bool pressed) {
     std::lock_guard<std::mutex> lock(impl_->mutex);
     if (impl_->engine) {
         impl_->engine->sendMouse(x, y, button, pressed);
-        if (!impl_->reconnectConfig->viewOnly() &&
+        if (!impl_->viewOnly &&
             impl_->engine->state() == ConnectionState::CONNECTED &&
             impl_->cursorGeneration != 0) {
             impl_->callbackState->updatePredictedCursorPosition(
@@ -1407,13 +1528,23 @@ void VncAdapter::sendMouseWheel(int x, int y, int delta) {
     std::lock_guard<std::mutex> lock(impl_->mutex);
     if (impl_->engine) {
         impl_->engine->sendMouseWheel(x, y, delta);
-        if (!impl_->reconnectConfig->viewOnly() &&
+        if (!impl_->viewOnly &&
             impl_->engine->state() == ConnectionState::CONNECTED &&
             impl_->cursorGeneration != 0) {
             impl_->callbackState->updatePredictedCursorPosition(
                 impl_->cursorGeneration, x, y);
         }
     }
+}
+bool VncAdapter::sendMouseHorizontalWheel(int x, int y, int delta) {
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    if (!impl_->engine || impl_->viewOnly ||
+        impl_->engine->kind() != VncEngineKind::StandardRfb ||
+        impl_->engine->state() != ConnectionState::CONNECTED) {
+        return false;
+    }
+    impl_->engine->sendMouseHorizontalWheel(x, y, delta);
+    return true;
 }
 void VncAdapter::sendText(const std::string& text) {
     std::lock_guard<std::mutex> lock(impl_->mutex);
@@ -1436,16 +1567,25 @@ void VncAdapter::sendClipboardData(const uint8_t* data, uint32_t len) {
 }
 
 bool VncAdapter::supportsCodec(CodecType codec) {
-    return codec == CodecType::RAW_BGRA;
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    return (impl_->engine ? impl_->engine->capabilities() :
+        standardRfbBuildCapabilities()).declaresVideoOutput(codec);
 }
 std::vector<CodecType> VncAdapter::supportedCodecs() {
-    return {CodecType::RAW_BGRA};
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    return (impl_->engine ? impl_->engine->capabilities() :
+        standardRfbBuildCapabilities()).declaredVideoOutputs;
 }
 void VncAdapter::setVideoCallback(VideoFrameCallback cb) {
     std::lock_guard<std::mutex> lock(impl_->mutex);
     impl_->videoCallback = cb;
     std::lock_guard<std::mutex> stateLock(impl_->callbackState->mutex);
     impl_->callbackState->videoCallback = std::move(cb);
+}
+
+void VncAdapter::setPresentationTelemetryCallback(PresentationTelemetryCallback cb) {
+    std::lock_guard<std::mutex> stateLock(impl_->callbackState->mutex);
+    impl_->callbackState->presentationTelemetry = std::move(cb);
 }
 
 void VncAdapter::dispatchVideoFrame(
@@ -1547,7 +1687,7 @@ bool VncAdapter::StartSelfStoppingEngineForTesting() {
                 });
                 callbackCompleted->set_value();
             }) != 0) {
-        std::shared_ptr<VncRfbEngine> failedEngine;
+        std::shared_ptr<VncEngine> failedEngine;
         {
             std::lock_guard<std::mutex> lifecycleLock(lifecycleMutex_);
             std::lock_guard<std::mutex> lock(impl_->mutex);
@@ -1686,6 +1826,10 @@ void VncAdapter::requestFrameRefresh() {
     std::lock_guard<std::mutex> lock(impl_->mutex);
     if (impl_->engine) impl_->engine->requestFrameRefresh();
 }
+void VncAdapter::setWorkspaceFrameTarget(std::function<std::optional<WorkspaceRfbFrameTarget>()> target) {
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    impl_->workspaceFrameTarget = std::move(target);
+}
 int VncAdapter::monitorCount() {
     std::lock_guard<std::mutex> lock(impl_->mutex);
     return impl_->engine ? impl_->engine->monitorCount() : 0;
@@ -1714,6 +1858,42 @@ bool VncAdapter::requestMonitorSwitch(int monitor) {
     std::lock_guard<std::mutex> lock(impl_->mutex);
     return impl_->engine && impl_->engine->requestMonitorSwitch(monitor);
 }
+VncEngineRuntimeDiagnostics VncAdapter::runtimeDiagnostics() {
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    return impl_->engine ? impl_->engine->runtimeDiagnostics() : VncEngineRuntimeDiagnostics {};
+}
+bool VncAdapter::supportsPeerResize() const {
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    if (!impl_->engine) return false;
+    const auto resize = impl_->engine->capabilities().remoteResolution;
+    return resize.state == VncCapabilityState::Supported && resize.evidence == VncCapabilityEvidence::Peer;
+}
+
+VncOperationResult VncAdapter::requestViewSize(int widthPx, int heightPx, bool retina) {
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    return impl_->engine ? impl_->engine->requestViewSize(widthPx, heightPx, retina) :
+        VncOperationResult{VncOperationStatus::NotReady, "E-VNC-SESSION-NOT-ACTIVE"};
+}
+void VncAdapter::installRetainedRedraw(std::shared_ptr<VncRedrawPump> pump, uint64_t token) {
+    std::shared_ptr<VncRedrawPump> previous;
+    {
+        std::lock_guard<std::mutex> lock(impl_->redrawMutex);
+        previous = std::move(impl_->redrawPump);
+        impl_->redrawPump = std::move(pump);
+        impl_->redrawToken = token;
+    }
+    if (previous) previous->stop();
+}
+uint64_t VncAdapter::releaseRetainedRedraw() {
+    // Teardown may hold the shared session-sink lease that an in-flight
+    // retained present also acquires, so only request the stop here. The
+    // adapter destructor joins the retired pump.
+    std::lock_guard<std::mutex> lock(impl_->redrawMutex);
+    const uint64_t token = impl_->redrawToken;
+    impl_->redrawToken = 0;
+    if (impl_->redrawPump) impl_->redrawPump->requestStop();
+    return token;
+}
 std::string VncAdapter::getClipboardText() {
     std::lock_guard<std::mutex> lock(impl_->mutex);
     return impl_->engine ? impl_->engine->clipboardText() : "";
@@ -1726,6 +1906,24 @@ bool VncAdapter::publishClipboard(const uint8_t* data, uint32_t len) {
     std::lock_guard<std::mutex> lock(impl_->mutex);
     return impl_->engine && impl_->engine->sendClipboard(data, len);
 }
+bool VncAdapter::publishClipboardAuthorized(const uint8_t* data, uint32_t len,
+                                            std::function<bool()> stillAuthorized) {
+    if (!stillAuthorized) return false;
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    if (auto* rfb = dynamic_cast<VncRfbEngine*>(impl_->engine.get())) {
+        return rfb->sendClipboardAuthorized(data, len, std::move(stillAuthorized));
+    }
+    return impl_->engine && stillAuthorized() && impl_->engine->sendClipboard(data, len);
+}
+
+void VncAdapter::setClipboardReceiveAuthority(std::function<bool()> stillAuthorized) {
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    impl_->clipboardReceiveAuthority = std::move(stillAuthorized);
+    if (auto* rfb = dynamic_cast<VncRfbEngine*>(impl_->engine.get())) {
+        rfb->setClipboardReceiveAuthority(impl_->clipboardReceiveAuthority);
+    }
+}
+
 bool VncAdapter::isClipboardReceiveReady() {
     std::lock_guard<std::mutex> lock(impl_->mutex);
     return impl_->engine && impl_->engine->clipboardReady();

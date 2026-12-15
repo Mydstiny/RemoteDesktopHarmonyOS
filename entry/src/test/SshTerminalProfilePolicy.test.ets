@@ -101,7 +101,7 @@ export default function sshTerminalProfilePolicyTest(): void {
       expect(resolved.backgroundColor).assertEqual('#111111');
       expect(resolved.cursorStyle).assertEqual('block');
       expect(resolved.cursorBlink).assertFalse();
-      expect(resolved.foregroundColor).assertEqual('#33FF33');
+      expect(resolved.foregroundColor).assertEqual('#E4E8EE');
       expect(resolved.appliedProfileIds.join(',')).assertEqual('global,host-a-profile,session');
     });
 

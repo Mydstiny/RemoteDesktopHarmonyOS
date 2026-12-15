@@ -53,4 +53,13 @@ RDP_TEST_CASE(rdp_shutdown_sequence_quiesces_workers_before_transport) {
 RDP_TEST_CASE(rdp_shutdown_transport_waits_for_event_worker_fence) {
     RDP_ASSERT(!RdpShutdown::CanStartTransportDisconnect(false));
     RDP_ASSERT(RdpShutdown::CanStartTransportDisconnect(true));
+    RDP_ASSERT(!RdpShutdown::CanStartTransportDisconnect(true, false));
+    RDP_ASSERT(!RdpShutdown::CanStartTransportDisconnect(false, true));
+    RDP_ASSERT(RdpShutdown::CanStartTransportDisconnect(true, true));
+}
+
+RDP_TEST_CASE(rdp_shutdown_disconnect_skips_unentered_or_failed_connect) {
+    RDP_ASSERT(!RdpShutdown::ShouldInvokeFreeRdpDisconnect(false, false));
+    RDP_ASSERT(!RdpShutdown::ShouldInvokeFreeRdpDisconnect(true, false));
+    RDP_ASSERT(RdpShutdown::ShouldInvokeFreeRdpDisconnect(true, true));
 }

@@ -17,6 +17,15 @@ function host(host: string = 'server-a', port: number = 5900): VncHostValues {
 
 export default function vncSecretEditPolicyTest() {
   describe('VncSecretEditPolicy', (): void => {
+    it('does_not_reuse_a_saved_secret_for_a_different_remote_account', 0, (): void => {
+      const previous: VncHostValues = host(); previous.username = 'first-account';
+      const next: VncHostValues = host(); next.username = 'second-account';
+      expect(vncSecretBindingUnchanged(previous, next)).assertFalse();
+      const decision: VncSecretEditDecision = vncSecretEditDecision(
+        'synthetic-old-secret', '', false, false, true, previous, next);
+      expect(decision.storageMutation).assertEqual('clear');
+      expect(decision.submissionValue).assertEqual('');
+    });
     it('keeps_an_unchanged_secret_only_on_the_same_endpoint', 0, (): void => {
       const previous: VncHostValues = host();
       const same: VncSecretEditDecision = vncSecretEditDecision(

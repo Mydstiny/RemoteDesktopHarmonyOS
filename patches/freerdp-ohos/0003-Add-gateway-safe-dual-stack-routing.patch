@@ -1,55 +1,13 @@
-From fc914f5eb3c9def5f757469650f5b4cb2ae72cec Mon Sep 17 00:00:00 2001
-From: Mydstiny <181178314+Mydstiny@users.noreply.github.com>
-Date: Sun, 30 Aug 2026 14:37:38 +0800
-Subject: [PATCH 3/4] Add gateway-safe dual-stack routing
-
----
- client/common/cmdline.c                       |   7 +
- include/freerdp/settings_types_private.h      |  10 +-
- libfreerdp/common/settings_getters.c          |  12 +
- libfreerdp/common/settings_str.h              |   2 +
- libfreerdp/core/connection.c                  |  30 +-
- libfreerdp/core/gateway/arm.c                 |   8 +-
- libfreerdp/core/gateway/http.c                |   7 +
- libfreerdp/core/gateway/rdg.c                 |   8 +-
- libfreerdp/core/gateway/rpc.c                 |   6 +-
- libfreerdp/core/gateway/rpc_client.c          |  25 +-
- libfreerdp/core/tcp.c                         | 471 +++++++++++-------
- libfreerdp/core/tcp.h                         |  32 ++
- libfreerdp/core/test/CMakeLists.txt           |   3 +
- libfreerdp/core/test/TestTcpHappyEyeballs.c   | 280 +++++++++++
- .../core/test/settings_property_lists.h       |   1 +
- 15 files changed, 686 insertions(+), 216 deletions(-)
- create mode 100644 libfreerdp/core/test/TestTcpHappyEyeballs.c
-
-diff --git a/client/common/cmdline.c b/client/common/cmdline.c
-index ff6aa36b1698a34d646a799d5847399c959ffde6..62956b79951affa4a2e417b302c153ac4d0536b9 100644
---- a/client/common/cmdline.c
-+++ b/client/common/cmdline.c
-@@ -71,7 +71,14 @@
- #include <openssl/tls1.h>
- #include "cmdline.h"
- 
-+#if defined(__OHOS__) || defined(__MUSL__)
- #include <hilog/log.h>
-+#else
-+#define OH_LOG_INFO(...) \
-+	do                   \
-+	{                    \
-+	} while (0)
-+#endif
- 
- #undef LOG_DOMAIN
- #undef LOG_TAG
 diff --git a/include/freerdp/settings_types_private.h b/include/freerdp/settings_types_private.h
-index b7400df5782c9c0a6b609820a988fd5a11bccf99..3246a83990eec2e0dbcbfd681729411ac1e6433a 100644
+index 8f9e2a94796d279d6223e5676e3a9e01abdb879d..004acbaefc306da15148cea2528f0bbd9e91e61d 100644
 --- a/include/freerdp/settings_types_private.h
 +++ b/include/freerdp/settings_types_private.h
-@@ -524,7 +524,15 @@ struct rdp_settings
- 	SETTINGS_DEPRECATED(ALIGN64 char* GatewayHttpMsUserAgent);      /** 2026
- 		                                                             * @since version 3.18.0
+@@ -562,7 +562,15 @@ struct rdp_settings
+ 		                                                             * native UA.
+ 		                                                             * @since version 3.32.2
  		                                                             */
--	UINT64 padding2112[2112 - 2027];                                /* 2027 */
+-	UINT64 padding2112[2112 - 2030];                                /* 2030 */
++	UINT64 padding2111[2111 - 2030];                                /* 2030 */
 +	/**
 +	 * Optional transport peer for the RD Gateway TCP connection.  When unset,
 +	 * GatewayHostname remains the transport peer for compatibility.  Keeping
@@ -57,16 +15,15 @@ index b7400df5782c9c0a6b609820a988fd5a11bccf99..3246a83990eec2e0dbcbfd681729411a
 +	 * address while GatewayHostname continues to drive TLS identity, HTTP Host
 +	 * and SPN construction.
 +	 */
-+	SETTINGS_DEPRECATED(ALIGN64 char* GatewayConnectHostname); /* 2027 */
-+	UINT64 padding2112[2112 - 2028];                           /* 2028 */
++	SETTINGS_DEPRECATED(ALIGN64 char* GatewayConnectHostname); /* 2111 */
  
  	/**
  	 * RemoteApp
 diff --git a/libfreerdp/common/settings_getters.c b/libfreerdp/common/settings_getters.c
-index a009ac050910ba57b316da67b4a730132d8e94ef..fb559bb1b88fb97073d773eba855398dd3c8f0ef 100644
+index e70a32adb676d3edd1694e16dcb3deec528c9723..b352f53193020c50f9e4f5a6456139f45b41ace1 100644
 --- a/libfreerdp/common/settings_getters.c
 +++ b/libfreerdp/common/settings_getters.c
-@@ -2870,6 +2870,9 @@ const char* freerdp_settings_get_string(WINPR_ATTR_UNUSED const rdpSettings* set
+@@ -2920,6 +2920,9 @@ const char* freerdp_settings_get_string(WINPR_ATTR_UNUSED const rdpSettings* set
  		case FreeRDP_GatewayDomain:
  			return settings->GatewayDomain;
  
@@ -76,7 +33,7 @@ index a009ac050910ba57b316da67b4a730132d8e94ef..fb559bb1b88fb97073d773eba855398d
  		case FreeRDP_GatewayHostname:
  			return settings->GatewayHostname;
  
-@@ -3202,6 +3205,9 @@ char* freerdp_settings_get_string_writable(rdpSettings* settings, FreeRDP_Settin
+@@ -3267,6 +3270,9 @@ char* freerdp_settings_get_string_writable(rdpSettings* settings, FreeRDP_Settin
  		case FreeRDP_GatewayDomain:
  			return settings->GatewayDomain;
  
@@ -86,7 +43,7 @@ index a009ac050910ba57b316da67b4a730132d8e94ef..fb559bb1b88fb97073d773eba855398d
  		case FreeRDP_GatewayHostname:
  			return settings->GatewayHostname;
  
-@@ -3545,6 +3551,9 @@ BOOL freerdp_settings_set_string_(WINPR_ATTR_UNUSED rdpSettings* settings,
+@@ -3626,6 +3632,9 @@ BOOL freerdp_settings_set_string_(WINPR_ATTR_UNUSED rdpSettings* settings,
  		case FreeRDP_GatewayDomain:
  			return update_string_(&settings->GatewayDomain, cnv.c, len);
  
@@ -96,7 +53,7 @@ index a009ac050910ba57b316da67b4a730132d8e94ef..fb559bb1b88fb97073d773eba855398d
  		case FreeRDP_GatewayHostname:
  			return update_string_(&settings->GatewayHostname, cnv.c, len);
  
-@@ -3908,6 +3917,9 @@ BOOL freerdp_settings_set_string_copy_(WINPR_ATTR_UNUSED rdpSettings* settings,
+@@ -4004,6 +4013,9 @@ BOOL freerdp_settings_set_string_copy_(WINPR_ATTR_UNUSED rdpSettings* settings,
  		case FreeRDP_GatewayDomain:
  			return update_string_copy_(&settings->GatewayDomain, cnv.cc, len, cleanup);
  
@@ -107,10 +64,10 @@ index a009ac050910ba57b316da67b4a730132d8e94ef..fb559bb1b88fb97073d773eba855398d
  			return update_string_copy_(&settings->GatewayHostname, cnv.cc, len, cleanup);
  
 diff --git a/libfreerdp/common/settings_str.h b/libfreerdp/common/settings_str.h
-index fd909f95de8b8af942523fac271f4ac99e302bf1..702eafa257c2b25a0ed7b051774d1860d371a6d1 100644
+index e1b8189845db4dd22ff08eb3d03462fd227983da..4a8b978762834ce5d5c284aa16935257b9f706b2 100644
 --- a/libfreerdp/common/settings_str.h
 +++ b/libfreerdp/common/settings_str.h
-@@ -514,6 +514,8 @@ static const struct settings_str_entry settings_map[] = {
+@@ -525,6 +525,8 @@ static const struct settings_str_entry settings_map[] = {
  	{ FreeRDP_GatewayAzureActiveDirectory, FREERDP_SETTINGS_TYPE_STRING,
  	  "FreeRDP_GatewayAzureActiveDirectory" },
  	{ FreeRDP_GatewayDomain, FREERDP_SETTINGS_TYPE_STRING, "FreeRDP_GatewayDomain" },
@@ -120,10 +77,10 @@ index fd909f95de8b8af942523fac271f4ac99e302bf1..702eafa257c2b25a0ed7b051774d1860
  	{ FreeRDP_GatewayHttpExtAuthBearer, FREERDP_SETTINGS_TYPE_STRING,
  	  "FreeRDP_GatewayHttpExtAuthBearer" },
 diff --git a/libfreerdp/core/connection.c b/libfreerdp/core/connection.c
-index 49a14d51a60ce69d6ef650d76f7b3927758acf22..10b844ccb9151ce6162128e6016938fed0446a6b 100644
+index 47a317131c286efd2e4b3383fa92c569b27e70c4..a604dcf9a8a7fc937a34d88720c5c733f63de34f 100644
 --- a/libfreerdp/core/connection.c
 +++ b/libfreerdp/core/connection.c
-@@ -588,27 +588,15 @@ static BOOL rdp_client_reconnect_channels(rdpRdp* rdp, BOOL redirect)
+@@ -602,27 +602,15 @@ static BOOL rdp_client_reconnect_channels(rdpRdp* rdp, BOOL redirect)
  	return status;
  }
  
@@ -156,7 +113,7 @@ index 49a14d51a60ce69d6ef650d76f7b3927758acf22..10b844ccb9151ce6162128e6016938fe
  	}
  
  	return FALSE;
-@@ -629,12 +617,8 @@ static BOOL rdp_client_redirect_try_netbios(rdpSettings* settings)
+@@ -643,12 +631,8 @@ static BOOL rdp_client_redirect_try_netbios(rdpSettings* settings)
  {
  	if (settings->RedirectionFlags & LB_TARGET_NETBIOS_NAME)
  	{
@@ -172,10 +129,10 @@ index 49a14d51a60ce69d6ef650d76f7b3927758acf22..10b844ccb9151ce6162128e6016938fe
  
  	return FALSE;
 diff --git a/libfreerdp/core/gateway/arm.c b/libfreerdp/core/gateway/arm.c
-index 804d0c4f9f85b96656bf648c463e174f1ec59722..6f84d83b620a9b6695327c006d009350d60e3c3b 100644
+index b47bee8e769721186be9b523004d3933ca6d7612..ebfcadd7f16a383cfa0f3c810b0f33485c23a783 100644
 --- a/libfreerdp/core/gateway/arm.c
 +++ b/libfreerdp/core/gateway/arm.c
-@@ -85,7 +85,11 @@ static BOOL arm_tls_connect(rdpArm* arm, rdpTls* tls, UINT32 timeout)
+@@ -86,7 +86,11 @@ static BOOL arm_tls_connect(rdpArm* arm, rdpTls* tls, UINT32 timeout)
  	if (!settings)
  		return FALSE;
  
@@ -188,7 +145,7 @@ index 804d0c4f9f85b96656bf648c463e174f1ec59722..6f84d83b620a9b6695327c006d009350
  	if (!peerHostname)
  		return FALSE;
  
-@@ -127,7 +131,7 @@ static BOOL arm_tls_connect(rdpArm* arm, rdpTls* tls, UINT32 timeout)
+@@ -128,7 +132,7 @@ static BOOL arm_tls_connect(rdpArm* arm, rdpTls* tls, UINT32 timeout)
  	if (isProxyConnection)
  	{
  		if (!proxy_connect(arm->context, bufferedBio, proxyUsername, proxyPassword,
@@ -198,10 +155,10 @@ index 804d0c4f9f85b96656bf648c463e174f1ec59722..6f84d83b620a9b6695327c006d009350
  		{
  			BIO_free_all(bufferedBio);
 diff --git a/libfreerdp/core/gateway/http.c b/libfreerdp/core/gateway/http.c
-index b380dd93570f5b6c725927c1b57b04327eed8a59..4b44813e1be4ad3bc429cc048f9aa2031338fac3 100644
+index 575ab784bc7e28437ddb6f64537454dae1f5c890..5cd7ce806d1df1b4a546135a2a0addb2e663c68c 100644
 --- a/libfreerdp/core/gateway/http.c
 +++ b/libfreerdp/core/gateway/http.c
-@@ -229,6 +229,13 @@ BOOL http_context_set_host(HttpContext* context, const char* Host)
+@@ -205,6 +205,13 @@ BOOL http_context_set_host(HttpContext* context, const char* Host)
  	if (!context || !Host)
  		return FALSE;
  
@@ -216,10 +173,10 @@ index b380dd93570f5b6c725927c1b57b04327eed8a59..4b44813e1be4ad3bc429cc048f9aa203
  }
  
 diff --git a/libfreerdp/core/gateway/rdg.c b/libfreerdp/core/gateway/rdg.c
-index f786b7768ee28221ed3fc963fbcbcbdb8baa9c22..6fdcf5979d86befaf860c7309f0e5ffcec82424f 100644
+index 00ee1780ea4f785b04a5ae8a7498dc77de961d1a..d2e5c74c2d44a9a5b9373e383e8e931a5e452b00 100644
 --- a/libfreerdp/core/gateway/rdg.c
 +++ b/libfreerdp/core/gateway/rdg.c
-@@ -1323,7 +1323,11 @@ static BOOL rdg_tls_connect(rdpRdg* rdg, rdpTls* tls, const char* peerAddress, U
+@@ -1389,7 +1389,11 @@ static BOOL rdg_tls_connect(rdpRdg* rdg, rdpTls* tls, const char* peerAddress, U
  	rdpTransportLayer* layer = nullptr;
  	rdpSettings* settings = rdg->context->settings;
  	rdpTransport* transport = freerdp_get_transport(rdg->context);
@@ -232,7 +189,7 @@ index f786b7768ee28221ed3fc963fbcbcbdb8baa9c22..6fdcf5979d86befaf860c7309f0e5ffc
  	UINT16 peerPort = (UINT16)settings->GatewayPort;
  	const char* proxyUsername = nullptr;
  	const char* proxyPassword = nullptr;
-@@ -1362,7 +1366,7 @@ static BOOL rdg_tls_connect(rdpRdg* rdg, rdpTls* tls, const char* peerAddress, U
+@@ -1428,7 +1432,7 @@ static BOOL rdg_tls_connect(rdpRdg* rdg, rdpTls* tls, const char* peerAddress, U
  	if (isProxyConnection)
  	{
  		if (!proxy_connect(rdg->context, bufferedBio, proxyUsername, proxyPassword,
@@ -242,10 +199,10 @@ index f786b7768ee28221ed3fc963fbcbcbdb8baa9c22..6fdcf5979d86befaf860c7309f0e5ffc
  			BIO_free_all(bufferedBio);
  			return FALSE;
 diff --git a/libfreerdp/core/gateway/rpc.c b/libfreerdp/core/gateway/rpc.c
-index acdd150598116507a1c89ba0e79c7ac4068e1c2e..dc4456d4ab5a398f7af35828515670c2f9200ce0 100644
+index e612beb2856273e25a6bc7d575adf79bec9bda13..6bfacf3284855e20a7113d04028e03850c823db4 100644
 --- a/libfreerdp/core/gateway/rpc.c
 +++ b/libfreerdp/core/gateway/rpc.c
-@@ -763,8 +763,12 @@ static BOOL rpc_channel_tls_connect(RpcChannel* channel, UINT32 timeout)
+@@ -759,8 +759,12 @@ static BOOL rpc_channel_tls_connect(RpcChannel* channel, UINT32 timeout)
  	if (channel->client->isProxy)
  	{
  		WINPR_ASSERT(settings->GatewayPort <= UINT16_MAX);
@@ -260,13 +217,13 @@ index acdd150598116507a1c89ba0e79c7ac4068e1c2e..dc4456d4ab5a398f7af35828515670c2
  			BIO_free_all(bufferedBio);
  			return FALSE;
 diff --git a/libfreerdp/core/gateway/rpc_client.c b/libfreerdp/core/gateway/rpc_client.c
-index 5ac861cd58bd526bdb688bdc95bcfaa81ef8ed2c..b05bf34cad4784d56160b5ae2b22189c53a472a7 100644
+index 90742525a6d7fa954e4b4643b398f1442dfe452c..bb54afbb112d5fd96d98b8e75ea67d36cfed6f18 100644
 --- a/libfreerdp/core/gateway/rpc_client.c
 +++ b/libfreerdp/core/gateway/rpc_client.c
-@@ -1172,29 +1172,26 @@ fail:
- 	return rc;
+@@ -1182,29 +1182,26 @@ fail:
  }
  
+ WINPR_ATTR_NODISCARD
 -static BOOL rpc_client_resolve_gateway(rdpSettings* settings, char** host, UINT16* port,
 +static BOOL rpc_client_prepare_gateway(rdpSettings* settings, char** host, UINT16* port,
                                         BOOL* isProxy)
@@ -291,8 +248,8 @@ index 5ac861cd58bd526bdb688bdc95bcfaa81ef8ed2c..b05bf34cad4784d56160b5ae2b22189c
 -		if (!result)
 -			return FALSE;
 -
--		*host =
--		    freerdp_tcp_address_to_string((const struct sockaddr_storage*)result->ai_addr, nullptr);
+-		*host = freerdp_tcp_address_to_string(
+-		    WINPR_PACKED_ALIGN_CAST(const struct sockaddr_storage*, result->ai_addr), nullptr);
 -		freeaddrinfo(result);
 -		return TRUE;
 +		/* Keep the hostname until transport_connect_layer so the bounded resolver
@@ -303,7 +260,7 @@ index 5ac861cd58bd526bdb688bdc95bcfaa81ef8ed2c..b05bf34cad4784d56160b5ae2b22189c
  	}
  }
  
-@@ -1206,7 +1203,7 @@ RpcClient* rpc_client_new(rdpContext* context, UINT32 max_recv_frag)
+@@ -1216,7 +1213,7 @@ RpcClient* rpc_client_new(rdpContext* context, UINT32 max_recv_frag)
  	if (!client)
  		return nullptr;
  
@@ -313,10 +270,10 @@ index 5ac861cd58bd526bdb688bdc95bcfaa81ef8ed2c..b05bf34cad4784d56160b5ae2b22189c
  		goto fail;
  
 diff --git a/libfreerdp/core/tcp.c b/libfreerdp/core/tcp.c
-index 2423ae1dfb0a344873093413b37290634a9f842e..fd49df890872701af5f48b6cd56327dde1517b29 100644
+index ec91b3e9cdce695a73c0a45715e447da135e02bb..06c612f4fece955a2df75ce2c1757639bfa4b65c 100644
 --- a/libfreerdp/core/tcp.c
 +++ b/libfreerdp/core/tcp.c
-@@ -794,11 +794,8 @@ struct addrinfo* freerdp_tcp_resolve_host(const char* hostname, int port, int ai
+@@ -797,11 +797,8 @@ struct addrinfo* freerdp_tcp_resolve_host(const char* hostname, int port, int ai
  	return result;
  }
  
@@ -329,7 +286,7 @@ index 2423ae1dfb0a344873093413b37290634a9f842e..fd49df890872701af5f48b6cd56327dd
  
  typedef struct
  {
-@@ -821,6 +818,19 @@ typedef enum
+@@ -824,6 +821,19 @@ typedef enum
  
  static volatile LONG gFreerdpActiveResolvers = 0;
  
@@ -349,7 +306,7 @@ index 2423ae1dfb0a344873093413b37290634a9f842e..fd49df890872701af5f48b6cd56327dd
  static void freerdp_tcp_resolve_state_release(FREERDP_RESOLVE_STATE* state)
  {
  	if (!state || (InterlockedDecrement(&state->references) != 0))
-@@ -839,29 +849,29 @@ static DWORD freerdp_tcp_resolve_worker(LPVOID argument)
+@@ -842,29 +852,29 @@ static DWORD freerdp_tcp_resolve_worker(LPVOID argument)
  	hints.ai_socktype = SOCK_STREAM;
  	hints.ai_flags = state->aiFlags;
  	state->status = getaddrinfo(state->hostname, state->service, &hints, &state->result);
@@ -386,7 +343,7 @@ index 2423ae1dfb0a344873093413b37290634a9f842e..fd49df890872701af5f48b6cd56327dd
  		return FREERDP_RESOLVE_RESOURCE_EXHAUSTED;
  	}
  	state->references = 2;
-@@ -870,7 +880,7 @@ static FREERDP_RESOLVE_STATUS freerdp_tcp_resolve_host_bounded(
+@@ -873,7 +883,7 @@ static FREERDP_RESOLVE_STATUS freerdp_tcp_resolve_host_bounded(
  	state->status = EAI_FAIL;
  	if (!state->hostname || (sprintf_s(state->service, sizeof(state->service), "%d", port) < 0))
  	{
@@ -395,7 +352,7 @@ index 2423ae1dfb0a344873093413b37290634a9f842e..fd49df890872701af5f48b6cd56327dd
  		freerdp_tcp_resolve_state_release(state);
  		freerdp_tcp_resolve_state_release(state);
  		return FREERDP_RESOLVE_RESOURCE_EXHAUSTED;
-@@ -879,7 +889,7 @@ static FREERDP_RESOLVE_STATUS freerdp_tcp_resolve_host_bounded(
+@@ -882,7 +892,7 @@ static FREERDP_RESOLVE_STATUS freerdp_tcp_resolve_host_bounded(
  	HANDLE thread = CreateThread(nullptr, 0, freerdp_tcp_resolve_worker, state, 0, nullptr);
  	if (!thread)
  	{
@@ -404,7 +361,7 @@ index 2423ae1dfb0a344873093413b37290634a9f842e..fd49df890872701af5f48b6cd56327dd
  		freerdp_tcp_resolve_state_release(state);
  		freerdp_tcp_resolve_state_release(state);
  		return FREERDP_RESOLVE_RESOURCE_EXHAUSTED;
-@@ -899,7 +909,7 @@ static FREERDP_RESOLVE_STATUS freerdp_tcp_resolve_host_bounded(
+@@ -902,7 +912,7 @@ static FREERDP_RESOLVE_STATUS freerdp_tcp_resolve_host_bounded(
  			outcome = FREERDP_RESOLVE_TIMED_OUT;
  			break;
  		}
@@ -413,7 +370,7 @@ index 2423ae1dfb0a344873093413b37290634a9f842e..fd49df890872701af5f48b6cd56327dd
  		if (deadline != UINT64_MAX)
  			wait = (DWORD)MIN((UINT64)wait, deadline - now);
  		const DWORD waitStatus = WaitForSingleObject(thread, wait);
-@@ -920,7 +930,6 @@ static FREERDP_RESOLVE_STATUS freerdp_tcp_resolve_host_bounded(
+@@ -923,7 +933,6 @@ static FREERDP_RESOLVE_STATUS freerdp_tcp_resolve_host_bounded(
  	freerdp_tcp_resolve_state_release(state);
  	return outcome;
  }
@@ -421,25 +378,25 @@ index 2423ae1dfb0a344873093413b37290634a9f842e..fd49df890872701af5f48b6cd56327dd
  
  static BOOL freerdp_tcp_connect_timeout(rdpContext* context, int sockfd, struct sockaddr* addr,
                                          size_t addrlen, UINT32 timeout)
-@@ -1005,113 +1014,76 @@ fail:
+@@ -1014,113 +1023,76 @@ fail:
  	return rc;
  }
  
 -typedef struct
--{
++static UINT64 freerdp_tcp_deadline_from_timeout(DWORD timeout)
+ {
 -	SOCKET s;
 -	struct addrinfo* addr;
 -	struct addrinfo* result;
 -} t_peer;
--
--static void peer_free(t_peer* peer)
-+static UINT64 freerdp_tcp_deadline_from_timeout(DWORD timeout)
- {
--	if (peer->s != INVALID_SOCKET)
--		closesocket(peer->s);
 +	if (timeout == 0)
 +		return UINT64_MAX;
  
+-static void peer_free(t_peer* peer)
+-{
+-	if (peer->s != INVALID_SOCKET)
+-		closesocket(peer->s);
+-
 -	freeaddrinfo(peer->addr);
 -	memset(peer, 0, sizeof(t_peer));
 -	peer->s = INVALID_SOCKET;
@@ -529,11 +486,11 @@ index 2423ae1dfb0a344873093413b37290634a9f842e..fd49df890872701af5f48b6cd56327dd
 +		if (!hostnames[index] || (hostnames[index][0] == '\0'))
  			continue;
 -		}
- 
+-
 -		peers[index].addr = addr;
 -		peers[index].result = result;
 -	}
--
+ 
 -	for (UINT32 index = 0; index < count; index++)
 -	{
 -		sockfd = peers[index].s;
@@ -581,7 +538,7 @@ index 2423ae1dfb0a344873093413b37290634a9f842e..fd49df890872701af5f48b6cd56327dd
  }
  
  BOOL freerdp_tcp_set_keep_alive_mode(const rdpSettings* settings, int sockfd)
-@@ -1343,6 +1315,10 @@ static void log_connection_address(const char* hostname, struct addrinfo* addr)
+@@ -1364,6 +1336,10 @@ static void log_connection_address(const char* hostname, struct addrinfo* addr)
  }
  
  #if !defined(_WIN32) && defined(WINPR_HAVE_POLL_H)
@@ -592,7 +549,7 @@ index 2423ae1dfb0a344873093413b37290634a9f842e..fd49df890872701af5f48b6cd56327dd
  typedef struct
  {
  	struct addrinfo* addr;
-@@ -1350,16 +1326,13 @@ typedef struct
+@@ -1371,16 +1347,13 @@ typedef struct
  	int originalFlags;
  } FREERDP_HAPPY_EYEBALLS_CANDIDATE;
  
@@ -610,7 +567,7 @@ index 2423ae1dfb0a344873093413b37290634a9f842e..fd49df890872701af5f48b6cd56327dd
  	if ((forceIPvX == 4) && (addr->ai_family != AF_INET))
  		return FALSE;
  	if ((forceIPvX == 6) && (addr->ai_family != AF_INET6))
-@@ -1367,8 +1340,7 @@ static BOOL freerdp_tcp_addrinfo_allowed(rdpContext* context, const struct addri
+@@ -1388,8 +1361,7 @@ static BOOL freerdp_tcp_addrinfo_allowed(rdpContext* context, const struct addri
  	return TRUE;
  }
  
@@ -620,7 +577,7 @@ index 2423ae1dfb0a344873093413b37290634a9f842e..fd49df890872701af5f48b6cd56327dd
  {
  	WINPR_ASSERT(first);
  	WINPR_ASSERT(second);
-@@ -1391,7 +1363,7 @@ static BOOL freerdp_tcp_addrinfo_equal(const struct addrinfo* first,
+@@ -1412,7 +1384,7 @@ static BOOL freerdp_tcp_addrinfo_equal(const struct addrinfo* first,
  }
  
  static size_t freerdp_tcp_interleave_addrinfo(
@@ -629,7 +586,7 @@ index 2423ae1dfb0a344873093413b37290634a9f842e..fd49df890872701af5f48b6cd56327dd
      FREERDP_HAPPY_EYEBALLS_CANDIDATE candidates[FREERDP_HAPPY_EYEBALLS_MAX_CANDIDATES])
  {
  	struct addrinfo* first[FREERDP_HAPPY_EYEBALLS_MAX_CANDIDATES] = WINPR_C_ARRAY_INIT;
-@@ -1402,7 +1374,7 @@ static size_t freerdp_tcp_interleave_addrinfo(
+@@ -1423,7 +1395,7 @@ static size_t freerdp_tcp_interleave_addrinfo(
  
  	for (struct addrinfo* addr = result; addr; addr = addr->ai_next)
  	{
@@ -638,7 +595,7 @@ index 2423ae1dfb0a344873093413b37290634a9f842e..fd49df890872701af5f48b6cd56327dd
  			continue;
  		if (firstFamily == AF_UNSPEC)
  			firstFamily = addr->ai_family;
-@@ -1454,60 +1426,121 @@ static size_t freerdp_tcp_interleave_addrinfo(
+@@ -1475,60 +1447,121 @@ static size_t freerdp_tcp_interleave_addrinfo(
  	return output;
  }
  
@@ -782,7 +739,7 @@ index 2423ae1dfb0a344873093413b37290634a9f842e..fd49df890872701af5f48b6cd56327dd
  					candidate->sockfd = -1;
  				}
  			}
-@@ -1515,19 +1548,32 @@ static int freerdp_host_connect_happy_eyeballs(rdpContext* context, const char*
+@@ -1536,19 +1569,32 @@ static int freerdp_host_connect_happy_eyeballs(rdpContext* context, const char*
  			if (candidate->sockfd >= 0)
  			{
  				log_connection_address(hostname, candidate->addr);
@@ -821,7 +778,7 @@ index 2423ae1dfb0a344873093413b37290634a9f842e..fd49df890872701af5f48b6cd56327dd
  					return winner;
  				}
  				if ((errno == EINPROGRESS) || (errno == EWOULDBLOCK) || (errno == EALREADY) ||
-@@ -1535,12 +1581,12 @@ static int freerdp_host_connect_happy_eyeballs(rdpContext* context, const char*
+@@ -1556,12 +1602,12 @@ static int freerdp_host_connect_happy_eyeballs(rdpContext* context, const char*
  					activeCount++;
  				else
  				{
@@ -836,7 +793,7 @@ index 2423ae1dfb0a344873093413b37290634a9f842e..fd49df890872701af5f48b6cd56327dd
  			nextLaunchAt = activeCount > 0 ? now + FREERDP_HAPPY_EYEBALLS_DELAY_MS : now;
  			if (activeCount > 0)
  				break;
-@@ -1562,14 +1608,14 @@ static int freerdp_host_connect_happy_eyeballs(rdpContext* context, const char*
+@@ -1583,14 +1629,14 @@ static int freerdp_host_connect_happy_eyeballs(rdpContext* context, const char*
  			pollCount++;
  		}
  
@@ -853,7 +810,7 @@ index 2423ae1dfb0a344873093413b37290634a9f842e..fd49df890872701af5f48b6cd56327dd
  		if ((pollStatus < 0) && (errno == EINTR))
  			continue;
  		if (pollStatus < 0)
-@@ -1582,48 +1628,115 @@ static int freerdp_host_connect_happy_eyeballs(rdpContext* context, const char*
+@@ -1603,48 +1649,115 @@ static int freerdp_host_connect_happy_eyeballs(rdpContext* context, const char*
  
  			FREERDP_HAPPY_EYEBALLS_CANDIDATE* candidate = &candidates[mapping[pollIndex]];
  			INT32 socketError = 0;
@@ -985,7 +942,7 @@ index 2423ae1dfb0a344873093413b37290634a9f842e..fd49df890872701af5f48b6cd56327dd
  	if (resolveStatus != FREERDP_RESOLVE_READY)
  	{
  		if (resolveStatus == FREERDP_RESOLVE_CANCELLED)
-@@ -1634,15 +1747,6 @@ static int freerdp_host_connect(rdpContext* context, const char* hostname, int p
+@@ -1655,15 +1768,6 @@ static int freerdp_host_connect(rdpContext* context, const char* hostname, int p
  			freerdp_set_last_error_if_not(context, FREERDP_ERROR_CONNECT_FAILED);
  		return -1;
  	}
@@ -1001,7 +958,7 @@ index 2423ae1dfb0a344873093413b37290634a9f842e..fd49df890872701af5f48b6cd56327dd
  	freerdp_set_last_error_log(context, 0);
  
  	/* By default we take the first returned entry.
-@@ -1655,20 +1759,26 @@ static int freerdp_host_connect(rdpContext* context, const char* hostname, int p
+@@ -1676,20 +1780,26 @@ static int freerdp_host_connect(rdpContext* context, const char* hostname, int p
  	sockfd = freerdp_host_connect_happy_eyeballs(context, hostname, result, deadline);
  	goto fail;
  #else
@@ -1030,7 +987,7 @@ index 2423ae1dfb0a344873093413b37290634a9f842e..fd49df890872701af5f48b6cd56327dd
  			{
  				close(sockfd);
  				sockfd = -1;
-@@ -1690,6 +1800,12 @@ fail:
+@@ -1711,6 +1821,12 @@ fail:
  	return sockfd;
  }
  
@@ -1043,7 +1000,7 @@ index 2423ae1dfb0a344873093413b37290634a9f842e..fd49df890872701af5f48b6cd56327dd
  int freerdp_tcp_default_connect(rdpContext* context, rdpSettings* settings, const char* hostname,
                                  int port, DWORD timeout)
  {
-@@ -1727,27 +1843,36 @@ int freerdp_tcp_default_connect(rdpContext* context, rdpSettings* settings, cons
+@@ -1748,27 +1864,36 @@ int freerdp_tcp_default_connect(rdpContext* context, rdpSettings* settings, cons
  		sockfd = freerdp_vsock_connect(context, vsock, port);
  	else
  	{
@@ -1132,19 +1089,19 @@ index a8669c2b126d7c7efdd1b7aa1684be821ffbb2fa..424925c67be4f1852e1def019ee4654a
  #define BIO_TYPE_SIMPLE 66
  #define BIO_TYPE_BUFFERED 67
 diff --git a/libfreerdp/core/test/CMakeLists.txt b/libfreerdp/core/test/CMakeLists.txt
-index f5d95446902d783bbdf61b0b885335eec46302eb..db1564222d0623a2a34eac2e1a9a40e4e5316a82 100644
+index f9cefc5014f521b14a1ed4d5d5800bb339a7beac..1ea9257b5e8159a3325f5d208ba7778bcbe00067 100644
 --- a/libfreerdp/core/test/CMakeLists.txt
 +++ b/libfreerdp/core/test/CMakeLists.txt
-@@ -11,6 +11,9 @@ set(TESTS TestVersion.c TestSettings.c TestUtils.c)
- 
- if(BUILD_TESTING_INTERNAL)
-   list(APPEND TESTS TestStreamDump.c)
+@@ -22,6 +22,9 @@ if(BUILD_TESTING_INTERNAL)
+   if(WITH_RDPEUDP)
+     list(APPEND TESTS TestRdpUdp.c)
+   endif()
 +  if(NOT WIN32 AND WINPR_HAVE_POLL_H)
 +    list(APPEND TESTS TestTcpHappyEyeballs.c)
 +  endif()
  endif()
  
- set(FUZZERS TestFuzzCoreClient.c TestFuzzCoreServer.c TestFuzzCryptoCertificateDataSetPEM.c)
+ set(FUZZERS TestFuzzCoreClient.c TestFuzzCoreServer.c TestFuzzCoreGateway.c TestFuzzCryptoCertificateDataSetPEM.c)
 diff --git a/libfreerdp/core/test/TestTcpHappyEyeballs.c b/libfreerdp/core/test/TestTcpHappyEyeballs.c
 new file mode 100644
 index 0000000000000000000000000000000000000000..3a966ad37175ecee6f6ae95cb9161cc950048f37
@@ -1432,10 +1389,10 @@ index 0000000000000000000000000000000000000000..3a966ad37175ecee6f6ae95cb9161cc9
 +	return 0;
 +}
 diff --git a/libfreerdp/core/test/settings_property_lists.h b/libfreerdp/core/test/settings_property_lists.h
-index 127a6b0aa1863d4361babc30b4977681b1ffb686..c8d6551c895dd50ce512ddaaff32fd43e3dbb217 100644
+index 182c9039f947c833e62d202a826f07030e5146b9..ed0f7d5245d1bb737195d67027cccbbd380fe4c9 100644
 --- a/libfreerdp/core/test/settings_property_lists.h
 +++ b/libfreerdp/core/test/settings_property_lists.h
-@@ -406,6 +406,7 @@ static const size_t string_list_indices[] = {
+@@ -414,6 +414,7 @@ static const size_t string_list_indices[] = {
  	FreeRDP_GatewayAvdWvdEndpointPool,
  	FreeRDP_GatewayAzureActiveDirectory,
  	FreeRDP_GatewayDomain,

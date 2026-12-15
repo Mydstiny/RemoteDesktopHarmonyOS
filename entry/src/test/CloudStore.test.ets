@@ -257,6 +257,24 @@ export default function cloudStoreTest() {
   });
 
   describe('CloudStore_RemoteHost_Serialization_Roundtrip', () => {
+    it('mesh_link_fields_roundtrip_and_default_to_direct', 0, () => {
+      const host = new RemoteHost();
+      expect(RemoteHost.fromJSON(host.toJSON()).meshLinkKind).assertEqual('direct');
+      host.meshLinkKind = 'tailscale';
+      host.meshPeerId = 'node-1';
+      host.meshAddress = 'fd7a:115c:a1e0::1';
+      host.meshPeerName = 'studio';
+      host.meshRoutePreference = 'mesh_only';
+      host.meshProfileHint = 'profile-1';
+      const restored = RemoteHost.fromJSON(host.toJSON());
+      expect(restored.meshLinkKind).assertEqual('tailscale');
+      expect(restored.meshPeerId).assertEqual('node-1');
+      expect(restored.meshAddress).assertEqual('fd7a:115c:a1e0::1');
+      expect(restored.meshPeerName).assertEqual('studio');
+      expect(restored.meshRoutePreference).assertEqual('mesh_only');
+      expect(restored.meshProfileHint).assertEqual('profile-1');
+    });
+
     it('full_field_roundtrip_should_be_consistent', 0, () => {
       const host = new RemoteHost();
       host.id = 'host_test_001';

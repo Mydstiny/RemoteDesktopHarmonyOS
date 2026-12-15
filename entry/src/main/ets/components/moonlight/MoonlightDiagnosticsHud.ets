@@ -1,9 +1,15 @@
 import {
   MoonlightDiagnosticsSnapshot,
-  moonlightMetric,
-  moonlightMetricPairUs
+  moonlightMetric
 } from '../../services/MoonlightUiPolicy';
 
+import { AppRadius, AppSize, AppSpace, AppType, AppWeight } from '../../common/AppTokens';
+import { SessionGlassTone, sessionGlass } from '../../common/SessionGlass';
+import { AppButton, AppButtonKind, AppButtonSize } from '../ui/AppButton';
+import { t, I18N_STORAGE_REVISION_KEY } from '../../services/i18n/I18nService';
+
+// The HUD floats over the stream in the session's glass: a capsule of two numbers that opens into grouped rows. Its
+// rows update every stats tick, so it only takes static sizes here (no animation, no extra state).
 const EMPTY_MOONLIGHT_DIAGNOSTICS: MoonlightDiagnosticsSnapshot = {
   available: false, transportReady: false, videoReady: false, audioReady: false,
   inputReady: false, fps: -1, latencyMs: -1, bitrateKbps: -1,
@@ -26,6 +32,8 @@ const EMPTY_MOONLIGHT_DIAGNOSTICS: MoonlightDiagnosticsSnapshot = {
  */
 @Component
 struct MoonlightDiagnosticsMetricRow {
+  @StorageProp('currentTheme') glassTheme: string = 'light';
+  private gt(): SessionGlassTone { return sessionGlass(this.glassTheme === 'dark'); }
   @Prop label: string = '';
   @Prop value: string = '—';
   @Prop sampleEpoch: number = 0;
@@ -37,14 +45,18 @@ struct MoonlightDiagnosticsMetricRow {
 
   build() {
     Row() {
-      Text(this.label).fontSize(10).fontColor('rgba(255,255,255,0.60)').layoutWeight(1)
-      Text(this.reactiveValue()).fontSize(10).fontColor('#FFFFFF').fontFamily('monospace')
-    }.width('100%').height(20)
+      Text(this.label).fontSize(AppType.caption.size).fontColor(this.gt().ink2).layoutWeight(1)
+        .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+      Text(this.reactiveValue()).fontSize(AppType.caption.size).fontWeight(AppWeight.medium).fontColor(this.gt().ink)
+        .fontFeature('"tnum" 1')
+    }.width('100%').height(AppSize.iconLg)
   }
 }
 
 @Component
 struct MoonlightDiagnosticsReadiness {
+  @StorageProp('currentTheme') glassTheme: string = 'light';
+  private gt(): SessionGlassTone { return sessionGlass(this.glassTheme === 'dark'); }
   @Prop label: string = '';
   @Prop ready: boolean = false;
   @Prop sampleEpoch: number = 0;
@@ -54,18 +66,22 @@ struct MoonlightDiagnosticsReadiness {
   }
 
   build() {
-    Row({ space: 4 }) {
-      Column().width(6).height(6).borderRadius(3)
-        .backgroundColor(this.reactiveReady() ? '#66DD7A' : 'rgba(255,255,255,0.24)')
-      Text(this.label).fontSize(9)
-        .fontColor(this.reactiveReady() ?
-          'rgba(255,255,255,0.86)' : 'rgba(255,255,255,0.42)')
+    Row({ space: AppSpace.xs }) {
+      Column().width(AppSpace.sm).height(AppSpace.sm).borderRadius(AppRadius.full)
+        .backgroundColor(this.reactiveReady() ? this.gt().good : this.gt().faint)
+      Text(this.label).fontSize(AppType.caption.size)
+        .fontColor(this.reactiveReady() ? this.gt().ink : this.gt().ink3)
     }
+    .padding({ left: AppSpace.md, right: AppSpace.md, top: AppSpace.xs, bottom: AppSpace.xs })
+    .borderRadius(AppRadius.full).backgroundColor(this.gt().track)
   }
 }
 
 @Component
 export struct MoonlightDiagnosticsHud {
+  @StorageProp('currentTheme') glassTheme: string = 'light';
+  private gt(): SessionGlassTone { return sessionGlass(this.glassTheme === 'dark'); }
+  @StorageProp(I18N_STORAGE_REVISION_KEY) i18nRevision: number = 0;
   @Prop snapshot: MoonlightDiagnosticsSnapshot = EMPTY_MOONLIGHT_DIAGNOSTICS;
   @Prop sampleEpoch: number = 0;
   @Prop @Watch('onExternalGeometryChange') expanded: boolean = false;
@@ -90,7 +106,7 @@ export struct MoonlightDiagnosticsHud {
   }
 
   private panelWidth(): number {
-    return this.expanded ? 320 : 150;
+    return this.expanded ? 336 : 172;
   }
 
   private clampX(value: number): number {
@@ -150,13 +166,13 @@ export struct MoonlightDiagnosticsHud {
   }
 
   private statusLabel(): string {
-    if (!this.reactiveSnapshot().available) { return '等待'; }
-    return this.reactiveSnapshot().stalled ? '卡帧' : '实时';
+    if (!this.reactiveSnapshot().available) { return t('moonlight.moonlightdiagnosticshud.25d23b', undefined, '等待', this.i18nRevision); }
+    return this.reactiveSnapshot().stalled ? t('moonlight.moonlightdiagnosticshud.0d283f', undefined, '卡帧', this.i18nRevision) : t('moonlight.moonlightdiagnosticshud.bd1ab1', undefined, '实时', this.i18nRevision);
   }
 
   private statusColor(): string {
-    if (!this.reactiveSnapshot().available) { return 'rgba(255,255,255,0.45)'; }
-    return this.reactiveSnapshot().stalled ? '#FF6B6B' : '#66DD7A';
+    if (!this.reactiveSnapshot().available) { return this.gt().faint; }
+    return this.reactiveSnapshot().stalled ? this.gt().danger : this.gt().good;
   }
 
   private reactiveSnapshot(): MoonlightDiagnosticsSnapshot {
@@ -170,15 +186,22 @@ export struct MoonlightDiagnosticsHud {
   build() {
     Stack() {
       Column() {
-        Row() {
-          Text('Moonlight 性能').fontSize(11).fontWeight(FontWeight.Medium).fontColor('#FFFFFF')
+        Row({ space: AppSpace.md }) {
+          Column().width(AppSpace.md).height(AppSpace.md).borderRadius(AppRadius.full)
+            .backgroundColor(this.statusColor()).accessibilityText(this.statusLabel())
+          Text(moonlightMetric(this.reactiveSnapshot().fps, ' FPS')).fontSize(AppType.body.size)
+            .fontWeight(AppWeight.bold).fontColor(this.gt().ink).fontFeature('"tnum" 1').maxLines(1)
+          Text(moonlightMetric(this.reactiveSnapshot().latencyMs, ' ms')).fontSize(AppType.body.size)
+            .fontColor(this.gt().ink2).fontFeature('"tnum" 1').maxLines(1)
           Blank().layoutWeight(1)
-          Text(this.statusLabel()).fontSize(9).fontWeight(FontWeight.Bold)
-            .fontColor(this.statusColor())
+          if (this.expanded) {
+            Text(this.statusLabel()).fontSize(AppType.caption.size).fontWeight(AppWeight.medium)
+              .fontColor(this.statusColor())
+          }
           SymbolGlyph(this.expanded ? $r('sys.symbol.chevron_up') : $r('sys.symbol.chevron_down'))
-            .fontSize(14).fontColor(['#FFFFFF']).margin({ left: 6 })
+            .fontSize(AppSize.iconXs).fontColor([this.gt().ink2])
         }
-        .width('100%').height(24)
+        .width('100%').height(AppSize.iconLg + AppSpace.xs)
         .hitTestBehavior(HitTestMode.BLOCK_HIERARCHY)
         // A tap expands/collapses; a drag moves the HUD. Keeping both
         // recognizers on the title itself avoids the child tap recognizer
@@ -194,88 +217,69 @@ export struct MoonlightDiagnosticsHud {
           )
         )
 
-        Row() {
-          Text(moonlightMetric(this.reactiveSnapshot().fps, ' FPS')).fontSize(12).fontWeight(FontWeight.Bold)
-            .fontColor('#FFFFFF').fontFamily('monospace')
-          Text(' · ').fontSize(12).fontColor('rgba(255,255,255,0.45)')
-          Text(moonlightMetric(this.reactiveSnapshot().latencyMs, ' ms')).fontSize(12)
-            .fontColor('#FFFFFF').fontFamily('monospace')
-        }.width('100%').margin({ top: 2, bottom: this.expanded ? 6 : 0 })
-
         if (this.expanded) {
-          Row({ space: 10 }) {
-            MoonlightDiagnosticsReadiness({ label: '网络',
+          Row({ space: AppSpace.sm }) {
+            MoonlightDiagnosticsReadiness({ label: t('moonlight.moonlightdiagnosticshud.0cbda6', undefined, '网络', this.i18nRevision),
               ready: this.reactiveSnapshot().transportReady, sampleEpoch: this.sampleEpoch })
-            MoonlightDiagnosticsReadiness({ label: '视频',
+            MoonlightDiagnosticsReadiness({ label: t('moonlight.moonlightdiagnosticshud.fa4e33', undefined, '视频', this.i18nRevision),
               ready: this.reactiveSnapshot().videoReady, sampleEpoch: this.sampleEpoch })
-            MoonlightDiagnosticsReadiness({ label: '音频',
+            MoonlightDiagnosticsReadiness({ label: t('moonlight.moonlightcontrolcenter.461189', undefined, '音频', this.i18nRevision),
               ready: this.reactiveSnapshot().audioReady, sampleEpoch: this.sampleEpoch })
-            MoonlightDiagnosticsReadiness({ label: '输入',
+            MoonlightDiagnosticsReadiness({ label: t('moonlight.moonlightdiagnosticshud.e88504', undefined, '输入', this.i18nRevision),
               ready: this.reactiveSnapshot().inputReady, sampleEpoch: this.sampleEpoch })
-          }.width('100%').margin({ bottom: 6 })
-          MoonlightDiagnosticsMetricRow({ label: '实时 VBR / 请求上限',
+          }.width('100%').margin({ top: AppSpace.lg, bottom: AppSpace.md })
+          Column() {
+          MoonlightDiagnosticsMetricRow({ label: t('moonlight.moonlightdiagnosticshud.7dbd83', undefined, '实时 VBR / 请求上限', this.i18nRevision),
             value: moonlightMetric(this.reactiveSnapshot().bitrateKbps, ' Kbps') + ' / ' +
               moonlightMetric(this.reactiveSnapshot().configuredBitrateKbps, ' Kbps'),
             sampleEpoch: this.sampleEpoch })
-          MoonlightDiagnosticsMetricRow({ label: '视频丢帧率',
+          MoonlightDiagnosticsMetricRow({ label: t('moonlight.moonlightdiagnosticshud.116572', undefined, '视频丢帧率', this.i18nRevision),
             value: moonlightMetric(this.reactiveSnapshot().packetLossPercent, '%', 2),
             sampleEpoch: this.sampleEpoch })
-          MoonlightDiagnosticsMetricRow({ label: '编码',
+          MoonlightDiagnosticsMetricRow({ label: t('moonlight.moonlightdiagnosticshud.c94faa', undefined, '编码', this.i18nRevision),
             value: this.reactiveSnapshot().codec === '' ? '—' : this.reactiveSnapshot().codec,
             sampleEpoch: this.sampleEpoch })
-          MoonlightDiagnosticsMetricRow({ label: '画面',
+          MoonlightDiagnosticsMetricRow({ label: t('moonlight.moonlightdiagnosticshud.bfffd0', undefined, '画面', this.i18nRevision),
             value: this.reactiveSnapshot().width > 0 && this.reactiveSnapshot().height > 0 ?
               this.reactiveSnapshot().width.toString() + ' × ' +
                 this.reactiveSnapshot().height.toString() + ' @ ' +
                 moonlightMetric(this.reactiveSnapshot().targetFps, ' FPS') : '—',
             sampleEpoch: this.sampleEpoch })
-          MoonlightDiagnosticsMetricRow({ label: '视频接收 / 丢弃',
+          MoonlightDiagnosticsMetricRow({ label: t('moonlight.moonlightdiagnosticshud.ced794', undefined, '视频接收 / 丢弃', this.i18nRevision),
             value: this.reactiveSnapshot().acceptedVideoFrames.toString() + ' / ' +
               this.reactiveSnapshot().droppedVideoFrames.toString(), sampleEpoch: this.sampleEpoch })
-          MoonlightDiagnosticsMetricRow({ label: '解码队列',
+          MoonlightDiagnosticsMetricRow({ label: t('moonlight.moonlightdiagnosticshud.8f32ac', undefined, '解码队列', this.i18nRevision),
             value: moonlightMetric(this.reactiveSnapshot().decoderQueueDepth, ''),
             sampleEpoch: this.sampleEpoch })
-          MoonlightDiagnosticsMetricRow({ label: '解码延迟 / 峰值',
+          MoonlightDiagnosticsMetricRow({ label: t('moonlight.moonlightdiagnosticshud.553427', undefined, '解码延迟 / 峰值', this.i18nRevision),
             value: moonlightMetric(this.reactiveSnapshot().codecLatencyMs, ' ms') + ' / ' +
               moonlightMetric(this.reactiveSnapshot().codecLatencyMaxMs, ' ms'),
             sampleEpoch: this.sampleEpoch })
-          MoonlightDiagnosticsMetricRow({ label: '解码 p50 / p95',
-            value: moonlightMetricPairUs(this.reactiveSnapshot().decodeP50Us,
-              this.reactiveSnapshot().decodeP95Us), sampleEpoch: this.sampleEpoch })
-          MoonlightDiagnosticsMetricRow({ label: '渲染 p50 / p95',
-            value: moonlightMetricPairUs(this.reactiveSnapshot().renderP50Us,
-              this.reactiveSnapshot().renderP95Us), sampleEpoch: this.sampleEpoch })
-          MoonlightDiagnosticsMetricRow({ label: 'Surface 无缓冲 / 合并',
-            value: this.reactiveSnapshot().surfaceUpdateFailures.toString() + ' / ' +
-              this.reactiveSnapshot().surfaceCoalescedNotifications.toString(),
-            sampleEpoch: this.sampleEpoch })
-          MoonlightDiagnosticsMetricRow({ label: '画面推进距今',
+          MoonlightDiagnosticsMetricRow({ label: t('moonlight.moonlightdiagnosticshud.63479c', undefined, '画面推进距今', this.i18nRevision),
             value: moonlightMetric(this.reactiveSnapshot().presentationAgeMs, ' ms'),
             sampleEpoch: this.sampleEpoch })
-          MoonlightDiagnosticsMetricRow({ label: '码流推进距今',
+          MoonlightDiagnosticsMetricRow({ label: t('moonlight.moonlightdiagnosticshud.da332e', undefined, '码流推进距今', this.i18nRevision),
             value: moonlightMetric(this.reactiveSnapshot().ingressAgeMs, ' ms'),
             sampleEpoch: this.sampleEpoch })
-          MoonlightDiagnosticsMetricRow({ label: '音频接收 / 拒绝',
+          MoonlightDiagnosticsMetricRow({ label: t('moonlight.moonlightdiagnosticshud.ef83c1', undefined, '音频接收 / 拒绝', this.i18nRevision),
             value: this.reactiveSnapshot().acceptedAudioPackets.toString() + ' / ' +
               this.reactiveSnapshot().rejectedAudioPackets.toString(), sampleEpoch: this.sampleEpoch })
-          MoonlightDiagnosticsMetricRow({ label: '音频 underrun',
-            value: moonlightMetric(this.reactiveSnapshot().audioUnderruns, ''),
-            sampleEpoch: this.sampleEpoch })
-          MoonlightDiagnosticsMetricRow({ label: '输入接收 / 拒绝',
+          MoonlightDiagnosticsMetricRow({ label: t('moonlight.moonlightdiagnosticshud.c43268', undefined, '输入接收 / 拒绝', this.i18nRevision),
             value: this.reactiveSnapshot().inputAccepted.toString() + ' / ' +
               moonlightMetric(this.reactiveSnapshot().inputDrops, ''), sampleEpoch: this.sampleEpoch })
-          MoonlightDiagnosticsMetricRow({ label: '已呈现帧',
-            value: this.reactiveSnapshot().presentedFrames.toString(), sampleEpoch: this.sampleEpoch })
-          MoonlightDiagnosticsMetricRow({ label: '接收视频字节',
-            value: this.reactiveSnapshot().videoBytes.toString(), sampleEpoch: this.sampleEpoch })
-          Button('复制脱敏诊断').height(32).width('100%').fontSize(11).borderRadius(9)
-            .backgroundColor('rgba(255,255,255,0.10)').fontColor('#FFFFFF').margin({ top: 8 })
-            .onClick((): void => { this.onCopySanitized(); })
+          }.width('100%').padding({ left: AppSpace.lg, right: AppSpace.lg, top: AppSpace.md, bottom: AppSpace.md })
+            .borderRadius(AppRadius.xl).backgroundColor(this.gt().card)
+          AppButton({ label: t('moonlight.moonlightdiagnosticshud.2d2264', undefined, '复制脱敏诊断', this.i18nRevision),
+            kind: AppButtonKind.SECONDARY, buttonSize: AppButtonSize.SM, stretch: true,
+            onTap: (): void => { this.onCopySanitized(); } }).width('100%').margin({ top: AppSpace.lg })
         }
       }
-      .width(this.panelWidth()).padding(12)
-      .backgroundColor('rgba(14,18,28,0.82)').borderRadius(15)
-      .border({ width: 1, color: this.expanded ? 'rgba(91,143,249,0.66)' : 'rgba(255,255,255,0.16)' })
+      .width(this.panelWidth())
+      .padding(this.expanded ? { left: AppSpace.lg, right: AppSpace.lg, top: AppSpace.md, bottom: AppSpace.lg } :
+        { left: AppSpace.lg, right: AppSpace.lg, top: AppSpace.sm, bottom: AppSpace.sm })
+      .borderRadius(this.expanded ? AppRadius.xxl : AppRadius.full)
+      .backgroundEffect(this.gt().menuEffect).linearGradient(this.gt().sheen)
+      .border(this.gt().rim).shadow(this.gt().menuShadow)
       .position({ x: this.panelX, y: this.panelY })
       .translate({ x: this.dragOffsetX, y: this.dragOffsetY })
       .hitTestBehavior(HitTestMode.BLOCK_HIERARCHY)
@@ -291,7 +295,7 @@ export struct MoonlightDiagnosticsHud {
           .onActionCancel((): void => { this.cancelDrag(); })
       )
       .accessibilityGroup(true)
-      .accessibilityText('Moonlight 性能监控，' + this.statusLabel() + '，' +
+      .accessibilityText(t('moonlight.moonlightdiagnosticshud.6b760e', undefined, 'Moonlight 性能监控，', this.i18nRevision) + this.statusLabel() + t('common.punct.comma_sep', undefined, '，', this.i18nRevision) +
         moonlightMetric(this.reactiveSnapshot().fps, ' FPS'))
     }
     .width('100%').height('100%').backgroundColor(Color.Transparent)

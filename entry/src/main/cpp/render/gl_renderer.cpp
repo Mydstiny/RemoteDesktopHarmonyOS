@@ -8,6 +8,9 @@
 #include "renderer_resize_redraw_policy.h"
 #include "presentation_geometry_policy.h"
 #include "gl_surface_lifecycle_policy.h"
+#include "planar_video_frame.h"
+#include "retained_present_policy.h"
+#include "planar_gl_format_policy.h"
 #include <napi/native_api.h>
 #include <hilog/log.h>
 #include <cstring>
@@ -49,6 +52,7 @@ static std::mutex g_surfaceStateMutex;
 // process-wide SurfaceId window when it is destroyed.
 static std::atomic<int64_t> g_surfaceOwnerHandle {0};
 static std::atomic<bool> g_surfaceDetached {false};
+static std::atomic<uint64_t> g_processSurfaceWindowGeneration {0};
 static std::atomic<uint64_t> g_rendererGeneration {1};
 // Auxiliary canvases are exact-handle resources and must never invalidate the
 // process-global interactive renderer generation merely by being created.
@@ -141,6 +145,9 @@ bool AcquireSharedEglDisplayLease(EGLDisplay& display) {
 
 void ReleaseSharedEglDisplayLease(EGLDisplay display) {
     ReleaseSharedEglDisplay(display, true);
+}
+void ReleaseSharedEglDisplayLease(EGLDisplay display,bool safeToTerminate) {
+    ReleaseSharedEglDisplay(display,safeToTerminate);
 }
 
 static uint64_t AdvanceRendererGeneration() {
@@ -255,6 +262,7 @@ static bool SetNativeWindowFromSurfaceId(const char* surfaceId, int width, int h
         g_surfaceIdWindowOwned = false;
         g_surfaceOwnerHandle.store(0, std::memory_order_release);
         g_surfaceDetached.store(true, std::memory_order_release);
+        g_processSurfaceWindowGeneration.fetch_add(1, std::memory_order_acq_rel);
         AdvanceRendererGeneration();
     }
 
@@ -272,6 +280,7 @@ static bool SetNativeWindowFromSurfaceId(const char* surfaceId, int width, int h
     g_surfaceIdWindowOwned = true;
     g_surfaceOwnerHandle.store(0, std::memory_order_release);
     g_surfaceDetached.store(false, std::memory_order_release);
+    g_processSurfaceWindowGeneration.fetch_add(1, std::memory_order_acq_rel);
     AdvanceRendererGeneration();
     if (width > 0) { g_surfaceWidth = static_cast<uint64_t>(width); }
     if (height > 0) { g_surfaceHeight = static_cast<uint64_t>(height); }
@@ -305,6 +314,7 @@ static bool SetNativeWindowFromSurfaceId(const char* surfaceId, int width, int h
     g_surfaceId = 0;
     g_surfaceReady.store(true, std::memory_order_release);
     g_surfaceDetached.store(false, std::memory_order_release);
+    g_processSurfaceWindowGeneration.fetch_add(1, std::memory_order_acq_rel);
     AdvanceRendererGeneration();
     OH_LOG_INFO(LOG_APP, "[GL] XComponent SurfaceCreated: win=%{public}p size deferred %{public}llux%{public}llu",
                 window,
@@ -337,6 +347,7 @@ static bool SetNativeWindowFromSurfaceId(const char* surfaceId, int width, int h
     g_surfaceReady.store(false, std::memory_order_release);
     g_surfaceDetached.store(true, std::memory_order_release);
     g_surfaceOwnerHandle.store(0, std::memory_order_release);
+    g_processSurfaceWindowGeneration.fetch_add(1, std::memory_order_acq_rel);
     AdvanceRendererGeneration();
     // 注意: 不在这里销毁 NativeWindow — 框架会在 detach 后自行清理。
     // 如果 SurfaceId 创建的 window 需要销毁, 由 ArkTS 侧 onSurfaceDestroyed 触发。
@@ -351,6 +362,7 @@ static void MarkXComponentSurfaceDestroyed(const char* source) {
     g_surfaceReady.store(false, std::memory_order_release);
     g_surfaceDetached.store(true, std::memory_order_release);
     g_surfaceOwnerHandle.store(0, std::memory_order_release);
+    g_processSurfaceWindowGeneration.fetch_add(1, std::memory_order_acq_rel);
     AdvanceRendererGeneration();
     // API 23 上 SurfaceId/native window 由 ArkUI XComponent 生命周期托管。
     // detach 后继续持有这个裸指针容易在 egl/native window 释放路径触发 vendor double free。
@@ -466,6 +478,83 @@ void main() {
 }
 )";
 
+/** Picture transition overlay: covers the picture outside an opening circle (frame_motion_policy.h). */
+static const char* VERTEX_SHADER_MOTION = R"(#version 300 es
+layout(location = 0) in vec2 aPosition;
+void main() {
+    gl_Position = vec4(aPosition, 0.0, 1.0);
+}
+)";
+
+/**
+ * Premultiplied output for glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA). Outside the circle: black or the kept
+ * picture. Inside: optionally a blurred copy of this frame. Ring and dot are added light. Texture coordinates come
+ * from gl_FragCoord, matching the bottom-left origin of the framebuffer blits.
+ */
+static const char* FRAGMENT_SHADER_MOTION = R"(#version 300 es
+precision highp float;
+out vec4 fragColor;
+uniform vec2 uSize;
+uniform vec2 uCenter;
+uniform float uRadius;
+uniform float uFeather;
+uniform float uRing;
+uniform float uDotRadius;
+uniform float uDotAlpha;
+uniform float uBlur;
+uniform vec2 uBlurTexel;
+uniform int uOutsideSnapshot;
+uniform float uCrossfadeAlpha;
+uniform vec4 uSnapshotMap;  // crossfade: snapshot uv = fragCoord * xy + zw (the kept picture in the current viewport)
+uniform sampler2D uSnapshot;
+uniform sampler2D uBlurred;
+
+void main() {
+    vec2 frag = gl_FragCoord.xy;
+    vec2 uv = frag / uSize;
+    if (uCrossfadeAlpha > 0.001) {
+        vec2 snapUv = frag * uSnapshotMap.xy + uSnapshotMap.zw;
+        if (snapUv.x < 0.0 || snapUv.y < 0.0 || snapUv.x > 1.0 || snapUv.y > 1.0) {
+            fragColor = vec4(0.0);
+            return;
+        }
+        vec3 snap = texture(uSnapshot, snapUv).rgb;
+        fragColor = vec4(snap * uCrossfadeAlpha, uCrossfadeAlpha);
+        return;
+    }
+    vec2 p = vec2(frag.x, uSize.y - frag.y);
+    float d = distance(p, uCenter);
+    float inside = uRadius <= 0.0 ? 0.0 : 1.0 - smoothstep(max(uRadius - uFeather, 0.0), uRadius, d);
+    float outside = 1.0 - inside;
+    vec3 outsideColor = uOutsideSnapshot != 0 ? texture(uSnapshot, uv).rgb : vec3(0.0);
+    vec3 rgb = outsideColor * outside;
+    float alpha = outside;
+    if (uBlur > 0.0 && inside > 0.0) {
+        vec3 blurred = vec3(0.0);
+        for (int i = -1; i <= 1; ++i) {
+            for (int j = -1; j <= 1; ++j) {
+                blurred += texture(uBlurred, uv + vec2(float(i), float(j)) * uBlurTexel * 1.5).rgb;
+            }
+        }
+        float k = uBlur * inside;
+        rgb += blurred / 9.0 * k;
+        alpha += k;
+    }
+    float ringRadius = max(uRadius - uFeather * 0.5, 0.0);
+    float ringWidth = max(uFeather * 0.18, 2.0);
+    float ringOffset = (d - ringRadius) / ringWidth;
+    float glowOffset = (d - ringRadius) / (ringWidth * 4.0);
+    float ring = uRing * exp(-ringOffset * ringOffset);
+    float glow = uRing * 0.35 * exp(-glowOffset * glowOffset);
+    float dotCore = uDotAlpha * (1.0 - smoothstep(uDotRadius * 0.7, max(uDotRadius, 0.001), d));
+    float dotOffset = d / (uDotRadius * 3.0 + 1.0);
+    float dotGlow = uDotAlpha * 0.6 * exp(-dotOffset * dotOffset);
+    vec3 blue = vec3(0.43, 0.67, 1.0);
+    rgb += vec3(1.0) * (ring * 0.55 + dotCore) + blue * (glow + dotGlow);
+    fragColor = vec4(rgb, clamp(alpha, 0.0, 1.0));
+}
+)";
+
 /** NV12→RGB 片段着色器 (双平面) */
 [[maybe_unused]] static const char* FRAGMENT_SHADER_NV12 =R"(#version 300 es
 #extension GL_OES_EGL_image_external_essl3 : require
@@ -513,6 +602,18 @@ static const float QUAD_VERTICES[] = {
 // GLRenderer 实现
 // ============================================================
 
+struct GLRenderer::MotionLink {
+    std::mutex mutex;
+    GLRenderer* renderer = nullptr;
+};
+
+namespace {
+int64_t FrameMotionNowUs() {
+    return std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+}  // namespace
+
 GLRenderer::GLRenderer()
     : eglDisplay_(EGL_NO_DISPLAY), eglContext_(EGL_NO_CONTEXT),
       eglSurface_(EGL_NO_SURFACE), eglConfig_(nullptr),
@@ -546,7 +647,11 @@ GLRenderer::GLRenderer()
       snapshotFlipX_(false), snapshotFlipY_(false),
       rawFrameCount_(0), oesFrameCount_(0), rendererHandle_(0),
       explicitNativeWindow_(nullptr), usesProcessSurface_(true),
-      initialized_(false), destroying_(false) {}
+      initialized_(false), destroying_(false),
+      motionClock_(std::make_unique<Render::FrameMotionClock>()),
+      motionLink_(std::make_shared<MotionLink>()) {
+    motionLink_->renderer = this;
+}
 
 GLRenderer::~GLRenderer() {
     Destroy();
@@ -567,6 +672,14 @@ void GLRenderer::SetSessionRedrawCallback(std::function<void()> callback) {
     sessionRedrawCallback_ = std::move(callback);
 }
 
+void GLRenderer::SetActivePresentationPath(ActivePresentationPath path) {
+    activePresentationPath_.store(static_cast<uint8_t>(path), std::memory_order_release);
+}
+
+GLRenderer::ActivePresentationPath GLRenderer::GetActivePresentationPath() const {
+    return static_cast<ActivePresentationPath>(activePresentationPath_.load(std::memory_order_acquire));
+}
+
 void GLRenderer::RequestRedraw() {
     std::function<void()> decoderCallback;
     std::function<void()> sessionCallback;
@@ -575,20 +688,22 @@ void GLRenderer::RequestRedraw() {
         decoderCallback = redrawCallback_;
         sessionCallback = sessionRedrawCallback_;
     }
-    if (decoderCallback) {
+    const ActivePresentationPath path = GetActivePresentationPath();
+    if (decoderCallback && path != ActivePresentationPath::RawBgra) {
         decoderCallback();
     }
-    if (sessionCallback) {
+    if (sessionCallback && path != ActivePresentationPath::Oes) {
         sessionCallback();
     }
 }
 
-uint64_t GLRenderer::RequestFrameCapture() {
+uint64_t GLRenderer::RequestFrameCapture(int maxEdge) {
     uint64_t token = 0;
     {
         std::lock_guard<std::mutex> lock(captureMutex_);
         token = ++captureNextToken_;
         captureRequestToken_ = token;
+        captureMaxEdge_ = std::clamp(maxEdge, 1, 4096);
     }
     // A still desktop sends no frame; the redraw presents the retained one so the capture is answered.
     RequestRedraw();
@@ -614,10 +729,12 @@ bool GLRenderer::WaitFrameCapture(uint64_t token, int timeoutMs, std::vector<uin
 void GLRenderer::CaptureIfRequestedLocked(bool oes, GLuint texture, int width, int height,
                                           const Render::NativeImageTransform* transform) {
     uint64_t token = 0;
+    int maxEdge = 4096;
     {
         std::lock_guard<std::mutex> lock(captureMutex_);
         if (captureRequestToken_ == 0 || captureRequestToken_ == captureDoneToken_) { return; }
         token = captureRequestToken_;
+        maxEdge = captureMaxEdge_;
     }
     std::vector<uint8_t> pixels;
     int outW = 0;
@@ -625,8 +742,7 @@ void GLRenderer::CaptureIfRequestedLocked(bool oes, GLuint texture, int width, i
     bool ok = false;
     const GLuint program = oes ? shaderProgram_ : rawShaderProgram_;
     if (texture != 0 && program != 0 && width > 0 && height > 0 && (!oes || transform != nullptr)) {
-        constexpr int kMaxEdge = 4096;
-        const double scale = std::min(1.0, static_cast<double>(kMaxEdge) / std::max(width, height));
+        const double scale = std::min(1.0, static_cast<double>(maxEdge) / std::max(width, height));
         outW = std::max(1, static_cast<int>(width * scale));
         outH = std::max(1, static_cast<int>(height * scale));
         GLuint target = 0;
@@ -722,13 +838,22 @@ void GLRenderer::ApplyPendingCanvasTransformLocked() {
     }
 }
 
+bool GLRenderer::IsProcessSurfaceSuperseded() const {
+    return usesProcessSurface_ && eglNativeWindow_ != nullptr &&
+        (boundProcessSurfaceGeneration_ == 0 ||
+         boundProcessSurfaceGeneration_ !=
+             g_processSurfaceWindowGeneration.load(std::memory_order_acquire));
+}
+
 bool GLRenderer::MakeCurrent() {
     if (eglDisplay_ == EGL_NO_DISPLAY || eglSurface_ == EGL_NO_SURFACE ||
         eglContext_ == EGL_NO_CONTEXT) {
         OH_LOG_WARN(LOG_APP, "[GL] eglMakeCurrent skipped: EGL not ready");
         return false;
     }
-    if ((usesProcessSurface_ && g_surfaceDetached.load(std::memory_order_acquire)) || OwnSurfaceDetached()) {
+    if (OwnSurfaceDetached() ||
+        (usesProcessSurface_ &&
+         (g_surfaceDetached.load(std::memory_order_acquire) || IsProcessSurfaceSuperseded()))) {
         OH_LOG_WARN(LOG_APP, "[GL] eglMakeCurrent skipped: XComponent surface already detached");
         return false;
     }
@@ -757,9 +882,14 @@ void GLRenderer::ReleaseCurrent() {
     }
 }
 
-int GLRenderer::Init(const std::string& xcomponentId, int width, int height) {
+int GLRenderer::Init(const std::string& xcomponentId, int width, int height, bool offscreen) {
     OH_LOG_INFO(LOG_APP, "[GL] 初始化渲染器: %{public}s, %{public}dx%{public}d",
                 xcomponentId.c_str(), width, height);
+    if (motionLink_) {
+        // A renderer initialised again after Destroy() takes its vsync tick back.
+        std::lock_guard<std::mutex> linkLock(motionLink_->mutex);
+        motionLink_->renderer = this;
+    }
 
     width_ = width;
     height_ = height;
@@ -771,14 +901,17 @@ int GLRenderer::Init(const std::string& xcomponentId, int width, int height) {
     sourceHeight_ = 0;
     rawPresentationWidth_ = 0;
     rawPresentationHeight_ = 0;
+    rawDecodedSize_ = {0, 0};
     oesSourceWidth_ = 0;
     oesSourceHeight_ = 0;
     presentationPath_ = PresentationPath::UNKNOWN;
+    oesRetainedTexture_ = 0;
     PublishViewportSnapshot(0, 0, width, height);
 
-    if (!InitEGL(xcomponentId)) {
-        OH_LOG_ERROR(LOG_APP, "[GL] EGL 初始化失败");
-        return -1;
+    const int eglResult = InitEGL(xcomponentId, offscreen);
+    if (eglResult != 0) {
+        OH_LOG_ERROR(LOG_APP, "[GL] EGL initialization failed code=%{public}d", eglResult);
+        return eglResult;
     }
 
     if (!InitGL()) {
@@ -793,21 +926,21 @@ int GLRenderer::Init(const std::string& xcomponentId, int width, int height) {
     return 0;
 }
 
-bool GLRenderer::InitEGL(const std::string& xcomponentId) {
+int GLRenderer::InitEGL(const std::string& xcomponentId, bool offscreen) {
     EGLint major = 0;
     EGLint minor = 0;
     if (!AcquireSharedEglDisplay(eglDisplay_, major, minor)) {
         OH_LOG_ERROR(LOG_APP,
             "[GL] acquire/initialize shared EGLDisplay 失败: %{public}x",
             eglGetError());
-        return false;
+        return -1;
     }
     eglDisplayLeaseHeld_ = true;
     OH_LOG_INFO(LOG_APP, "[GL] EGL 版本 %{public}d.%{public}d", major, minor);
 
     // 选择 EGL 配置
     EGLint configAttribs[] = {
-        EGL_SURFACE_TYPE,    EGL_WINDOW_BIT,
+        EGL_SURFACE_TYPE,    offscreen ? EGL_PBUFFER_BIT : EGL_WINDOW_BIT,
         EGL_RENDERABLE_TYPE, EGL_OPENGL_ES3_BIT,
         EGL_RED_SIZE,        8,
         EGL_GREEN_SIZE,      8,
@@ -822,7 +955,7 @@ bool GLRenderer::InitEGL(const std::string& xcomponentId) {
     if (!eglChooseConfig(eglDisplay_, configAttribs, &eglConfig_, 1, &numConfigs) ||
         numConfigs < 1) {
         OH_LOG_ERROR(LOG_APP, "[GL] eglChooseConfig 失败: %{public}x", eglGetError());
-        return false;
+        return -1;
     }
 
     // 创建 EGL 上下文 (OpenGL ES 3.0)
@@ -834,7 +967,7 @@ bool GLRenderer::InitEGL(const std::string& xcomponentId) {
                                     EGL_NO_CONTEXT, contextAttribs);
     if (eglContext_ == EGL_NO_CONTEXT) {
         OH_LOG_ERROR(LOG_APP, "[GL] eglCreateContext 失败: %{public}x", eglGetError());
-        return false;
+        return -1;
     }
 
     // A numeric XComponent SurfaceId owns a renderer-local NativeWindow. This
@@ -849,80 +982,119 @@ bool GLRenderer::InitEGL(const std::string& xcomponentId) {
         std::strtoull(xcomponentId.c_str(), &surfaceEnd, 10);
     const bool explicitSurface = parsedSurfaceId > 0ULL && surfaceEnd != nullptr &&
         *surfaceEnd == '\0';
-    if (explicitSurface) {
-        OHNativeWindow* window = nullptr;
-        const int32_t createResult = OH_NativeWindow_CreateNativeWindowFromSurfaceId(
-            static_cast<uint64_t>(parsedSurfaceId), &window);
-        if (createResult != 0 || window == nullptr) {
-            OH_LOG_ERROR(LOG_APP,
-                "[GL] explicit SurfaceId window creation failed id=%{public}s result=%{public}d",
-                xcomponentId.c_str(), createResult);
-            return false;
-        }
-        explicitNativeWindow_ = window;
+    boundProcessSurfaceGeneration_ = 0;
+    offscreen_ = offscreen;
+    if (offscreen) {
         usesProcessSurface_ = false;
-        followsProcessSurface_ =
-            static_cast<uint64_t>(parsedSurfaceId) == g_surfaceId.load(std::memory_order_acquire);
-        nativeWindow = reinterpret_cast<EGLNativeWindowType>(window);
-        surfaceReady = true;
-        surfaceWidth = static_cast<uint64_t>(std::max(width_, 1));
-        surfaceHeight = static_cast<uint64_t>(std::max(height_, 1));
+        followsProcessSurface_ = false;
+    } else if (explicitSurface) {
+        const uint64_t targetSurfaceId = static_cast<uint64_t>(parsedSurfaceId);
+        {
+            // When the caller already bound this SurfaceId via setXComponentSurfaceId()
+            // (foreground restore / PiP transfer), reuse the single live process NativeWindow
+            // instead of creating a second OHNativeWindow producer on the same BufferQueue.
+            std::lock_guard<std::mutex> surfaceLock(g_surfaceStateMutex);
+            if (targetSurfaceId == g_surfaceId.load(std::memory_order_acquire) &&
+                g_surfaceReady.load(std::memory_order_acquire) &&
+                !g_surfaceDetached.load(std::memory_order_acquire) &&
+                g_nativeWindow != 0) {
+                usesProcessSurface_ = true;
+                followsProcessSurface_ = true;
+                boundProcessSurfaceGeneration_ =
+                    g_processSurfaceWindowGeneration.load(std::memory_order_acquire);
+                nativeWindow = g_nativeWindow;
+                surfaceReady = true;
+                surfaceWidth = width_ > 0 ? static_cast<uint64_t>(width_) : g_surfaceWidth;
+                surfaceHeight = height_ > 0 ? static_cast<uint64_t>(height_) : g_surfaceHeight;
+                OH_LOG_INFO(LOG_APP,
+                    "[GL] InitEGL: reuse bound process NativeWindow for SurfaceId=%{public}s win=%{public}p size=%{public}llux%{public}llu",
+                    xcomponentId.c_str(),
+                    reinterpret_cast<void*>(nativeWindow),
+                    static_cast<unsigned long long>(surfaceWidth),
+                    static_cast<unsigned long long>(surfaceHeight));
+            }
+        }
+        if (!surfaceReady) {
+            OHNativeWindow* window = nullptr;
+            const int32_t createResult = OH_NativeWindow_CreateNativeWindowFromSurfaceId(
+                targetSurfaceId, &window);
+            if (createResult != 0 || window == nullptr) {
+                OH_LOG_ERROR(LOG_APP,
+                    "[GL] explicit SurfaceId window creation failed id=%{public}s result=%{public}d",
+                    xcomponentId.c_str(), createResult);
+                return kWindowSurfaceUnavailable;
+            }
+            explicitNativeWindow_ = window;
+            usesProcessSurface_ = false;
+            followsProcessSurface_ =
+                static_cast<uint64_t>(parsedSurfaceId) == g_surfaceId.load(std::memory_order_acquire);
+            nativeWindow = reinterpret_cast<EGLNativeWindowType>(window);
+            surfaceReady = true;
+            surfaceWidth = static_cast<uint64_t>(std::max(width_, 1));
+            surfaceHeight = static_cast<uint64_t>(std::max(height_, 1));
+        }
     } else {
         std::lock_guard<std::mutex> surfaceLock(g_surfaceStateMutex);
-        surfaceReady = g_surfaceReady.load(std::memory_order_acquire);
+        usesProcessSurface_ = true;
+        followsProcessSurface_ = true;
+        surfaceReady = g_surfaceReady.load(std::memory_order_acquire) &&
+            !g_surfaceDetached.load(std::memory_order_acquire);
         nativeWindow = g_nativeWindow;
         surfaceWidth = g_surfaceWidth;
         surfaceHeight = g_surfaceHeight;
+        boundProcessSurfaceGeneration_ =
+            g_processSurfaceWindowGeneration.load(std::memory_order_acquire);
         OH_LOG_INFO(LOG_APP, "[GL-DIAG] InitEGL: g_surfaceReady=%{public}d g_nativeWindow=%{public}p",
                     surfaceReady ? 1 : 0,
                     reinterpret_cast<void*>(nativeWindow));
     }
-    bool windowSurfaceCreated = false;
-    if (surfaceReady && nativeWindow != 0) {
+    if (surfaceReady && nativeWindow != 0 && explicitSurface) {
+        // Configure the actual window before attaching it to EGL.
         eglNativeWindow_ = reinterpret_cast<void*>(nativeWindow);
-        if (explicitSurface) {
-            ApplyBufferGeometryLocked(width_, height_);
-        }
-        eglSurface_ = eglCreateWindowSurface(eglDisplay_, eglConfig_, nativeWindow, nullptr);
-        if (eglSurface_ == EGL_NO_SURFACE) {
-            OH_LOG_WARN(LOG_APP, "[GL] eglCreateWindowSurface 失败(%{public}x), 回退 Pbuffer", eglGetError());
-        } else {
-            windowSurfaceCreated = true;
-            OH_LOG_INFO(LOG_APP, "[GL] ✓ XComponent window surface, %{public}llux%{public}llu",
-                        static_cast<unsigned long long>(surfaceWidth),
-                        static_cast<unsigned long long>(surfaceHeight));
-            width_ = static_cast<int>(surfaceWidth);
-            height_ = static_cast<int>(surfaceHeight);
-        }
-    } else {
-        OH_LOG_WARN(LOG_APP, "[GL] XComponent surface 未就绪 (ready=%{public}d win=%{public}p), 回退 Pbuffer",
-                    surfaceReady ? 1 : 0,
-                    reinterpret_cast<void*>(nativeWindow));
+        ApplyBufferGeometryLocked(width_, height_);
     }
-    if (eglSurface_ == EGL_NO_SURFACE) {
-        // 回退: Pbuffer 离屏 (无 XComponent 或窗口创建失败时使用)
-        EGLint surfaceAttribs[] = {
-            EGL_WIDTH,  width_,
-            EGL_HEIGHT, height_,
-            EGL_NONE
-        };
-        eglSurface_ = eglCreatePbufferSurface(eglDisplay_, eglConfig_, surfaceAttribs);
-        if (eglSurface_ == EGL_NO_SURFACE) {
-            OH_LOG_ERROR(LOG_APP, "[GL] eglCreatePbufferSurface 失败: %{public}x", eglGetError());
-            return false;
-        }
-        OH_LOG_INFO(LOG_APP, "[GL] Pbuffer 离屏渲染 %{public}dx%{public}d", width_, height_);
+    const int surfaceResult = CreateEglSurface(offscreen, surfaceReady ? nativeWindow : 0);
+    if (surfaceResult != 0) {
+        return surfaceResult;
+    }
+    if (!offscreen) {
+        width_ = static_cast<int>(surfaceWidth);
+        height_ = static_cast<int>(surfaceHeight);
     }
 
     // 绑定上下文
     if (!eglMakeCurrent(eglDisplay_, eglSurface_, eglSurface_, eglContext_)) {
         OH_LOG_ERROR(LOG_APP, "[GL] eglMakeCurrent 失败: %{public}x", eglGetError());
-        return false;
+        return -1;
     }
 
-    const char* surfType = windowSurfaceCreated ? "window surface" : "Pbuffer";
-    OH_LOG_INFO(LOG_APP, "[GL] EGL 初始化完成 (%{public}s %{public}dx%{public}d)", surfType, width_, height_);
-    return true;
+    const char* surfaceType = offscreen ? "Pbuffer" : "window";
+    OH_LOG_INFO(LOG_APP, "[GL] EGL initialized (%{public}s %{public}dx%{public}d)", surfaceType, width_, height_);
+    return 0;
+}
+
+int GLRenderer::CreateEglSurface(bool offscreen, EGLNativeWindowType window) {
+    eglNativeWindow_ = nullptr;
+    if (offscreen) {
+        const EGLint attributes[] = {EGL_WIDTH, width_, EGL_HEIGHT, height_, EGL_NONE};
+        eglSurface_ = eglCreatePbufferSurface(eglDisplay_, eglConfig_, attributes);
+        if (eglSurface_ == EGL_NO_SURFACE) {
+            OH_LOG_ERROR(LOG_APP, "[GL] Pbuffer creation failed: %{public}x", eglGetError());
+            return -1;
+        }
+        return 0;
+    }
+    if (window == 0) {
+        OH_LOG_WARN(LOG_APP, "[GL] NativeWindow is not available");
+        return kWindowSurfaceUnavailable;
+    }
+    eglSurface_ = eglCreateWindowSurface(eglDisplay_, eglConfig_, window, nullptr);
+    if (eglSurface_ == EGL_NO_SURFACE) {
+        OH_LOG_ERROR(LOG_APP, "[GL] Window surface creation failed: %{public}x", eglGetError());
+        return kWindowSurfaceUnavailable;
+    }
+    eglNativeWindow_ = reinterpret_cast<void*>(window);
+    return 0;
 }
 
 /**
@@ -1221,9 +1393,10 @@ void GLRenderer::RenderRawBGRARect(const uint8_t* bgraData, int width, int heigh
 }
 
 RdpPresentMetrics GLRenderer::PresentRawBGRA(const uint8_t* bgraData, int width, int height,
-                                             int stride, uint64_t generation) {
+                                             int stride, uint64_t generation,
+                                             Render::PresentationGeometrySize decodedSize) {
     return RenderRawBGRAInternal(bgraData, width, height, stride,
-                                 false, 0, 0, 0, 0, generation);
+                                 false, 0, 0, 0, 0, generation, 0, false, decodedSize);
 }
 
 RdpPresentMetrics GLRenderer::PresentRawBGRARect(
@@ -1242,14 +1415,16 @@ RdpPresentMetrics GLRenderer::PresentRawBGRARectCompact(
 }
 
 void GLRenderer::ApplyBufferGeometryLocked(int width, int height) {
-    if (width <= 0 || height <= 0 || eglNativeWindow_ == nullptr) {
+    if (width <= 0 || height <= 0 || eglNativeWindow_ == nullptr || OwnSurfaceDetached()) {
         return;
     }
-    if (usesProcessSurface_) {
+    if (usesProcessSurface_ || followsProcessSurface_) {
         // Only while the process window is still the one this renderer draws into.
         std::lock_guard<std::mutex> surfaceLock(g_surfaceStateMutex);
-        if (reinterpret_cast<void*>(g_nativeWindow) != eglNativeWindow_ ||
-            g_surfaceDetached.load(std::memory_order_acquire)) {
+        if ((usesProcessSurface_ && reinterpret_cast<void*>(g_nativeWindow) != eglNativeWindow_) ||
+            g_surfaceDetached.load(std::memory_order_acquire) ||
+            !g_surfaceReady.load(std::memory_order_acquire) ||
+            IsProcessSurfaceSuperseded()) {
             return;
         }
     }
@@ -1259,18 +1434,29 @@ void GLRenderer::ApplyBufferGeometryLocked(int width, int height) {
                 width, height, usesProcessSurface_ ? 0 : 1, result);
 }
 
+bool GLRenderer::IsSurfaceUnavailableLocked(bool followsProcessSurface) const {
+    if (OwnSurfaceDetached()) {
+        return true;
+    }
+    if (!followsProcessSurface) {
+        return false;
+    }
+    return g_surfaceDetached.load(std::memory_order_acquire) ||
+        !g_surfaceReady.load(std::memory_order_acquire) ||
+        IsProcessSurfaceSuperseded();
+}
+
 bool GLRenderer::IsPresentationReady() {
     std::lock_guard<std::mutex> lock(lifecycleMutex_);
-    const bool surfaceAvailable = FollowsProcessSurface() ?
-        (g_surfaceReady.load(std::memory_order_acquire) && !g_surfaceDetached.load(std::memory_order_acquire)) :
-        !ownSurfaceDetached_.load(std::memory_order_acquire);
-    return !destroying_ && initialized_ && rawShaderProgram_ != 0 && surfaceAvailable;
+    const bool surfaceAvailable = !IsSurfaceUnavailableLocked(FollowsProcessSurface());
+    return !destroying_ && initialized_ && rawShaderProgram_ != 0 && surfaceAvailable &&
+        (offscreen_ || eglNativeWindow_ != nullptr) && eglSurface_ != EGL_NO_SURFACE;
 }
 
 RdpPresentMetrics GLRenderer::RenderRawBGRAInternal(
     const uint8_t* bgraData, int width, int height, int stride, bool useDirtyRect,
     int dirtyX, int dirtyY, int dirtyWidth, int dirtyHeight, uint64_t generation,
-    size_t dataSize, bool compactDirtyBuffer) {
+    size_t dataSize, bool compactDirtyBuffer, Render::PresentationGeometrySize decodedSize) {
     RdpPresentMetrics metrics;
     metrics.generation = generation;
     std::lock_guard<std::mutex> lock(lifecycleMutex_);
@@ -1283,9 +1469,7 @@ RdpPresentMetrics GLRenderer::RenderRawBGRAInternal(
         metrics.result = RdpPresentResult::GenerationMismatch;
         return metrics;
     }
-    if (followsProcessSurface ? (g_surfaceDetached.load(std::memory_order_acquire) ||
-            !g_surfaceReady.load(std::memory_order_acquire)) :
-        ownSurfaceDetached_.load(std::memory_order_acquire)) {
+    if (IsSurfaceUnavailableLocked(followsProcessSurface)) {
         metrics.result = RdpPresentResult::SurfaceDetached;
         return metrics;
     }
@@ -1364,6 +1548,7 @@ RdpPresentMetrics GLRenderer::RenderRawBGRAInternal(
     // redraw.
     rawPresentationWidth_ = width;
     rawPresentationHeight_ = height;
+    rawDecodedSize_ = decodedSize;
     const bool partialUpload = compactDirty || (!textureWouldChange && dirtyInBounds &&
         (dirtyX != 0 || dirtyY != 0 || dirtyWidth != width || dirtyHeight != height));
     const int uploadX = partialUpload ? dirtyX : 0;
@@ -1399,6 +1584,14 @@ RdpPresentMetrics GLRenderer::RenderRawBGRAInternal(
             glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
         }
     }
+    return DrawRawTextureLocked(metrics, uploadBeginAt, width, height);
+}
+
+// Draws rawTexture_, already holding the current frame, to the surface and swaps.
+RdpPresentMetrics GLRenderer::DrawRawTextureLocked(RdpPresentMetrics metrics,
+                                                   std::chrono::steady_clock::time_point uploadBeginAt,
+                                                   int width, int height) {
+    using clock = std::chrono::steady_clock;
     const auto uploadAt = clock::now();
 
     // Renderer snapshots use top-left coordinates so ArkTS hit testing and
@@ -1411,10 +1604,15 @@ RdpPresentMetrics GLRenderer::RenderRawBGRAInternal(
     const int logicalSourceHeight = sourceHeight_ > 0 ? sourceHeight_ : height;
     int vpX = 0, vpY = 0, vpW = width_, vpH = height_;
     CalculateActiveViewport(vpX, vpY, vpW, vpH);
+    const Render::FrameMotionFrame motion = BeginMotionFrameLocked(rawTextureWidth_, rawTextureHeight_);
 
     glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
     glClear(GL_COLOR_BUFFER_BIT);
-    glViewport(vpX, height_ - vpY - vpH, vpW, vpH);
+    {
+        int drawX = vpX, drawY = vpY, drawW = vpW, drawH = vpH;
+        ApplyMotionViewport(motion, drawX, drawY, drawW, drawH);
+        glViewport(drawX, height_ - drawY - drawH, drawW, drawH);
+    }
 
     // 缓存视口信息供 ArkTS 查询坐标映射
     lastVpX_ = vpX;
@@ -1441,9 +1639,11 @@ RdpPresentMetrics GLRenderer::RenderRawBGRAInternal(
     const auto drawAt = clock::now();
 
     CaptureIfRequestedLocked(false, rawTexture_, rawTextureWidth_, rawTextureHeight_, nullptr);
+    FinishMotionFrameLocked(motion, rawTextureWidth_, rawTextureHeight_);
     const bool swapped = eglSwapBuffers(eglDisplay_, eglSurface_) == EGL_TRUE;
     if (swapped) {
-        PublishViewportSnapshot(lastVpX_, lastVpY_, lastVpW_, lastVpH_, true);
+        PublishViewportSnapshot(lastVpX_, lastVpY_, lastVpW_, lastVpH_, true,
+                                rawTextureWidth_, rawTextureHeight_, rawDecodedSize_);
     }
     const auto swapAt = clock::now();
 
@@ -1470,6 +1670,300 @@ RdpPresentMetrics GLRenderer::RenderRawBGRAInternal(
         swapAt.time_since_epoch()).count();
     presentationMetrics_.recordPresent(nowUs, metrics);
     return metrics;
+}
+
+namespace {
+constexpr const char* kPlanarVertexShader = R"(#version 300 es
+const vec2 corners[3] = vec2[3](vec2(-1.0, -1.0), vec2(3.0, -1.0), vec2(-1.0, 3.0));
+void main() { gl_Position = vec4(corners[gl_VertexID], 0.0, 1.0); }
+)";
+// One output texel per source pixel: texture row 0 is the visual top row in
+// both the planes and rawTexture_. Written in BGRA order, as the raw shader expects.
+// 8-bit planes are R8UI, 10-bit planes R16UI (P010: R16UI luma and RG16UI Cb/Cr pairs, value in the high bits).
+// PQ and HLG sources are tone-mapped to SDR here; the math mirrors PlanarToneMapReference (planar_gl_format_policy.h).
+constexpr const char* kPlanarFragmentShader = R"(#version 300 es
+precision highp float;
+precision highp int;
+uniform highp usampler2D uY;
+uniform highp usampler2D uU;
+uniform highp usampler2D uV;
+uniform int uSub;
+uniform int uShift;       // P010: 6, otherwise 0
+uniform int uInterleaved; // P010: Cb,Cr from uU.rg
+uniform int uTransfer;    // 0 SDR, 1 PQ, 2 HLG
+uniform vec4 uScale;  // Y offset, Y multiplier, chroma offset, chroma multiplier
+uniform vec4 uMatrix; // Rcr, Gcb, Gcr, Bcb
+layout(location = 0) out vec4 color;
+
+float pqToNits(float e) {
+    const float m1 = 2610.0 / 16384.0;
+    const float m2 = 2523.0 / 4096.0 * 128.0;
+    const float c1 = 3424.0 / 4096.0;
+    const float c2 = 2413.0 / 4096.0 * 32.0;
+    const float c3 = 2392.0 / 4096.0 * 32.0;
+    float p = pow(clamp(e, 0.0, 1.0), 1.0 / m2);
+    return 10000.0 * pow(max(p - c1, 0.0) / (c2 - c3 * p), 1.0 / m1);
+}
+float hlgToScene(float e) {
+    const float a = 0.17883277;
+    const float b = 0.28466892;
+    const float c = 0.55991073;
+    float x = clamp(e, 0.0, 1.0);
+    return x <= 0.5 ? x * x / 3.0 : (exp((x - c) / a) + b) / 12.0;
+}
+float srgbEncode(float v) {
+    float x = clamp(v, 0.0, 1.0);
+    return x <= 0.0031308 ? 12.92 * x : 1.055 * pow(x, 1.0 / 2.4) - 0.055;
+}
+vec3 toneMapToSdr(vec3 rgb) {
+    vec3 nits;
+    if (uTransfer == 1) {
+        nits = vec3(pqToNits(rgb.r), pqToNits(rgb.g), pqToNits(rgb.b));
+    } else {
+        vec3 scene = vec3(hlgToScene(rgb.r), hlgToScene(rgb.g), hlgToScene(rgb.b));
+        float ys = dot(scene, vec3(0.2627, 0.6780, 0.0593));
+        nits = 1000.0 * pow(max(ys, 1e-6), 0.2) * scene;
+    }
+    vec3 l = nits / 203.0;
+    vec3 s = max(vec3(0.0), vec3(
+        1.6605 * l.r - 0.5876 * l.g - 0.0728 * l.b,
+        -0.1246 * l.r + 1.1329 * l.g - 0.0083 * l.b,
+        -0.0182 * l.r - 0.1006 * l.g + 1.1187 * l.b));
+    const float white = 1000.0 / 203.0;
+    float y = dot(s, vec3(0.2126, 0.7152, 0.0722));
+    vec3 mapped = vec3(0.0);
+    if (y > 1e-6) {
+        float yMapped = y * (1.0 + y / (white * white)) / (1.0 + y);
+        mapped = s * (yMapped / y);
+        float peak = max(mapped.r, max(mapped.g, mapped.b));
+        if (peak > 1.0) {
+            mapped /= peak;
+        }
+    }
+    return vec3(srgbEncode(mapped.r), srgbEncode(mapped.g), srgbEncode(mapped.b));
+}
+
+void main() {
+    ivec2 p = ivec2(gl_FragCoord.xy);
+    uint shift = uint(uShift);
+    float y = (float(texelFetch(uY, p, 0).r >> shift) - uScale.x) * uScale.y;
+    uvec2 chroma = uInterleaved != 0 ? texelFetch(uU, p / uSub, 0).rg >> shift :
+        uvec2(texelFetch(uU, p / uSub, 0).r, texelFetch(uV, p / uSub, 0).r);
+    float u = (float(chroma.x) - uScale.z) * uScale.w;
+    float v = (float(chroma.y) - uScale.z) * uScale.w;
+    vec3 rgb = clamp(vec3(y + uMatrix.x * v, y + uMatrix.y * u + uMatrix.z * v, y + uMatrix.w * u), 0.0, 1.0);
+    if (uTransfer != 0) {
+        rgb = toneMapToSdr(rgb);
+    }
+    color = vec4(rgb.b, rgb.g, rgb.r, 1.0);
+}
+)";
+
+bool PlanarFrameSupported(const Render::PlanarVideoFrame& frame) {
+    return Render::PlanarGlParamsFor(frame.format(), frame.layout()).supported;
+}
+} // namespace
+
+bool GLRenderer::ConvertPlanarLocked(const Render::PlanarVideoFrame& frame) {
+    const auto& format = frame.format();
+    const Render::PlanarGlParams params = Render::PlanarGlParamsFor(format, frame.layout());
+    if (!params.supported) {
+        return false;
+    }
+    const bool sub = params.chromaDivisor == 2;
+    if (planarProgram_ == 0) {
+        const GLuint vertex = CompileShader(GL_VERTEX_SHADER, kPlanarVertexShader);
+        const GLuint fragment = CompileShader(GL_FRAGMENT_SHADER, kPlanarFragmentShader);
+        if (vertex != 0 && fragment != 0) {
+            planarProgram_ = glCreateProgram();
+            if (planarProgram_ != 0) {
+                glAttachShader(planarProgram_, vertex);
+                glAttachShader(planarProgram_, fragment);
+                glLinkProgram(planarProgram_);
+                GLint linked = GL_FALSE;
+                glGetProgramiv(planarProgram_, GL_LINK_STATUS, &linked);
+                if (linked != GL_TRUE) {
+                    glDeleteProgram(planarProgram_);
+                    planarProgram_ = 0;
+                }
+            }
+        }
+        if (vertex != 0) {
+            glDeleteShader(vertex);
+        }
+        if (fragment != 0) {
+            glDeleteShader(fragment);
+        }
+        if (planarProgram_ == 0) {
+            OH_LOG_WARN(LOG_APP, "[GL] planar YUV program unavailable");
+            return false;
+        }
+        glUseProgram(planarProgram_);
+        glUniform1i(glGetUniformLocation(planarProgram_, "uY"), 0);
+        glUniform1i(glGetUniformLocation(planarProgram_, "uU"), 1);
+        glUniform1i(glGetUniformLocation(planarProgram_, "uV"), 2);
+        planarSubLocation_ = glGetUniformLocation(planarProgram_, "uSub");
+        planarScaleLocation_ = glGetUniformLocation(planarProgram_, "uScale");
+        planarMatrixLocation_ = glGetUniformLocation(planarProgram_, "uMatrix");
+        planarShiftLocation_ = glGetUniformLocation(planarProgram_, "uShift");
+        planarInterleavedLocation_ = glGetUniformLocation(planarProgram_, "uInterleaved");
+        planarTransferLocation_ = glGetUniformLocation(planarProgram_, "uTransfer");
+    }
+    if (planarFbo_ == 0) {
+        glGenFramebuffers(1, &planarFbo_);
+    }
+    if (planarTextures_[0] == 0) {
+        glGenTextures(3, planarTextures_.data());
+    }
+    if (planarFbo_ == 0 || planarTextures_[0] == 0 || planarTextures_[1] == 0 || planarTextures_[2] == 0) {
+        return false;
+    }
+    while (glGetError() != GL_NO_ERROR) {
+    }
+    GLint unpackAlignment = 4;
+    glGetIntegerv(GL_UNPACK_ALIGNMENT, &unpackAlignment);
+    glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+    glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+    // P010 has two planes; the unused third sampler gets a 1x1 texture of a matching integer format.
+    static const uint16_t kUnusedPlane = 0;
+    for (size_t p = 0; p < 3; ++p) {
+        const bool unused = static_cast<int>(p) >= params.planeCount;
+        const bool pairs = p == 1 && params.interleavedChroma;
+        const int planeWidth = unused ? 1 : (p != 0 && sub ? (format.width + 1) / 2 : format.width);
+        const int planeHeight = unused ? 1 : (p != 0 && sub ? (format.height + 1) / 2 : format.height);
+        const size_t bytesPerTexel = (params.sixteenBit ? 2U : 1U) * (pairs ? 2U : 1U);
+        const size_t rowBytes = static_cast<size_t>(planeWidth) * bytesPerTexel;
+        const auto& plane = frame.planes()[p];
+        if (!unused && (plane.stride != rowBytes ||
+            plane.offset > frame.size() || rowBytes * static_cast<size_t>(planeHeight) > frame.size() - plane.offset)) {
+            glPixelStorei(GL_UNPACK_ALIGNMENT, unpackAlignment);
+            return false;
+        }
+        const GLenum internalFormat = params.sixteenBit ? (pairs ? GL_RG16UI : GL_R16UI) : GL_R8UI;
+        const GLenum uploadFormat = pairs ? GL_RG_INTEGER : GL_RED_INTEGER;
+        const GLenum uploadType = params.sixteenBit ? GL_UNSIGNED_SHORT : GL_UNSIGNED_BYTE;
+        glActiveTexture(GL_TEXTURE0 + static_cast<GLenum>(p));
+        glBindTexture(GL_TEXTURE_2D, planarTextures_[p]);
+        const void* pixels = unused ? static_cast<const void*>(&kUnusedPlane) :
+            static_cast<const void*>(frame.data() + plane.offset);
+        if (planarTextureWidth_[p] != planeWidth || planarTextureHeight_[p] != planeHeight ||
+            planarTextureFormat_[p] != internalFormat) {
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+            glTexImage2D(GL_TEXTURE_2D, 0, static_cast<GLint>(internalFormat), planeWidth, planeHeight, 0,
+                         uploadFormat, uploadType, pixels);
+            planarTextureWidth_[p] = planeWidth;
+            planarTextureHeight_[p] = planeHeight;
+            planarTextureFormat_[p] = internalFormat;
+        } else if (!unused) {
+            glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, planeWidth, planeHeight, uploadFormat, uploadType, pixels);
+        }
+    }
+    glPixelStorei(GL_UNPACK_ALIGNMENT, unpackAlignment);
+
+    glBindFramebuffer(GL_FRAMEBUFFER, planarFbo_);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, rawTexture_, 0);
+    const bool complete = glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+    if (complete) {
+        // Same coefficients as the software converter: unknown matrix is BT.601, unknown range limited.
+        glDisable(GL_BLEND);
+        glViewport(0, 0, format.width, format.height);
+        glUseProgram(planarProgram_);
+        glUniform1i(planarSubLocation_, params.chromaDivisor);
+        glUniform1i(planarShiftLocation_, params.sampleShift);
+        glUniform1i(planarInterleavedLocation_, params.interleavedChroma ? 1 : 0);
+        glUniform1i(planarTransferLocation_, static_cast<GLint>(params.transfer));
+        glUniform4f(planarScaleLocation_, params.yOffset, params.yScale, params.cOffset, params.cScale);
+        glUniform4f(planarMatrixLocation_, params.rcr, params.gcb, params.gcr, params.bcb);
+        glBindVertexArray(vao_);
+        glDrawArrays(GL_TRIANGLES, 0, 3);
+        glBindVertexArray(0);
+    }
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, rawTexture_);
+    const GLenum error = glGetError();
+    if (!complete || error != GL_NO_ERROR) {
+        OH_LOG_WARN(LOG_APP, "[GL] planar YUV conversion failed complete=%{public}d err=%{public}x",
+                    complete ? 1 : 0, error);
+        return false;
+    }
+    return true;
+}
+
+void GLRenderer::DestroyPlanarLocked(bool hasCurrent) {
+    if (hasCurrent) {
+        if (planarProgram_ != 0) {
+            glDeleteProgram(planarProgram_);
+        }
+        if (planarFbo_ != 0) {
+            glDeleteFramebuffers(1, &planarFbo_);
+        }
+        if (planarTextures_[0] != 0) {
+            glDeleteTextures(3, planarTextures_.data());
+        }
+    }
+    planarProgram_ = 0;
+    planarFbo_ = 0;
+    planarTextures_ = {0, 0, 0};
+    planarTextureWidth_ = {0, 0, 0};
+    planarTextureHeight_ = {0, 0, 0};
+    planarTextureFormat_ = {0, 0, 0};
+}
+
+RdpPresentMetrics GLRenderer::PresentPlanarYuv(const Render::PlanarVideoFrame& frame, uint64_t generation) {
+    RdpPresentMetrics metrics;
+    metrics.generation = generation;
+    std::lock_guard<std::mutex> lock(lifecycleMutex_);
+    using clock = std::chrono::steady_clock;
+    const bool followsProcessSurface = FollowsProcessSurface();
+    if (followsProcessSurface && generation != 0 &&
+        generation != g_rendererGeneration.load(std::memory_order_acquire)) {
+        metrics.result = RdpPresentResult::GenerationMismatch;
+        return metrics;
+    }
+    if (IsSurfaceUnavailableLocked(followsProcessSurface)) {
+        metrics.result = RdpPresentResult::SurfaceDetached;
+        return metrics;
+    }
+    if (destroying_ || !initialized_ || rawShaderProgram_ == 0) {
+        metrics.result = RdpPresentResult::RendererNotReady;
+        return metrics;
+    }
+    if (!PlanarFrameSupported(frame)) {
+        metrics.result = RdpPresentResult::Unsupported;
+        return metrics;
+    }
+    if (!MakeCurrent()) {
+        metrics.result = RdpPresentResult::MakeCurrentFailed;
+        return metrics;
+    }
+    if (presentationPath_ != PresentationPath::RAW_BGRA) {
+        presentationPath_ = PresentationPath::RAW_BGRA;
+        oesSourceWidth_ = 0;
+        oesSourceHeight_ = 0;
+    }
+    ApplyPendingCanvasTransformLocked();
+    const auto uploadBeginAt = clock::now();
+    const int width = frame.format().width;
+    const int height = frame.format().height;
+    if (rawTexture_ == 0 || width != rawTextureWidth_ || height != rawTextureHeight_) {
+        rawTextureWidth_ = width;
+        rawTextureHeight_ = height;
+        SetupRawTexture(width, height);
+    }
+    if (!ConvertPlanarLocked(frame)) {
+        ReleaseCurrent();
+        metrics.result = RdpPresentResult::Unsupported;
+        return metrics;
+    }
+    rawPresentationWidth_ = width;
+    rawPresentationHeight_ = height;
+    rawDecodedSize_ = {0, 0};
+    return DrawRawTextureLocked(metrics, uploadBeginAt, width, height);
 }
 
 void GLRenderer::CreateQuadGeometry() {
@@ -1506,19 +2000,34 @@ void GLRenderer::RenderFrame(
 }
 
 RdpPresentMetrics GLRenderer::PresentFrame(
-    GLuint textureId, const Render::NativeImageTransform& textureTransform) {
-    RdpPresentMetrics metrics;
+    GLuint textureId, const Render::NativeImageTransform& textureTransform,
+    Render::PresentationGeometrySize picture) {
     std::lock_guard<std::mutex> lock(lifecycleMutex_);
+    return PresentOesFrameLocked(textureId, textureTransform, picture);
+}
+
+RdpPresentMetrics GLRenderer::PresentOesFrameLocked(
+    GLuint textureId, const Render::NativeImageTransform& textureTransform,
+    Render::PresentationGeometrySize picture) {
+    RdpPresentMetrics metrics;
     using clock = std::chrono::steady_clock;
     const auto drawBeginAt = clock::now();
-    const bool surfaceDetached = (usesProcessSurface_ &&
-        g_surfaceDetached.load(std::memory_order_acquire)) || OwnSurfaceDetached();
+    const bool surfaceDetached = eglNativeWindow_ != nullptr
+        ? IsSurfaceUnavailableLocked(FollowsProcessSurface())
+        : ((usesProcessSurface_ &&
+            (g_surfaceDetached.load(std::memory_order_acquire) ||
+             IsProcessSurfaceSuperseded())) ||
+           OwnSurfaceDetached());
     if (destroying_ || surfaceDetached || !initialized_) {
         OH_LOG_WARN(LOG_APP, "[GL] 渲染器未初始化, 跳过渲染");
         metrics.result = surfaceDetached
             ? RdpPresentResult::SurfaceDetached
             : RdpPresentResult::RendererNotReady;
         return metrics;
+    }
+    if (Render::IsValidPresentationSize(picture.width, picture.height)) {
+        oesSourceWidth_ = picture.width;
+        oesSourceHeight_ = picture.height;
     }
     const int oesWidth = oesSourceWidth_ > 0 ? oesSourceWidth_ : sourceWidth_;
     const int oesHeight = oesSourceHeight_ > 0 ? oesSourceHeight_ : sourceHeight_;
@@ -1531,10 +2040,8 @@ RdpPresentMetrics GLRenderer::PresentFrame(
         metrics.result = RdpPresentResult::MakeCurrentFailed;
         return metrics;
     }
-    // SetRendererSourceSize() stages the current OES output dimensions
-    // immediately before this callback. Do not clear them on a raw->OES
-    // transition: that would make the first hardware frame fall back to a
-    // stale logical size.
+    // The decoder may supply the current OES dimensions with this frame.
+    // Keep them on a RAW-to-OES transition so the first hardware frame uses its picture size.
     presentationPath_ = PresentationPath::OES;
     ApplyPendingCanvasTransformLocked();
 
@@ -1550,7 +2057,12 @@ RdpPresentMetrics GLRenderer::PresentFrame(
     // supplies logical geometry. Once available, logical dimensions win so a
     // decoder crop/reconfigure cannot resize the remote canvas unexpectedly.
     CalculateActiveViewport(viewportX, viewportY, viewportW, viewportH);
-    glViewport(viewportX, height_ - viewportY - viewportH, viewportW, viewportH);
+    const Render::FrameMotionFrame motion = BeginMotionFrameLocked(oesWidth, oesHeight);
+    {
+        int drawX = viewportX, drawY = viewportY, drawW = viewportW, drawH = viewportH;
+        ApplyMotionViewport(motion, drawX, drawY, drawW, drawH);
+        glViewport(drawX, height_ - drawY - drawH, drawW, drawH);
+    }
 
     // 缓存视口信息供 ArkTS 查询坐标映射
     lastVpX_ = viewportX;
@@ -1588,9 +2100,14 @@ RdpPresentMetrics GLRenderer::PresentFrame(
     const auto drawAt = clock::now();
     // 交换缓冲区
     CaptureIfRequestedLocked(true, textureId, oesWidth, oesHeight, &textureTransform);
+    FinishMotionFrameLocked(motion, oesWidth, oesHeight);
     const bool swapped = eglSwapBuffers(eglDisplay_, eglSurface_) == EGL_TRUE;
     if (swapped) {
+        // OES staging sizes describe the configuration, which can differ
+        // from the cropped decoder output. Publish only the transform receipt.
         PublishViewportSnapshot(lastVpX_, lastVpY_, lastVpW_, lastVpH_, true);
+        oesRetainedTexture_ = textureId;
+        oesRetainedTransform_ = textureTransform;
     }
     const auto swapAt = clock::now();
 
@@ -1649,6 +2166,23 @@ void GLRenderer::Resize(int width, int height) {
 
 void GLRenderer::SetSourceSize(int width, int height) {
     std::lock_guard<std::mutex> lock(lifecycleMutex_);
+    SetSourceSizeLocked(width, height);
+}
+
+RdpSourceSizeResult GLRenderer::TrySetRdpSourceSize(const RdpRendererGeometryRequest& size) {
+    std::unique_lock<std::mutex> lock(lifecycleMutex_, std::try_to_lock);
+    if (!lock.owns_lock()) {
+        return RdpSourceSizeResult::Busy;
+    }
+    if (destroying_ || size.olderThan(lastRdpSourceSize_)) {
+        return RdpSourceSizeResult::Unavailable;
+    }
+    lastRdpSourceSize_ = size;
+    SetSourceSizeLocked(size.width, size.height);
+    return RdpSourceSizeResult::Applied;
+}
+
+void GLRenderer::SetSourceSizeLocked(int width, int height) {
     ApplyPendingCanvasTransformLocked();
     if (width <= 0 || height <= 0) {
         return;
@@ -1734,14 +2268,43 @@ RdpPresentMetrics GLRenderer::RenderRetainedFrameLocked(uint64_t expectedGenerat
     const bool followsProcessSurface = FollowsProcessSurface();
     const bool generationStale = followsProcessSurface && expectedGeneration != 0 &&
         expectedGeneration != g_rendererGeneration.load(std::memory_order_acquire);
-    const bool surfaceUnavailable = followsProcessSurface ?
-        (g_surfaceDetached.load(std::memory_order_acquire) || !g_surfaceReady.load(std::memory_order_acquire)) :
-        ownSurfaceDetached_.load(std::memory_order_acquire);
-    if (generationStale || destroying_ || !initialized_ || rawShaderProgram_ == 0 || rawTexture_ == 0 ||
-        rawTextureWidth_ <= 0 || rawTextureHeight_ <= 0 || surfaceUnavailable) {
+    const bool surfaceUnavailable = IsSurfaceUnavailableLocked(followsProcessSurface);
+    const bool rawReady = rawShaderProgram_ != 0 && rawTexture_ != 0 && rawTextureWidth_ > 0 &&
+        rawTextureHeight_ > 0;
+    const Render::PresentationPathKind activePath = presentationPath_ == PresentationPath::OES ?
+        Render::PresentationPathKind::Oes : (presentationPath_ == PresentationPath::RAW_BGRA ?
+            Render::PresentationPathKind::RawBgra : Render::PresentationPathKind::Unknown);
+    const Render::RetainedPresentRoute route =
+        Render::RetainedPresentRouteFor(activePath, rawReady, oesRetainedTexture_ != 0);
+    if (generationStale || destroying_ || !initialized_ || route == Render::RetainedPresentRoute::NotReady ||
+        surfaceUnavailable) {
         metrics.result = generationStale ? RdpPresentResult::GenerationMismatch :
             surfaceUnavailable ? RdpPresentResult::SurfaceDetached : RdpPresentResult::RendererNotReady;
         return metrics;
+    }
+    if (route == Render::RetainedPresentRoute::Oes) {
+        // Redraw the hardware decoder's last frame on its own path; the raw texture and the OES staging size stay
+        // as they are. A texture the decoder already released is not drawn.
+        if (!MakeCurrent()) {
+            metrics.result = RdpPresentResult::MakeCurrentFailed;
+            return metrics;
+        }
+        const bool textureAlive = glIsTexture(oesRetainedTexture_) == GL_TRUE;
+        ReleaseCurrent();
+        if (!textureAlive) {
+            oesRetainedTexture_ = 0;
+            metrics.result = RdpPresentResult::RendererNotReady;
+            return metrics;
+        }
+        const GLuint texture = oesRetainedTexture_;
+        const Render::NativeImageTransform transform = oesRetainedTransform_;
+        RdpPresentMetrics oes = PresentOesFrameLocked(texture, transform, {0, 0});
+        // Only the decoder thread may keep the context between frames. A redraw runs on any thread: left bound here it
+        // locks every other one out (EGL_BAD_ACCESS), which froze the picture and then failed the next surface.
+        ReleaseCurrent();
+        oes.generation = expectedGeneration;
+        oes.retainedFrame = true;
+        return oes;
     }
     if (!MakeCurrent()) {
         metrics.result = RdpPresentResult::MakeCurrentFailed;
@@ -1760,9 +2323,14 @@ RdpPresentMetrics GLRenderer::RenderRetainedFrameLocked(uint64_t expectedGenerat
     oesSourceWidth_ = 0;
     oesSourceHeight_ = 0;
     CalculateActiveViewport(vpX, vpY, vpW, vpH);
+    const Render::FrameMotionFrame motion = BeginMotionFrameLocked(rawTextureWidth_, rawTextureHeight_);
     glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
     glClear(GL_COLOR_BUFFER_BIT);
-    glViewport(vpX, height_ - vpY - vpH, vpW, vpH);
+    {
+        int drawX = vpX, drawY = vpY, drawW = vpW, drawH = vpH;
+        ApplyMotionViewport(motion, drawX, drawY, drawW, drawH);
+        glViewport(drawX, height_ - drawY - drawH, drawW, drawH);
+    }
     lastVpX_ = vpX;
     lastVpY_ = vpY;
     lastVpW_ = vpW;
@@ -1786,9 +2354,11 @@ RdpPresentMetrics GLRenderer::RenderRetainedFrameLocked(uint64_t expectedGenerat
     glBindVertexArray(0);
     const auto drawAt = clock::now();
     CaptureIfRequestedLocked(false, rawTexture_, rawTextureWidth_, rawTextureHeight_, nullptr);
+    FinishMotionFrameLocked(motion, rawTextureWidth_, rawTextureHeight_);
     const bool swapped = eglSwapBuffers(eglDisplay_, eglSurface_) == EGL_TRUE;
     if (swapped) {
-        PublishViewportSnapshot(lastVpX_, lastVpY_, lastVpW_, lastVpH_, true);
+        PublishViewportSnapshot(lastVpX_, lastVpY_, lastVpW_, lastVpH_, true,
+                                rawTextureWidth_, rawTextureHeight_, rawDecodedSize_);
     }
     const auto swapAt = clock::now();
     ReleaseCurrent();
@@ -1801,6 +2371,391 @@ RdpPresentMetrics GLRenderer::RenderRetainedFrameLocked(uint64_t expectedGenerat
         swapAt.time_since_epoch()).count();
     presentationMetrics_.recordPresent(nowUs, metrics);
     return metrics;
+}
+
+// ============================================================
+// Picture transitions (frame_motion_policy.h)
+// ============================================================
+
+bool GLRenderer::HoldFrameReveal() {
+    {
+        std::lock_guard<std::mutex> lock(motionMutex_);
+        motion_.Hold(FrameMotionNowUs());
+    }
+    RequestRedraw();
+    return true;
+}
+
+bool GLRenderer::StartFrameReveal(float originX, float originY, bool depth) {
+    bool accepted = false;
+    {
+        std::lock_guard<std::mutex> lock(motionMutex_);
+        accepted = motion_.StartFirstFrame(originX, originY, depth, FrameMotionNowUs());
+    }
+    if (accepted) {
+        // A picture already presented under the cover starts the reveal on this redraw.
+        RequestRedraw();
+    }
+    return accepted;
+}
+
+bool GLRenderer::ArmResolutionReveal(float originX, float originY) {
+    bool accepted = false;
+    {
+        std::lock_guard<std::mutex> lock(motionMutex_);
+        accepted = motion_.ArmResolution(originX, originY, FrameMotionNowUs());
+    }
+    if (accepted) {
+        // Keep the picture as it is now, before the remote answers with a new size.
+        RequestRedraw();
+    }
+    return accepted;
+}
+
+bool GLRenderer::ArmCrossfadeMotion() {
+    bool accepted = false;
+    {
+        std::lock_guard<std::mutex> lock(motionMutex_);
+        accepted = motion_.ArmCrossfade(FrameMotionNowUs());
+    }
+    if (accepted) {
+        RequestRedraw();
+    }
+    return accepted;
+}
+
+void GLRenderer::CancelFrameMotion() {
+    bool wasActive = false;
+    {
+        std::lock_guard<std::mutex> lock(motionMutex_);
+        wasActive = motion_.kind() != Render::FrameMotionKind::None;
+        motion_.Cancel();
+    }
+    if (motionClock_) {
+        motionClock_->Stop();
+    }
+    if (wasActive) {
+        RequestRedraw();
+    }
+}
+
+Render::FrameMotionFrame GLRenderer::BeginMotionFrameLocked(int contentWidth, int contentHeight) {
+    std::lock_guard<std::mutex> lock(motionMutex_);
+    return motion_.OnPresent(FrameMotionNowUs(), width_, height_, contentWidth, contentHeight);
+}
+
+void GLRenderer::ApplyMotionViewport(const Render::FrameMotionFrame& frame,
+                                     int& vpX, int& vpY, int& vpW, int& vpH) {
+    if (!frame.overlay || std::fabs(frame.depthScale - 1.0f) < 1e-4f) {
+        return;
+    }
+    // Display only: the published viewport (input, cursor, 截屏) keeps the settled rectangle.
+    const double scale = frame.depthScale;
+    const double cx = frame.centerX;
+    const double cy = frame.centerY;
+    vpX = static_cast<int>(std::lround(cx + (static_cast<double>(vpX) - cx) * scale));
+    vpY = static_cast<int>(std::lround(cy + (static_cast<double>(vpY) - cy) * scale));
+    vpW = std::max(1, static_cast<int>(std::lround(static_cast<double>(vpW) * scale)));
+    vpH = std::max(1, static_cast<int>(std::lround(static_cast<double>(vpH) * scale)));
+}
+
+bool GLRenderer::EnsureMotionProgramLocked() {
+    if (motionProgram_ != 0) {
+        return true;
+    }
+    if (motionProgramFailed_) {
+        return false;
+    }
+    GLuint vertShader = CompileShader(GL_VERTEX_SHADER, VERTEX_SHADER_MOTION);
+    GLuint fragShader = CompileShader(GL_FRAGMENT_SHADER, FRAGMENT_SHADER_MOTION);
+    if (vertShader == 0 || fragShader == 0) {
+        if (vertShader) glDeleteShader(vertShader);
+        if (fragShader) glDeleteShader(fragShader);
+        motionProgramFailed_ = true;
+        OH_LOG_WARN(LOG_APP, "[GL] picture transition shader unavailable; transitions disabled");
+        return false;
+    }
+    GLuint program = glCreateProgram();
+    glAttachShader(program, vertShader);
+    glAttachShader(program, fragShader);
+    glLinkProgram(program);
+    GLint linked = 0;
+    glGetProgramiv(program, GL_LINK_STATUS, &linked);
+    glDetachShader(program, vertShader);
+    glDetachShader(program, fragShader);
+    glDeleteShader(vertShader);
+    glDeleteShader(fragShader);
+    if (!linked) {
+        glDeleteProgram(program);
+        motionProgramFailed_ = true;
+        OH_LOG_WARN(LOG_APP, "[GL] picture transition program link failed; transitions disabled");
+        return false;
+    }
+    motionProgram_ = program;
+    motionSizeLocation_ = glGetUniformLocation(program, "uSize");
+    motionCenterLocation_ = glGetUniformLocation(program, "uCenter");
+    motionRadiusLocation_ = glGetUniformLocation(program, "uRadius");
+    motionFeatherLocation_ = glGetUniformLocation(program, "uFeather");
+    motionRingLocation_ = glGetUniformLocation(program, "uRing");
+    motionDotRadiusLocation_ = glGetUniformLocation(program, "uDotRadius");
+    motionDotAlphaLocation_ = glGetUniformLocation(program, "uDotAlpha");
+    motionBlurLocation_ = glGetUniformLocation(program, "uBlur");
+    motionBlurTexelLocation_ = glGetUniformLocation(program, "uBlurTexel");
+    motionOutsideSnapshotLocation_ = glGetUniformLocation(program, "uOutsideSnapshot");
+    motionCrossfadeAlphaLocation_ = glGetUniformLocation(program, "uCrossfadeAlpha");
+    motionSnapshotMapLocation_ = glGetUniformLocation(program, "uSnapshotMap");
+    motionSnapshotSamplerLocation_ = glGetUniformLocation(program, "uSnapshot");
+    motionBlurSamplerLocation_ = glGetUniformLocation(program, "uBlurred");
+    return true;
+}
+
+bool GLRenderer::CopySurfaceToMotionTargetLocked(GLuint& texture, GLuint& fbo, int& targetWidth,
+                                                 int& targetHeight, int width, int height, bool linear) {
+    if (width <= 0 || height <= 0 || width_ <= 0 || height_ <= 0) {
+        return false;
+    }
+    if (texture == 0 || fbo == 0 || targetWidth != width || targetHeight != height) {
+        if (fbo != 0) {
+            glDeleteFramebuffers(1, &fbo);
+            fbo = 0;
+        }
+        if (texture != 0) {
+            glDeleteTextures(1, &texture);
+            texture = 0;
+        }
+        targetWidth = 0;
+        targetHeight = 0;
+        // Unit 3 keeps the presentation paths' unit-0 bindings untouched.
+        glActiveTexture(GL_TEXTURE3);
+        glGenTextures(1, &texture);
+        glBindTexture(GL_TEXTURE_2D, texture);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+        glBindTexture(GL_TEXTURE_2D, 0);
+        glActiveTexture(GL_TEXTURE0);
+        glGenFramebuffers(1, &fbo);
+        glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, texture, 0);
+        const bool complete = glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        if (!complete) {
+            glDeleteFramebuffers(1, &fbo);
+            glDeleteTextures(1, &texture);
+            fbo = 0;
+            texture = 0;
+            OH_LOG_WARN(LOG_APP, "[GL] picture transition target %{public}dx%{public}d incomplete", width, height);
+            return false;
+        }
+        targetWidth = width;
+        targetHeight = height;
+    }
+    // Errors left by earlier work must not be charged to this blit. Bounded: a lost context can keep reporting.
+    for (int drained = 0; drained < 8 && glGetError() != GL_NO_ERROR; ++drained) {
+    }
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, fbo);
+    const bool readable = glCheckFramebufferStatus(GL_READ_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE &&
+        glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+    GLenum blitError = GL_NO_ERROR;
+    if (readable) {
+        glBlitFramebuffer(0, 0, width_, height_, 0, 0, width, height, GL_COLOR_BUFFER_BIT,
+                          linear ? GL_LINEAR : GL_NEAREST);
+        blitError = glGetError();
+    }
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    if (!readable || blitError != GL_NO_ERROR) {
+        // A multisampled or otherwise incompatible window surface rejects the copy (GL_INVALID_OPERATION). The
+        // target then holds nothing usable: the caller drops the transition instead of drawing garbage over it.
+        OH_LOG_WARN(LOG_APP, "[GL] picture transition copy failed complete=%{public}d err=%{public}x",
+                    readable ? 1 : 0, blitError);
+        return false;
+    }
+    return true;
+}
+
+void GLRenderer::ReleaseMotionTargetsLocked() {
+    if (motionSnapshotFbo_ != 0) {
+        glDeleteFramebuffers(1, &motionSnapshotFbo_);
+        motionSnapshotFbo_ = 0;
+    }
+    if (motionSnapshotTexture_ != 0) {
+        glDeleteTextures(1, &motionSnapshotTexture_);
+        motionSnapshotTexture_ = 0;
+    }
+    if (motionBlurFbo_ != 0) {
+        glDeleteFramebuffers(1, &motionBlurFbo_);
+        motionBlurFbo_ = 0;
+    }
+    if (motionBlurTexture_ != 0) {
+        glDeleteTextures(1, &motionBlurTexture_);
+        motionBlurTexture_ = 0;
+    }
+    motionSnapshotWidth_ = 0;
+    motionSnapshotHeight_ = 0;
+    motionBlurWidth_ = 0;
+    motionBlurHeight_ = 0;
+}
+
+void GLRenderer::DestroyMotionResourcesLocked(bool hasCurrent) {
+    if (hasCurrent) {
+        ReleaseMotionTargetsLocked();
+        if (motionProgram_ != 0) {
+            glDeleteProgram(motionProgram_);
+        }
+    }
+    // Without a current context the names cannot be deleted; they die with the context.
+    motionProgram_ = 0;
+    motionProgramFailed_ = false;
+    motionSnapshotTexture_ = 0;
+    motionSnapshotFbo_ = 0;
+    motionBlurTexture_ = 0;
+    motionBlurFbo_ = 0;
+    motionSnapshotWidth_ = 0;
+    motionSnapshotHeight_ = 0;
+    motionBlurWidth_ = 0;
+    motionBlurHeight_ = 0;
+}
+
+void GLRenderer::FinishMotionFrameLocked(const Render::FrameMotionFrame& frame,
+                                         int contentWidth, int contentHeight) {
+    if (frame.releaseSnapshot &&
+        (motionSnapshotTexture_ != 0 || motionBlurTexture_ != 0)) {
+        ReleaseMotionTargetsLocked();
+    }
+    if (frame.captureSnapshot) {
+        const bool captured = CopySurfaceToMotionTargetLocked(
+            motionSnapshotTexture_, motionSnapshotFbo_, motionSnapshotWidth_, motionSnapshotHeight_,
+            width_, height_, false);
+        if (captured) {
+            motionSnapshotViewport_ = Render::FrameMotionRect {lastVpX_, lastVpY_, lastVpW_, lastVpH_};
+        }
+        std::lock_guard<std::mutex> lock(motionMutex_);
+        if (captured) {
+            motion_.OnSnapshotCaptured(FrameMotionNowUs(), width_, height_, contentWidth, contentHeight);
+        } else {
+            motion_.OnSnapshotFailed();
+        }
+    }
+    if (!frame.overlay) {
+        return;
+    }
+    if (!EnsureMotionProgramLocked() || (frame.outsideSnapshot && motionSnapshotTexture_ == 0)) {
+        // Never cover a picture with an overlay that cannot draw correctly.
+        std::lock_guard<std::mutex> lock(motionMutex_);
+        motion_.Cancel();
+        return;
+    }
+    Render::FrameMotionSnapshotMap snapshotMap = Render::FrameMotionSnapshotMapFor(
+        width_, height_, Render::FrameMotionRect {0, 0, width_, height_}, width_, height_,
+        Render::FrameMotionRect {0, 0, width_, height_});
+    if (frame.remapSnapshot) {
+        // The window changed during the crossfade: the kept picture's viewport lands on the current one.
+        snapshotMap = Render::FrameMotionSnapshotMapFor(
+            motionSnapshotWidth_, motionSnapshotHeight_, motionSnapshotViewport_, width_, height_,
+            Render::FrameMotionRect {lastVpX_, lastVpY_, lastVpW_, lastVpH_});
+        if (!snapshotMap.valid) {
+            std::lock_guard<std::mutex> lock(motionMutex_);
+            motion_.Cancel();
+            return;
+        }
+    }
+    float blur = 0.0f;
+    if (frame.blur > 0.01f && frame.radius > 0.0f) {
+        const int blurWidth = std::max(1, width_ / 4);
+        const int blurHeight = std::max(1, height_ / 4);
+        if (CopySurfaceToMotionTargetLocked(motionBlurTexture_, motionBlurFbo_, motionBlurWidth_,
+                                            motionBlurHeight_, blurWidth, blurHeight, true)) {
+            blur = frame.blur;
+        }
+    }
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glViewport(0, 0, width_, height_);
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+    glUseProgram(motionProgram_);
+    glUniform2f(motionSizeLocation_, static_cast<float>(width_), static_cast<float>(height_));
+    glUniform2f(motionCenterLocation_, frame.centerX, frame.centerY);
+    glUniform1f(motionRadiusLocation_, frame.radius);
+    glUniform1f(motionFeatherLocation_, std::max(1.0f, frame.feather));
+    glUniform1f(motionRingLocation_, frame.ringAlpha);
+    glUniform1f(motionDotRadiusLocation_, frame.dotRadius);
+    glUniform1f(motionDotAlphaLocation_, frame.dotRadius > 0.0f ? frame.dotAlpha : 0.0f);
+    glUniform1f(motionBlurLocation_, blur);
+    glUniform2f(motionBlurTexelLocation_,
+                motionBlurWidth_ > 0 ? 1.0f / static_cast<float>(motionBlurWidth_) : 0.0f,
+                motionBlurHeight_ > 0 ? 1.0f / static_cast<float>(motionBlurHeight_) : 0.0f);
+    glUniform1i(motionOutsideSnapshotLocation_, frame.outsideSnapshot ? 1 : 0);
+    if (motionCrossfadeAlphaLocation_ >= 0) {
+        glUniform1f(motionCrossfadeAlphaLocation_, frame.crossfadeAlpha);
+    }
+    if (motionSnapshotMapLocation_ >= 0) {
+        glUniform4f(motionSnapshotMapLocation_, snapshotMap.scaleX, snapshotMap.scaleY,
+                    snapshotMap.offsetX, snapshotMap.offsetY);
+    }
+    glActiveTexture(GL_TEXTURE3);
+    glBindTexture(GL_TEXTURE_2D, motionSnapshotTexture_);
+    glUniform1i(motionSnapshotSamplerLocation_, 3);
+    glActiveTexture(GL_TEXTURE4);
+    glBindTexture(GL_TEXTURE_2D, motionBlurTexture_);
+    glUniform1i(motionBlurSamplerLocation_, 4);
+    glBindVertexArray(vao_);
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    glBindVertexArray(0);
+    glBindTexture(GL_TEXTURE_2D, 0);
+    glActiveTexture(GL_TEXTURE3);
+    glBindTexture(GL_TEXTURE_2D, 0);
+    glActiveTexture(GL_TEXTURE0);
+    glDisable(GL_BLEND);
+    if (frame.wantsFrames) {
+        StartMotionClock();
+    }
+}
+
+void GLRenderer::StartMotionClock() {
+    if (!motionClock_) {
+        return;
+    }
+    const std::shared_ptr<MotionLink> link = motionLink_;
+    const auto tick = [link]() {
+        std::lock_guard<std::mutex> linkLock(link->mutex);
+        GLRenderer* renderer = link->renderer;
+        if (renderer == nullptr) {
+            return false;
+        }
+        bool wants = false;
+        {
+            std::lock_guard<std::mutex> lock(renderer->motionMutex_);
+            wants = renderer->motion_.WantsFrames(FrameMotionNowUs());
+        }
+        // Also redraw on the tick that stops: that present ends the motion and draws the picture without the overlay.
+        renderer->RequestRedraw();
+        return wants;
+    };
+    const auto stall = [link]() {
+        // Vsync stopped mid-transition: a still desktop would keep the last overlay frame, so show the picture now.
+        std::lock_guard<std::mutex> linkLock(link->mutex);
+        GLRenderer* renderer = link->renderer;
+        if (renderer == nullptr) {
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> lock(renderer->motionMutex_);
+            renderer->motion_.Cancel();
+        }
+        renderer->RequestRedraw();
+    };
+    if (!motionClock_->Start(tick, stall)) {
+        // Without vsync the transition would stall on a still picture; show the picture at once instead. The redraw
+        // is asynchronous, so asking for it while this present holds its locks is safe.
+        {
+            std::lock_guard<std::mutex> lock(motionMutex_);
+            motion_.Cancel();
+        }
+        RequestRedraw();
+    }
 }
 
 void GLRenderer::CalculateViewport(int sourceWidth, int sourceHeight,
@@ -1843,7 +2798,8 @@ void GLRenderer::GetViewportSnapshot(int& vpX, int& vpY, int& vpW, int& vpH,
                                      int& sourceWidth, int& sourceHeight,
                                      int& surfaceWidth, int& surfaceHeight,
                                      uint64_t& transformVersion,
-                                     uint64_t* presentedTransformVersion) const {
+                                     uint64_t* presentedTransformVersion,
+                                     RendererPresentedOutput* output) const {
     for (;;) {
         const uint64_t before = viewportSnapshotVersion_.load(std::memory_order_acquire);
         if ((before & 1U) != 0U) {
@@ -1860,6 +2816,15 @@ void GLRenderer::GetViewportSnapshot(int& vpX, int& vpY, int& vpW, int& vpH,
         transformVersion = snapshotTransformVersion_.load(std::memory_order_relaxed);
         if (presentedTransformVersion != nullptr) {
             *presentedTransformVersion = snapshotPresentedTransformVersion_.load(std::memory_order_relaxed);
+        }
+        if (output != nullptr) {
+            output->width = snapshotOutputWidth_.load(std::memory_order_relaxed);
+            output->height = snapshotOutputHeight_.load(std::memory_order_relaxed);
+            output->decodedSize.width = snapshotDecodedWidth_.load(std::memory_order_relaxed);
+            output->decodedSize.height = snapshotDecodedHeight_.load(std::memory_order_relaxed);
+            const int turns = snapshotRotationQuarterTurns_.load(std::memory_order_relaxed);
+            const int displayedWidth = turns % 2 == 0 ? output->width : output->height;
+            output->scalePercent = displayedWidth > 0 && vpW > 0 ? 100.0 * vpW / displayedWidth : 0.0;
         }
         // Keep every relaxed payload read before the final sequence check.
         std::atomic_thread_fence(std::memory_order_acquire);
@@ -1892,7 +2857,9 @@ RendererCanvasTransformSnapshot GLRenderer::GetCanvasTransformSnapshot() const {
     }
 }
 
-void GLRenderer::PublishViewportSnapshot(int vpX, int vpY, int vpW, int vpH, bool presented) {
+void GLRenderer::PublishViewportSnapshot(int vpX, int vpY, int vpW, int vpH,
+                                         bool presented, int outputWidth, int outputHeight,
+                                         Render::PresentationGeometrySize decodedSize) {
     viewportSnapshotVersion_.fetch_add(1, std::memory_order_acq_rel);
     // Pair through the payload with both snapshot readers' acquire fences;
     // a reader of newer geometry cannot retain the preceding even sequence.
@@ -1915,6 +2882,10 @@ void GLRenderer::PublishViewportSnapshot(int vpX, int vpY, int vpW, int vpH, boo
     if (presented || geometryChanged) {
         snapshotPresentedTransformVersion_.store(
             presented ? appliedCanvasTransformVersion_ : 0, std::memory_order_relaxed);
+        snapshotOutputWidth_.store(presented ? outputWidth : 0, std::memory_order_relaxed);
+        snapshotOutputHeight_.store(presented ? outputHeight : 0, std::memory_order_relaxed);
+        snapshotDecodedWidth_.store(presented ? decodedSize.width : 0, std::memory_order_relaxed);
+        snapshotDecodedHeight_.store(presented ? decodedSize.height : 0, std::memory_order_relaxed);
     }
     snapshotVpX_.store(vpX, std::memory_order_relaxed);
     snapshotVpY_.store(vpY, std::memory_order_relaxed);
@@ -1941,7 +2912,35 @@ RdpPresentationMetricsSnapshot GLRenderer::GetPresentationStats() {
     return presentationMetrics_.snapshot(nowUs);
 }
 
+static void DestroyRendererEgl(EGLDisplay display, EGLSurface surface, EGLContext context,
+                               bool hasCurrent, bool detachedWindowSurface) {
+    if (display == EGL_NO_DISPLAY) { return; }
+    if (hasCurrent) {
+        eglMakeCurrent(display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+    }
+    // The window may already have been retired by the platform. The context
+    // was created by this renderer and must still be released.
+    if (!detachedWindowSurface && surface != EGL_NO_SURFACE) {
+        eglDestroySurface(display, surface);
+    }
+    if (context != EGL_NO_CONTEXT) {
+        eglDestroyContext(display, context);
+    }
+}
+
 void GLRenderer::Destroy() {
+    // Detach the vsync tick before taking the lifecycle lock: the tick holds the link while it asks for a redraw.
+    if (motionLink_) {
+        std::lock_guard<std::mutex> linkLock(motionLink_->mutex);
+        motionLink_->renderer = nullptr;
+    }
+    if (motionClock_) {
+        motionClock_->Stop();
+    }
+    {
+        std::lock_guard<std::mutex> motionLock(motionMutex_);
+        motion_.Cancel();
+    }
     std::lock_guard<std::mutex> lock(lifecycleMutex_);
     if (destroying_) {
         OH_LOG_INFO(LOG_APP, "[GL] Destroy skipped: already destroying");
@@ -1963,8 +2962,13 @@ void GLRenderer::Destroy() {
         }
     }
     captureCv_.notify_all();
-    const bool detachedWindowSurface = usesProcessSurface_ &&
-        g_surfaceDetached.load(std::memory_order_acquire) && eglSurface_ != EGL_NO_SURFACE;
+    const bool detachedWindowSurface = eglSurface_ != EGL_NO_SURFACE &&
+        eglNativeWindow_ != nullptr &&
+        (OwnSurfaceDetached() ||
+         (usesProcessSurface_ &&
+          (g_surfaceDetached.load(std::memory_order_acquire) ||
+           !g_surfaceReady.load(std::memory_order_acquire) ||
+           IsProcessSurfaceSuperseded())));
     EGLNativeWindowType surfaceWindow = 0;
     bool surfaceWindowOwned = false;
     if (usesProcessSurface_) {
@@ -1987,30 +2991,35 @@ void GLRenderer::Destroy() {
     bool hasCurrent = false;
     if (initialized_ && !detachedWindowSurface) {
         hasCurrent = MakeCurrent();
-    } else if (detachedWindowSurface) {
-        OH_LOG_WARN(LOG_APP, "[GL] Destroy: skip eglMakeCurrent because surface is detached");
+    } else if (detachedWindowSurface && eglDisplay_ != EGL_NO_DISPLAY &&
+        eglContext_ != EGL_NO_CONTEXT) {
+        hasCurrent = eglMakeCurrent(eglDisplay_, EGL_NO_SURFACE, EGL_NO_SURFACE, eglContext_) == EGL_TRUE;
+        OH_LOG_INFO(LOG_APP, "[GL] Destroy: bind without detached window current=%{public}d", hasCurrent ? 1 : 0);
     }
     if (hasCurrent && shaderProgram_) {
         glDeleteProgram(shaderProgram_);
-        shaderProgram_ = 0;
-        oesProgramTexture_ = 0;
     }
+    shaderProgram_ = 0;
+    oesProgramTexture_ = 0;
+    oesRetainedTexture_ = 0;
     if (hasCurrent && rawShaderProgram_) {
         glDeleteProgram(rawShaderProgram_);
-        rawShaderProgram_ = 0;
     }
+    rawShaderProgram_ = 0;
     if (hasCurrent && rawTexture_) {
         glDeleteTextures(1, &rawTexture_);
-        rawTexture_ = 0;
-        rawTextureWidth_ = 0;
-        rawTextureHeight_ = 0;
     }
+    rawTexture_ = 0;
+    rawTextureWidth_ = 0;
+    rawTextureHeight_ = 0;
+    DestroyPlanarLocked(hasCurrent);
+    DestroyMotionResourcesLocked(hasCurrent);
     rawPresentationWidth_ = 0;
     rawPresentationHeight_ = 0;
+    rawDecodedSize_ = {0, 0};
     if (hasCurrent) {
         DestroyUploadPbosLocked();
     } else {
-        // The EGL context is already gone; the names cannot be deleted safely.
         uploadPbo_[0] = 0;
         uploadPbo_[1] = 0;
         uploadPboCapacity_[0] = 0;
@@ -2020,53 +3029,25 @@ void GLRenderer::Destroy() {
     pboUploadEnabled_ = false;
     if (hasCurrent && vbo_) {
         glDeleteBuffers(1, &vbo_);
-        vbo_ = 0;
     }
+    vbo_ = 0;
     if (hasCurrent && vao_) {
         glDeleteVertexArrays(1, &vao_);
-        vao_ = 0;
     }
+    vao_ = 0;
     const EGLDisplay displayLease = eglDisplay_;
     const bool releaseDisplayLease = eglDisplayLeaseHeld_;
-    if (eglDisplay_ != EGL_NO_DISPLAY) {
-        if (hasCurrent) {
-            eglMakeCurrent(eglDisplay_, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
-        }
-        if (detachedWindowSurface) {
-            OH_LOG_WARN(LOG_APP, "[GL] Destroy: surface already detached, skip EGL/window teardown to avoid double free");
-            shaderProgram_ = 0;
-            oesProgramTexture_ = 0;
-            rawShaderProgram_ = 0;
-            rawTexture_ = 0;
-            rawTextureWidth_ = 0;
-            rawTextureHeight_ = 0;
-            vbo_ = 0;
-            vao_ = 0;
-            eglSurface_ = EGL_NO_SURFACE;
-            eglContext_ = EGL_NO_CONTEXT;
-            eglDisplay_ = EGL_NO_DISPLAY;
-        } else if (eglSurface_ != EGL_NO_SURFACE) {
-            eglDestroySurface(eglDisplay_, eglSurface_);
-            eglSurface_ = EGL_NO_SURFACE;
-            if (eglContext_ != EGL_NO_CONTEXT) {
-                eglDestroyContext(eglDisplay_, eglContext_);
-                eglContext_ = EGL_NO_CONTEXT;
-            }
-            eglDisplay_ = EGL_NO_DISPLAY;
-        } else {
-            if (eglContext_ != EGL_NO_CONTEXT) {
-                eglDestroyContext(eglDisplay_, eglContext_);
-                eglContext_ = EGL_NO_CONTEXT;
-            }
-            eglDisplay_ = EGL_NO_DISPLAY;
-        }
-    }
+    DestroyRendererEgl(eglDisplay_, eglSurface_, eglContext_, hasCurrent, detachedWindowSurface);
+    eglSurface_ = EGL_NO_SURFACE;
+    eglContext_ = EGL_NO_CONTEXT;
+    eglDisplay_ = EGL_NO_DISPLAY;
     eglDisplayLeaseHeld_ = false;
     if (releaseDisplayLease) {
         ReleaseSharedEglDisplay(displayLease, !detachedWindowSurface);
     }
     rawPresentationWidth_ = 0;
     rawPresentationHeight_ = 0;
+    rawDecodedSize_ = {0, 0};
     if (usesProcessSurface_) {
         std::lock_guard<std::mutex> surfaceLock(g_surfaceStateMutex);
         const bool ownsSurfaceWindow = g_surfaceIdWindowOwned && g_nativeWindow != 0 &&
@@ -2080,9 +3061,11 @@ void GLRenderer::Destroy() {
             g_surfaceReady.store(false, std::memory_order_release);
             g_surfaceIdWindowOwned = false;
             g_surfaceOwnerHandle.store(0, std::memory_order_release);
+            g_processSurfaceWindowGeneration.fetch_add(1, std::memory_order_acq_rel);
         }
     }
     eglNativeWindow_ = nullptr;
+    boundProcessSurfaceGeneration_ = 0;
     if (!usesProcessSurface_ && explicitNativeWindow_ != nullptr) {
         OH_NativeWindow_DestroyNativeWindow(
             static_cast<OHNativeWindow*>(explicitNativeWindow_));
@@ -2215,9 +3198,11 @@ static uint64_t NextPresentationGenerationFor(const RendererContext& ctx) {
 }
 
 static bool RendererSurfaceDetached(const std::shared_ptr<GLRenderer>& renderer) {
-    return renderer && ((renderer->UsesProcessSurface() &&
-        (g_surfaceDetached.load(std::memory_order_acquire) ||
-         !g_surfaceReady.load(std::memory_order_acquire))) || renderer->OwnSurfaceDetached());
+    return renderer && (renderer->OwnSurfaceDetached() ||
+        (renderer->UsesProcessSurface() &&
+         (g_surfaceDetached.load(std::memory_order_acquire) ||
+          !g_surfaceReady.load(std::memory_order_acquire) ||
+          renderer->IsProcessSurfaceSuperseded())));
 }
 
 // Clears the session slot (or the pending slot) holding `handle`; returns whether it was published.
@@ -2441,6 +3426,29 @@ napi_value NapiRenderFrame(napi_env env, napi_callback_info info) {
 /**
  * NAPI: resizeRenderer(handle: number, width: number, height: number): void
  */
+/**
+ * NAPI: createSessionPictureRenderer(sessionId): number
+ * A renderer without a window, to read one picture of a session nobody looks at. 0 while the session has a renderer
+ * already (a page shows it) or is gone; it never takes a picture away from a page.
+ */
+napi_value NapiCreateSessionPictureRenderer(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value args[1] = {nullptr};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    int64_t sessionId = 0;
+    if (argc >= 1) { napi_get_value_int64(env, args[0], &sessionId); }
+    int64_t handle = 0;
+    if (sessionId > 0) {
+        const auto owner = Render::SharedSessionSinkOwnerLease().ownerForSession(static_cast<uint64_t>(sessionId));
+        if (owner.valid() && RendererNapi::GetActiveRendererHandle(owner) == 0) {
+            handle = RendererNapi::CreateOffscreenRenderer(owner);
+        }
+    }
+    napi_value result;
+    napi_create_int64(env, handle, &result);
+    return result;
+}
+
 struct FrameCaptureWork {
     napi_async_work work = nullptr;
     napi_deferred deferred = nullptr;
@@ -2454,18 +3462,20 @@ struct FrameCaptureWork {
 };
 
 /**
- * NAPI: captureRendererFrame(handle, timeoutMs?): Promise<{ width, height, pixels: ArrayBuffer }>
- * 截屏: the next presented remote frame at its own size, RGBA top row first. Rejects when the renderer is
+ * NAPI: captureRendererFrame(handle, timeoutMs?, maxEdge?): Promise<{ width, height, pixels: ArrayBuffer }>
+ * 截屏 (Pro): the next presented remote frame at its own size, RGBA top row first. Rejects when the renderer is
  * gone or no frame is presented in time.
  */
 napi_value NapiCaptureRendererFrame(napi_env env, napi_callback_info info) {
-    size_t argc = 2;
-    napi_value args[2] = { nullptr, nullptr };
+    size_t argc = 3;
+    napi_value args[3] = { nullptr, nullptr, nullptr };
     napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
     int64_t handleVal = 0;
     if (argc >= 1) { napi_get_value_int64(env, args[0], &handleVal); }
     int32_t timeoutMs = 2000;
     if (argc >= 2) { napi_get_value_int32(env, args[1], &timeoutMs); }
+    int32_t maxEdge = 4096;
+    if (argc >= 3) { napi_get_value_int32(env, args[2], &maxEdge); }
     napi_value promise = nullptr;
     auto* data = new FrameCaptureWork();
     napi_create_promise(env, &data->deferred, &promise);
@@ -2481,7 +3491,7 @@ napi_value NapiCaptureRendererFrame(napi_env env, napi_callback_info info) {
     }
     data->renderer = access.renderer;
     data->timeoutMs = std::max(200, std::min(10000, static_cast<int>(timeoutMs)));
-    data->token = data->renderer->RequestFrameCapture();
+    data->token = data->renderer->RequestFrameCapture(maxEdge);
     napi_value name = nullptr;
     napi_create_string_utf8(env, "captureRendererFrame", NAPI_AUTO_LENGTH, &name);
     napi_create_async_work(env, nullptr, name,
@@ -2583,6 +3593,78 @@ napi_value NapiSetRendererCanvasTransform(napi_env env, napi_callback_info info)
     napi_value result;
     napi_create_double(env, static_cast<double>(version), &result);
     return result;
+}
+
+namespace {
+napi_value FrameMotionBool(napi_env env, bool value) {
+    napi_value result;
+    napi_get_boolean(env, value, &result);
+    return result;
+}
+
+double FrameMotionNumberArg(napi_env env, size_t argc, napi_value* args, size_t index, double fallback) {
+    double value = fallback;
+    if (argc > index && napi_get_value_double(env, args[index], &value) != napi_ok) {
+        value = fallback;
+    }
+    return value;
+}
+}  // namespace
+
+/** NAPI: holdRendererFrameReveal(handle): boolean — black over the picture until the reveal starts. */
+napi_value NapiHoldRendererFrameReveal(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value args[1];
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    int64_t handleVal = 0;
+    if (argc > 0) napi_get_value_int64(env, args[0], &handleVal);
+    auto access = AcquirePublicRenderer(handleVal);
+    return FrameMotionBool(env, access.renderer && access.renderer->HoldFrameReveal());
+}
+
+/** NAPI: startRendererFrameReveal(handle, originX, originY, depth): boolean — origin as surface fractions. */
+napi_value NapiStartRendererFrameReveal(napi_env env, napi_callback_info info) {
+    size_t argc = 4;
+    napi_value args[4];
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    int64_t handleVal = 0;
+    bool depth = false;
+    if (argc > 0) napi_get_value_int64(env, args[0], &handleVal);
+    const double originX = FrameMotionNumberArg(env, argc, args, 1, 0.5);
+    const double originY = FrameMotionNumberArg(env, argc, args, 2, 0.5);
+    if (argc > 3) napi_get_value_bool(env, args[3], &depth);
+    auto access = AcquirePublicRenderer(handleVal);
+    return FrameMotionBool(env, access.renderer && access.renderer->StartFrameReveal(
+        static_cast<float>(originX), static_cast<float>(originY), depth));
+}
+
+/** NAPI: armRendererResolutionReveal(handle, originX, originY): boolean — keeps the picture for the next size. */
+napi_value NapiArmRendererResolutionReveal(napi_env env, napi_callback_info info) {
+    size_t argc = 3;
+    napi_value args[3];
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    int64_t handleVal = 0;
+    if (argc > 0) napi_get_value_int64(env, args[0], &handleVal);
+    const double originX = FrameMotionNumberArg(env, argc, args, 1, 0.5);
+    const double originY = FrameMotionNumberArg(env, argc, args, 2, 0.5);
+    auto access = AcquirePublicRenderer(handleVal);
+    return FrameMotionBool(env, access.renderer && access.renderer->ArmResolutionReveal(
+        static_cast<float>(originX), static_cast<float>(originY)));
+}
+
+/** NAPI: cancelRendererFrameMotion(handle): boolean */
+napi_value NapiCancelRendererFrameMotion(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value args[1];
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    int64_t handleVal = 0;
+    if (argc > 0) napi_get_value_int64(env, args[0], &handleVal);
+    auto access = AcquirePublicRenderer(handleVal);
+    if (!access.renderer) {
+        return FrameMotionBool(env, false);
+    }
+    access.renderer->CancelFrameMotion();
+    return FrameMotionBool(env, true);
 }
 
 /**
@@ -2852,8 +3934,9 @@ napi_value NapiGetRendererViewport(napi_env env, napi_callback_info info) {
     int srcW = 0, srcH = 0, surfW = 0, surfH = 0;
     uint64_t transformVersion = 0;
     uint64_t presentedTransformVersion = 0;
+    RendererPresentedOutput output;
     access.renderer->GetViewportSnapshot(vpX, vpY, vpW, vpH, srcW, srcH, surfW, surfH,
-                                         transformVersion, &presentedTransformVersion);
+                                         transformVersion, &presentedTransformVersion, &output);
 
     napi_value result;
     napi_create_object(env, &result);
@@ -2879,6 +3962,16 @@ napi_value NapiGetRendererViewport(napi_env env, napi_callback_info info) {
     napi_set_named_property(env, result, "transformVersion", val);
     napi_create_double(env, static_cast<double>(presentedTransformVersion), &val);
     napi_set_named_property(env, result, "presentedTransformVersion", val);
+    napi_create_int32(env, output.width, &val);
+    napi_set_named_property(env, result, "outputWidth", val);
+    napi_create_int32(env, output.height, &val);
+    napi_set_named_property(env, result, "outputHeight", val);
+    napi_create_double(env, output.scalePercent, &val);
+    napi_set_named_property(env, result, "outputScalePercent", val);
+    napi_create_int32(env, output.decodedSize.width, &val);
+    napi_set_named_property(env, result, "decodedWidth", val);
+    napi_create_int32(env, output.decodedSize.height, &val);
+    napi_set_named_property(env, result, "decodedHeight", val);
 
     return result;
 }
@@ -2938,6 +4031,37 @@ void RendererNapi::SetActiveRenderer(int64_t handle) {
     }
     OH_LOG_INFO(LOG_APP, "[GL] active renderer set handle=%{public}lld",
                 static_cast<long long>(handle));
+}
+
+int64_t RendererNapi::CreateOffscreenRenderer(const Render::DecoderSessionIdentity& owner) {
+    auto ownerLease = Render::SharedSessionSinkOwnerLease().acquire(owner);
+    if (!ownerLease) {
+        return 0;
+    }
+    auto renderer = std::make_shared<GLRenderer>();
+    // Bootstrap only. This pbuffer has no connection to any page's NativeWindow.
+    if (renderer->Init("", 32, 32, true) != 0) {
+        return 0;
+    }
+    auto context = std::make_shared<RendererContext>();
+    context->renderer = renderer;
+    context->owner = owner;
+    context->boundOwner = owner;
+    context->detached = true;
+    const int64_t handle = g_nextRendererHandle.fetch_add(1, std::memory_order_relaxed);
+    if (handle <= 0) {
+        return 0;
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_activeRendererMutex);
+        g_rendererContexts.emplace(handle, context);
+    }
+    renderer->SetRendererHandle(handle);
+    if (!SetActiveRenderer(handle, owner)) {
+        DestroyRendererHandle(handle, owner);
+        return 0;
+    }
+    return handle;
 }
 
 bool RendererNapi::SetActiveRenderer(
@@ -3134,7 +4258,8 @@ int64_t RendererNapi::GetActiveRendererHandle(
     return IsActiveRendererOwnerAndHandleLocked(handle, owner) ? handle : 0;
 }
 
-void RendererNapi::SetActiveSessionOwner(const Render::DecoderSessionIdentity& owner) {
+void RendererNapi::SetActiveSessionOwner(const Render::DecoderSessionIdentity& owner,
+                                         bool adoptPending) {
     if (!owner.valid()) {
         return;
     }
@@ -3149,6 +4274,11 @@ void RendererNapi::SetActiveSessionOwner(const Render::DecoderSessionIdentity& o
             fresh.owner = owner;
             g_activeRenderers.push_back(std::move(fresh));
             slot = &g_activeRenderers.back();
+        }
+        // Workspace connections have no renderer. Keep a pending renderer for the foreground
+        // route that created it, even when this session's transport starts on another JS thread.
+        if (!adoptPending) {
+            return;
         }
         // The renderer doConnect made for this session before it existed (unbound and pending) becomes this
         // session's renderer. A renderer bound to another session is never taken over.
@@ -3341,6 +4471,49 @@ bool RendererNapi::ReenableActivePresentation(const Render::DecoderSessionIdenti
     return true;
 }
 
+void RendererNapi::SetActivePresentationPath(const Render::DecoderSessionIdentity& owner,
+                                             GLRenderer::ActivePresentationPath path) {
+    auto sinkLease = Render::SharedSessionSinkOwnerLease().acquire(owner);
+    if (!sinkLease) {
+        return;
+    }
+    std::shared_ptr<GLRenderer> renderer;
+    {
+        std::lock_guard<std::mutex> lock(g_activeRendererMutex);
+        const int64_t handle = ActiveRendererHandleForOwnerLocked(owner);
+        if (!IsActiveRendererOwnerAndHandleLocked(handle, owner)) {
+            return;
+        }
+        const auto ctx = FindRendererContextLocked(handle);
+        if (ctx) {
+            renderer = ctx->renderer;
+        }
+    }
+    if (renderer) {
+        renderer->SetActivePresentationPath(path);
+    }
+}
+
+bool RendererNapi::ArmActiveCrossfadeMotion(const Render::DecoderSessionIdentity& owner) {
+    auto sinkLease = Render::SharedSessionSinkOwnerLease().acquire(owner);
+    if (!sinkLease) {
+        return false;
+    }
+    std::shared_ptr<GLRenderer> renderer;
+    {
+        std::lock_guard<std::mutex> lock(g_activeRendererMutex);
+        const int64_t handle = ActiveRendererHandleForOwnerLocked(owner);
+        if (!IsActiveRendererOwnerAndHandleLocked(handle, owner)) {
+            return false;
+        }
+        const auto ctx = FindRendererContextLocked(handle);
+        if (ctx) {
+            renderer = ctx->renderer;
+        }
+    }
+    return renderer ? renderer->ArmCrossfadeMotion() : false;
+}
+
 void RendererNapi::DeactivateRenderer(int64_t handle) {
     if (handle <= 0) {
         return;
@@ -3468,7 +4641,8 @@ static ActivePresentationAccess AcquireActivePresentation(const Render::DecoderS
     return access;
 }
 
-static RdpPresentationTarget PresentationTargetFor(const ActivePresentationAccess& access) {
+static RdpPresentationTarget PresentationTargetFor(const ActivePresentationAccess& access,
+                                                   bool checkReadiness = true) {
     RdpPresentationTarget target;
     target.generation = access.expectedGeneration;
     if (access.ownerMismatch) {
@@ -3489,7 +4663,7 @@ static RdpPresentationTarget PresentationTargetFor(const ActivePresentationAcces
         target.rejection = RdpPresentResult::GenerationMismatch;
         return target;
     }
-    if (!access.renderer->IsPresentationReady()) {
+    if (checkReadiness && !access.renderer->IsPresentationReady()) {
         target.rejection = RendererSurfaceDetached(access.renderer) ?
             RdpPresentResult::SurfaceDetached : RdpPresentResult::RendererNotReady;
         return target;
@@ -3546,6 +4720,20 @@ static bool ValidCompactDirtyFrame(const uint8_t* data, size_t size, int width, 
     const size_t requiredBytes = static_cast<size_t>(dirtyHeight - 1) *
         static_cast<size_t>(stride) + static_cast<size_t>(dirtyWidth) * 4U;
     return requiredBytes <= size;
+}
+
+RdpPresentationTarget RendererNapi::GetRdpFrameSubmissionTarget(
+    const Render::DecoderSessionIdentity& owner) {
+    if (!owner.valid()) {
+        return PresentationTargetFor(AcquireActivePresentation(nullptr), false);
+    }
+    auto sinkLease = Render::SharedSessionSinkOwnerLease().acquire(owner);
+    return sinkLease ? GetRdpFrameSubmissionTargetUnderOwnerLease(owner) : RdpPresentationTarget {};
+}
+
+RdpPresentationTarget RendererNapi::GetRdpFrameSubmissionTargetUnderOwnerLease(
+    const Render::DecoderSessionIdentity& owner) {
+    return PresentationTargetFor(AcquireActivePresentation(&owner), false);
 }
 
 RdpPresentationTarget RendererNapi::GetActivePresentationTarget() {
@@ -3606,6 +4794,20 @@ RdpPresentMetrics RendererNapi::PresentRawBgraActive(
     }
     return PresentToActiveRenderer(&owner, generation, [&](GLRenderer& renderer) {
         return renderer.PresentRawBGRA(data, width, height, stride, generation);
+    });
+}
+
+RdpPresentMetrics RendererNapi::PresentPlanarYuvActive(
+    const Render::DecoderSessionIdentity& owner, const Render::PlanarVideoFrame& frame, uint64_t generation) {
+    RdpPresentMetrics metrics;
+    metrics.generation = generation;
+    auto sinkLease = Render::SharedSessionSinkOwnerLease().acquire(owner);
+    if (!sinkLease) {
+        metrics.result = RdpPresentResult::NoActiveRenderer;
+        return metrics;
+    }
+    return PresentToActiveRenderer(&owner, generation, [&](GLRenderer& renderer) {
+        return renderer.PresentPlanarYuv(frame, generation);
     });
 }
 
@@ -3724,7 +4926,7 @@ int RendererNapi::RenderRawBgraActive(
 
 int RendererNapi::RenderRawBgraActive(
     const Render::DecoderSessionIdentity& owner, const uint8_t* data, size_t size,
-    int width, int height, int stride) {
+    int width, int height, int stride, Render::PresentationGeometrySize decodedSize) {
     if (!ValidRawFrame(data, size, width, height, stride)) {
         return static_cast<int>(RdpPresentResult::InvalidFrame);
     }
@@ -3743,7 +4945,7 @@ int RendererNapi::RenderRawBgraActive(
         return static_cast<int>(RdpPresentResult::SurfaceDetached);
     }
     return static_cast<int>(access.renderer->PresentRawBGRA(
-        data, width, height, stride, access.expectedGeneration).result);
+        data, width, height, stride, access.expectedGeneration, decodedSize).result);
 }
 
 int RendererNapi::RenderRawBgraRectActive(
@@ -3758,31 +4960,27 @@ int RendererNapi::RenderRawBgraRectActive(
         dirtyWidth, dirtyHeight, target.generation).result);
 }
 
-void RendererNapi::MakeCurrent(int64_t handle) {
+bool RendererNapi::MakeCurrent(int64_t handle) {
     std::shared_ptr<GLRenderer> renderer;
     {
         std::lock_guard<std::mutex> lock(g_activeRendererMutex);
         renderer = AcquireRendererLocked(handle, true);
     }
-    if (renderer) {
-        renderer->MakeCurrent();
-    }
+    return renderer && renderer->MakeCurrent();
 }
 
-void RendererNapi::MakeCurrent(
+bool RendererNapi::MakeCurrent(
     int64_t handle, const Render::DecoderSessionIdentity& owner) {
     auto sinkLease = Render::SharedSessionSinkOwnerLease().acquire(owner);
     if (!sinkLease) {
-        return;
+        return false;
     }
     std::shared_ptr<GLRenderer> renderer;
     {
         std::lock_guard<std::mutex> lock(g_activeRendererMutex);
         renderer = AcquireRendererForOwnerLocked(handle, owner);
     }
-    if (renderer) {
-        renderer->MakeCurrent();
-    }
+    return renderer && renderer->MakeCurrent();
 }
 
 void RendererNapi::ReleaseCurrent(int64_t handle) {
@@ -3864,7 +5062,8 @@ void RendererNapi::RenderNative(
 
 RdpPresentMetrics RendererNapi::PresentNative(
     int64_t handle, const Render::DecoderSessionIdentity& owner, GLuint textureId,
-    const Render::NativeImageTransform& textureTransform) {
+    const Render::NativeImageTransform& textureTransform,
+    Render::PresentationGeometrySize picture, uint64_t expectedGeneration) {
     RdpPresentMetrics metrics;
     auto sinkLease = Render::SharedSessionSinkOwnerLease().acquire(owner);
     if (!sinkLease) {
@@ -3881,7 +5080,11 @@ RdpPresentMetrics RendererNapi::PresentNative(
         metrics.result = RdpPresentResult::NoActiveRenderer;
         return metrics;
     }
-    metrics = renderer->PresentFrame(textureId, textureTransform);
+    if (expectedGeneration != 0 && generation != expectedGeneration) {
+        metrics.result = RdpPresentResult::GenerationMismatch;
+        return metrics;
+    }
+    metrics = renderer->PresentFrame(textureId, textureTransform, picture);
     metrics.generation = generation;
     if (metrics.presented()) {
         std::lock_guard<std::mutex> lock(g_activeRendererMutex);
@@ -3896,6 +5099,39 @@ RdpPresentMetrics RendererNapi::PresentNative(
         }
     }
     return metrics;
+}
+
+static RdpSourceSizeResult TrySetRdpSourceSizeFor(
+    const Render::DecoderSessionIdentity* owner, const RdpRendererGeometryRequest& size) {
+    std::lock_guard<std::mutex> lock(g_activeRendererMutex);
+    const int64_t handle = owner ? ActiveRendererHandleForOwnerLocked(*owner) :
+        ImplicitActiveRendererHandleLocked();
+    if (owner && !IsActiveRendererOwnerAndHandleLocked(handle, *owner)) {
+        return RdpSourceSizeResult::Unavailable;
+    }
+    const auto ctx = FindRendererContextLocked(handle);
+    if (!ctx || ctx->generation == 0 || ctx->generation != PresentationGenerationForLocked(*ctx)) {
+        return RdpSourceSizeResult::Unavailable;
+    }
+    const auto renderer = AcquireRendererLocked(handle, true);
+    if (!renderer || RendererSurfaceDetached(renderer)) {
+        return RdpSourceSizeResult::Unavailable;
+    }
+    // Keep the exact binding through the try-lock and purely CPU-side update.
+    // The renderer returns Busy rather than waiting behind a blocked swap.
+    return renderer->TrySetRdpSourceSize(size);
+}
+
+RdpSourceSizeResult RendererNapi::TrySetActiveRdpSourceSize(
+    const Render::DecoderSessionIdentity& owner, const RdpRendererGeometryRequest& size) {
+    if (!size.valid()) {
+        return RdpSourceSizeResult::Unavailable;
+    }
+    if (!owner.valid()) {
+        return TrySetRdpSourceSizeFor(nullptr, size);
+    }
+    auto sinkLease = Render::SharedSessionSinkOwnerLease().acquire(owner);
+    return sinkLease ? TrySetRdpSourceSizeFor(&owner, size) : RdpSourceSizeResult::Unavailable;
 }
 
 void RendererNapi::SetActiveSourceSize(int width, int height) {
@@ -4134,6 +5370,9 @@ napi_value RendererNapi::Init(napi_env env, napi_value exports) {
     napi_create_function(env, "resizeRenderer", NAPI_AUTO_LENGTH,
                          NapiResizeRenderer, nullptr, &fn);
     napi_set_named_property(env, exports, "resizeRenderer", fn);
+    napi_create_function(env, "createSessionPictureRenderer", NAPI_AUTO_LENGTH,
+                         NapiCreateSessionPictureRenderer, nullptr, &fn);
+    napi_set_named_property(env, exports, "createSessionPictureRenderer", fn);
     napi_create_function(env, "captureRendererFrame", NAPI_AUTO_LENGTH,
                          NapiCaptureRendererFrame, nullptr, &fn);
     napi_set_named_property(env, exports, "captureRendererFrame", fn);
@@ -4141,6 +5380,19 @@ napi_value RendererNapi::Init(napi_env env, napi_value exports) {
     napi_create_function(env, "setRendererCanvasTransform", NAPI_AUTO_LENGTH,
                          NapiSetRendererCanvasTransform, nullptr, &fn);
     napi_set_named_property(env, exports, "setRendererCanvasTransform", fn);
+
+    napi_create_function(env, "holdRendererFrameReveal", NAPI_AUTO_LENGTH,
+                         NapiHoldRendererFrameReveal, nullptr, &fn);
+    napi_set_named_property(env, exports, "holdRendererFrameReveal", fn);
+    napi_create_function(env, "startRendererFrameReveal", NAPI_AUTO_LENGTH,
+                         NapiStartRendererFrameReveal, nullptr, &fn);
+    napi_set_named_property(env, exports, "startRendererFrameReveal", fn);
+    napi_create_function(env, "armRendererResolutionReveal", NAPI_AUTO_LENGTH,
+                         NapiArmRendererResolutionReveal, nullptr, &fn);
+    napi_set_named_property(env, exports, "armRendererResolutionReveal", fn);
+    napi_create_function(env, "cancelRendererFrameMotion", NAPI_AUTO_LENGTH,
+                         NapiCancelRendererFrameMotion, nullptr, &fn);
+    napi_set_named_property(env, exports, "cancelRendererFrameMotion", fn);
 
     napi_create_function(env, "destroyRenderer", NAPI_AUTO_LENGTH,
                          NapiDestroyRenderer, nullptr, &fn);

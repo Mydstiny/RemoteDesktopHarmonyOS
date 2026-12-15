@@ -1,7 +1,9 @@
 #include "moonlight/input/MoonlightCommonCInputPort.h"
 #include "moonlight/input/MoonlightCommonCInputResult.h"
+#include "moonlight/input/MoonlightGameControllerListener.h"
 #include "moonlight/input/MoonlightProductInputRuntime.h"
 #include "moonlight/runtime/MoonlightProductStreamingRuntime.h"
+#include "moonlight/media/MoonlightCommonCoreApi.h"
 #include "render/video_perf_counters.h"
 #include "test_runner.h"
 
@@ -20,6 +22,8 @@ std::atomic<std::uint32_t> gHostFeatureFlags{0U};
 std::atomic<std::size_t> gKeyboardWireCalls{0U};
 std::atomic<std::size_t> gTouchWireCalls{0U};
 std::atomic<std::size_t> gOtherWireCalls{0U};
+std::atomic<std::size_t> gControllerArrivals{0U};
+std::atomic<std::size_t> gControllerRemovals{0U};
 
 void resetCommonCWireStub() noexcept {
     gKeyboardWireResult.store(0);
@@ -29,6 +33,8 @@ void resetCommonCWireStub() noexcept {
     gKeyboardWireCalls.store(0U);
     gTouchWireCalls.store(0U);
     gOtherWireCalls.store(0U);
+    gControllerArrivals.store(0U);
+    gControllerRemovals.store(0U);
 }
 
 void setKeyboardWireResult(int result) noexcept {
@@ -93,15 +99,17 @@ int LiSendUtf8TextEvent(const char*, unsigned int) {
     return gOtherWireResult.load();
 }
 
-int LiSendMultiControllerEvent(short, short, int, unsigned char,
+int LiSendMultiControllerEvent(short, short activeMask, int, unsigned char,
                                unsigned char, short, short, short, short) {
     gOtherWireCalls.fetch_add(1U);
+    if (activeMask == 0) { gControllerRemovals.fetch_add(1U); }
     return gOtherWireResult.load();
 }
 
 int LiSendControllerArrivalEvent(std::uint8_t, std::uint16_t, std::uint8_t,
                                  std::uint32_t, std::uint16_t) {
     gOtherWireCalls.fetch_add(1U);
+    gControllerArrivals.fetch_add(1U);
     return gOtherWireResult.load();
 }
 
@@ -127,7 +135,9 @@ using namespace std::chrono_literals;
 
 class ProductInputFixture final {
   public:
-    bool start(bool directTouch = false) {
+    explicit ProductInputFixture(MoonlightCoreSlot slot = MoonlightCoreSlot::Primary) : slot_(slot) {}
+
+    bool start(bool directTouch = false, bool deferPhysicalController = false) {
         resetCommonCWireStub();
         if (directTouch) {
             gHostFeatureFlags.store(LI_FF_PEN_TOUCH_EVENTS);
@@ -138,7 +148,7 @@ class ProductInputFixture final {
         driver.interrupt = []() {};
         driver.stop = []() {};
         static std::atomic<std::uint64_t> nextSessionId{900000U};
-        const auto started = MoonlightSessionOwner::process().start(
+        const auto started = MoonlightSessionOwner::process(slot_).start(
             nextSessionId.fetch_add(1U), 1U, std::move(driver));
         if (started.status != MoonlightStartStatus::Accepted ||
             !started.key.valid()) {
@@ -146,7 +156,7 @@ class ProductInputFixture final {
         }
         key = started.key;
         ownerStarted = true;
-        if (!MoonlightSessionOwner::process().waitForPhase(
+        if (!MoonlightSessionOwner::process(slot_).waitForPhase(
                 key, MoonlightSessionPhase::Running, 2s)) {
             return false;
         }
@@ -156,17 +166,17 @@ class ProductInputFixture final {
             return false;
         }
         sharedActivated = true;
-        runtimeActivated = MoonlightProductInputRuntime::process().activate(key);
+        runtimeActivated = MoonlightProductInputRuntime::process(slot_).activate(key, false, deferPhysicalController);
         return runtimeActivated;
     }
 
     bool seedHeldKey() {
-        return MoonlightProductInputRuntime::process().sendKey(
+        return MoonlightProductInputRuntime::process(slot_).sendKey(
             key, 2017U, true, true);
     }
 
     bool releaseHeldKey() {
-        return MoonlightProductInputRuntime::process().sendKey(
+        return MoonlightProductInputRuntime::process(slot_).sendKey(
             key, 2017U, false, true);
     }
 
@@ -175,7 +185,7 @@ class ProductInputFixture final {
         request.action = MoonlightProductPointerAction::Button;
         request.button = MoonlightPointerButton::Left;
         request.pressed = pressed;
-        return MoonlightProductInputRuntime::process().sendPointer(key, request);
+        return MoonlightProductInputRuntime::process(slot_).sendPointer(key, request);
     }
 
     bool sendAbsolutePointerButton(double x, double y,
@@ -193,7 +203,7 @@ class ProductInputFixture final {
         request.geometryGeneration = 1U;
         request.button = button;
         request.pressed = pressed;
-        return MoonlightProductInputRuntime::process().sendPointer(key, request);
+        return MoonlightProductInputRuntime::process(slot_).sendPointer(key, request);
     }
 
     bool sendDirectTouch(MoonlightTouchPhase phase) {
@@ -205,11 +215,11 @@ class ProductInputFixture final {
         request.surface.hitMapGeneration = 1U;
         request.sample = {640.0, 360.0, 0.5F, 0.02F, 0.01F,
                           kMoonlightTouchRotationUnknown};
-        return MoonlightProductInputRuntime::process().sendTouch(key, request);
+        return MoonlightProductInputRuntime::process(slot_).sendTouch(key, request);
     }
 
     MoonlightProductInputSnapshot snapshot() {
-        return MoonlightProductInputRuntime::process().snapshot(key);
+        return MoonlightProductInputRuntime::process(slot_).snapshot(key);
     }
 
     void markRuntimeStopped() noexcept {
@@ -231,7 +241,7 @@ class ProductInputFixture final {
     bool finish() noexcept {
         bool clean = true;
         if (runtimeActivated) {
-            (void)MoonlightProductInputRuntime::process().stop(key);
+            (void)MoonlightProductInputRuntime::process(slot_).stop(key);
             runtimeActivated = false;
         }
         if (sharedActivated) {
@@ -242,7 +252,7 @@ class ProductInputFixture final {
             sharedActivated = false;
         }
         if (ownerStarted) {
-            const auto stopped = MoonlightSessionOwner::process().stop(key, 2s);
+            const auto stopped = MoonlightSessionOwner::process(slot_).stop(key, 2s);
             clean = (stopped == MoonlightStopStatus::Stopped ||
                      stopped == MoonlightStopStatus::AlreadyTerminal) && clean;
             ownerStarted = false;
@@ -257,6 +267,7 @@ class ProductInputFixture final {
     MoonlightSessionKey key{};
 
   private:
+    const MoonlightCoreSlot slot_;
     bool ownerStarted = false;
     bool sharedActivated = false;
     bool runtimeActivated = false;
@@ -296,6 +307,159 @@ RDP_TEST_CASE(moonlight_common_c_input_port_maps_wire_and_flush_results) {
     RDP_ASSERT(!port->flushNeutral(request));
     RDP_ASSERT_EQ(touchWireCalls(), static_cast<std::size_t>(2));
 }
+
+RDP_TEST_CASE(moonlight_missing_second_core_never_sends_input_on_primary) {
+    resetCommonCWireStub();
+    RDP_ASSERT(createMoonlightCommonCInputPort(MoonlightCoreSlot::Secondary) == nullptr);
+    RDP_ASSERT(!moonlightCommonCDirectTouchAvailable(MoonlightCoreSlot::Secondary));
+    RDP_ASSERT_EQ(keyboardWireCalls(), static_cast<std::size_t>(0));
+    RDP_ASSERT_EQ(touchWireCalls(), static_cast<std::size_t>(0));
+    RDP_ASSERT_EQ(otherWireCalls(), static_cast<std::size_t>(0));
+}
+
+#if defined(RDP_TESTS_ONLY) && defined(RDP_NATIVE_CALLBACK_TESTING) && !defined(__OHOS__)
+namespace {
+
+std::atomic<std::size_t> gSecondaryControllerArrivals{0U};
+
+class ScopedHostController final {
+  public:
+    explicit ScopedHostController(bool twoCores = false)
+        : secondary_(*moonlightCommonCoreApi(MoonlightCoreSlot::Primary)) {
+        MoonlightGameControllerListener::enableHostMonitorForTesting(true);
+        if (!twoCores) { return; }
+        gSecondaryControllerArrivals.store(0U);
+        secondary_.sendControllerArrivalEvent = [](std::uint8_t, std::uint16_t,
+                std::uint8_t, std::uint32_t, std::uint16_t) {
+            gSecondaryControllerArrivals.fetch_add(1U);
+            return 0;
+        };
+        secondary_.sendMultiControllerEvent = [](short, short, int, unsigned char, unsigned char,
+                short, short, short, short) { return 0; };
+        setHostMoonlightSecondaryCoreForTesting(&secondary_);
+    }
+
+    ~ScopedHostController() {
+        setHostMoonlightSecondaryCoreForTesting(nullptr);
+        MoonlightGameControllerListener::enableHostMonitorForTesting(false);
+    }
+
+  private:
+    MoonlightCommonCoreApi secondary_;
+};
+
+} // namespace
+
+RDP_TEST_CASE(moonlight_product_input_reopens_physical_source_after_monitor_restarts) {
+    ScopedHostController hostController;
+    ProductInputFixture fixture;
+    RDP_ASSERT(fixture.start(false, true));
+    auto& runtime = MoonlightProductInputRuntime::process();
+    const auto detached = MoonlightInputFlushTrigger::SurfaceDetached;
+
+    RDP_ASSERT_EQ(gControllerArrivals.load(), 0U);
+    runtime.setPresentationController(fixture.key, true);
+    RDP_ASSERT(fixture.snapshot().physicalControllerReady);
+    RDP_ASSERT_EQ(gControllerArrivals.load(), 1U);
+
+    RDP_ASSERT(runtime.setSuspended(fixture.key, detached, true));
+    runtime.setPresentationController(fixture.key, false);
+    RDP_ASSERT(!fixture.snapshot().physicalControllerReady);
+    RDP_ASSERT(runtime.setSuspended(fixture.key, detached, false));
+    const auto removals = gControllerRemovals.load();
+    runtime.setPresentationController(fixture.key, true);
+    RDP_ASSERT(fixture.snapshot().physicalControllerReady);
+    RDP_ASSERT_EQ(gControllerRemovals.load(), removals + 1U);
+    RDP_ASSERT_EQ(gControllerArrivals.load(), 2U);
+    RDP_ASSERT(fixture.finish());
+}
+RDP_TEST_CASE(moonlight_product_input_monitor_retries_backpressure_only_while_its_focus_is_current) {
+    const auto detached = MoonlightInputFlushTrigger::SurfaceDetached;
+    for (const bool keepFocus : {true, false}) {
+        ScopedHostController hostController;
+        ProductInputFixture fixture;
+        RDP_ASSERT(fixture.start(false, true));
+        auto& runtime = MoonlightProductInputRuntime::process();
+        runtime.setPresentationController(fixture.key, true);
+        RDP_ASSERT_EQ(gControllerArrivals.load(), 1U);
+        RDP_ASSERT(runtime.setSuspended(fixture.key, detached, true));
+        runtime.setPresentationController(fixture.key, false);
+        RDP_ASSERT(runtime.setSuspended(fixture.key, detached, false));
+
+        setOtherWireResult(LBQ_BOUND_EXCEEDED);
+        runtime.setPresentationController(fixture.key, true);
+        RDP_ASSERT(!fixture.snapshot().physicalControllerReady);
+        RDP_ASSERT_EQ(gControllerArrivals.load(), 1U);
+        if (!keepFocus) {
+            runtime.setPresentationController(fixture.key, false);
+        } else {
+            auto priorKey = fixture.key;
+            ++priorKey.generation;
+            runtime.setPresentationController(priorKey, false);
+            RDP_ASSERT(!runtime.snapshot(priorKey).matched);
+        }
+
+        setOtherWireResult(0);
+        const auto recovered = fixture.snapshot();
+        RDP_ASSERT(recovered.inputReady);
+        RDP_ASSERT_EQ(recovered.physicalControllerReady, keepFocus);
+        RDP_ASSERT_EQ(gControllerArrivals.load(), keepFocus ? 2U : 1U);
+        (void)fixture.snapshot();
+        RDP_ASSERT_EQ(gControllerArrivals.load(), keepFocus ? 2U : 1U);
+        if (keepFocus) {
+            RDP_ASSERT(fixture.seedHeldKey());
+            RDP_ASSERT(fixture.releaseHeldKey());
+        }
+        RDP_ASSERT(fixture.finish());
+    }
+}
+
+RDP_TEST_CASE(moonlight_product_input_monitor_does_not_reclaim_after_other_core_takes_focus) {
+    ScopedHostController hostController(true);
+    ProductInputFixture a(MoonlightCoreSlot::Primary);
+    ProductInputFixture b(MoonlightCoreSlot::Secondary);
+    RDP_ASSERT(a.start(false, true));
+    RDP_ASSERT(b.start(false, true));
+    auto& primary = MoonlightProductInputRuntime::process(MoonlightCoreSlot::Primary);
+    auto& secondary = MoonlightProductInputRuntime::process(MoonlightCoreSlot::Secondary);
+    const auto detached = MoonlightInputFlushTrigger::SurfaceDetached;
+
+    primary.setPresentationController(a.key, true);
+    RDP_ASSERT(a.snapshot().physicalControllerReady);
+    RDP_ASSERT_EQ(gControllerArrivals.load(), 1U);
+    RDP_ASSERT(primary.setSuspended(a.key, detached, true));
+    primary.setPresentationController(a.key, false);
+    RDP_ASSERT(primary.setSuspended(a.key, detached, false));
+
+    setOtherWireResult(LBQ_BOUND_EXCEEDED);
+    primary.setPresentationController(a.key, true);
+    RDP_ASSERT(!a.snapshot().physicalControllerReady);
+    secondary.setPresentationController(b.key, true);
+    RDP_ASSERT(b.snapshot().physicalControllerReady);
+    RDP_ASSERT_EQ(gSecondaryControllerArrivals.load(), 1U);
+
+    setOtherWireResult(0);
+    secondary.setPresentationController(b.key, false);
+    // Even with the process monitor now idle, an input snapshot must not restore A's revoked focus.
+    RDP_ASSERT(primary.setSuspended(a.key, detached, false));
+    RDP_ASSERT(!a.snapshot().physicalControllerReady);
+    RDP_ASSERT_EQ(gControllerArrivals.load(), 1U);
+
+    secondary.setPresentationController(b.key, true);
+    RDP_ASSERT(b.snapshot().physicalControllerReady);
+    primary.setPresentationController(a.key, false);
+    RDP_ASSERT(b.snapshot().physicalControllerReady);
+
+    RDP_ASSERT(primary.setSuspended(a.key, detached, false));
+    primary.setPresentationController(a.key, true);
+    RDP_ASSERT(a.snapshot().physicalControllerReady);
+    RDP_ASSERT(!b.snapshot().physicalControllerReady);
+    RDP_ASSERT_EQ(gControllerArrivals.load(), 2U);
+    secondary.setPresentationController(b.key, false);
+    RDP_ASSERT(a.snapshot().physicalControllerReady);
+    RDP_ASSERT_EQ(gSecondaryControllerArrivals.load(), 2U);
+}
+#endif
 
 RDP_TEST_CASE(moonlight_product_input_stop_proves_only_complete_remote_release) {
     ProductInputFixture fixture;
@@ -357,6 +521,33 @@ RDP_TEST_CASE(moonlight_product_input_stop_keeps_already_applied_ambiguous) {
     fixture.markRuntimeStopped();
     assertUnsafeTerminal(stopped);
     RDP_ASSERT_EQ(touchWireCalls(), static_cast<std::size_t>(1));
+    RDP_ASSERT(fixture.finish());
+}
+
+RDP_TEST_CASE(moonlight_product_input_replayed_pause_and_resume_are_idempotent) {
+    ProductInputFixture fixture;
+    RDP_ASSERT(fixture.start());
+    auto& runtime = MoonlightProductInputRuntime::process();
+    const auto detached = MoonlightInputFlushTrigger::SurfaceDetached;
+    const auto overlay = MoonlightInputFlushTrigger::OverlayOpened;
+
+    RDP_ASSERT(fixture.seedHeldKey());
+    setKeyboardWireResult(LBQ_BOUND_EXCEEDED);
+    RDP_ASSERT(!runtime.setSuspended(fixture.key, overlay, true));
+    setKeyboardWireResult(0);
+    RDP_ASSERT(runtime.setSuspended(fixture.key, detached, true));
+    const std::size_t releases = keyboardWireCalls();
+    RDP_ASSERT(runtime.setSuspended(fixture.key, detached, true));
+    RDP_ASSERT(runtime.setSuspended(fixture.key, overlay, true));
+    RDP_ASSERT_EQ(keyboardWireCalls(), releases);
+
+    auto wrongOwner = fixture.key;
+    ++wrongOwner.ownerToken;
+    RDP_ASSERT(!runtime.setSuspended(wrongOwner, detached, false));
+    RDP_ASSERT(runtime.setSuspended(fixture.key, detached, false));
+    RDP_ASSERT(runtime.setSuspended(fixture.key, detached, false));
+    RDP_ASSERT(fixture.sendPointerButton(true));
+    RDP_ASSERT(fixture.sendPointerButton(false));
     RDP_ASSERT(fixture.finish());
 }
 

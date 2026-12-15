@@ -11,6 +11,7 @@
 #include <string>
 #include <vector>
 
+
 namespace remotedesk::net {
 class NetworkGenerationFence;
 }
@@ -147,6 +148,10 @@ struct REMOTEDESK_MOONLIGHT_HOST_HIDDEN MoonlightHostLimits final {
     static constexpr std::chrono::milliseconds kMinTimeout{100};
     static constexpr std::chrono::milliseconds kMaxStandardTimeout{30000};
     static constexpr std::chrono::milliseconds kMaxTimeout{120000};
+    // Connect plus TLS handshake, before any request byte is sent. A silently
+    // dropped address or port must not spend the whole request budget.
+    static constexpr std::chrono::milliseconds kTransportSetupBudget{5000};
+    static constexpr std::chrono::milliseconds kMinTransportSetupBudget{1000};
     static constexpr std::chrono::milliseconds kDefaultTimeout{7000};
 };
 
@@ -193,7 +198,8 @@ public:
                               std::string connectAddress, std::string serverName,
                               std::uint16_t port, std::string path, std::string url,
                               bool requiresClientIdentity, bool requiresServerPin,
-                              std::size_t responseBudget);
+                              std::size_t responseBudget,
+        std::chrono::milliseconds setupBudget = MoonlightHostLimits::kTransportSetupBudget);
     ~MoonlightTransportRequest();
 
     MoonlightTransportRequest(const MoonlightTransportRequest&) = delete;
@@ -216,6 +222,7 @@ public:
     bool redirectsAllowed() const noexcept;
     bool proxyAllowed() const noexcept;
     std::size_t responseBudget() const noexcept;
+    std::chrono::milliseconds setupBudget() const noexcept;
 
     // The formatter intentionally masks host/address and every query value.
     std::string redactedDebugString() const;
@@ -234,6 +241,7 @@ private:
     const bool requiresClientIdentity_;
     const bool requiresServerPin_;
     const std::size_t responseBudget_;
+    const std::chrono::milliseconds setupBudget_;
 };
 
 struct REMOTEDESK_MOONLIGHT_HOST_HIDDEN MoonlightTransportOutcome final {

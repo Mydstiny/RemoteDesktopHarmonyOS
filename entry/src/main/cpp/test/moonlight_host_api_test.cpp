@@ -34,6 +34,7 @@ struct CapturedRequest final {
     bool proxyAllowed = true;
     std::size_t responseBudget = 0;
     std::chrono::steady_clock::time_point deadline;
+    std::chrono::milliseconds setupBudget{0};
 };
 
 class ScriptedTransport final : public MoonlightHostTransport {
@@ -67,6 +68,7 @@ public:
                 request.proxyAllowed(),
                 request.responseBudget(),
                 absoluteDeadline,
+                request.setupBudget(),
             });
             handler = handler_;
             if (!outcomes_.empty()) {
@@ -452,6 +454,185 @@ RDP_TEST_CASE(moonlight_host_api_learns_custom_https_port_from_serverinfo) {
     RDP_ASSERT_EQ(captures[2].port, static_cast<std::uint16_t>(48984));
 }
 
+RDP_TEST_CASE(moonlight_host_api_reaches_forwarded_https_port_when_advertised_one_is_closed) {
+    auto transport = std::make_shared<ScriptedTransport>();
+    transport->push(xmlResponse(serverInfoXml()));
+    transport->push(transportFailure(
+        MoonlightTransportError::ConnectFailure, MoonlightTransportStage::Connect));
+    transport->push(transportFailure(
+        MoonlightTransportError::ConnectFailure, MoonlightTransportStage::Connect));
+    transport->push(xmlResponse("<root status_code=\"200\"><paired>1</paired></root>"));
+    transport->push(xmlResponse("<root status_code=\"200\"></root>"));
+
+    MoonlightHostApi api(transport, uuidGenerator());
+    auto serverInfo = callFor(MoonlightHostOperation::ServerInfo, false, {1, 1, 1});
+    serverInfo.endpoint.httpPort = 20000;
+    serverInfo.endpoint.httpsPort = 21000;
+    RDP_ASSERT(api.execute(serverInfo).ok());
+
+    auto challenge = callFor(MoonlightHostOperation::PairChallenge, true, {2, 1, 1});
+    challenge.endpoint.httpPort = 20000;
+    challenge.endpoint.httpsPort = 21000;
+    const auto paired = api.execute(challenge);
+    RDP_ASSERT(paired.ok());
+    RDP_ASSERT_EQ(paired.diagnostics.size(), static_cast<std::size_t>(3));
+
+    auto appList = callFor(MoonlightHostOperation::AppList, true, {3, 1, 1});
+    appList.endpoint.httpPort = 20000;
+    appList.endpoint.httpsPort = 21000;
+    RDP_ASSERT(api.execute(appList).ok());
+
+    const auto captures = transport->captures();
+    RDP_ASSERT_EQ(captures.size(), static_cast<std::size_t>(5));
+    RDP_ASSERT_EQ(captures[1].port, static_cast<std::uint16_t>(47984));
+    RDP_ASSERT_EQ(captures[2].port, static_cast<std::uint16_t>(21000));
+    RDP_ASSERT_EQ(captures[3].port, static_cast<std::uint16_t>(19995));
+    RDP_ASSERT_EQ(captures[4].port, static_cast<std::uint16_t>(19995));
+}
+
+RDP_TEST_CASE(moonlight_host_api_https_port_walk_passes_a_stranger_and_reports_the_first_port) {
+    {
+        // Another machine or service answers on the first port; the pinned host is on HTTP-5.
+        for (const auto failure : {MoonlightTransportError::TrustConflict,
+                                   MoonlightTransportError::TlsChainFailure}) {
+            auto transport = std::make_shared<ScriptedTransport>();
+            transport->push(transportFailure(failure, MoonlightTransportStage::Tls));
+            transport->push(xmlResponse("<root status_code=\"200\"><paired>1</paired></root>"));
+            MoonlightHostApi api(transport, uuidGenerator());
+            auto call = callFor(MoonlightHostOperation::PairChallenge, true);
+            call.endpoint.httpPort = 20000;
+            call.endpoint.httpsPort = 21000;
+            RDP_ASSERT(api.execute(call).ok());
+            const auto captures = transport->captures();
+            RDP_ASSERT_EQ(captures.size(), static_cast<std::size_t>(2));
+            RDP_ASSERT_EQ(captures[1].port, static_cast<std::uint16_t>(19995));
+        }
+    }
+    {
+        // Offline on the port we meant to use is not a certificate change.
+        auto transport = std::make_shared<ScriptedTransport>();
+        transport->push(transportFailure(
+            MoonlightTransportError::ConnectFailure, MoonlightTransportStage::Connect));
+        transport->push(transportFailure(
+            MoonlightTransportError::TrustConflict, MoonlightTransportStage::Tls));
+        MoonlightHostApi api(transport, uuidGenerator());
+        auto call = callFor(MoonlightHostOperation::AppList, true);
+        call.endpoint.httpPort = 20000;
+        call.endpoint.httpsPort = 21000;
+        const auto result = api.execute(call);
+        RDP_ASSERT_EQ(result.error, MoonlightHostError::ConnectFailure);
+        RDP_ASSERT_EQ(result.diagnostics.size(), static_cast<std::size_t>(2));
+        RDP_ASSERT_EQ(result.diagnostics.back().code, MoonlightHostError::ConnectFailure);
+    }
+}
+
+RDP_TEST_CASE(moonlight_host_api_https_port_walk_shares_setup_time_across_candidates) {
+    auto transport = std::make_shared<ScriptedTransport>();
+    transport->push(transportFailure(
+        MoonlightTransportError::ConnectFailure, MoonlightTransportStage::Connect));
+    transport->push(xmlResponse("<root status_code=\"200\"><paired>1</paired></root>"));
+    MoonlightHostApi api(transport, uuidGenerator());
+    auto call = callFor(MoonlightHostOperation::PairChallenge, true);
+    call.endpoint.httpPort = 20000;
+    call.endpoint.httpsPort = 21000;
+    call.timeout = 4000ms;
+    RDP_ASSERT(api.execute(call).ok());
+    const auto captures = transport->captures();
+    RDP_ASSERT(!captures.empty());
+    const auto perCandidate = 4000ms / static_cast<std::int64_t>(2U * call.endpoint.addresses.size());
+    RDP_ASSERT(captures[0].setupBudget <= std::max(perCandidate,
+                                                   MoonlightHostLimits::kMinTransportSetupBudget));
+}
+
+RDP_TEST_CASE(moonlight_host_api_plaintext_serverinfo_never_replaces_a_proven_https_port) {
+    auto transport = std::make_shared<ScriptedTransport>();
+    transport->push(transportFailure(
+        MoonlightTransportError::ConnectFailure, MoonlightTransportStage::Connect));
+    transport->push(xmlResponse("<root status_code=\"200\"><paired>1</paired></root>"));
+    transport->push(xmlResponse(serverInfoXml()));
+    transport->push(xmlResponse("<root status_code=\"200\"></root>"));
+    MoonlightHostApi api(transport, uuidGenerator());
+    auto challenge = callFor(MoonlightHostOperation::PairChallenge, true, {1, 1, 1});
+    challenge.endpoint.httpPort = 20000;
+    challenge.endpoint.httpsPort = 21000;
+    RDP_ASSERT(api.execute(challenge).ok());
+    auto serverInfo = callFor(MoonlightHostOperation::ServerInfo, false, {2, 1, 1});
+    serverInfo.endpoint.httpPort = 20000;
+    serverInfo.endpoint.httpsPort = 21000;
+    RDP_ASSERT(api.execute(serverInfo).ok());
+    auto appList = callFor(MoonlightHostOperation::AppList, true, {3, 1, 1});
+    appList.endpoint.httpPort = 20000;
+    appList.endpoint.httpsPort = 21000;
+    RDP_ASSERT(api.execute(appList).ok());
+    const auto captures = transport->captures();
+    RDP_ASSERT_EQ(captures.size(), static_cast<std::size_t>(4));
+    RDP_ASSERT_EQ(captures[1].port, static_cast<std::uint16_t>(19995));
+    RDP_ASSERT_EQ(captures[3].port, static_cast<std::uint16_t>(19995));
+}
+
+RDP_TEST_CASE(moonlight_host_api_launch_moves_to_the_next_https_port_only_before_sending) {
+    auto transport = std::make_shared<ScriptedTransport>();
+    transport->push(transportFailure(
+        MoonlightTransportError::ConnectFailure, MoonlightTransportStage::Connect));
+    transport->push(xmlResponse("<root status_code=\"200\"><gamesession>1</gamesession></root>"));
+    MoonlightHostApi api(transport, uuidGenerator());
+    auto call = callFor(MoonlightHostOperation::Launch, true);
+    call.endpoint.httpPort = 20000;
+    call.query = launchQuery();
+    RDP_ASSERT(api.execute(call).ok());
+    const auto captures = transport->captures();
+    RDP_ASSERT_EQ(captures.size(), static_cast<std::size_t>(2));
+    RDP_ASSERT_EQ(captures[0].port, static_cast<std::uint16_t>(47984));
+    RDP_ASSERT_EQ(captures[1].port, static_cast<std::uint16_t>(19995));
+}
+
+RDP_TEST_CASE(moonlight_host_api_https_port_fallback_keeps_default_hosts_and_sent_requests_single) {
+    {
+        // A read-only request that reached the wire stays on its port.
+        auto transport = std::make_shared<ScriptedTransport>();
+        transport->push(transportFailure(
+            MoonlightTransportError::ConnectFailure, MoonlightTransportStage::Http,
+            MoonlightTransportSendState::SentResponseUnknown));
+        MoonlightHostApi api(transport, uuidGenerator());
+        auto call = callFor(MoonlightHostOperation::AppList, true);
+        call.endpoint.httpPort = 20000;
+        RDP_ASSERT_EQ(api.execute(call).error, MoonlightHostError::ConnectFailure);
+        RDP_ASSERT_EQ(transport->captures().size(), static_cast<std::size_t>(1));
+    }
+    {
+        auto transport = std::make_shared<ScriptedTransport>();
+        transport->push(transportFailure(
+            MoonlightTransportError::ConnectFailure, MoonlightTransportStage::Connect));
+        MoonlightHostApi api(transport, uuidGenerator());
+        const auto result = api.execute(callFor(MoonlightHostOperation::PairChallenge, true));
+        RDP_ASSERT_EQ(result.error, MoonlightHostError::ConnectFailure);
+        RDP_ASSERT_EQ(transport->captures().size(), static_cast<std::size_t>(1));
+    }
+    {
+        auto transport = std::make_shared<ScriptedTransport>();
+        auto sent = transportFailure(
+            MoonlightTransportError::ConnectFailure, MoonlightTransportStage::Http);
+        sent.sendState = MoonlightTransportSendState::SentResponseUnknown;
+        transport->push(std::move(sent));
+        MoonlightHostApi api(transport, uuidGenerator());
+        auto call = callFor(MoonlightHostOperation::Cancel, true);
+        call.endpoint.httpPort = 20000;
+        const auto result = api.execute(call);
+        RDP_ASSERT(result.mutationOutcomeUnknown);
+        RDP_ASSERT_EQ(transport->captures().size(), static_cast<std::size_t>(1));
+    }
+}
+
+RDP_TEST_CASE(moonlight_host_api_final_pair_challenge_is_not_a_mutation) {
+    auto sent = transportFailure(
+        MoonlightTransportError::ProtocolFailure, MoonlightTransportStage::Http);
+    sent.sendState = MoonlightTransportSendState::SentResponseUnknown;
+    const auto result = executeOnce(callFor(MoonlightHostOperation::PairChallenge, true),
+                                    std::move(sent));
+    RDP_ASSERT_EQ(result.error, MoonlightHostError::TransportFailure);
+    RDP_ASSERT(!result.mutationOutcomeUnknown);
+}
+
 RDP_TEST_CASE(moonlight_host_api_does_not_cache_untrusted_custom_https_port) {
     auto transport = std::make_shared<ScriptedTransport>();
     auto customPortInfo = serverInfoXml();
@@ -462,6 +643,8 @@ RDP_TEST_CASE(moonlight_host_api_does_not_cache_untrusted_custom_https_port) {
         transport->push(xmlResponse(customPortInfo));
         transport->push(transportFailure(
             MoonlightTransportError::TrustConflict, MoonlightTransportStage::Tls));
+        transport->push(transportFailure(
+            MoonlightTransportError::ConnectFailure, MoonlightTransportStage::Connect));
     }
 
     MoonlightHostApi api(transport, uuidGenerator());
@@ -473,11 +656,13 @@ RDP_TEST_CASE(moonlight_host_api_does_not_cache_untrusted_custom_https_port) {
     }
 
     const auto captures = transport->captures();
-    RDP_ASSERT_EQ(captures.size(), static_cast<std::size_t>(4));
+    RDP_ASSERT_EQ(captures.size(), static_cast<std::size_t>(6));
     RDP_ASSERT_EQ(captures[0].scheme, MoonlightHostScheme::Http);
     RDP_ASSERT_EQ(captures[1].scheme, MoonlightHostScheme::Https);
-    RDP_ASSERT_EQ(captures[2].scheme, MoonlightHostScheme::Http);
-    RDP_ASSERT_EQ(captures[3].scheme, MoonlightHostScheme::Https);
+    RDP_ASSERT_EQ(captures[2].scheme, MoonlightHostScheme::Https);
+    RDP_ASSERT_EQ(captures[3].scheme, MoonlightHostScheme::Http);
+    RDP_ASSERT_EQ(captures[4].scheme, MoonlightHostScheme::Https);
+    RDP_ASSERT_EQ(captures[5].scheme, MoonlightHostScheme::Https);
 }
 
 RDP_TEST_CASE(moonlight_host_api_parses_apps_partial_entries_entities_and_rejects_duplicates) {

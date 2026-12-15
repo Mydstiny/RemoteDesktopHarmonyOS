@@ -24,7 +24,7 @@ export default function guideContentRegistryTest(): void {
     it('keeps_both_guides_equal_except_the_final_page', 0, (): void => {
       const firstInstall: GuideContentPage[] = firstInstallGuidePages();
       const settings: GuideContentPage[] = settingsUsageGuidePages();
-      expect(firstInstall.length).assertEqual(8);
+      expect(firstInstall.length).assertEqual(7);
       expect(settings.length).assertEqual(firstInstall.length);
       for (let i = 0; i < firstInstall.length - 1; i++) {
         expect(settings[i].id).assertEqual(firstInstall[i].id);
@@ -37,10 +37,11 @@ export default function guideContentRegistryTest(): void {
 
     it('covers_current_features_and_the_complete_release', 0, (): void => {
       const guide: GuideContentPage[] = firstInstallGuidePages();
+      // 1.3.4 leads with 精简设置.
       const current: ReleaseNotePage[] = pagesForReleasedVersion(CURRENT_RELEASE_VERSION);
-      expect(current.length).assertEqual(1);
-      expect(currentReleasePageCount()).assertEqual(1);
-      expect(current[0].id).assertEqual('release-open-source');
+      expect(current.length).assertEqual(6);
+      expect(currentReleasePageCount()).assertEqual(6);
+      expect(current[0].id).assertEqual('release-1-3-4-lite');
       const release: ReleaseNotePage[] = pagesForReleasedVersion('1.1.5.1');
       expect(containsGuidePage(guide, 'welcome-five-protocols')).assertTrue();
       expect(containsGuidePage(guide, 'session-toolkit')).assertTrue();

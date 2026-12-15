@@ -29,6 +29,7 @@ import {
   MoonlightLocalSettingsResult,
   MoonlightSettingsLocalService
 } from './MoonlightSettingsLocalService';
+import { moonlightSettingsForHost } from './hostsession/MoonlightHostSessionLookup';
 
 interface PreparedHostUnpair {
   lease: AccountSessionLease;
@@ -131,7 +132,7 @@ export class MoonlightHostUnpairRuntime implements MoonlightHostUnpairPort {
       lease: cloneAccountSessionLease(lease),
       hostId: normalizedHostId,
       host: cloneHost(view.host),
-      settings: cloneSettings(loaded.settings),
+      settings: cloneSettings(moonlightSettingsForHost(normalizedHostId, loaded.settings)),
       certificateSha256: view.serverCertificateSha256
     };
     return true;

@@ -4,37 +4,25 @@
 #include "moonlight/input/MoonlightControllerMapper.h"
 #include "moonlight/pairing/MoonlightPairingManager.h"
 #include "moonlight/security/MoonlightSecureIdentity.h"
-#include "moonlight/runtime/MoonlightHttpRequestFormatting.h"
-#include "moonlight/runtime/MoonlightHttpResponseFraming.h"
+#include "moonlight/runtime/MoonlightProductHttpTransport.h"
 #include "moonlight/runtime/MoonlightProductStreamingRuntime.h"
 #include "moonlight/runtime/MoonlightRequestUuid.h"
-#include "common/happy_eyeballs_connector.h"
 
 #include <openssl/crypto.h>
-#include <openssl/evp.h>
 #include <openssl/rand.h>
-#include <openssl/ssl.h>
-#include <openssl/x509.h>
 
 #include <algorithm>
 #include <array>
-#include <cerrno>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
-#include <fcntl.h>
 #include <functional>
 #include <memory>
 #include <mutex>
-#include <netdb.h>
 #include <optional>
-#include <poll.h>
-#include <signal.h>
 #include <string>
-#include <sys/socket.h>
-#include <unistd.h>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -42,9 +30,6 @@
 
 namespace remotedesk::moonlight {
 namespace {
-
-constexpr std::size_t kMaxHeaderBytes = 64U * 1024U;
-constexpr std::chrono::milliseconds kPollSlice{100};
 
 std::uint64_t monotonicMilliseconds() noexcept {
     return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -194,503 +179,6 @@ bool cancelled(const MoonlightHostTransport::CancellationProbe& probe) noexcept 
 bool deadlineExpired(std::chrono::steady_clock::time_point deadline) noexcept {
     return std::chrono::steady_clock::now() >= deadline;
 }
-
-enum class WaitResult : std::uint8_t { Ready, Timeout, Error, Cancelled };
-
-WaitResult waitForSocket(int descriptor, short events,
-                         std::chrono::steady_clock::time_point deadline,
-                         const MoonlightHostTransport::CancellationProbe& probe) noexcept {
-    while (!deadlineExpired(deadline)) {
-        if (cancelled(probe)) { return WaitResult::Cancelled; }
-        const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
-            deadline - std::chrono::steady_clock::now());
-        const int timeout = static_cast<int>(std::max<std::int64_t>(
-            1, std::min<std::int64_t>(remaining.count(), kPollSlice.count())));
-        struct pollfd descriptorState { descriptor, events, 0 };
-        const int result = ::poll(&descriptorState, 1, timeout);
-        if (result > 0) {
-            if ((descriptorState.revents & events) != 0) { return WaitResult::Ready; }
-            // A peer that writes its response and immediately closes may
-            // report POLLIN | POLLHUP, or only POLLHUP once all bytes have
-            // been drained. Let the read path consume data or observe EOF.
-            if ((events & POLLIN) != 0 &&
-                (descriptorState.revents & POLLHUP) != 0) {
-                return WaitResult::Ready;
-            }
-            if ((descriptorState.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0) {
-                return WaitResult::Error;
-            }
-        } else if (result < 0 && errno != EINTR) {
-            return WaitResult::Error;
-        }
-    }
-    return WaitResult::Timeout;
-}
-
-class ScopedSigpipeBlocker final {
-public:
-    ScopedSigpipeBlocker() noexcept {
-        if (::sigemptyset(&signalSet_) != 0 ||
-            ::sigaddset(&signalSet_, SIGPIPE) != 0 ||
-            ::pthread_sigmask(SIG_BLOCK, &signalSet_, &previousMask_) != 0) {
-            return;
-        }
-        active_ = true;
-        sigset_t pending{};
-        if (::sigpending(&pending) == 0) {
-            signalWasPending_ = ::sigismember(&pending, SIGPIPE) == 1;
-        }
-    }
-
-    ~ScopedSigpipeBlocker() {
-        if (!active_) {
-            return;
-        }
-        if (!signalWasPending_) {
-            sigset_t pending{};
-            if (::sigpending(&pending) == 0 &&
-                ::sigismember(&pending, SIGPIPE) == 1) {
-                int consumedSignal = 0;
-                (void)::sigwait(&signalSet_, &consumedSignal);
-            }
-        }
-        (void)::pthread_sigmask(SIG_SETMASK, &previousMask_, nullptr);
-    }
-
-    ScopedSigpipeBlocker(const ScopedSigpipeBlocker&) = delete;
-    ScopedSigpipeBlocker& operator=(const ScopedSigpipeBlocker&) = delete;
-
-private:
-    sigset_t signalSet_{};
-    sigset_t previousMask_{};
-    bool active_ = false;
-    bool signalWasPending_ = false;
-};
-
-WaitResult resolveAddresses(
-    const std::string& host, const std::string& port,
-    MoonlightHostAddressFamily family,
-    std::chrono::steady_clock::time_point deadline,
-    const MoonlightHostTransport::CancellationProbe& cancellationProbe,
-    std::vector<remotedesk::net::ResolvedAddress>& addresses) {
-    const int requestedFamily = family == MoonlightHostAddressFamily::Ipv4 ? AF_INET :
-        family == MoonlightHostAddressFamily::Ipv6 ? AF_INET6 : AF_UNSPEC;
-    auto resolved = remotedesk::net::ResolveTcpAddresses(
-        host, port, deadline, cancellationProbe, requestedFamily,
-        MoonlightHostLimits::kMaxAddresses);
-    addresses = std::move(resolved.addresses);
-    switch (resolved.status) {
-    case remotedesk::net::ResolveStatus::Ready:
-        return addresses.empty() ? WaitResult::Error : WaitResult::Ready;
-    case remotedesk::net::ResolveStatus::Cancelled:
-        return WaitResult::Cancelled;
-    case remotedesk::net::ResolveStatus::TimedOut:
-        return WaitResult::Timeout;
-    case remotedesk::net::ResolveStatus::Failed:
-    case remotedesk::net::ResolveStatus::ResourceExhausted:
-        return WaitResult::Error;
-    }
-    return WaitResult::Error;
-}
-
-class SocketGuard final {
-public:
-    explicit SocketGuard(int descriptor = -1) noexcept : descriptor_(descriptor) {}
-    ~SocketGuard() { if (descriptor_ >= 0) { ::close(descriptor_); } }
-    SocketGuard(const SocketGuard&) = delete;
-    SocketGuard& operator=(const SocketGuard&) = delete;
-    SocketGuard(SocketGuard&& other) noexcept : descriptor_(other.descriptor_) {
-        other.descriptor_ = -1;
-    }
-    SocketGuard& operator=(SocketGuard&& other) noexcept {
-        if (this != &other) {
-            if (descriptor_ >= 0) { ::close(descriptor_); }
-            descriptor_ = other.descriptor_;
-            other.descriptor_ = -1;
-        }
-        return *this;
-    }
-    int get() const noexcept { return descriptor_; }
-
-private:
-    int descriptor_;
-};
-
-struct SslCtxDeleter final { void operator()(SSL_CTX* value) const noexcept { SSL_CTX_free(value); } };
-struct SslDeleter final { void operator()(SSL* value) const noexcept { SSL_free(value); } };
-struct X509Deleter final { void operator()(X509* value) const noexcept { X509_free(value); } };
-using SslCtxPtr = std::unique_ptr<SSL_CTX, SslCtxDeleter>;
-using SslPtr = std::unique_ptr<SSL, SslDeleter>;
-using X509Ptr = std::unique_ptr<X509, X509Deleter>;
-
-std::string hexDigest(X509* certificate) {
-    std::array<unsigned char, EVP_MAX_MD_SIZE> digest{};
-    unsigned int digestSize = 0;
-    if (certificate == nullptr || X509_digest(certificate, EVP_sha256(),
-                                               digest.data(), &digestSize) != 1) {
-        return {};
-    }
-    static constexpr char kHex[] = "0123456789abcdef";
-    std::string result;
-    result.reserve(digestSize * 2U);
-    for (unsigned int index = 0; index < digestSize; ++index) {
-        result.push_back(kHex[(digest[index] >> 4U) & 0x0fU]);
-        result.push_back(kHex[digest[index] & 0x0fU]);
-    }
-    return result;
-}
-
-std::string requestTarget(const MoonlightTransportRequest& request) {
-    const std::string& url = request.url();
-    const std::size_t scheme = url.find("://");
-    if (scheme == std::string::npos) { return request.path(); }
-    const std::size_t path = url.find('/', scheme + 3U);
-    return path == std::string::npos ? "/" : url.substr(path);
-}
-
-class StringCleanser final {
-public:
-    explicit StringCleanser(std::string& value) noexcept : value_(value) {}
-    ~StringCleanser() {
-        if (!value_.empty()) { OPENSSL_cleanse(value_.data(), value_.size()); }
-        value_.clear();
-    }
-    StringCleanser(const StringCleanser&) = delete;
-    StringCleanser& operator=(const StringCleanser&) = delete;
-
-private:
-    std::string& value_;
-};
-
-class ProductHttpTransport final : public MoonlightHostTransport {
-public:
-    explicit ProductHttpTransport(std::shared_ptr<BindingRegistry> bindings)
-        : bindings_(std::move(bindings)) {}
-
-    MoonlightTransportOutcome execute(
-        const MoonlightTransportRequest& request,
-        std::chrono::steady_clock::time_point deadline,
-        const CancellationProbe& cancellationProbe) override {
-        MoonlightTransportOutcome outcome;
-        ScopedSigpipeBlocker sigpipeBlocker;
-        outcome.stage = MoonlightTransportStage::Dns;
-        if (cancelled(cancellationProbe)) {
-            outcome.error = MoonlightTransportError::Cancelled;
-            return outcome;
-        }
-        if (deadlineExpired(deadline)) {
-            outcome.error = MoonlightTransportError::Timeout;
-            return outcome;
-        }
-
-        const std::string port = std::to_string(request.port());
-        std::vector<remotedesk::net::ResolvedAddress> addresses;
-        const WaitResult resolve = resolveAddresses(
-            request.connectAddress(), port, request.family(), deadline,
-            cancellationProbe, addresses);
-        if (resolve == WaitResult::Cancelled) {
-            outcome.error = MoonlightTransportError::Cancelled;
-            return outcome;
-        }
-        if (resolve == WaitResult::Timeout) {
-            outcome.error = MoonlightTransportError::Timeout;
-            return outcome;
-        }
-        if (resolve != WaitResult::Ready) {
-            outcome.error = MoonlightTransportError::DnsFailure;
-            return outcome;
-        }
-        outcome.stage = MoonlightTransportStage::Connect;
-        remotedesk::net::ConnectOptions connectOptions;
-        connectOptions.deadline = deadline;
-        connectOptions.cancelled = cancellationProbe;
-        // Product HTTP/TLS helpers already operate on non-blocking sockets.
-        connectOptions.restoreBlocking = false;
-        const remotedesk::net::ConnectResult connection =
-            remotedesk::net::ConnectTcpCandidates(addresses, connectOptions);
-        if (connection.status == remotedesk::net::ConnectStatus::Cancelled) {
-            outcome.error = MoonlightTransportError::Cancelled;
-            return outcome;
-        }
-        if (connection.status == remotedesk::net::ConnectStatus::TimedOut) {
-            outcome.error = MoonlightTransportError::Timeout;
-            return outcome;
-        }
-        if (connection.status != remotedesk::net::ConnectStatus::Connected ||
-            connection.descriptor < 0) {
-            outcome.error = MoonlightTransportError::ConnectFailure;
-            return outcome;
-        }
-        SocketGuard socket(connection.descriptor);
-        outcome.resolvedAddress = connection.numericAddress;
-        outcome.resolvedFamily = connection.family == AF_INET6
-            ? MoonlightHostAddressFamily::Ipv6
-            : connection.family == AF_INET ? MoonlightHostAddressFamily::Ipv4
-                                            : MoonlightHostAddressFamily::Unspecified;
-
-        std::optional<Binding> binding;
-        if (request.scheme() == MoonlightHostScheme::Https) {
-            binding = bindings_->active(request.key());
-            if (request.requiresClientIdentity() &&
-                (!binding.has_value() || (binding->borrowedIdentity == nullptr &&
-                                          binding->ownedIdentity == nullptr))) {
-                outcome.error = MoonlightTransportError::TrustConflict;
-                outcome.stage = MoonlightTransportStage::Tls;
-                return outcome;
-            }
-        }
-
-        SslCtxPtr context(nullptr);
-        SslPtr ssl(nullptr);
-        if (request.scheme() == MoonlightHostScheme::Https) {
-            outcome.stage = MoonlightTransportStage::Tls;
-            context.reset(SSL_CTX_new(TLS_client_method()));
-            if (!context || SSL_CTX_set_min_proto_version(context.get(), TLS1_2_VERSION) != 1) {
-                outcome.error = MoonlightTransportError::TlsVersionFailure;
-                return outcome;
-            }
-#if defined(SSL_OP_IGNORE_UNEXPECTED_EOF)
-            // HTTP close-delimited responses use EOF as framing. Content-
-            // Length and chunked truncation are still rejected by the parser.
-            (void)SSL_CTX_set_options(context.get(), SSL_OP_IGNORE_UNEXPECTED_EOF);
-#endif
-            // Sunshine certificates are self-signed. Exact leaf pinning below
-            // is the trust decision; the public CA chain is intentionally not
-            // consulted for this Moonlight-only transport.
-            SSL_CTX_set_verify(context.get(), SSL_VERIFY_NONE, nullptr);
-            MoonlightIdentityLease* lease = binding->borrowedIdentity;
-            if (lease == nullptr && binding->ownedIdentity != nullptr) {
-                lease = binding->ownedIdentity.get();
-            }
-            if (request.requiresClientIdentity() &&
-                (lease == nullptr || lease->configureTlsContext(context.get()) !=
-                    MoonlightIdentityCode::Ok)) {
-                outcome.error = MoonlightTransportError::TlsChainFailure;
-                return outcome;
-            }
-            ssl.reset(SSL_new(context.get()));
-            if (!ssl || SSL_set_fd(ssl.get(), socket.get()) != 1) {
-                outcome.error = MoonlightTransportError::TlsVersionFailure;
-                return outcome;
-            }
-            const auto tlsServerName =
-                moonlightTlsServerName(request.serverName());
-            if (tlsServerName.has_value() &&
-                SSL_set_tlsext_host_name(
-                    ssl.get(), tlsServerName->c_str()) != 1) {
-                outcome.error = MoonlightTransportError::TlsVersionFailure;
-                return outcome;
-            }
-            for (;;) {
-                const int result = SSL_connect(ssl.get());
-                if (result == 1) { break; }
-                const int sslError = SSL_get_error(ssl.get(), result);
-                if (sslError != SSL_ERROR_WANT_READ && sslError != SSL_ERROR_WANT_WRITE) {
-                    outcome.error = MoonlightTransportError::TlsChainFailure;
-                    return outcome;
-                }
-                const WaitResult wait = waitForSocket(
-                    socket.get(), sslError == SSL_ERROR_WANT_READ ? POLLIN : POLLOUT,
-                    deadline, cancellationProbe);
-                if (wait == WaitResult::Cancelled) {
-                    outcome.error = MoonlightTransportError::Cancelled;
-                    return outcome;
-                }
-                if (wait == WaitResult::Timeout) {
-                    outcome.error = MoonlightTransportError::Timeout;
-                    return outcome;
-                }
-                if (wait != WaitResult::Ready) {
-                    outcome.error = MoonlightTransportError::TlsChainFailure;
-                    return outcome;
-                }
-            }
-            X509Ptr peer(SSL_get1_peer_certificate(ssl.get()));
-            const std::string peerFingerprint = hexDigest(peer.get());
-            if (request.requiresServerPin() &&
-                (!binding.has_value() || peerFingerprint.empty() ||
-                 peerFingerprint != binding->certificateSha256)) {
-                outcome.error = MoonlightTransportError::TrustConflict;
-                return outcome;
-            }
-        }
-
-        outcome.stage = MoonlightTransportStage::Http;
-        std::string requestText;
-        const std::string authorityHost = moonlightHttpAuthorityHost(
-            request.serverName(), request.connectAddress());
-        if (!buildMoonlightHttp11GetRequest(authorityHost, request.port(),
-                                            requestTarget(request), requestText)) {
-            outcome.error = MoonlightTransportError::ProtocolFailure;
-            return outcome;
-        }
-        StringCleanser requestTextCleanser(requestText);
-        std::size_t sent = 0;
-        while (sent < requestText.size()) {
-            if (cancelled(cancellationProbe)) {
-                outcome.error = MoonlightTransportError::Cancelled;
-                return outcome;
-            }
-            int count = 0;
-            if (ssl) {
-                count = SSL_write(ssl.get(), requestText.data() + sent,
-                                  static_cast<int>(std::min<std::size_t>(
-                                      requestText.size() - sent, 16384U)));
-                if (count <= 0) {
-                    const int sslError = SSL_get_error(ssl.get(), count);
-                    if (sslError == SSL_ERROR_WANT_READ || sslError == SSL_ERROR_WANT_WRITE) {
-                        const WaitResult wait = waitForSocket(
-                            socket.get(), sslError == SSL_ERROR_WANT_READ ? POLLIN : POLLOUT,
-                            deadline, cancellationProbe);
-                        if (wait == WaitResult::Cancelled) {
-                            outcome.error = MoonlightTransportError::Cancelled;
-                        } else if (wait == WaitResult::Timeout) {
-                            outcome.error = MoonlightTransportError::Timeout;
-                        } else if (wait != WaitResult::Ready) {
-                            outcome.error = MoonlightTransportError::ProtocolFailure;
-                        }
-                        if (outcome.error != MoonlightTransportError::None) { return outcome; }
-                        continue;
-                    }
-                    outcome.error = MoonlightTransportError::ProtocolFailure;
-                    return outcome;
-                }
-            } else {
-                int sendFlags = 0;
-#if defined(MSG_NOSIGNAL)
-                sendFlags |= MSG_NOSIGNAL;
-#endif
-                count = static_cast<int>(::send(socket.get(), requestText.data() + sent,
-                                                std::min<std::size_t>(requestText.size() - sent,
-                                                                      16384U), sendFlags));
-                if (count < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-                    const WaitResult wait = waitForSocket(socket.get(), POLLOUT, deadline,
-                                                           cancellationProbe);
-                    if (wait == WaitResult::Cancelled) {
-                        outcome.error = MoonlightTransportError::Cancelled;
-                    } else if (wait == WaitResult::Timeout) {
-                        outcome.error = MoonlightTransportError::Timeout;
-                    } else if (wait != WaitResult::Ready) {
-                        outcome.error = MoonlightTransportError::ProtocolFailure;
-                    }
-                    if (outcome.error != MoonlightTransportError::None) { return outcome; }
-                    continue;
-                }
-                if (count < 0) {
-                    outcome.error = MoonlightTransportError::ProtocolFailure;
-                    return outcome;
-                }
-            }
-            if (count == 0) {
-                outcome.error = MoonlightTransportError::ProtocolFailure;
-                return outcome;
-            }
-            sent += static_cast<std::size_t>(count);
-        }
-        outcome.sendState = MoonlightTransportSendState::SentResponseUnknown;
-
-        std::string response;
-        StringCleanser responseCleanser(response);
-        response.reserve(4096U);
-        while (!deadlineExpired(deadline)) {
-            if (cancelled(cancellationProbe)) {
-                outcome.error = MoonlightTransportError::Cancelled;
-                return outcome;
-            }
-            char buffer[16384];
-            int count = 0;
-            bool endOfStream = false;
-            if (ssl) {
-                count = SSL_read(ssl.get(), buffer, sizeof(buffer));
-                if (count <= 0) {
-                    const int sslError = SSL_get_error(ssl.get(), count);
-                    if (sslError == SSL_ERROR_ZERO_RETURN) {
-                        endOfStream = true;
-                    }
-                    if (sslError == SSL_ERROR_WANT_READ || sslError == SSL_ERROR_WANT_WRITE) {
-                        const WaitResult wait = waitForSocket(
-                            socket.get(), sslError == SSL_ERROR_WANT_READ ? POLLIN : POLLOUT,
-                            deadline, cancellationProbe);
-                        if (wait == WaitResult::Cancelled) {
-                            outcome.error = MoonlightTransportError::Cancelled;
-                            return outcome;
-                        }
-                        if (wait == WaitResult::Timeout) {
-                            outcome.error = MoonlightTransportError::Timeout;
-                            return outcome;
-                        }
-                        if (wait != WaitResult::Ready) {
-                            outcome.error = MoonlightTransportError::ProtocolFailure;
-                            return outcome;
-                        }
-                        continue;
-                    }
-                    if (!endOfStream) {
-                        outcome.error = MoonlightTransportError::ProtocolFailure;
-                        return outcome;
-                    }
-                }
-            } else {
-                count = static_cast<int>(::recv(socket.get(), buffer, sizeof(buffer), 0));
-                if (count == 0) { endOfStream = true; }
-                if (count < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-                    const WaitResult wait = waitForSocket(socket.get(), POLLIN, deadline,
-                                                           cancellationProbe);
-                    if (wait == WaitResult::Cancelled) {
-                        outcome.error = MoonlightTransportError::Cancelled;
-                        return outcome;
-                    }
-                    if (wait == WaitResult::Timeout) {
-                        outcome.error = MoonlightTransportError::Timeout;
-                        return outcome;
-                    }
-                    if (wait != WaitResult::Ready) {
-                        outcome.error = MoonlightTransportError::ProtocolFailure;
-                        return outcome;
-                    }
-                    continue;
-                }
-                if (count < 0) {
-                    outcome.error = MoonlightTransportError::ProtocolFailure;
-                    return outcome;
-                }
-            }
-            if (count > 0) {
-                response.append(buffer, static_cast<std::size_t>(count));
-            }
-            auto framing = inspectMoonlightHttpResponse(
-                response, endOfStream, kMaxHeaderBytes, request.responseBudget());
-            if (framing.headersComplete) {
-                outcome.httpStatus = framing.httpStatus;
-                outcome.sendState = MoonlightTransportSendState::ConfirmedResponse;
-            }
-            switch (framing.state) {
-                case MoonlightHttpFramingState::NeedMore:
-                    if (endOfStream) {
-                        outcome.error = MoonlightTransportError::ProtocolFailure;
-                        return outcome;
-                    }
-                    break;
-                case MoonlightHttpFramingState::Complete:
-                    outcome.body = std::move(framing.body);
-                    outcome.receivedBodyBytes = outcome.body.size();
-                    outcome.stage = MoonlightTransportStage::Complete;
-                    return outcome;
-                case MoonlightHttpFramingState::ProtocolError:
-                    outcome.error = MoonlightTransportError::ProtocolFailure;
-                    return outcome;
-                case MoonlightHttpFramingState::BodyTooLarge:
-                    outcome.error = MoonlightTransportError::BodyTooLarge;
-                    return outcome;
-            }
-        }
-        outcome.error = MoonlightTransportError::Timeout;
-        return outcome;
-    }
-
-private:
-    std::shared_ptr<BindingRegistry> bindings_;
-};
 
 class ProductTrustPort final : public MoonlightPairingTrustPort {
 public:
@@ -1116,11 +604,14 @@ MoonlightBridgeCode mapPairCode(MoonlightPairingCode code) noexcept {
     switch (code) {
     case MoonlightPairingCode::Ok: return MoonlightBridgeCode::Ok;
     case MoonlightPairingCode::InvalidArgument: return MoonlightBridgeCode::InvalidArgument;
-    case MoonlightPairingCode::Busy:
-    case MoonlightPairingCode::AlreadyInProgress: return MoonlightBridgeCode::Busy;
+    case MoonlightPairingCode::Busy: return MoonlightBridgeCode::Busy;
+    case MoonlightPairingCode::AlreadyInProgress:
+    case MoonlightPairingCode::HostBusy: return MoonlightBridgeCode::HostBusy;
     case MoonlightPairingCode::Unavailable:
     case MoonlightPairingCode::IdentityFailure: return MoonlightBridgeCode::Unavailable;
-    case MoonlightPairingCode::LegacySha1Disabled: return MoonlightBridgeCode::ActionRejected;
+    case MoonlightPairingCode::AlreadyPaired:
+    case MoonlightPairingCode::LegacySha1Disabled:
+    case MoonlightPairingCode::HostRejected: return MoonlightBridgeCode::ActionRejected;
     case MoonlightPairingCode::MutationOutcomeUnknown: return MoonlightBridgeCode::OutcomeUnknown;
     case MoonlightPairingCode::Cancelled: return MoonlightBridgeCode::Cancelled;
     case MoonlightPairingCode::Stale: return MoonlightBridgeCode::Stale;
@@ -1191,6 +682,7 @@ MoonlightBridgeCode mapControlCode(MoonlightHostControlCode code) noexcept {
     case MoonlightHostControlCode::ConfirmationRequired:
         return MoonlightBridgeCode::ConfirmationRequired;
     case MoonlightHostControlCode::ActionRejected: return MoonlightBridgeCode::ActionRejected;
+    case MoonlightHostControlCode::CodecUnavailable: return MoonlightBridgeCode::CodecUnavailable;
     case MoonlightHostControlCode::OutcomeUnknown: return MoonlightBridgeCode::OutcomeUnknown;
     case MoonlightHostControlCode::Cancelled: return MoonlightBridgeCode::Cancelled;
     case MoonlightHostControlCode::Stale: return MoonlightBridgeCode::Stale;
@@ -1225,6 +717,7 @@ void appendControlResult(MoonlightBridgeResult& target,
     target.observedAtMs = source.observedAtMs;
     target.idempotent = source.idempotent;
     target.mutationMayHaveBeenSent = source.mutationMayHaveBeenSent;
+    target.supportedVideoCodecMask = source.supportedVideoCodecMask;
     target.asset = std::move(source.asset);
     target.rtspSessionUrl = std::move(source.rtspSessionUrl);
     target.apps.reserve(source.apps.size());
@@ -1249,7 +742,17 @@ struct ProductRuntimeComponents final {
           identity(std::shared_ptr<MoonlightSecureIdentity>(
               new MoonlightSecureIdentity(
                   createMoonlightPlatformIdentityBackend()))),
-          transport(std::make_shared<ProductHttpTransport>(bindings)),
+          transport(createMoonlightProductHttpTransport(
+              [bindings = bindings](const MoonlightHostRequestKey& key)
+                  -> std::optional<MoonlightHttpsRequestBinding> {
+                  auto active = bindings->active(key);
+                  if (!active.has_value()) { return std::nullopt; }
+                  MoonlightHttpsRequestBinding binding;
+                  binding.certificateSha256 = std::move(active->certificateSha256);
+                  binding.borrowedIdentity = active->borrowedIdentity;
+                  binding.ownedIdentity = std::move(active->ownedIdentity);
+                  return binding;
+              })),
           trust(std::make_shared<ProductTrustPort>()),
           commit(std::make_shared<ProductCommitPort>(bindings)),
           tlsBinding(std::make_shared<ProductTlsBindingPort>(bindings)),
@@ -1269,7 +772,7 @@ struct ProductRuntimeComponents final {
     std::shared_ptr<std::unordered_map<std::string, std::string>> installations;
     std::shared_ptr<std::mutex> installationMutex;
     std::shared_ptr<MoonlightSecureIdentity> identity;
-    std::shared_ptr<ProductHttpTransport> transport;
+    std::shared_ptr<MoonlightHostTransport> transport;
     std::shared_ptr<ProductTrustPort> trust;
     std::shared_ptr<ProductCommitPort> commit;
     std::shared_ptr<ProductTlsBindingPort> tlsBinding;
@@ -1282,26 +785,34 @@ struct ProductRuntimeComponents final {
 class ProductLaunchReservation final {
 public:
     ProductLaunchReservation(const MoonlightBridgeRequestKey& key,
-                             bool requested) noexcept
-        : key_(key), held_(requested &&
-            MoonlightProductStreamingRuntime::process().reserveLaunch(key)) {}
+                             const std::string& serverUuid,
+                             bool requested, bool workspaceWithoutSurface) noexcept
+        : key_(key), runtime_(requested ? MoonlightProductStreamingRuntime::reserveLaunch(
+            key, serverUuid, workspaceWithoutSurface, sameServerActive_) : nullptr) {}
 
     ~ProductLaunchReservation() {
-        if (held_) {
-            (void)MoonlightProductStreamingRuntime::process()
-                .releaseLaunchReservation(key_);
+        if (runtime_ != nullptr) {
+            (void)runtime_->releaseLaunchReservation(key_);
         }
     }
 
     ProductLaunchReservation(const ProductLaunchReservation&) = delete;
     ProductLaunchReservation& operator=(const ProductLaunchReservation&) = delete;
 
-    bool held() const noexcept { return held_; }
-    void consume() noexcept { held_ = false; }
+    bool held() const noexcept { return runtime_ != nullptr; }
+    bool sameServerActive() const noexcept { return sameServerActive_; }
+    bool stage(MoonlightProductLaunchStage value) noexcept {
+        if (runtime_ == nullptr || !runtime_->stageLaunch(std::move(value))) {
+            return false;
+        }
+        runtime_ = nullptr;
+        return true;
+    }
 
 private:
     MoonlightBridgeRequestKey key_ {};
-    bool held_ = false;
+    bool sameServerActive_ = false;
+    MoonlightProductStreamingRuntime* runtime_ = nullptr;
 };
 
 class ProductRuntime final : public MoonlightNativeRuntimePort {
@@ -1321,6 +832,8 @@ public:
         const bool isUnpair = request.operation == MoonlightBridgeOperation::Unpair;
         const bool isIdentityDelete =
             request.operation == MoonlightBridgeOperation::DeleteIdentity;
+        const bool isServerInfo =
+            request.operation == MoonlightBridgeOperation::ServerInfo;
         if (!isUnpair && cancelled(cancellationProbe)) {
             result.code = MoonlightBridgeCode::Cancelled;
             result.terminalStage = MoonlightBridgeTerminalStage::Cancelled;
@@ -1336,9 +849,9 @@ public:
         if (components == nullptr ||
             (request.operation == MoonlightBridgeOperation::Pair &&
              !capability.pairingReady) ||
-            (isUnpair && !capability.transportReady) ||
+            ((isUnpair || isServerInfo) && !capability.transportReady) ||
             (isIdentityDelete && !capability.identityDeletionReady) ||
-            (!isUnpair && !isIdentityDelete &&
+            (!isUnpair && !isIdentityDelete && !isServerInfo &&
              request.operation != MoonlightBridgeOperation::Pair &&
              !capability.hostControlReady)) {
             result.code = MoonlightBridgeCode::RuntimeProofRequired;
@@ -1350,6 +863,9 @@ public:
         if (isIdentityDelete) {
             return executeIdentityDelete(
                 std::move(request), cancellationProbe, *components);
+        }
+        if (isServerInfo) {
+            return executeServerInfo(std::move(request), *components);
         }
         restoreLocalRuntimeState(request, *components);
         if (isUnpair) {
@@ -1602,15 +1118,17 @@ private:
             components.hostApi->execute(serverInfoCall);
         const MoonlightHostDiagnostic* serverInfoDiagnostic =
             serverInfo.diagnostics.empty() ? nullptr : &serverInfo.diagnostics.back();
-        result.diagnostics.push_back({
-            "serverinfo", serverInfo.ok() ? "ok" : "serverinfo_failed",
-            serverInfo.httpStatus, serverInfo.xmlStatus.value_or(0),
-            serverInfo.diagnostics.size(),
-            serverInfoDiagnostic == nullptr ? 0U : serverInfoDiagnostic->byteCount, 0U});
         const bool serverIdentityMatches = serverInfo.ok() &&
             serverInfo.serverInfo.has_value() &&
             serverInfo.serverInfo->uniqueId == request.serverUuid &&
             serverInfo.serverInfo->appVersionParts[0] > 0;
+        result.diagnostics.push_back({
+            "serverinfo",
+            serverIdentityMatches ? "ok" : serverInfo.ok() ? "identity_mismatch" :
+                moonlightHostErrorDiagnosticToken(serverInfo.error),
+            serverInfo.httpStatus, serverInfo.xmlStatus.value_or(0),
+            serverInfo.diagnostics.size(),
+            serverInfoDiagnostic == nullptr ? 0U : serverInfoDiagnostic->byteCount, 0U});
         if (!serverIdentityMatches) {
             result.code = serverInfo.ok() ? MoonlightBridgeCode::ProtocolFailure :
                 mapHostCode(serverInfo.error);
@@ -1707,10 +1225,20 @@ private:
         result.mutationMayHaveBeenSent =
             source.remoteCleanup != MoonlightRemoteCleanup::NotNeeded;
         result.certificateSha256 = std::move(source.certificateSha256);
+        const MoonlightPairingDiagnosticTokens tokens =
+            moonlightPairingDiagnosticTokens(source);
         result.diagnostics.push_back(
-            {"pairing", source.ok() ? "ok" : "pairing_failed",
+            {"pairing", tokens.hostError,
              source.lastHttpStatus, source.lastXmlStatus,
              source.transportAttempts, 0, 0});
+        result.diagnostics.push_back({"pairing_stage", tokens.stage, 0, 0, 0, 0, 0});
+        result.diagnostics.push_back({"pairing_code", tokens.code, 0, 0, 0, 0, 0});
+        result.diagnostics.push_back(
+            {"pairing_transport", tokens.transportStage, 0, 0, 0, 0, 0});
+        result.diagnostics.push_back({"pairing_send", tokens.sendState, 0, 0, 0, 0, 0});
+        result.diagnostics.push_back({"pairing_port", tokens.portClass, 0, 0, 0, 0, 0});
+        result.diagnostics.push_back(
+            {"pairing_cleanup", tokens.remoteCleanup, 0, 0, 0, 0, 0});
         return result;
     }
 
@@ -1792,6 +1320,43 @@ private:
         return result;
     }
 
+    // Plain-HTTP /serverinfo for an address reached through a virtual network: the body goes back unparsed so
+    // ArkTS reads it with the same parser as its own direct request.
+    static MoonlightBridgeResult executeServerInfo(
+        MoonlightBridgeRequest request,
+        ProductRuntimeComponents& components) {
+        MoonlightBridgeResult result;
+        result.operation = request.operation;
+        result.key = request.key;
+        result.observedAtMs = monotonicMilliseconds();
+        MoonlightHostCall call;
+        call.key = hostKey(request.key);
+        call.operation = MoonlightHostOperation::ServerInfo;
+        call.endpoint = request.endpoint;
+        call.timeout = request.timeout;
+        MoonlightHostResult source = components.hostApi->execute(call);
+        const MoonlightHostDiagnostic* diagnostic =
+            source.diagnostics.empty() ? nullptr : &source.diagnostics.back();
+        result.diagnostics.push_back({
+            "serverinfo",
+            source.ok() ? "ok" : moonlightHostErrorDiagnosticToken(source.error),
+            source.httpStatus, source.xmlStatus.value_or(0),
+            source.diagnostics.size(),
+            diagnostic == nullptr ? 0U : diagnostic->byteCount, 0U});
+        result.code = source.ok() ? MoonlightBridgeCode::Ok : mapHostCode(source.error);
+        result.terminalStage = result.code == MoonlightBridgeCode::Ok ?
+            MoonlightBridgeTerminalStage::Complete :
+            result.code == MoonlightBridgeCode::Cancelled ?
+                MoonlightBridgeTerminalStage::Cancelled :
+                MoonlightBridgeTerminalStage::Failed;
+        result.preflightTruth = source.ok() ? MoonlightBridgeTruth::Confirmed :
+            MoonlightBridgeTruth::Failed;
+        if (source.ok()) {
+            result.asset = std::move(source.asset);
+        }
+        return result;
+    }
+
     static MoonlightBridgeResult executeControl(
         MoonlightBridgeRequest request,
         const CancellationProbe& cancellationProbe,
@@ -1819,7 +1384,8 @@ private:
         const bool launchOperation =
             request.operation == MoonlightBridgeOperation::Launch ||
             request.operation == MoonlightBridgeOperation::Resume;
-        ProductLaunchReservation launchReservation(request.key, launchOperation);
+        ProductLaunchReservation launchReservation(request.key, request.serverUuid,
+            launchOperation, request.launchConfiguration.workspaceWithoutSurface);
         MoonlightBridgeLaunchConfiguration effectiveLaunchConfiguration =
             request.launchConfiguration;
         if (launchOperation) {
@@ -1833,7 +1399,8 @@ private:
             effectiveLaunchConfiguration.persistGamepads =
                 kMoonlightProductPersistGamepad;
             if (!launchReservation.held()) {
-                source.code = MoonlightHostControlCode::Busy;
+                source.code = launchReservation.sameServerActive() ?
+                    MoonlightHostControlCode::HostBusy : MoonlightHostControlCode::Busy;
             }
         }
         try {
@@ -1927,6 +1494,7 @@ private:
             case MoonlightBridgeOperation::Pair:
             case MoonlightBridgeOperation::Unpair:
             case MoonlightBridgeOperation::DeleteIdentity:
+            case MoonlightBridgeOperation::ServerInfo:
                 break;
             }
         } catch (...) {
@@ -1963,20 +1531,17 @@ private:
             stage.remoteInputKeyId = nativeRiKeyId;
             stage.rtspSessionUrl = *source.rtspSessionUrl;
             stage.expiresAtMonotonicMs = monotonicMilliseconds() + 30000U;
-            if (!MoonlightProductStreamingRuntime::process().stageLaunch(
-                    std::move(stage))) {
+            if (!launchReservation.stage(std::move(stage))) {
                 source.code = MoonlightHostControlCode::OutcomeUnknown;
                 source.postconditionTruth = MoonlightHostControlTruth::Unknown;
                 source.mutationMayHaveBeenSent = true;
                 source.rtspSessionUrl.reset();
-            } else {
-                launchReservation.consume();
             }
         }
         if (launchMaterialReady && cancelled(cancellationProbe)) {
             const bool remoteMayBeRunning =
                 source.ok() || source.mutationMayHaveBeenSent;
-            (void)MoonlightProductStreamingRuntime::process().cancelOwner(
+            (void)MoonlightProductStreamingRuntime::cancelLaunchOwner(
                 request.key.ownerToken);
             source.code = MoonlightHostControlCode::Cancelled;
             source.postconditionTruth = remoteMayBeRunning ?

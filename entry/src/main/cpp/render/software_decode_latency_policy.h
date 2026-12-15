@@ -5,7 +5,9 @@
 #ifndef SOFTWARE_DECODE_LATENCY_POLICY_H
 #define SOFTWARE_DECODE_LATENCY_POLICY_H
 
+#include <chrono>
 #include <cstddef>
+#include <cstdint>
 
 namespace Render {
 
@@ -14,6 +16,64 @@ namespace Render {
 inline bool shouldPresentSoftwareDecodedFrame(size_t newerQueuedFrames) {
     return newerQueuedFrames <= 1;
 }
+
+inline constexpr int kSoftwareDecodeMaxOutputEdge = 1600;
+
+inline void computeSoftwareDecodeOutputSize(int srcWidth, int srcHeight, bool allowNative1080p,
+                                            int& outWidth, int& outHeight) {
+    outWidth = srcWidth;
+    outHeight = srcHeight;
+    if (srcWidth <= 0 || srcHeight <= 0) {
+        return;
+    }
+    if (allowNative1080p &&
+        ((srcWidth <= 1920 && srcHeight <= 1080) || (srcWidth <= 1080 && srcHeight <= 1920))) {
+        return;
+    }
+    const int maxEdge = srcWidth > srcHeight ? srcWidth : srcHeight;
+    if (maxEdge <= kSoftwareDecodeMaxOutputEdge) {
+        return;
+    }
+    outWidth = static_cast<int>((static_cast<int64_t>(srcWidth) * kSoftwareDecodeMaxOutputEdge) / maxEdge);
+    outHeight = static_cast<int>((static_cast<int64_t>(srcHeight) * kSoftwareDecodeMaxOutputEdge) / maxEdge);
+    outWidth = outWidth < 2 ? 2 : (outWidth & ~1);
+    outHeight = outHeight < 2 ? 2 : (outHeight & ~1);
+}
+
+// Keep the resolution stable through isolated bursts. An idle desktop may
+// send no frames for several seconds; allow the next caught-up frame to
+// recover without waiting for a fixed number of empty-queue samples.
+class SoftwareDecodeOutputPolicy {
+public:
+    using Clock = std::chrono::steady_clock;
+
+    bool allowNative1080p(bool preferred, size_t newerQueuedFrames, Clock::time_point now) {
+        if (!preferred) {
+            *this = {};
+            return false;
+        }
+        if (now - lastBacklogAt_ >= kRecoveryWindow) {
+            pressureSamples_ = 0;
+            limited_ = false;
+        }
+        if (newerQueuedFrames != 0) {
+            lastBacklogAt_ = now;
+            if (!limited_ && ++pressureSamples_ == kPressureSamplesBeforeLimit) {
+                limited_ = true;
+            }
+        } else if (pressureSamples_ > 0) {
+            --pressureSamples_;
+        }
+        return !limited_;
+    }
+
+private:
+    static constexpr int kPressureSamplesBeforeLimit = 6;
+    static constexpr auto kRecoveryWindow = std::chrono::seconds(3);
+    Clock::time_point lastBacklogAt_ {};
+    int pressureSamples_ = 0;
+    bool limited_ = false;
+};
 
 enum class SoftwareDecodeQueueAction {
     Queue,

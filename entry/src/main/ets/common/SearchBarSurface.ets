@@ -36,7 +36,7 @@ export interface SearchBarFallback {
  * Every search bar's surface. On a device with the system's 沉浸光感 (API 26 and support for it) it is the system's
  * own immersive glass, as in the system apps: refraction and a highlight edge, press deformation and touch light,
  * following the device and 设置 → 沉浸光感. Elsewhere the app draws the glass capsule itself: tint, blur, a light rim
- * on top and a darker one below, and a soft shadow. The app targets API 26
+ * on top and a darker one below, and a soft shadow (as on the AI assistant's input capsule). The app targets API 26
  * (the material does nothing for an app that targets less) and runs from API 23, where this check keeps it off.
  */
 export class SearchBarSurface<T extends CommonMethod<T>> implements AttributeModifier<T> {

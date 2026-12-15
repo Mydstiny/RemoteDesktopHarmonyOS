@@ -270,6 +270,14 @@ public:
             return true;
         }
 
+        bool shareReadyOwner(const DecoderSessionIdentity& owner) {
+            if (!lock_.owns_lock() || registry_ == nullptr) { return false; }
+            Entry* entry = registry_->findLocked(owner);
+            if (entry == nullptr || !entry->ready) { return false; }
+            entry->exclusive = false;
+            return true;
+        }
+
         bool beginDeactivate(const DecoderSessionIdentity& owner) {
             if (!lock_.owns_lock() || registry_ == nullptr) {
                 return false;

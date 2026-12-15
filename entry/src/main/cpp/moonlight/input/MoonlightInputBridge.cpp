@@ -912,8 +912,9 @@ std::shared_ptr<MoonlightInputOwnerGate> createMoonlightInputOwnerGate(
     }
 }
 
-std::shared_ptr<MoonlightInputOwnerGate> createProcessMoonlightInputOwnerGate() noexcept {
-    return createMoonlightInputOwnerGate(MoonlightSessionOwner::process(),
+std::shared_ptr<MoonlightInputOwnerGate> createProcessMoonlightInputOwnerGate(
+    MoonlightCoreSlot slot) noexcept {
+    return createMoonlightInputOwnerGate(MoonlightSessionOwner::process(slot),
                                          Render::SharedSessionSinkOwnerLease());
 }
 

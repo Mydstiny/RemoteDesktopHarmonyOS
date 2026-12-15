@@ -6,6 +6,10 @@ export const CANVAS_TRANSFORM_MAX_SCALE: number = 12;
 // enlarged beyond Fit. This leaves a useful portion visible at the boundary
 // while avoiding the short travel caused by strict content-edge clamping.
 export const RDP_CANVAS_FREE_PAN_INSET_RATIO: number = 0.45;
+// The reserve grows over the first part of the zoom instead of switching on
+// just above Fit, so a pinch that crosses Fit never snaps the picture between
+// centred and nearly half a screen off.
+export const RDP_CANVAS_FREE_PAN_RAMP_SCALE: number = 0.15;
 
 // The first shared-display implementation persisted a derived value without
 // recording whether the user had actually selected it.  Versioned values are
@@ -178,7 +182,31 @@ function freePanInsetRatio(transform: CanvasTransform, viewport: CanvasViewport)
   if (viewport.freePanInsetRatio !== undefined && Number.isFinite(viewport.freePanInsetRatio)) {
     ratio = viewport.freePanInsetRatio;
   }
-  return clamp(ratio, 0, 0.5);
+  const ramp: number = clamp((transform.scale - 1) / RDP_CANVAS_FREE_PAN_RAMP_SCALE, 0, 1);
+  return clamp(ratio, 0, 0.5) * ramp;
+}
+
+/**
+ * A finished pinch rests inside the content: an axis the picture overflows has
+ * no black beyond its edge, and an axis it does not fill is centred. One-finger
+ * pans keep the free-pan reserve.
+ */
+export function settleCanvasTransformAfterPinch(transform: CanvasTransform,
+  viewport: CanvasViewport): CanvasTransform {
+  const strict: CanvasTransform = clampCanvasTransform({
+    scale: transform.scale,
+    panX: transform.panX,
+    panY: transform.panY,
+    rotation: transform.rotation,
+    strictContentBounds: true
+  }, viewport);
+  return {
+    scale: strict.scale,
+    panX: strict.panX,
+    panY: strict.panY,
+    rotation: strict.rotation,
+    strictContentBounds: transform.strictContentBounds
+  };
 }
 
 export function clampCanvasTransform(transform: CanvasTransform, viewport: CanvasViewport): CanvasTransform {
@@ -291,9 +319,12 @@ export function baseCanvasTransform(mode: LocalViewScaleMode, customPercent: num
   const normalizedRotation: number = normalizeCanvasRotation(rotation);
   const fit: number = containScaleForRotation(viewport, normalizedRotation);
   const percent: number = localViewScalePercent(mode, customPercent);
+  // A preset (100–200%) is for a desktop larger than the window. Against a smaller desktop it never shows less
+  // than the whole window: a Pad sized at its UI scale once opened at the pinch floor (2/3 of fit) with wide margins.
+  const presetScale: number = mode === 'custom' ? percent / 100 : Math.max(percent / 100, fit);
   const physicalScale: number = mode === 'fill' ?
     coverScaleForRotation(viewport, normalizedRotation) :
-    (percent > 0 ? percent / 100 : fit);
+    (percent > 0 ? presetScale : fit);
   return clampCanvasTransform({
     scale: physicalScale / fit,
     panX: 0,
@@ -301,6 +332,16 @@ export function baseCanvasTransform(mode: LocalViewScaleMode, customPercent: num
     rotation: normalizedRotation,
     strictContentBounds: mode === 'fill'
   }, viewport);
+}
+
+/** Whether the picture is anything other than the whole desktop centred at fit (rotation kept). */
+export function canvasTransformDiffersFromFit(current: CanvasTransform): boolean {
+  return canvasTransformDiffersFromBaseline(current, {
+    scale: 1,
+    panX: 0,
+    panY: 0,
+    rotation: normalizeCanvasRotation(current.rotation)
+  });
 }
 
 /** Whether a transform is visibly away from its current display-mode baseline. */
@@ -323,7 +364,11 @@ export function pinchCanvasTransform(current: CanvasTransform, viewport: CanvasV
   panDeltaY: number): CanvasTransform {
   const old: CanvasTransform = clampCanvasTransform(current, viewport);
   const oldScale: number = absoluteScale(old, viewport);
-  const nextScale: number = oldScale * clamp(relativeScale, 0.5, 2.0);
+  // Limit the scale before solving the pan: solving for a scale the clamp
+  // then cuts back leaves the focal point off the fingers, and repeated
+  // updates past the limit walk the picture into a corner.
+  const limits: CanvasScaleLimits = scaleLimits(viewport, normalizeCanvasRotation(old.rotation));
+  const nextScale: number = clamp(oldScale * clamp(relativeScale, 0.5, 2.0), limits.min, limits.max);
   const surfaceWidth: number = positive(viewport.surfaceWidth, 1);
   const surfaceHeight: number = positive(viewport.surfaceHeight, 1);
   const sourceWidth: number = displayedSourceWidth(old, viewport);

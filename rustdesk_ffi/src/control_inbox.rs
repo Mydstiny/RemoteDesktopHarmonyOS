@@ -1,5 +1,5 @@
 use crate::ControlMsg;
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -13,6 +13,44 @@ pub(crate) const PERMISSION_RECORDING: u32 = 1 << 6;
 pub(crate) const PERMISSION_BLOCK_INPUT: u32 = 1 << 7;
 pub(crate) const PERMISSION_PRIVACY_MODE: u32 = 1 << 8;
 const TOUCH_SCALE_BASE: i128 = 1000;
+const MAX_RELIABLE_ITEMS: usize = 1024;
+const MAX_RELIABLE_BYTES: usize = 2 * 1024 * 1024;
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum HeldInput {
+    Key(u32),
+    Button(u32),
+}
+
+fn held_change(message: &ControlMsg) -> Option<(HeldInput, bool)> {
+    match message {
+        ControlMsg::KeyEvent { scancode, pressed } => Some((HeldInput::Key(*scancode), *pressed)),
+        ControlMsg::MouseEvent { button, pressed, .. } => Some((HeldInput::Button(*button), *pressed)),
+        _ => None,
+    }
+}
+
+fn record_held(held: &mut HashSet<HeldInput>, input: HeldInput, pressed: bool) {
+    if pressed {
+        held.insert(input);
+    } else {
+        held.remove(&input);
+    }
+}
+
+fn payload_capacity(message: &ControlMsg) -> usize {
+    match message {
+        ControlMsg::Text { text } | ControlMsg::ChatMessage { text } => text.capacity(),
+        ControlMsg::SendFile { remote_path, data } => remote_path.capacity().saturating_add(data.capacity()),
+        ControlMsg::TogglePrivacyMode { impl_key, .. } => impl_key.capacity(),
+        ControlMsg::Clipboard { content } | ControlMsg::ClipboardTracked { content, .. } => content.capacity(),
+        ControlMsg::CaptureDisplays { add, sub, set } => add.capacity()
+            .saturating_add(sub.capacity())
+            .saturating_add(set.capacity())
+            .saturating_mul(std::mem::size_of::<i32>()),
+        _ => 0,
+    }
+}
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct PermissionSnapshot {
@@ -24,6 +62,8 @@ pub(crate) struct PermissionSnapshot {
 pub(crate) struct ControlInboxSnapshot {
     pub reliable_depth: usize,
     pub max_reliable_depth: usize,
+    pub reliable_bytes: usize,
+    pub reliable_rejections: u64,
     pub coalesced_mouse_moves: u64,
     pub coalesced_display_switches: u64,
     pub discarded_pointer_updates: u64,
@@ -41,11 +81,16 @@ pub(crate) struct ControlInboxSnapshot {
 
 pub(crate) struct ControlInbox {
     shutdown: AtomicBool,
+    av1_unavailable: AtomicBool,
     phone_input_enabled: AtomicBool,
     phone_input_ready: Mutex<bool>,
     phone_input_epoch: AtomicU64,
     pub remote_clipboard: Arc<Mutex<crate::ClipboardSnapshot>>,
     pub file_clipboard: Arc<crate::file_clipboard::FileClipboard>,
+    /// Voice call state and its bounded audio queue (never part of the reliable control queue).
+    pub voice: crate::voice_call::VoiceCall,
+    /// Chat text the peer sent, waiting for the app to read it.
+    pub chat: crate::peer_chat::ChatInbox,
     permission_known: AtomicU32,
     permission_enabled: AtomicU32,
     state: Mutex<ControlInboxState>,
@@ -80,6 +125,9 @@ struct PendingMouseWheel2D {
 struct ControlInboxState {
     next_sequence: u64,
     reliable: VecDeque<SequencedControl>,
+    reliable_bytes: usize,
+    reliable_rejections: u64,
+    held: HashSet<HeldInput>,
     display_switch: Option<SequencedControl>,
     // Mouse movement is still latest-value-wins, but it retains the sequence
     // at which that latest coordinate was observed. A click must not overtake
@@ -111,6 +159,9 @@ impl Default for ControlInboxState {
         Self {
             next_sequence: 1,
             reliable: VecDeque::new(),
+            reliable_bytes: 0,
+            reliable_rejections: 0,
+            held: HashSet::new(),
             display_switch: None,
             mouse_move: None,
             refresh_pending: false,
@@ -143,7 +194,10 @@ impl Default for ControlInbox {
         Self {
             remote_clipboard,
             file_clipboard,
+            voice: crate::voice_call::VoiceCall::default(),
+            chat: crate::peer_chat::ChatInbox::default(),
             shutdown: AtomicBool::new(false),
+            av1_unavailable: AtomicBool::new(false),
             phone_input_enabled: AtomicBool::new(false),
             phone_input_ready: Mutex::new(true),
             phone_input_epoch: AtomicU64::new(0),
@@ -163,6 +217,57 @@ enum OrderedPending {
 }
 
 impl ControlInbox {
+    fn touch_release_slots(state: &ControlInboxState) -> usize {
+        if state.touch_active {
+            2
+        } else {
+            usize::from(state.touch_scale_end_pending && !state.touch_pan_end_enqueued)
+        }
+    }
+
+    fn pending_reliable_slots(state: &ControlInboxState) -> usize {
+        let touch = state.touch_update.as_ref().map_or(0, |pending| {
+            usize::from(pending.scale.is_some()) + usize::from(pending.pan.is_some())
+        });
+        touch + usize::from(state.mouse_wheel_2d.is_some())
+    }
+
+    fn reserve(
+        state: &mut ControlInboxState,
+        entries: usize,
+        bytes: usize,
+        reserved_releases_after: usize,
+    ) -> bool {
+        // Flushable slots already reserve their future FIFO entries. Up
+        // events consume the credits reserved by their corresponding downs.
+        let depth = state.reliable.len() + Self::pending_reliable_slots(state);
+        if depth.saturating_add(entries).saturating_add(reserved_releases_after) > MAX_RELIABLE_ITEMS
+            || state.reliable_bytes.saturating_add(bytes) > MAX_RELIABLE_BYTES
+        {
+            state.reliable_rejections += 1;
+            crate::set_last_error("RDERR|stage=control|code=control_queue_full|attempt=0|detail=control queue full");
+            return false;
+        }
+        true
+    }
+
+    fn reserve_message(state: &mut ControlInboxState, message: &ControlMsg, touch_after: usize) -> bool {
+        let mut held_after = state.held.len();
+        if let Some((input, pressed)) = held_change(message) {
+            match (state.held.contains(&input), pressed) {
+                (false, true) => held_after += 1,
+                (true, false) => held_after -= 1,
+                _ => {}
+            }
+        }
+        Self::reserve(state, 1, payload_capacity(message), held_after + touch_after)
+    }
+
+    fn reserve_pending_slot(state: &mut ControlInboxState, needs_slot: bool) -> bool {
+        let releases = state.held.len() + Self::touch_release_slots(state);
+        Self::reserve(state, usize::from(needs_slot), 0, releases)
+    }
+
     /// One admission lock for an entire key chord/tap. Never accept a DOWN prefix without its UP suffix.
     pub(crate) fn enqueue_key_events(&self, events: &[(u32, bool)]) -> bool {
         if self.shutdown.load(Ordering::Acquire) || events.is_empty() || events.len() > 32 { return false; }
@@ -170,9 +275,19 @@ impl ControlInbox {
         let phone_lease = self.phone_input_lease(&probe);
         if phone_lease.as_ref().is_some_and(|ready| !**ready) { return false; }
         let Ok(mut state) = self.state.lock() else { return false; };
+        if self.shutdown_requested() { return false; }
         let known = self.permission_known.load(Ordering::Acquire);
         let enabled = self.permission_enabled.load(Ordering::Acquire);
-        if known & PERMISSION_KEYBOARD != 0 && enabled & PERMISSION_KEYBOARD == 0 { return false; }
+        // A release is let through: the peer ignores it, but the modifier state kept here must not go on
+        // holding a key the user has let go.
+        if known & PERMISSION_KEYBOARD != 0 && enabled & PERMISSION_KEYBOARD == 0 &&
+            events.iter().any(|&(_, pressed)| pressed) { return false; }
+        let mut held_after = state.held.clone();
+        for &(scancode, pressed) in events {
+            record_held(&mut held_after, HeldInput::Key(scancode), pressed);
+        }
+        let releases = held_after.len() + Self::touch_release_slots(&state);
+        if !Self::reserve(&mut state, events.len(), 0, releases) { return false; }
         Self::flush_coalesced_pointer_updates_before_reliable(&mut state);
         for &(scancode, pressed) in events {
             let sequence = Self::next_sequence(&mut state);
@@ -195,10 +310,11 @@ impl ControlInbox {
         let Ok(mut state) = self.state.lock() else {
             return false;
         };
+        if self.shutdown_requested() { return false; }
         if let Some(permission) = required_permission(&message) {
             let known = self.permission_known.load(Ordering::Acquire);
             let enabled = self.permission_enabled.load(Ordering::Acquire);
-            if known & permission != 0 && enabled & permission == 0 {
+            if known & permission != 0 && enabled & permission == 0 && !is_key_release(&message) {
                 return false;
             }
         }
@@ -209,6 +325,8 @@ impl ControlInbox {
                 if x == 0 && y == 0 {
                     return false;
                 }
+                let needs_slot = state.mouse_wheel_2d.is_none();
+                if !Self::reserve_pending_slot(&mut state, needs_slot) { return false; }
                 Self::merge_mouse_wheel_2d(&mut state, sequence, x, y);
                 true
             }
@@ -255,6 +373,7 @@ impl ControlInbox {
                 // A new start begins a fresh remote touch stream. Any update
                 // retained from an abandoned stream must not cross this
                 // boundary.
+                if !Self::reserve_message(&mut state, &message, 2) { return false; }
                 state.touch_update = None;
                 state.touch_active = true;
                 state.touch_scale_end_pending = false;
@@ -266,6 +385,8 @@ impl ControlInbox {
                 if !state.touch_active || state.touch_scale_end_pending {
                     return false;
                 }
+                let needs_slot = state.touch_update.as_ref().is_none_or(|value| value.scale.is_none());
+                if !Self::reserve_pending_slot(&mut state, needs_slot) { return false; }
                 Self::merge_touch_scale(&mut state, sequence, scale);
                 true
             }
@@ -273,6 +394,7 @@ impl ControlInbox {
                 if !state.touch_active || state.touch_scale_end_pending {
                     return false;
                 }
+                if !Self::reserve_message(&mut state, &message, 1) { return false; }
                 Self::flush_coalesced_pointer_updates_before_reliable(&mut state);
                 // The accumulated update was flushed above, so this reliable
                 // end marker is necessarily sent after the latest deltas.
@@ -286,6 +408,8 @@ impl ControlInbox {
                 if !state.touch_active || state.touch_scale_end_pending {
                     return false;
                 }
+                let needs_slot = state.touch_update.as_ref().is_none_or(|value| value.pan.is_none());
+                if !Self::reserve_pending_slot(&mut state, needs_slot) { return false; }
                 Self::merge_touch_pan(&mut state, sequence, x, y);
                 true
             }
@@ -295,6 +419,7 @@ impl ControlInbox {
                 {
                     return false;
                 }
+                if !Self::reserve_message(&mut state, &message, 0) { return false; }
                 Self::flush_coalesced_pointer_updates_before_reliable(&mut state);
                 state.touch_active = false;
                 state.touch_scale_end_pending = true;
@@ -306,6 +431,8 @@ impl ControlInbox {
                 true
             }
             reliable => {
+                let touch = Self::touch_release_slots(&state);
+                if !Self::reserve_message(&mut state, &reliable, touch) { return false; }
                 Self::flush_coalesced_pointer_updates_before_reliable(&mut state);
                 Self::enqueue_reliable(&mut state, sequence, reliable);
                 true
@@ -336,6 +463,7 @@ impl ControlInbox {
                     let Some(queued) = state.reliable.pop_front() else {
                         break;
                     };
+                    state.reliable_bytes -= payload_capacity(&queued.message);
                     Self::on_reliable_sent(&mut state, &queued.message);
                     batch.push(queued.message);
                 }
@@ -408,7 +536,7 @@ impl ControlInbox {
         if !ready {
             self.phone_input_epoch.fetch_add(1, Ordering::AcqRel);
             let Ok(mut state) = self.state.lock() else { return false; };
-            Self::discard_permission_controls(&mut state, PERMISSION_KEYBOARD);
+            Self::discard_permission_controls(&mut state, PERMISSION_KEYBOARD, false);
         }
         true
     }
@@ -416,10 +544,20 @@ impl ControlInbox {
     pub(crate) fn request_shutdown(&self) {
         self.shutdown.store(true, Ordering::Release);
         self.file_clipboard.close();
+        self.voice.end_session();
     }
 
     pub(crate) fn shutdown_requested(&self) -> bool {
         self.shutdown.load(Ordering::Acquire)
+    }
+
+    /// A local decoder failure must be visible even when the input queue is full.
+    pub(crate) fn report_av1_unavailable(&self) -> bool {
+        !self.shutdown_requested() && !self.av1_unavailable.swap(true, Ordering::AcqRel)
+    }
+
+    pub(crate) fn av1_unavailable(&self) -> bool {
+        self.av1_unavailable.load(Ordering::Acquire)
     }
 
     /// Apply a permission update sent by the remote peer. Unknown permissions
@@ -449,7 +587,15 @@ impl ControlInbox {
         let Ok(mut state) = self.state.lock() else {
             return;
         };
-        Self::discard_permission_controls(&mut state, permission);
+        Self::discard_permission_controls(&mut state, permission, true);
+    }
+
+    /// True only for a permission the peer explicitly granted. Remote restart and input blocking act on the
+    /// peer's machine, so unlike ordinary input they are never sent on the optimistic "not told yet" state.
+    pub(crate) fn permission_explicitly_granted(&self, permission: u32) -> bool {
+        let snapshot = self.permission_snapshot();
+        permission != 0 && snapshot.known_mask & permission == permission &&
+            snapshot.enabled_mask & permission == permission
     }
 
     pub(crate) fn permission_snapshot(&self) -> PermissionSnapshot {
@@ -466,6 +612,8 @@ impl ControlInbox {
         ControlInboxSnapshot {
             reliable_depth: state.reliable.len(),
             max_reliable_depth: state.max_reliable_depth,
+            reliable_bytes: state.reliable_bytes,
+            reliable_rejections: state.reliable_rejections,
             coalesced_mouse_moves: state.coalesced_mouse_moves,
             coalesced_display_switches: state.coalesced_display_switches,
             discarded_pointer_updates: state.discarded_pointer_updates,
@@ -490,6 +638,10 @@ impl ControlInbox {
     }
 
     fn enqueue_reliable(state: &mut ControlInboxState, sequence: u64, message: ControlMsg) {
+        if let Some((input, pressed)) = held_change(&message) {
+            record_held(&mut state.held, input, pressed);
+        }
+        state.reliable_bytes += payload_capacity(&message);
         state
             .reliable
             .push_back(SequencedControl { sequence, message });
@@ -555,14 +707,17 @@ impl ControlInbox {
                 && !matches!(&queued.message, ControlMsg::MouseWheel2D { .. })
                 && !matches!(&queued.message, ControlMsg::MouseTrackpad { .. })
         });
+        state.reliable_bytes = state.reliable.iter().map(|item| payload_capacity(&item.message)).sum();
         state.discarded_pointer_updates +=
             previous_depth.saturating_sub(state.reliable.len()) as u64;
     }
 
-    fn discard_permission_controls(state: &mut ControlInboxState, permission: u32) {
+    fn discard_permission_controls(state: &mut ControlInboxState, permission: u32, keep_key_releases: bool) {
         state
             .reliable
-            .retain(|queued| required_permission(&queued.message) != Some(permission));
+            .retain(|queued| required_permission(&queued.message) != Some(permission)
+                || (keep_key_releases && is_key_release(&queued.message)));
+        state.reliable_bytes = state.reliable.iter().map(|item| payload_capacity(&item.message)).sum();
         if state
             .mouse_move
             .as_ref()
@@ -571,6 +726,13 @@ impl ControlInbox {
             state.mouse_move = None;
         }
         if permission == PERMISSION_KEYBOARD {
+            if keep_key_releases {
+                // Only key releases can still reach the local modifier tracker.
+                // Button releases are denied along with the queued button events.
+                state.held.retain(|input| matches!(input, HeldInput::Key(_)));
+            } else {
+                state.held.clear();
+            }
             state.touch_update = None;
             state.mouse_wheel_2d = None;
             state.touch_active = false;
@@ -719,6 +881,10 @@ impl ControlInbox {
     }
 }
 
+fn is_key_release(message: &ControlMsg) -> bool {
+    matches!(message, ControlMsg::KeyEvent { pressed: false, .. })
+}
+
 fn required_permission(message: &ControlMsg) -> Option<u32> {
     match message {
         ControlMsg::AndroidPhone { .. }
@@ -736,6 +902,8 @@ fn required_permission(message: &ControlMsg) -> Option<u32> {
         | ControlMsg::TouchPanEnd { .. } => Some(PERMISSION_KEYBOARD),
         ControlMsg::Clipboard { .. } | ControlMsg::ClipboardTracked { .. } => Some(PERMISSION_CLIPBOARD),
         ControlMsg::SendFile { .. } => Some(PERMISSION_FILE),
+        ControlMsg::RestartRemote => Some(PERMISSION_RESTART),
+        ControlMsg::ToggleBlockInput { .. } => Some(PERMISSION_BLOCK_INPUT),
         _ => None,
     }
 }
@@ -1241,6 +1409,53 @@ fn key_batch_accepts_one_ordered_transaction_and_rejects_without_prefix() {
 }
 
 #[test]
+fn a_key_release_still_reaches_the_modifier_state_after_the_keyboard_permission_is_withdrawn() {
+    let inbox = ControlInbox::default();
+    assert!(inbox.enqueue_key_events(&[(2072, true)]));
+    assert_eq!(inbox.take_batch(64).len(), 1);
+    assert!(inbox.enqueue_key_events(&[(2047, false), (2014, true)]));
+    inbox.update_permission(PERMISSION_KEYBOARD, false);
+    assert!(inbox.enqueue_key_events(&[(2072, false)]));
+    assert!(inbox.enqueue(ControlMsg::KeyEvent { scancode: 2045, pressed: false }));
+    assert!(!inbox.enqueue_key_events(&[(2072, true), (2072, false)]));
+    assert!(!inbox.enqueue(ControlMsg::KeyEvent { scancode: 2045, pressed: true }));
+    assert!(matches!(inbox.take_batch(64).as_slice(), [
+        ControlMsg::KeyEvent { scancode: 2047, pressed: false },
+        ControlMsg::KeyEvent { scancode: 2072, pressed: false },
+        ControlMsg::KeyEvent { scancode: 2045, pressed: false }
+    ]));
+}
+
+#[test]
+fn keyboard_permission_revocation_reclaims_button_release_slots() {
+    let inbox = ControlInbox::default();
+    let button_event = |button, pressed| ControlMsg::MouseEvent { x: 1, y: 2, button, pressed };
+    assert!(inbox.enqueue(ControlMsg::KeyEvent { scancode: 2072, pressed: true }));
+    assert_eq!(inbox.take_batch(1).len(), 1);
+    assert!(inbox.enqueue(button_event(0, true)));
+    assert_eq!(inbox.snapshot().reliable_depth, 1);
+
+    inbox.update_permission(PERMISSION_KEYBOARD, false);
+    assert!(inbox.take_batch(1).is_empty());
+    assert!(!inbox.enqueue(button_event(0, false)));
+    {
+        let state = inbox.state.lock().unwrap();
+        assert!(state.held.contains(&HeldInput::Key(2072)));
+        assert!(!state.held.contains(&HeldInput::Button(0)));
+    }
+    assert!(inbox.enqueue(ControlMsg::KeyEvent { scancode: 2072, pressed: false }));
+    assert_eq!(inbox.take_batch(1).len(), 1);
+
+    inbox.update_permission(PERMISSION_KEYBOARD, true);
+    for _ in 0..MAX_RELIABLE_ITEMS - 2 {
+        assert!(inbox.enqueue(ControlMsg::SetLockState { flags: 0 }));
+    }
+    assert!(inbox.enqueue(button_event(1, true)));
+    assert!(inbox.enqueue(button_event(1, false)));
+    assert_eq!(inbox.snapshot().reliable_depth, MAX_RELIABLE_ITEMS);
+}
+
+#[test]
 fn key_batches_do_not_interleave_during_concurrent_admission() {
     let inbox = Arc::new(ControlInbox::default());
     let mut writers = Vec::new();
@@ -1260,4 +1475,44 @@ fn key_batches_do_not_interleave_during_concurrent_admission() {
             _ => panic!("key batch interleaved"),
         }
     }
+}
+
+#[test]
+fn saturated_queue_preserves_owed_key_button_and_touch_releases_in_order() {
+    let inbox = ControlInbox::default();
+    assert!(inbox.enqueue(ControlMsg::KeyEvent { scancode: 1, pressed: true }));
+    assert!(inbox.enqueue(ControlMsg::MouseEvent { x: 1, y: 2, button: 0, pressed: true }));
+    assert!(inbox.enqueue(ControlMsg::TouchPanStart { x: 1, y: 2 }));
+    assert!(inbox.enqueue(ControlMsg::TouchPanUpdate { x: 3, y: 4 }));
+    for n in 0..2000 {
+        let _ = inbox.enqueue(ControlMsg::SetLockState { flags: n });
+    }
+    assert!(!inbox.enqueue_key_events(&[(7, true), (7, false)]));
+    assert!(inbox.enqueue(ControlMsg::KeyEvent { scancode: 1, pressed: false }));
+    assert!(inbox.enqueue(ControlMsg::MouseEvent { x: 1, y: 2, button: 0, pressed: false }));
+    assert!(inbox.enqueue(ControlMsg::TouchScale { scale: 0 }));
+    assert!(inbox.enqueue(ControlMsg::TouchPanEnd { x: 3, y: 4 }));
+    let snapshot = inbox.snapshot();
+    assert_eq!(snapshot.reliable_depth, MAX_RELIABLE_ITEMS);
+    assert!(snapshot.reliable_rejections > 0);
+    let drained = inbox.take_batch(MAX_RELIABLE_ITEMS);
+    assert!(matches!(drained.last(), Some(ControlMsg::TouchPanEnd { .. })));
+    assert!(drained.iter().any(|msg| matches!(msg, ControlMsg::KeyEvent { scancode: 1, pressed: false })));
+    assert!(!drained.iter().any(|msg| matches!(msg, ControlMsg::KeyEvent { scancode: 7, .. })));
+}
+
+#[test]
+fn queue_counts_payload_capacity_and_charges_nothing_after_dequeue() {
+    let inbox = ControlInbox::default();
+    let content = vec![1; MAX_RELIABLE_BYTES];
+    assert!(inbox.enqueue(ControlMsg::Clipboard { content }));
+    assert!(!inbox.enqueue(ControlMsg::Text { text: String::from("more") }));
+    assert!(!inbox.enqueue(ControlMsg::SendFile {
+        remote_path: String::from("host-file"),
+        data: vec![0; MAX_RELIABLE_BYTES],
+    }));
+    assert_eq!(inbox.snapshot().reliable_bytes, MAX_RELIABLE_BYTES);
+    assert_eq!(inbox.take_batch(1).len(), 1);
+    assert_eq!(inbox.snapshot().reliable_bytes, 0);
+    assert!(inbox.enqueue(ControlMsg::Text { text: String::from("more") }));
 }

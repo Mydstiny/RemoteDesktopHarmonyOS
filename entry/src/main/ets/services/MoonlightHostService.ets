@@ -12,6 +12,7 @@ import {
   MoonlightAppCacheService
 } from './MoonlightAppCacheService';
 import { CloudStore } from './CloudStore';
+import { MoonlightHostLocalView } from './MoonlightLocalViewService';
 import { moonlightOwnerScopeFingerprint } from './MoonlightRuntimeSupport';
 import {
   MoonlightRuntimeOwnerAdmissionPort,
@@ -20,20 +21,27 @@ import {
 import {
   DiagnosticNetworkFacts,
   DiagnosticOutcome,
+  DiagnosticRuntimeFacts,
   diagnosticNetworkFactsForCandidates,
-  emptyDiagnosticNetworkFacts
+  emptyDiagnosticNetworkFacts,
+  emptyDiagnosticRuntimeFacts
 } from './DiagnosticCapturePolicy';
+import {
+  DiagnosticMoonlightPairFacts,
+  moonlightPairFailureText,
+  moonlightPairDiagnosticFact
+} from './MoonlightPairDiagnosticFacts';
 import { recordDiagnosticEvent } from './DiagnosticCaptureRuntime';
 
 export type MoonlightNativeOperation =
   'pair' | 'catalog' | 'asset' | 'launch' | 'resume' | 'quit' | 'unpair' |
-  'delete_identity';
+  'delete_identity' | 'serverinfo';
 export type MoonlightNativeCode =
   'ok' | 'invalid_argument' | 'busy' | 'runtime_proof_required' | 'unavailable' |
   'unpaired' | 'app_not_found' | 'invalid_catalog' | 'resume_required' |
   'host_busy' | 'confirmation_required' | 'action_rejected' | 'outcome_unknown' |
   'cancelled' | 'stale' | 'deadline_exceeded' | 'transport_failure' |
-  'protocol_failure' | 'repair_required' | 'shutting_down';
+  'protocol_failure' | 'repair_required' | 'shutting_down' | 'codec_unavailable';
 export type MoonlightNativeTruth = 'not_attempted' | 'confirmed' | 'failed' | 'unknown';
 export type MoonlightNativeTerminalStage = 'complete' | 'failed' | 'cancelled';
 
@@ -56,6 +64,7 @@ export interface MoonlightNativeEndpoint {
   httpsPort?: number;
   pinnedTrustAvailable?: boolean;
   allowHttpPairingCandidate?: boolean;
+  /** 虚拟组网 (backend W12): native relays the host's ports through this network on a loopback alias. */
 }
 
 export interface MoonlightNativeLaunchConfiguration {
@@ -99,6 +108,10 @@ export interface MoonlightNativeApp {
   hdrSupported?: boolean;
 }
 
+export type MoonlightLaunchApproval = (app: MoonlightNativeApp) => Promise<(() => boolean) | null>;
+export type MoonlightControlDispatch = (send: () => Promise<MoonlightHostServiceResult>,
+  current: () => boolean) => Promise<MoonlightHostServiceResult | null>;
+
 export interface MoonlightNativeDiagnostic {
   stage: string;
   code: string;
@@ -121,6 +134,7 @@ export interface MoonlightNativeResult {
   observedAtMs: number;
   idempotent: boolean;
   mutationMayHaveBeenSent: boolean;
+  supportedVideoCodecMask?: number;
   identityExistingCount: number;
   identityDeletedCount: number;
   identityRemainingCount: number;
@@ -354,7 +368,45 @@ function diagnosticMoonlightHostCode(code: MoonlightHostServiceCode): number {
     case 'cache_failed': return 21;
     case 'disposed': return 22;
     case 'lifecycle_closed': return 23;
+    case 'codec_unavailable': return 24;
   }
+}
+
+/** Collects the pair stage/error evidence native reports as fixed diagnostic rows. */
+export function moonlightPairDiagnosticFacts(
+  diagnostics: MoonlightNativeDiagnostic[]): DiagnosticMoonlightPairFacts {
+  const row = (stage: string): MoonlightNativeDiagnostic | undefined =>
+    diagnostics.find((item: MoonlightNativeDiagnostic): boolean => item.stage === stage);
+  const token = (stage: string): string => {
+    const found: MoonlightNativeDiagnostic | undefined = row(stage);
+    return found === undefined ? '' : found.code;
+  };
+  // Without a pairing row the serverinfo preflight is what stopped the attempt.
+  const pairing: MoonlightNativeDiagnostic | undefined = row('pairing');
+  const status: MoonlightNativeDiagnostic | undefined =
+    pairing === undefined ? row('serverinfo') : pairing;
+  return moonlightPairDiagnosticFact(token('serverinfo'), token('pairing_stage'),
+    token('pairing_code'), token('pairing'), token('pairing_transport'), token('pairing_send'),
+    token('pairing_port'), token('pairing_cleanup'),
+    status === undefined ? 0 : status.httpStatus, status === undefined ? 0 : status.xmlStatus,
+    status === undefined ? 0 : status.transportAttempts);
+}
+
+export function moonlightPairFailureMessage(result: MoonlightHostServiceResult): string {
+  const nativeResult: MoonlightNativeResult | null = result.nativeResult;
+  return moonlightPairFailureText(result.code, moonlightPairDiagnosticFacts(
+    nativeResult !== null && Array.isArray(nativeResult.diagnostics) ?
+      nativeResult.diagnostics : []));
+}
+
+function diagnosticMoonlightHostRuntime(
+  nativeResult: MoonlightNativeResult): DiagnosticRuntimeFacts | undefined {
+  if (nativeResult.operation !== 'pair' || !Array.isArray(nativeResult.diagnostics)) {
+    return undefined;
+  }
+  const runtime: DiagnosticRuntimeFacts = emptyDiagnosticRuntimeFacts();
+  runtime.moonlightPair = moonlightPairDiagnosticFacts(nativeResult.diagnostics);
+  return runtime;
 }
 
 function serviceResult(code: MoonlightHostServiceCode,
@@ -362,14 +414,15 @@ function serviceResult(code: MoonlightHostServiceCode,
   nativeResult: MoonlightNativeResult | null = null,
   cacheCode: MoonlightAppCacheCode | '' = '',
   visibleApps: MoonlightAppCacheEntry[] = [],
-  network: DiagnosticNetworkFacts = emptyDiagnosticNetworkFacts()): MoonlightHostServiceResult {
+  network: DiagnosticNetworkFacts = emptyDiagnosticNetworkFacts(),
+  durationMs: number = 0): MoonlightHostServiceResult {
   if (nativeResult !== null) {
     recordDiagnosticEvent('connection.moonlight',
       diagnosticMoonlightHostEvent(nativeResult.operation),
       diagnosticMoonlightHostOutcome(code), key.requestId, key.generation,
-      diagnosticMoonlightHostCode(code), 0,
+      diagnosticMoonlightHostCode(code), durationMs,
       nativeResult.partialAppCount > 0 ? nativeResult.partialAppCount : 0,
-      0, undefined, network);
+      0, diagnosticMoonlightHostRuntime(nativeResult), network);
   }
   return {
     ok: code === 'ok',
@@ -423,6 +476,11 @@ function hostContextShapeValid(context: MoonlightHostContext): boolean {
     context.endpoint !== null;
 }
 
+function safeSupportedVideoCodecs(mask: number | undefined): boolean {
+  return mask !== undefined && Number.isSafeInteger(mask) &&
+    mask >= 0 && mask <= 0x10101 && (mask & ~0x10101) === 0;
+}
+
 function nativeResultShapeMatches(result: MoonlightNativeResult,
   request: MoonlightNativeRequest): boolean {
   return result !== undefined && result !== null &&
@@ -430,9 +488,18 @@ function nativeResultShapeMatches(result: MoonlightNativeResult,
     result.operation === request.operation && keysEqual(result.key, request.key) &&
     Number.isSafeInteger(result.partialAppCount) && result.partialAppCount >= 0 &&
     Number.isSafeInteger(result.observedAtMs) && result.observedAtMs >= 0 &&
+    (result.code !== 'codec_unavailable' ||
+      ((!result.mutationMayHaveBeenSent && result.actionTruth === 'not_attempted') &&
+        (request.operation === 'launch' || request.operation === 'resume') &&
+        safeSupportedVideoCodecs(result.supportedVideoCodecMask))) &&
     result.identityExistingCount === 0 &&
     result.identityDeletedCount === 0 &&
     result.identityRemainingCount === 0;
+}
+
+function completeNativeCatalog(result: MoonlightNativeResult): boolean {
+  return result.operation === 'catalog' && result.code === 'ok' && result.terminalStage === 'complete' &&
+    result.preflightTruth === 'confirmed' && result.partialAppCount === 0 && Array.isArray(result.apps);
 }
 
 class MoonlightNapiPort implements MoonlightNativePort {
@@ -470,6 +537,8 @@ export class MoonlightHostService {
   private readonly ownerAdmission: MoonlightRuntimeOwnerAdmissionPort | null;
   private readonly pending: Map<string, PendingRequest> = new Map<string, PendingRequest>();
   private readonly disposedOwners: Set<number> = new Set<number>();
+  private readonly verifiedCatalogs: WeakMap<MoonlightHostServiceResult, MoonlightHostContext> =
+    new WeakMap<MoonlightHostServiceResult, MoonlightHostContext>();
   private nextRequestId: number = 1;
   private staleCompletionCount: number = 0;
   private staleEventCount: number = 0;
@@ -511,11 +580,38 @@ export class MoonlightHostService {
     return this.execute(context, this.baseRequest('catalog', context), undefined, true);
   }
 
-  /** Runtime probe variant: returns the native catalog without touching any
-   * app-cache or synchronization table. The local-only Moonlight add flow
-   * uses this until catalog persistence is explicitly enabled. */
+  /** The host add flow can show an authenticated directory before deciding to save the host. */
   async catalogRuntime(context: MoonlightHostContext): Promise<MoonlightHostServiceResult> {
-    return this.execute(context, this.baseRequest('catalog', context));
+    const acquired = await this.execute(context, this.baseRequest('catalog', context));
+    if (acquired.ok && acquired.nativeResult !== null && completeNativeCatalog(acquired.nativeResult) &&
+        context.endpoint.pinnedTrustAvailable === true && context.pinnedCertificateSha256 !== undefined &&
+        /^[0-9a-f]{64}$/.test(context.pinnedCertificateSha256)) {
+      this.verifiedCatalogs.set(acquired, context);
+    }
+    return acquired;
+  }
+
+  /** Publishes the exact directory already obtained by this wizard to the durable host's local cache. */
+  persistRuntimeCatalog(acquired: MoonlightHostServiceResult, saved: MoonlightHostLocalView): boolean {
+    const source = this.verifiedCatalogs.get(acquired);
+    const nativeResult = acquired.nativeResult;
+    if (source === undefined || this.disposedOwners.has(source.ownerToken) ||
+        nativeResult === null || !completeNativeCatalog(nativeResult) || !keysEqual(nativeResult.key, acquired.key) ||
+        nativeResult.key.ownerToken !== source.ownerToken || nativeResult.key.generation !== source.generation ||
+        !saved.ok || !saved.paired || saved.host === null || saved.host.serverUuid !== source.serverUuid ||
+        saved.serverCertificateSha256 !== source.pinnedCertificateSha256 ||
+        !accountSessionLeaseEquals(saved.lease, source.lease) || !this.contextCurrent(source, source.lease)) {
+      return false;
+    }
+    const context: MoonlightHostContext = {
+      lease: source.lease, ownerScopeFingerprint: source.ownerScopeFingerprint, ownerToken: source.ownerToken,
+      generation: source.generation, hostId: source.hostId, serverUuid: source.serverUuid, localHostId: saved.host.id,
+      installationId: source.installationId, pinnedCertificateSha256: source.pinnedCertificateSha256,
+      endpoint: source.endpoint, timeoutMs: source.timeoutMs
+    };
+    if (!this.commitCatalog(context, source.lease, nativeResult, emptyDiagnosticNetworkFacts()).ok) { return false; }
+    this.verifiedCatalogs.delete(acquired);
+    return true;
   }
 
   async asset(context: MoonlightHostContext, appId: number,
@@ -527,13 +623,15 @@ export class MoonlightHostService {
   }
 
   async launch(context: MoonlightHostContext, appId: number,
-    configuration: MoonlightNativeLaunchConfiguration): Promise<MoonlightHostServiceResult> {
-    return this.launchOrResume('launch', context, appId, configuration);
+    configuration: MoonlightNativeLaunchConfiguration, isCurrent: () => boolean = (): boolean => true,
+    authorizeApp?: MoonlightLaunchApproval, dispatch?: MoonlightControlDispatch): Promise<MoonlightHostServiceResult> {
+    return this.launchOrResume('launch', context, appId, configuration, isCurrent, authorizeApp, dispatch);
   }
 
   async resume(context: MoonlightHostContext, appId: number,
-    configuration: MoonlightNativeLaunchConfiguration): Promise<MoonlightHostServiceResult> {
-    return this.launchOrResume('resume', context, appId, configuration);
+    configuration: MoonlightNativeLaunchConfiguration, isCurrent: () => boolean = (): boolean => true,
+    authorizeApp?: MoonlightLaunchApproval, dispatch?: MoonlightControlDispatch): Promise<MoonlightHostServiceResult> {
+    return this.launchOrResume('resume', context, appId, configuration, isCurrent, authorizeApp, dispatch);
   }
 
   async quit(context: MoonlightHostContext, expectedCurrentAppId: number,
@@ -617,24 +715,44 @@ export class MoonlightHostService {
   staleEvents(): number { return this.staleEventCount; }
 
   private async launchOrResume(operation: 'launch' | 'resume',
-    context: MoonlightHostContext, appId: number,
-    configuration: MoonlightNativeLaunchConfiguration): Promise<MoonlightHostServiceResult> {
+    context: MoonlightHostContext, appId: number, configuration: MoonlightNativeLaunchConfiguration,
+    isCurrent: () => boolean, authorizeApp?: MoonlightLaunchApproval, dispatch?: MoonlightControlDispatch):
+    Promise<MoonlightHostServiceResult> {
     if (configuration === undefined || configuration === null) {
       return serviceResult('invalid_context');
     }
+    const authorized = (): boolean => {
+      try { return isCurrent(); } catch (_error) { return false; }
+    };
+    if (!authorized()) { return serviceResult('stale'); }
     // Native Host Control deliberately launches only from an authenticated
     // catalog snapshot owned by this exact lifecycle fence. Refresh it here so
     // a valid locally cached catalog remains launchable after process/page
     // recreation and cannot authorize an app removed from the host.
-    const catalogRequest: MoonlightNativeRequest = this.baseRequest('catalog', context);
-    const catalogResult: MoonlightHostServiceResult =
-      await this.execute(context, catalogRequest);
+    const readCatalog = (): Promise<MoonlightHostServiceResult> => this.execute(context, this.baseRequest('catalog', context));
+    const catalogResult = dispatch === undefined ? await readCatalog() : await dispatch(readCatalog, authorized);
+    if (catalogResult === null) { return serviceResult('stale'); }
     if (!catalogResult.ok) { return catalogResult; }
-    const request: MoonlightNativeRequest = this.baseRequest(operation, context);
-    request.appId = appId;
-    request.catalogGeneration = context.generation;
-    request.launchConfiguration = configuration;
-    return this.execute(context, request);
+    if (!authorized()) { return serviceResult('stale', catalogResult.key, catalogResult.nativeResult); }
+    let grant: (() => boolean) | null = null;
+    if (authorizeApp !== undefined) {
+      const app = catalogResult.nativeResult?.apps.find((item: MoonlightNativeApp): boolean => item.id === appId);
+      if (app === undefined) { return serviceResult('app_not_found', catalogResult.key, catalogResult.nativeResult); }
+      grant = await authorizeApp(app);
+      if (grant === null) { return serviceResult('stale', catalogResult.key, catalogResult.nativeResult); }
+    }
+    const send = (): Promise<MoonlightHostServiceResult> => {
+      if (!authorized() || (grant !== null && !grant())) {
+        return Promise.resolve(serviceResult('stale', catalogResult.key, catalogResult.nativeResult));
+      }
+      const request: MoonlightNativeRequest = this.baseRequest(operation, context);
+      request.appId = appId;
+      request.catalogGeneration = context.generation;
+      request.launchConfiguration = configuration;
+      return this.execute(context, request);
+    };
+    if (dispatch === undefined) { return await send(); }
+    return await dispatch(send, authorized) ?? serviceResult('stale', catalogResult.key, catalogResult.nativeResult);
   }
 
   private baseRequest(operation: MoonlightNativeOperation,
@@ -726,6 +844,7 @@ export class MoonlightHostService {
       diagnosticMoonlightRequestNetwork(request);
     const identity: string = this.requestIdentity(request.key);
     this.pending.set(identity, { key: request.key, lease: captured });
+    const startedAtMs: number = Date.now();
     let nativePromise: Promise<MoonlightNativeResult>;
     try {
       nativePromise = this.native.requestAsync(request);
@@ -762,7 +881,7 @@ export class MoonlightHostService {
       return this.commitCatalog(context, captured, nativeResult, diagnosticNetwork);
     }
     return serviceResult(nativeResult.code, request.key, nativeResult,
-      '', [], diagnosticNetwork);
+      '', [], diagnosticNetwork, Math.max(0, Date.now() - startedAtMs));
   }
 
   private finishOwnerRequest(ownerToken: number, lease: AccountSessionLease): void {
@@ -773,9 +892,7 @@ export class MoonlightHostService {
   private commitCatalog(context: MoonlightHostContext, captured: AccountSessionLease,
     nativeResult: MoonlightNativeResult,
     diagnosticNetwork: DiagnosticNetworkFacts): MoonlightHostServiceResult {
-    if (nativeResult.terminalStage !== 'complete' ||
-        nativeResult.preflightTruth !== 'confirmed' ||
-        nativeResult.partialAppCount !== 0) {
+    if (!completeNativeCatalog(nativeResult)) {
       return serviceResult('invalid_catalog', nativeResult.key, nativeResult,
         '', [], diagnosticNetwork);
     }

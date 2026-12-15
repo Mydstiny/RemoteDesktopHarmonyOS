@@ -2,6 +2,7 @@ import { common } from '@kit.AbilityKit';
 import { notificationManager } from '@kit.NotificationKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { sshDiagnosticErrorCode } from '../observability/SshDiagnosticPolicy';
+import { t } from '../../i18n/I18nService';
 
 const TAG: string = 'SshNotification';
 const DOMAIN: number = 0x0016;
@@ -60,15 +61,15 @@ export function buildSshBackgroundNotificationContent(runningCount: number,
   const limited: number = Number.isFinite(limitedCount)
     ? Math.max(0, Math.floor(limitedCount)) : 0;
   const title: string = limited > 0 && running === 0
-    ? 'SSH 后台受限' : 'SSH 后台连接';
+    ? t('ssh.sshnotificationservice.7028ed', undefined, 'SSH 后台受限') : t('ssh.sshnotificationservice.ab5f97', undefined, 'SSH 后台连接');
   if (running === 0) {
-    return { title, text: '后台受限，未保持持续连接' };
+    return { title, text: t('ssh.sshnotificationservice.f3a896', undefined, '后台受限，未保持持续连接') };
   }
   const limitedText: string = limited > 0
-    ? '，' + limited.toString() + ' 个后台受限' : '';
+    ? t('common.punct.comma_sep', undefined, '，') + limited.toString() + t('ssh.sshnotificationservice.54b05a', undefined, ' 个后台受限') : '';
   return {
     title,
-    text: '保持 ' + running.toString() + ' 个 SSH 连接' + limitedText
+    text: t('ssh.sshnotificationservice.d98d46', undefined, '保持 ') + running.toString() + t('ssh.sshnotificationservice.03b0d1', undefined, ' 个 SSH 连接') + limitedText
   };
 }
 
@@ -84,11 +85,11 @@ export function sshCompletionNotificationAllowed(info: SshCommandCompletionInfoV
 
 export function buildSshCompletionNotificationText(info: SshCommandCompletionInfoV1): string {
   const duration: number = Math.max(0, Math.floor(info.durationMs / 1000));
-  const durationText: string = duration > 0 ? ' · ' + duration.toString() + ' 秒' : '';
-  if (info.exitCode === null) { return '命令已结束' + durationText; }
+  const durationText: string = duration > 0 ? ' · ' + duration.toString() + t('ssh.sshconnectionpreflightsheet.d9ad50', undefined, ' 秒') : '';
+  if (info.exitCode === null) { return t('ssh.sshnotificationservice.5846e4', undefined, '命令已结束') + durationText; }
   return info.exitCode === 0
-    ? '命令完成 · 成功' + durationText
-    : '命令完成 · 退出码 ' + Math.floor(info.exitCode).toString() + durationText;
+    ? t('ssh.sshnotificationservice.385cc5', undefined, '命令完成 · 成功') + durationText
+    : t('ssh.sshnotificationservice.718769', undefined, '命令完成 · 退出码 ') + Math.floor(info.exitCode).toString() + durationText;
 }
 
 /**

@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <fstream>
 #include <iterator>
+#include <regex>
 #include <string>
 #include <unordered_set>
 #include <vector>
@@ -214,29 +215,58 @@ RDP_TEST_CASE(ssh_production_call_surface_fences_handshake_and_kbi) {
 
 RDP_TEST_CASE(ssh_production_call_surface_fences_window_adjust_reads) {
     const std::string code = stripCommentsAndLiterals(readProductionAdapter());
-    std::vector<std::size_t> reads =
-        callPositions(code, "libssh2_channel_read(");
-    const auto stderrReads =
-        callPositions(code, "libssh2_channel_read_stderr(");
-    reads.insert(reads.end(), stderrReads.begin(), stderrReads.end());
-    RDP_ASSERT(reads.size() == 7);
-    RDP_ASSERT(std::all_of(reads.begin(), reads.end(), [&](std::size_t position) {
-        return nearbyBefore(
-            code, position, 700,
-            {"admitConnectedRouteRead(", "admitRouteWrite("});
-    }));
+    struct ReadContract {
+        const char* method;
+        const char* operation;
+        const char* gate;
+        const char* capturedRoute = nullptr;
+        bool seen = false;
+    };
+    std::vector<ReadContract> contracts{
+        {"pumpLocalForwardConnectionLocked", "libssh2_channel_read", "admitConnectedRouteRead"},
+        {"sshJumpRelayLoop", "libssh2_channel_read", "admitRouteWrite", "connectNetworkSnapshot_"},
+        {"drainShellOutputOnReactor", "libssh2_channel_read", "admitConnectedRouteRead"},
+        {"executeChannelRequest", "libssh2_channel_read", "admitRouteWrite", "routeSnapshot"},
+        {"executeChannelRequest", "libssh2_channel_read_stderr", "admitRouteWrite", "routeSnapshot"},
+        {"readData", "libssh2_channel_read", "admitConnectedRouteRead"},
+        {"readerLoop", "libssh2_channel_read", "admitConnectedRouteRead"},
+        // Opt-in agent forwarding (613205dd6b) reads its channels on the reactor under the same gate.
+        {"serviceAgentForwardingOnReactor", "libssh2_channel_read", "admitConnectedRouteRead"},
+        {"pumpHeldTransportLocked", "libssh2_channel_read_stderr", "admitConnectedRouteRead"},
+        // Listings are read by the bounded scanner (8f182393bb); streamed SFTP reads have their own loop (5309b23b23).
+        {"listRemoteDirBounded", "libssh2_sftp_readdir_ex", "admitConnectedRouteWrite"},
+        {"readSftpStreamLocked", "libssh2_sftp_read", "admitConnectedRouteWrite"},
+        {"readRemoteFile", "libssh2_sftp_read", "admitConnectedRouteWrite"},
+        {"readRemoteFileChunk", "libssh2_sftp_read", "admitConnectedRouteWrite"},
+    };
+    const std::regex readCall(
+        R"(\b(libssh2_(?:channel_(?:read(?:_stderr|_ex)?|receive_window_adjust(?:2)?)|sftp_(?:read|readdir(?:_ex)?)))\s*\()");
+    for (auto read = std::sregex_iterator(code.begin(), code.end(), readCall);
+         read != std::sregex_iterator{}; ++read) {
+        const auto position = static_cast<std::size_t>(read->position(1));
+        const auto method = enclosingAdapterMethod(code, position);
+        const auto operation = (*read)[1].str();
+        const auto contract = std::find_if(contracts.begin(), contracts.end(), [&](const ReadContract& entry) {
+            return method == entry.method && operation == entry.operation;
+        });
+        RDP_ASSERT(contract != contracts.end() && !contract->seen);
 
-    std::vector<std::size_t> sftpReads =
-        callPositions(code, "libssh2_sftp_read(");
-    const auto directoryReads =
-        callPositions(code, "libssh2_sftp_readdir_ex(");
-    sftpReads.insert(sftpReads.end(), directoryReads.begin(), directoryReads.end());
-    RDP_ASSERT(sftpReads.size() == 3);
-    RDP_ASSERT(std::all_of(
-        sftpReads.begin(), sftpReads.end(), [&](std::size_t position) {
-            return nearbyBefore(
-                code, position, 500, {"admitConnectedRouteWrite("});
-        }));
+        // Match the read's own guarded lambda. A gate in a nearby branch can
+        // belong to another operation and cannot establish route admission.
+        std::string gate = std::string(R"(\bif\s*\(\s*!\s*)") + contract->gate + R"(\s*\(\s*)";
+        if (contract->capturedRoute != nullptr) {
+            gate += std::string(contract->capturedRoute) + R"(\s*,\s*)";
+        }
+        gate += R"(\[\s*&\s*\]\s*\(\s*\)\s*\{\s*\w+\s*=\s*$)";
+        constexpr std::size_t prefixLimit = 200U;
+        const auto prefixStart = position > prefixLimit ? position - prefixLimit : 0U;
+        const auto prefix = code.substr(prefixStart, position - prefixStart);
+        RDP_ASSERT(std::regex_search(prefix, std::regex(gate)));
+        contract->seen = true;
+    }
+    RDP_ASSERT(std::all_of(contracts.begin(), contracts.end(), [](const ReadContract& entry) {
+        return entry.seen;
+    }));
 }
 
 RDP_TEST_CASE(ssh_production_call_surface_routes_teardown_through_retirement) {
@@ -273,7 +303,12 @@ RDP_TEST_CASE(ssh_production_call_surface_routes_teardown_through_retirement) {
         }));
 
     const auto channelFrees = callPositions(code, "libssh2_channel_free(");
-    RDP_ASSERT(channelFrees.size() == 7);
+    // Two of them free agent-forwarding channels in teardownAgentForwardingLocked (613205dd6b).
+    RDP_ASSERT(channelFrees.size() == 9);
+    RDP_ASSERT(std::count_if(
+        channelFrees.begin(), channelFrees.end(), [&](std::size_t position) {
+            return enclosingAdapterMethod(code, position) == "teardownAgentForwardingLocked";
+        }) == 2);
     RDP_ASSERT(std::all_of(
         channelFrees.begin(), channelFrees.end(), [&](std::size_t position) {
             return nearbyBefore(

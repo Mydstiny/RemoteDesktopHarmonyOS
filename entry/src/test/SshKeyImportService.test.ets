@@ -4,7 +4,10 @@ import { describe, it, expect } from '@ohos/hypium';
 import {
   normalizeSshPrivateKeyText,
   sshKeyFileName,
-  buildSshKeyFromInspection
+  buildSshKeyFromInspection,
+  isOpenSshPrivateKeyText,
+  sshPrivateKeyNeedsExportConversion,
+  sshPrivateKeyExportFileName
 } from '../main/ets/services/SshKeyImportService';
 import { SshKeyType } from '../main/ets/model/SshKey';
 import { SshPrivateKeyInfo } from '../main/ets/types/rdpnapi';
@@ -54,6 +57,29 @@ export default function sshKeyImportServiceTest() {
       expect(key.privateKeyEncrypted).assertTrue();
       expect(key.publicKey).assertEqual('');
       expect(key.fingerprint).assertEqual('');
+    });
+  });
+
+  describe('SshKeyImportService_Export', () => {
+    const openssh: string = '-----BEGIN ' + 'OPENSSH PRIVATE KEY-----\nb3BlbnNzaA==\n-----END ' + 'OPENSSH PRIVATE KEY-----';
+    const pkcs8: string = '-----BEGIN ' + 'PRIVATE KEY-----\nMC4=\n-----END ' + 'PRIVATE KEY-----';
+
+    it('openssh_marker_should_be_detected', 0, () => {
+      expect(isOpenSshPrivateKeyText(openssh)).assertTrue();
+      expect(isOpenSshPrivateKeyText(pkcs8)).assertFalse();
+    });
+
+    it('only_unencrypted_legacy_keys_should_convert_on_export', 0, () => {
+      expect(sshPrivateKeyNeedsExportConversion(pkcs8, false)).assertTrue();
+      expect(sshPrivateKeyNeedsExportConversion(pkcs8, true)).assertFalse();
+      expect(sshPrivateKeyNeedsExportConversion(openssh, false)).assertFalse();
+      expect(sshPrivateKeyNeedsExportConversion('', false)).assertFalse();
+    });
+
+    it('export_file_name_should_follow_format', 0, () => {
+      expect(sshPrivateKeyExportFileName('id ed25519', openssh)).assertEqual('id_ed25519');
+      expect(sshPrivateKeyExportFileName('server-key', pkcs8)).assertEqual('server-key.pem');
+      expect(sshPrivateKeyExportFileName('', openssh)).assertEqual('ssh_private_key');
     });
   });
 }

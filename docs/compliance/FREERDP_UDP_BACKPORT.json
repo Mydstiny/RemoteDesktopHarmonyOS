@@ -1,0 +1,31 @@
+{
+  "schema": 2,
+  "upstreamRepository": "https://github.com/FreeRDP/FreeRDP",
+  "upstreamTag": "3.33.0",
+  "publicBase": "5a10d7b6b79a2fbc62e8eba77085cd356dc303a6",
+  "patchedTree": "35b8832f69e7a3d7a24ffcc8520a178bc9b9985c",
+  "hardeningPatch": "patches/freerdp-ohos/0008-Harden-upstream-reliable-UDP-multitransport.patch",
+  "patchSha256": "e81f622d5f7dd0c8314314c19d0e5cc1d0e36daee5e0e9f6e24a355fc3de02f7",
+  "note": "The UDP feature code is upstream at this base; only the project changes below are carried.",
+  "projectChanges": [
+    "default TCP; application Debug-only opt-in and native Release denial",
+    "use winning TCP peer only; no independent DNS fallback",
+    "5s EMT setup and Soft-Sync progress deadlines; 50ms stop polling",
+    "8MiB bounded queues, 1MiB TLS streams, protocol MTU and bounded event/receive batches",
+    "reject pre-ready EMT DATA; never send a migrated channel back over TCP",
+    "fail closed on missing flush barrier, async parser errors and queue failures",
+    "fixed boolean/numeric diagnostics with separate wire and channel bytes",
+    "0013: channel class mask (graphics, audio, other, bridged static channel) and milliseconds since the last valid datagram in the diagnostics; an oversized datagram is dropped instead of ending the tunnel; the tunnel queue byte budget is returned when the queue is cleared",
+    "0014: the reason a UDP tunnel ended the connection (6 while being set up, 7 after it was ready) is kept past the reset of a failed connection until the next freerdp_connect() begins (lastEndReason in the diagnostics); freerdp_connect() does not run its internal reconnect, which would offer UDP again, after the tunnel ended the connection"
+  ],
+  "diagnosticsPatch": "patches/freerdp-ohos/0013-Report-UDP-channel-classes-and-silence-and-bound-tunnel-input.patch",
+  "diagnosticsPatchSha256": "7c78f955b1b7541c8ba8964833827390bb4527b58a439732e2417227fd7bb0fa",
+  "tunnelEndPatch": "patches/freerdp-ohos/0014-Keep-the-UDP-tunnel-end-reason-past-the-failed-connect-and-skip-the-UDP-reconnect.patch",
+  "tunnelEndPatchSha256": "baa75852e7eb41ce782e3f16b64da04fa3cd5ce84d19ca0731364911429ad46a",
+  "previousBackport": {
+    "publicBase": "dae8276ac7361b8d14f7b87d41163fe03dbb944e",
+    "patchedTree": "43efe2f2f3de860ca266cde34bc6d7de6029172a",
+    "upstreamSnapshot": "b2403bb99fba33acc817ffd4042b64e077d59076",
+    "patchSha256": "6b677bd74db293efe43fbf211e477cb48f3faf696666595ec8b129d762b4f16d"
+  }
+}

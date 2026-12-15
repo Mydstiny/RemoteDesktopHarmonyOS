@@ -26,6 +26,8 @@ export const VNC_WHEEL_OUTPUT_MAX_DELTA: number = 128;
 export const LEGACY_CONTINUOUS_WHEEL_MAX_DELTA: number = 2;
 export const MOONLIGHT_HIGH_RES_WHEEL_DETENT: number = 120;
 export const MOONLIGHT_TOUCHPAD_WHEEL_GAIN: number = 4;
+/** Sunshine on a Mac scrolls whole lines (about 10 px) of 120 units: one for every 8 vp of finger travel. */
+export const MOONLIGHT_MAC_TOUCHPAD_WHEEL_GAIN: number = 15;
 
 export interface RemoteWheelAccumulation {
   delta: number;

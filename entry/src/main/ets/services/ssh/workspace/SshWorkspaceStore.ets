@@ -1,6 +1,8 @@
 import { common } from '@kit.AbilityKit';
 import { relationalStore } from '@kit.ArkData';
 import { hilog } from '@kit.PerformanceAnalysisKit';
+import { AccountSessionCoordinator } from '../../AccountSessionCoordinator';
+import { normalizeMigrationOwnerScope, resolveLegacyPrefsUpgradeOwner } from '../../LegacyPrefsOwnerMigration';
 import { rdbInsertSucceeded, rdbSingleRowAffected } from '../../CloudStoreMutationPolicy';
 import { sshDiagnosticErrorCode } from '../observability/SshDiagnosticPolicy';
 import {
@@ -14,7 +16,7 @@ import {
 } from './SshWorkspacePolicy';
 
 export const SSH_WORKSPACE_DATABASE_NAME: string = 'remotedesktop_ssh_workspace.db';
-export const SSH_WORKSPACE_DATABASE_VERSION: number = 1;
+export const SSH_WORKSPACE_DATABASE_VERSION: number = 3;
 export const SSH_WORKSPACE_TABLE: string = 'sshworkspaces';
 
 export interface SshWorkspaceStoredRow {
@@ -198,15 +200,27 @@ export class SshWorkspaceRepository {
   durableRevision(workspaceId: string): number {
     return this.durableRevisions.get(workspaceId.trim()) ?? -1;
   }
+
+  /** Clears cached revisions/payloads on account transition so old-account revisions never bleed (P1-23). */
+  clearMemory(): void {
+    this.durableRevisions.clear();
+    this.durablePayloads.clear();
+  }
 }
 
-/** Local-only RDB adapter. It never registers a distributed/cloud table. */
+/** Local-only owner-scoped RDB adapter. It never registers a distributed/cloud table (P1-23). */
 export class HarmonySshWorkspacePersistenceAdapter implements SshWorkspacePersistencePort {
   private store: relationalStore.RdbStore | null = null;
+  private context: common.Context | null = null;
   private initialized: boolean = false;
   private initPromise: Promise<boolean> | null = null;
 
+  private currentOwner(): string {
+    return normalizeMigrationOwnerScope(AccountSessionCoordinator.getInstance().currentScope().ownerScopeId);
+  }
+
   async init(context: common.Context): Promise<boolean> {
+    this.context = context;
     if (this.initialized && this.store !== null) { return true; }
     if (this.initPromise !== null) { return await this.initPromise; }
     this.initPromise = this.open(context);
@@ -230,11 +244,55 @@ export class HarmonySshWorkspacePersistenceAdapter implements SshWorkspacePersis
       }
       await store.executeSql(
         'CREATE TABLE IF NOT EXISTS ' + SSH_WORKSPACE_TABLE + ' (' +
-        'workspaceid TEXT PRIMARY KEY, schemaversion INTEGER NOT NULL, ' +
+        'workspaceid TEXT NOT NULL, ownerid TEXT NOT NULL DEFAULT \'\', schemaversion INTEGER NOT NULL, ' +
         'revision INTEGER NOT NULL, payload TEXT NOT NULL, active INTEGER NOT NULL DEFAULT 0, ' +
-        'createdat INTEGER NOT NULL, updatedat INTEGER NOT NULL)');
+        'createdat INTEGER NOT NULL, updatedat INTEGER NOT NULL, ' +
+        'PRIMARY KEY (ownerid, workspaceid))');
+      if (store.version < 2) {
+        try {
+          await store.executeSql('ALTER TABLE ' + SSH_WORKSPACE_TABLE + ' ADD COLUMN ownerid TEXT NOT NULL DEFAULT \'\'');
+        } catch (_alreadyExists) {
+          // Fresh DB already created table with ownerid column.
+        }
+        // Claim legacy unowned rows strictly for the pre-1.3.2 install owner (Copy-Verify-Switch-Retain).
+        const legacyOwner: string = resolveLegacyPrefsUpgradeOwner(context, this.currentOwner());
+        await store.executeSql(
+          'UPDATE ' + SSH_WORKSPACE_TABLE + ' SET ownerid = ? WHERE ownerid IS NULL OR ownerid = \'\'',
+          [legacyOwner]);
+      }
+      if (store.version < 3) {
+        // Rebuild table with composite PRIMARY KEY (ownerid, workspaceid) so Account B's 'ssh-default'
+        // never overwrites Account A's 'ssh-default' row on ON_CONFLICT_REPLACE.
+        const legacyOwner: string = resolveLegacyPrefsUpgradeOwner(context, this.currentOwner());
+        store.beginTransaction();
+        try {
+          store.executeSync(
+            'UPDATE ' + SSH_WORKSPACE_TABLE + ' SET ownerid = ? WHERE ownerid IS NULL OR ownerid = \'\'',
+            [legacyOwner]);
+          store.executeSync('DROP TABLE IF EXISTS ' + SSH_WORKSPACE_TABLE + '_v3');
+          store.executeSync(
+            'CREATE TABLE ' + SSH_WORKSPACE_TABLE + '_v3 (' +
+            'workspaceid TEXT NOT NULL, ownerid TEXT NOT NULL DEFAULT \'\', schemaversion INTEGER NOT NULL, ' +
+            'revision INTEGER NOT NULL, payload TEXT NOT NULL, active INTEGER NOT NULL DEFAULT 0, ' +
+            'createdat INTEGER NOT NULL, updatedat INTEGER NOT NULL, ' +
+            'PRIMARY KEY (ownerid, workspaceid))');
+          store.executeSync(
+            'INSERT OR REPLACE INTO ' + SSH_WORKSPACE_TABLE + '_v3 ' +
+            '(workspaceid, ownerid, schemaversion, revision, payload, active, createdat, updatedat) ' +
+            'SELECT workspaceid, ownerid, schemaversion, revision, payload, active, createdat, updatedat FROM ' +
+            SSH_WORKSPACE_TABLE);
+          store.executeSync('DROP TABLE ' + SSH_WORKSPACE_TABLE);
+          store.executeSync('ALTER TABLE ' + SSH_WORKSPACE_TABLE + '_v3 RENAME TO ' + SSH_WORKSPACE_TABLE);
+          store.commit();
+        } catch (rebuildErr) {
+          try { store.rollBack(); } catch (_rbErr) {}
+          throw rebuildErr as Error;
+        }
+      }
       await store.executeSql('CREATE INDEX IF NOT EXISTS idx_sshworkspaces_active_updated ' +
         'ON ' + SSH_WORKSPACE_TABLE + ' (active, updatedat)');
+      await store.executeSql('CREATE INDEX IF NOT EXISTS idx_sshworkspaces_owner ' +
+        'ON ' + SSH_WORKSPACE_TABLE + ' (ownerid, updatedat)');
       store.version = SSH_WORKSPACE_DATABASE_VERSION;
       this.store = store;
       this.initialized = true;
@@ -255,9 +313,12 @@ export class HarmonySshWorkspacePersistenceAdapter implements SshWorkspacePersis
   readRows(): SshWorkspaceStoredRowsResult {
     const result: Array<SshWorkspaceStoredRow> = [];
     if (this.store === null) { return { ok: false, rows: result }; }
+    const owner: string = this.currentOwner();
     let rows: relationalStore.ResultSet | null = null;
     try {
-      rows = this.store.querySync(new relationalStore.RdbPredicates(SSH_WORKSPACE_TABLE));
+      const predicates = new relationalStore.RdbPredicates(SSH_WORKSPACE_TABLE);
+      predicates.equalTo('ownerid', owner);
+      rows = this.store.querySync(predicates);
       const workspaceIdIndex: number = rows.getColumnIndex('workspaceid');
       const schemaVersionIndex: number = rows.getColumnIndex('schemaversion');
       const revisionIndex: number = rows.getColumnIndex('revision');
@@ -290,12 +351,14 @@ export class HarmonySshWorkspacePersistenceAdapter implements SshWorkspacePersis
 
   replace(row: SshWorkspaceStoredRow, expectedRevision: number): boolean {
     if (this.store === null) { return false; }
+    const owner: string = this.currentOwner();
     let existing: relationalStore.ResultSet | null = null;
     try {
       this.store.beginTransaction();
       const existingPredicates: relationalStore.RdbPredicates =
         new relationalStore.RdbPredicates(SSH_WORKSPACE_TABLE);
       existingPredicates.equalTo('workspaceid', row.workspaceId);
+      existingPredicates.equalTo('ownerid', owner);
       existing = this.store.querySync(existingPredicates, ['revision']);
       const currentRevision: number = existing.goToFirstRow() ?
         existing.getLong(existing.getColumnIndex('revision')) : -1;
@@ -303,10 +366,13 @@ export class HarmonySshWorkspacePersistenceAdapter implements SshWorkspacePersis
       existing = null;
       if (currentRevision !== expectedRevision) { throw new Error('stale workspace revision'); }
       if (row.active) {
-        this.store.updateSync({ active: 0 }, new relationalStore.RdbPredicates(SSH_WORKSPACE_TABLE));
+        const activePredicates = new relationalStore.RdbPredicates(SSH_WORKSPACE_TABLE);
+        activePredicates.equalTo('ownerid', owner);
+        this.store.updateSync({ active: 0 }, activePredicates);
       }
       const bucket: relationalStore.ValuesBucket = {
         workspaceid: row.workspaceId,
+        ownerid: owner,
         schemaversion: row.schemaVersion,
         revision: row.revision,
         payload: row.payload,
@@ -332,10 +398,12 @@ export class HarmonySshWorkspacePersistenceAdapter implements SshWorkspacePersis
 
   remove(workspaceId: string, expectedRevision: number): boolean {
     if (this.store === null) { return false; }
+    const owner: string = this.currentOwner();
     try {
       const predicates: relationalStore.RdbPredicates =
         new relationalStore.RdbPredicates(SSH_WORKSPACE_TABLE);
       predicates.equalTo('workspaceid', workspaceId);
+      predicates.equalTo('ownerid', owner);
       predicates.equalTo('revision', expectedRevision);
       return rdbSingleRowAffected(this.store.deleteSync(predicates));
     } catch (_err) {
@@ -349,6 +417,7 @@ export class SshWorkspaceStore {
   private adapter: HarmonySshWorkspacePersistenceAdapter =
     new HarmonySshWorkspacePersistenceAdapter();
   private repository: SshWorkspaceRepository = new SshWorkspaceRepository(this.adapter);
+  private scopeListenerBound: boolean = false;
 
   static getInstance(): SshWorkspaceStore {
     if (!SshWorkspaceStore.instance) { SshWorkspaceStore.instance = new SshWorkspaceStore(); }
@@ -356,6 +425,12 @@ export class SshWorkspaceStore {
   }
 
   async init(context: common.Context): Promise<boolean> {
+    if (!this.scopeListenerBound) {
+      this.scopeListenerBound = true;
+      AccountSessionCoordinator.getInstance().onChange((): void => {
+        this.repository.clearMemory();
+      });
+    }
     return await this.adapter.init(context);
   }
 

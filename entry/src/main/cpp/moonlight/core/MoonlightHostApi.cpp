@@ -23,6 +23,7 @@ constexpr const char* kProtocolUniqueId = "0123456789ABCDEF";
 constexpr std::size_t kMaxServerFieldBytes = 1024U;
 constexpr std::size_t kMaxPairingFieldBytes = 256U * 1024U;
 constexpr std::uint16_t kDefaultHttpPort = 47989U;
+constexpr std::uint16_t kHttpsPortBelowHttpPort = 5U;
 constexpr std::size_t kMaxLearnedHttpsPorts = 64U;
 
 #if defined(RDP_NATIVE_CALLBACK_TESTING)
@@ -533,6 +534,9 @@ QueryShape makeQueryShape(const MoonlightHostCall& call) {
         shape.scheme = MoonlightHostScheme::Https;
         shape.requiresClientIdentity = true;
         shape.requiresServerPin = true;
+        // Sunshine decides pairing at clientpairingsecret and answers this
+        // phrase without changing state, so a lost response is safe to repeat.
+        shape.readOnly = true;
         if (!call.query.empty()) {
             shape.error = MoonlightHostError::InvalidQuery;
             break;
@@ -1468,6 +1472,30 @@ std::string endpointPortCacheKey(const MoonlightHostEndpoint& endpoint) {
     return key;
 }
 
+// Only an HTTPS response that passed the server pin proves a port. A host's
+// plaintext advertisement is a candidate and never replaces a proven port.
+struct LearnedHttpsPorts final {
+    std::uint16_t proven = 0U;
+    std::uint16_t advertised = 0U;
+};
+
+// True when this port never carried the request and another port may still be
+// the pinned host; the pin is what decides, so moving on trusts nothing new.
+bool httpsPortFailureAllowsNextPort(const MoonlightHostResult& result) noexcept {
+    switch (result.error) {
+    case MoonlightHostError::ConnectFailure:
+    case MoonlightHostError::TlsVersionFailure:
+    case MoonlightHostError::TlsChainFailure:
+    case MoonlightHostError::TrustConflict:
+        break;
+    default:
+        return false;
+    }
+    return std::none_of(result.diagnostics.begin(), result.diagnostics.end(), [](const auto& item) {
+        return item.sendState != MoonlightTransportSendState::NotSent;
+    });
+}
+
 struct HostApiState {
     HostApiState(std::shared_ptr<MoonlightHostTransport> valueTransport,
                  MoonlightHostApi::UuidGenerator valueUuidGenerator,
@@ -1479,32 +1507,49 @@ struct HostApiState {
     std::condition_variable cv;
     std::unordered_map<MoonlightHostRequestKey, std::shared_ptr<ActiveRequest>, RequestKeyHash>
         active;
-    std::unordered_map<std::string, std::uint16_t> learnedHttpsPorts;
+    std::unordered_map<std::string, LearnedHttpsPorts> learnedHttpsPorts;
     std::shared_ptr<MoonlightHostTransport> transport;
     MoonlightHostApi::UuidGenerator uuidGenerator;
     remotedesk::net::NetworkGenerationFence* networkFence = nullptr;
     bool shuttingDown = false;
 
-    std::optional<std::uint16_t> learnedHttpsPort(
-        const MoonlightHostEndpoint& endpoint) {
+    LearnedHttpsPorts learnedPorts(const MoonlightHostEndpoint& endpoint) {
         std::lock_guard<std::mutex> lock(mutex);
         const auto iterator = learnedHttpsPorts.find(endpointPortCacheKey(endpoint));
-        return iterator == learnedHttpsPorts.end() ? std::nullopt :
-            std::optional<std::uint16_t>(iterator->second);
+        return iterator == learnedHttpsPorts.end() ? LearnedHttpsPorts{} : iterator->second;
     }
 
-    void rememberHttpsPort(const MoonlightHostEndpoint& endpoint,
-                           std::uint16_t port) {
-        if (port == 0U) {
-            return;
-        }
-        std::lock_guard<std::mutex> lock(mutex);
-        const auto key = endpointPortCacheKey(endpoint);
+    std::optional<std::uint16_t> learnedHttpsPort(
+        const MoonlightHostEndpoint& endpoint) {
+        const auto learned = learnedPorts(endpoint);
+        const std::uint16_t port = learned.proven != 0U ? learned.proven : learned.advertised;
+        return port == 0U ? std::nullopt : std::optional<std::uint16_t>(port);
+    }
+
+    LearnedHttpsPorts& learnedEntry(const std::string& key) {
         if (learnedHttpsPorts.size() >= kMaxLearnedHttpsPorts &&
             learnedHttpsPorts.find(key) == learnedHttpsPorts.end()) {
             learnedHttpsPorts.erase(learnedHttpsPorts.begin());
         }
-        learnedHttpsPorts[key] = port;
+        return learnedHttpsPorts[key];
+    }
+
+    void rememberProvenHttpsPort(const MoonlightHostEndpoint& endpoint,
+                                 std::uint16_t port) {
+        if (port == 0U) {
+            return;
+        }
+        std::lock_guard<std::mutex> lock(mutex);
+        learnedEntry(endpointPortCacheKey(endpoint)).proven = port;
+    }
+
+    void rememberAdvertisedHttpsPort(const MoonlightHostEndpoint& endpoint,
+                                     std::uint16_t port) {
+        if (port == 0U) {
+            return;
+        }
+        std::lock_guard<std::mutex> lock(mutex);
+        learnedEntry(endpointPortCacheKey(endpoint)).advertised = port;
     }
 };
 
@@ -1518,11 +1563,12 @@ MoonlightTransportRequest::MoonlightTransportRequest(
     MoonlightHostRequestKey key, MoonlightHostOperation operation, MoonlightHostScheme scheme,
     MoonlightHostAddressFamily family, std::string connectAddress, std::string serverName,
     std::uint16_t port, std::string path, std::string url, bool requiresClientIdentity,
-    bool requiresServerPin, std::size_t responseBudget)
+    bool requiresServerPin, std::size_t responseBudget, std::chrono::milliseconds setupBudget)
     : key_(key), operation_(operation), scheme_(scheme), family_(family),
       connectAddress_(std::move(connectAddress)), serverName_(std::move(serverName)), port_(port),
       path_(std::move(path)), url_(std::move(url)), requiresClientIdentity_(requiresClientIdentity),
-      requiresServerPin_(requiresServerPin), responseBudget_(responseBudget) {}
+      requiresServerPin_(requiresServerPin), responseBudget_(responseBudget),
+      setupBudget_(setupBudget) {}
 
 MoonlightTransportRequest::~MoonlightTransportRequest() { secureWipeString(url_); }
 
@@ -1545,6 +1591,9 @@ bool MoonlightTransportRequest::requiresServerPin() const noexcept { return requ
 bool MoonlightTransportRequest::redirectsAllowed() const noexcept { return false; }
 bool MoonlightTransportRequest::proxyAllowed() const noexcept { return false; }
 std::size_t MoonlightTransportRequest::responseBudget() const noexcept { return responseBudget_; }
+std::chrono::milliseconds MoonlightTransportRequest::setupBudget() const noexcept {
+    return setupBudget_;
+}
 
 std::string MoonlightTransportRequest::redactedDebugString() const {
     std::ostringstream stream;
@@ -1636,7 +1685,9 @@ MoonlightHostResult executeRegistered(const std::shared_ptr<HostApiState>& impl,
     const auto deadline = started + call.timeout;
     const auto runScheme = [&](MoonlightHostScheme scheme, MoonlightHostOperation requestOperation,
                                QueryShape shape,
-                               std::optional<std::uint16_t> candidateHttpsPort) {
+                               std::optional<std::uint16_t> candidateHttpsPort,
+                               std::chrono::milliseconds setupBudget =
+                                   MoonlightHostLimits::kTransportSetupBudget) {
         MoonlightHostResult result;
         result.key = call.key;
         result.networkGeneration = state->network.generation;
@@ -1712,7 +1763,7 @@ MoonlightHostResult executeRegistered(const std::shared_ptr<HostApiState>& impl,
                 transportHostFor(call.endpoint.addresses[attempt]), call.endpoint.serverName,
                 port, shape.path,
                 std::move(url), shape.requiresClientIdentity, shape.requiresServerPin,
-                MoonlightHostLimits::kMaxBodyBytes);
+                MoonlightHostLimits::kMaxBodyBytes, setupBudget);
             MoonlightTransportOutcome outcome;
             StringWiper outcomeBodyWiper(outcome.body);
             try {
@@ -1838,8 +1889,10 @@ MoonlightHostResult executeRegistered(const std::shared_ptr<HostApiState>& impl,
                 case MoonlightHostOperation::ServerInfo: {
                     MoonlightServerInfo info;
                     error = parseServerInfo(root, info);
-                    if (error == MoonlightHostError::None)
+                    if (error == MoonlightHostError::None) {
                         result.serverInfo = std::move(info);
+                        result.asset.assign(outcome.body.begin(), outcome.body.end());
+                    }
                     break;
                 }
                 case MoonlightHostOperation::AppList:
@@ -1915,13 +1968,70 @@ MoonlightHostResult executeRegistered(const std::shared_ptr<HostApiState>& impl,
             result.error = MoonlightHostError::None;
             if (requestOperation == MoonlightHostOperation::ServerInfo &&
                 result.serverInfo.has_value() && result.serverInfo->httpsPort.has_value() &&
-                (scheme == MoonlightHostScheme::Https ||
-                 !call.endpoint.pinnedTrustAvailable)) {
-                impl->rememberHttpsPort(call.endpoint, *result.serverInfo->httpsPort);
+                scheme == MoonlightHostScheme::Http &&
+                !call.endpoint.pinnedTrustAvailable) {
+                impl->rememberAdvertisedHttpsPort(call.endpoint, *result.serverInfo->httpsPort);
+            } else if (scheme == MoonlightHostScheme::Https) {
+                impl->rememberProvenHttpsPort(call.endpoint, port);
             }
             return result;
         }
         return result;
+    };
+    // A host behind port forwarding advertises its internal HTTPS port, which
+    // from outside may be closed or belong to another machine. The server pin
+    // still guards every candidate, so trying the configured port and
+    // Sunshine's fixed HTTP-5 layout cannot trust a different host.
+    const auto runHttps = [&](MoonlightHostOperation requestOperation, const QueryShape& shape,
+                              std::optional<std::uint16_t> firstPort) {
+        const auto learned = impl->learnedPorts(call.endpoint);
+        std::vector<std::uint16_t> ports{firstPort.value_or(
+            impl->learnedHttpsPort(call.endpoint).value_or(call.endpoint.httpsPort))};
+        const auto addPort = [&ports](std::uint16_t port) {
+            if (port != 0U && std::find(ports.begin(), ports.end(), port) == ports.end()) {
+                ports.push_back(port);
+            }
+        };
+        addPort(learned.proven);
+        addPort(learned.advertised);
+        addPort(call.endpoint.httpsPort);
+        if (call.endpoint.httpPort > kHttpsPortBelowHttpPort) {
+            addPort(static_cast<std::uint16_t>(
+                call.endpoint.httpPort - kHttpsPortBelowHttpPort));
+        }
+        MoonlightHostResult firstFailure;
+        std::vector<MoonlightHostDiagnostic> attempts;
+        std::size_t firstFailureAttempts = 0U;
+        for (std::size_t index = 0U; index < ports.size(); ++index) {
+            // Share the setup time so a dropped port cannot starve the rest.
+            const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
+                deadline - std::chrono::steady_clock::now());
+            const auto share = remaining / static_cast<std::int64_t>(
+                (ports.size() - index) * call.endpoint.addresses.size());
+            const auto setupBudget =
+                std::clamp<std::chrono::milliseconds>(share,
+                                                      MoonlightHostLimits::kMinTransportSetupBudget,
+                                                      MoonlightHostLimits::kTransportSetupBudget);
+            auto result = runScheme(MoonlightHostScheme::Https, requestOperation, shape,
+                                    ports[index], setupBudget);
+            if (!httpsPortFailureAllowsNextPort(result)) {
+                result.diagnostics.insert(result.diagnostics.begin(), attempts.begin(),
+                                          attempts.end());
+                return result;
+            }
+            attempts.insert(attempts.end(), result.diagnostics.begin(),
+                            result.diagnostics.end());
+            if (index == 0U) {
+                firstFailureAttempts = result.diagnostics.size();
+                firstFailure = std::move(result);
+            }
+        }
+        // Every candidate failed. The port we meant to use speaks for the host:
+        // a stranger on a fallback port is not evidence its certificate changed.
+        // Its attempts go last because callers read the final row as the cause.
+        std::rotate(attempts.begin(), attempts.begin() + firstFailureAttempts, attempts.end());
+        firstFailure.diagnostics = std::move(attempts);
+        return firstFailure;
     };
 
     if (call.operation == MoonlightHostOperation::ServerInfo) {
@@ -1936,8 +2046,7 @@ MoonlightHostResult executeRegistered(const std::shared_ptr<HostApiState>& impl,
             if (candidate.ok() && candidate.serverInfo.has_value()) {
                 const auto candidatePort = candidate.serverInfo->httpsPort.value_or(
                     call.endpoint.httpsPort);
-                auto secure = runScheme(MoonlightHostScheme::Https, call.operation, initialShape,
-                                        candidatePort);
+                auto secure = runHttps(call.operation, initialShape, candidatePort);
                 secure.diagnostics.insert(secure.diagnostics.begin(),
                                           candidate.diagnostics.begin(),
                                           candidate.diagnostics.end());
@@ -1964,8 +2073,7 @@ MoonlightHostResult executeRegistered(const std::shared_ptr<HostApiState>& impl,
                 return secure;
             }
         }
-        auto secure = runScheme(MoonlightHostScheme::Https, call.operation, initialShape,
-                                std::nullopt);
+        auto secure = runHttps(call.operation, initialShape, std::nullopt);
         if (secure.error == MoonlightHostError::HttpUnauthorized &&
             call.endpoint.allowHttpPairingCandidate) {
             auto candidate = runScheme(MoonlightHostScheme::Http, call.operation,
@@ -1998,7 +2106,10 @@ MoonlightHostResult executeRegistered(const std::shared_ptr<HostApiState>& impl,
         secure.error = MoonlightHostError::TrustConflict;
         return secure;
     }
-    auto primary = runScheme(initialShape.scheme, call.operation, initialShape, std::nullopt);
+    auto primary = initialShape.scheme == MoonlightHostScheme::Https
+                       ? runHttps(call.operation, initialShape, std::nullopt)
+                       : runScheme(initialShape.scheme, call.operation, initialShape,
+                                   std::nullopt);
     if (call.operation != MoonlightHostOperation::Cancel || !primary.ok() ||
         !primary.action.has_value() || !primary.action->accepted) {
         return primary;
@@ -2013,8 +2124,8 @@ MoonlightHostResult executeRegistered(const std::shared_ptr<HostApiState>& impl,
     verificationShape.requiresClientIdentity = true;
     verificationShape.requiresServerPin = true;
     verificationShape.readOnly = true;
-    auto verification = runScheme(MoonlightHostScheme::Https, MoonlightHostOperation::ServerInfo,
-                                  verificationShape, std::nullopt);
+    auto verification =
+        runHttps(MoonlightHostOperation::ServerInfo, verificationShape, std::nullopt);
     primary.diagnostics.insert(primary.diagnostics.end(), verification.diagnostics.begin(),
                                verification.diagnostics.end());
     if (!verification.ok() || !verification.serverInfo.has_value()) {

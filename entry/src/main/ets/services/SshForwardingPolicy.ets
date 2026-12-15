@@ -3,6 +3,7 @@ import {
   endpointTransportHost,
   parseEndpointHost
 } from './EndpointAddressPolicy';
+import { t } from './i18n/I18nService';
 
 /**
  * SSH port-forwarding profile contract.
@@ -214,32 +215,32 @@ export function validateSshForwardingProfile(profile: SshForwardingProfile): Ssh
   const maxBytes: number = normalized.maxBytes === undefined ? 0 : normalized.maxBytes;
   const expiresAtMs: number = normalized.expiresAtMs === undefined ? 0 : normalized.expiresAtMs;
   if (normalized.id.length === 0 || normalized.id.length > 96) {
-    return { valid: false, code: 'E-SSH-FORWARD-ID', message: '转发规则缺少稳定 ID', profile: normalized };
+    return { valid: false, code: 'E-SSH-FORWARD-ID', message: t('ssh.sshforwardingpolicy.08a559', undefined, '转发规则缺少稳定 ID'), profile: normalized };
   }
   if (!isForwardingMode(normalized.mode)) {
-    return { valid: false, code: 'E-SSH-FORWARD-MODE', message: '转发模式无效', profile: normalized };
+    return { valid: false, code: 'E-SSH-FORWARD-MODE', message: t('ssh.sshforwardingpolicy.d07707', undefined, '转发模式无效'), profile: normalized };
   }
   if (profile.startPolicy !== undefined && !isStartPolicy(profile.startPolicy)) {
     return {
       valid: false,
       code: 'E-SSH-FORWARD-START-POLICY',
-      message: '自动启动策略无效',
+      message: t('ssh.sshforwardingpolicy.d85b13', undefined, '自动启动策略无效'),
       profile: normalized
     };
   }
   if (normalized.bindHost.length === 0 || normalized.bindHost.length > 255) {
-    return { valid: false, code: 'E-SSH-FORWARD-BIND-HOST', message: '监听地址无效', profile: normalized };
+    return { valid: false, code: 'E-SSH-FORWARD-BIND-HOST', message: t('ssh.sshforwardingpolicy.382feb', undefined, '监听地址无效'), profile: normalized };
   }
   const bindHost: ForwardingHostNormalization = normalizeForwardingHost(
     normalized.bindHost, true);
   if (!bindHost.ok) {
-    return { valid: false, code: 'E-SSH-FORWARD-BIND-HOST', message: '监听地址无效', profile: normalized };
+    return { valid: false, code: 'E-SSH-FORWARD-BIND-HOST', message: t('ssh.sshforwardingpolicy.382feb', undefined, '监听地址无效'), profile: normalized };
   }
   if (normalized.mode === 'remote' && bindHost.scoped) {
     return {
       valid: false,
       code: 'E-SSH-FORWARD-BIND-HOST',
-      message: '远程监听地址不能引用本机网卡作用域',
+      message: t('ssh.sshforwardingpolicy.eb1849', undefined, '远程监听地址不能引用本机网卡作用域'),
       profile: normalized
     };
   }
@@ -248,7 +249,7 @@ export function validateSshForwardingProfile(profile: SshForwardingProfile): Ssh
     return {
       valid: false,
       code: 'E-SSH-FORWARD-PUBLIC-BIND-CONFIRMATION',
-      message: '公网监听地址必须由用户显式确认',
+      message: t('ssh.sshforwardingpolicy.4e1c20', undefined, '公网监听地址需要你确认'),
       profile: normalized
     };
   }
@@ -256,7 +257,7 @@ export function validateSshForwardingProfile(profile: SshForwardingProfile): Ssh
     return {
       valid: false,
       code: 'E-SSH-FORWARD-PORT-RANGE',
-      message: '监听端口范围必须为 1-65535 且起始端口不大于结束端口',
+      message: t('ssh.sshforwardingpolicy.1dbcf8', undefined, '监听端口范围必须为 1-65535 且起始端口不大于结束端口'),
       profile: normalized
     };
   }
@@ -264,7 +265,7 @@ export function validateSshForwardingProfile(profile: SshForwardingProfile): Ssh
     return {
       valid: false,
       code: 'E-SSH-FORWARD-BYTE-LIMIT',
-      message: '流量限制必须为非负整数',
+      message: t('ssh.sshforwardingpolicy.db9ad1', undefined, '流量限制必须为非负整数'),
       profile: normalized
     };
   }
@@ -272,15 +273,15 @@ export function validateSshForwardingProfile(profile: SshForwardingProfile): Ssh
     return {
       valid: false,
       code: 'E-SSH-FORWARD-EXPIRY',
-      message: '生命周期截止时间必须为非负整数',
+      message: t('ssh.sshforwardingpolicy.c96cfa', undefined, '生命周期截止时间必须为非负整数'),
       profile: normalized
     };
   }
   if (!isValidPort(normalized.bindPort)) {
-    return { valid: false, code: 'E-SSH-FORWARD-BIND-PORT', message: '监听端口必须为 1-65535', profile: normalized };
+    return { valid: false, code: 'E-SSH-FORWARD-BIND-PORT', message: t('ssh.sshforwardingpolicy.f1b7ff', undefined, '监听端口必须为 1-65535'), profile: normalized };
   }
   if (normalized.bindPort < minBindPort || normalized.bindPort > maxBindPort) {
-    return { valid: false, code: 'E-SSH-FORWARD-BIND-PORT', message: '监听端口不在允许范围内', profile: normalized };
+    return { valid: false, code: 'E-SSH-FORWARD-BIND-PORT', message: t('ssh.sshforwardingpolicy.fc7582', undefined, '监听端口不在允许范围内'), profile: normalized };
   }
   if (!Number.isFinite(normalized.maxConnections) ||
     !Number.isInteger(normalized.maxConnections) || normalized.maxConnections < 1 ||
@@ -288,7 +289,7 @@ export function validateSshForwardingProfile(profile: SshForwardingProfile): Ssh
     return {
       valid: false,
       code: 'E-SSH-FORWARD-CONNECTION-LIMIT',
-      message: '单条转发连接数必须为 1-' + SSH_FORWARDING_MAX_CONNECTIONS.toString(),
+      message: t('ssh.sshforwardingpolicy.0ec7fc', undefined, '单条转发连接数必须为 1-') + SSH_FORWARDING_MAX_CONNECTIONS.toString(),
       profile: normalized
     };
   }
@@ -297,31 +298,31 @@ export function validateSshForwardingProfile(profile: SshForwardingProfile): Ssh
       return {
         valid: false,
         code: 'E-SSH-FORWARD-DYNAMIC-TARGET',
-        message: 'dynamic 转发不应预设目标地址',
+        message: t('ssh.sshforwardingpolicy.414a21', undefined, '动态转发不需要填写目标地址'),
         profile: normalized
       };
     }
     return { valid: true, code: '', message: '', profile: normalized };
   }
   if (normalized.targetHost.length === 0 || normalized.targetHost.length > 255) {
-    return { valid: false, code: 'E-SSH-FORWARD-TARGET-HOST', message: '目标地址不能为空', profile: normalized };
+    return { valid: false, code: 'E-SSH-FORWARD-TARGET-HOST', message: t('ssh.sshforwardingpolicy.6893c7', undefined, '目标地址不能为空'), profile: normalized };
   }
   const targetHost: ForwardingHostNormalization = normalizeForwardingHost(
     normalized.targetHost, false);
   if (!targetHost.ok) {
-    return { valid: false, code: 'E-SSH-FORWARD-TARGET-HOST', message: '目标地址无效', profile: normalized };
+    return { valid: false, code: 'E-SSH-FORWARD-TARGET-HOST', message: t('ssh.sshforwardingpolicy.da06b7', undefined, '目标地址无效'), profile: normalized };
   }
   if (normalized.mode === 'local' && targetHost.scoped) {
     return {
       valid: false,
       code: 'E-SSH-FORWARD-TARGET-HOST',
-      message: '本地转发的目标由远端解析，不能引用本机网卡作用域',
+      message: t('ssh.sshforwardingpolicy.28e3a0', undefined, '本地转发的目标由远端解析，不能引用本机网卡作用域'),
       profile: normalized
     };
   }
   normalized.targetHost = targetHost.host;
   if (!isValidPort(normalized.targetPort)) {
-    return { valid: false, code: 'E-SSH-FORWARD-TARGET-PORT', message: '目标端口必须为 1-65535', profile: normalized };
+    return { valid: false, code: 'E-SSH-FORWARD-TARGET-PORT', message: t('ssh.sshforwardingpolicy.4910b1', undefined, '目标端口必须为 1-65535'), profile: normalized };
   }
   return { valid: true, code: '', message: '', profile: normalized };
 }
@@ -332,7 +333,7 @@ export function validateSshForwardingProfiles(
     return {
       valid: false,
       code: 'E-SSH-FORWARD-PROFILE-LIMIT',
-      message: 'SSH 转发规则最多保存 ' + SSH_FORWARDING_MAX_PROFILES.toString() + ' 条',
+      message: t('ssh.sshforwardingpolicy.27915f', undefined, 'SSH 转发规则最多保存 ') + SSH_FORWARDING_MAX_PROFILES.toString() + t('ssh.sshforwardingpolicy.eb8c2d', undefined, ' 条'),
       profiles: []
     };
   }
@@ -352,7 +353,7 @@ export function validateSshForwardingProfiles(
       return {
         valid: false,
         code: 'E-SSH-FORWARD-DUPLICATE-ID',
-        message: 'SSH 转发规则 ID 不能重复',
+        message: t('ssh.sshforwardingpolicy.225cae', undefined, 'SSH 转发规则 ID 不能重复'),
         profiles: []
       };
     }

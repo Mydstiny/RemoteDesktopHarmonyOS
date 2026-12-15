@@ -1,3 +1,20 @@
+import { rdpHostSessionNumber } from './hostsession/RdpHostSessionLookup';
+import { RDP_HS_AUTH_IDENTITY } from './hostsession/HostSessionSettingCatalog';
+import { endpointTransportHost, parseEndpointFields } from './EndpointAddressPolicy';
+import { acknowledgeSshLogDeletion, readSshLogDeletions, SshLogDeletionReceipt, writeSshLogDeletion } from './HostDeletionReceipt';
+import {
+  parseSshStoreCryptoReceipt, sameSshStoreCryptoOrigin, SshStoreCryptoMode, SshStoreCryptoOrigin,
+  SshStoreCryptoReceipt, SshStoreCryptoRecovery, SshStoreCryptoSettlement, sshStoreCryptoReceiptKey,
+  sshStoreCryptoReceiptPhase
+} from './ssh/SshStoreCryptoReceipt';
+import {
+  acquireSshStoreCryptoSharedGate, parseSshStoreContractPublication, publishSshStoreEffectiveContract,
+  readSshStoreCryptoSharedGate, readSshStoreEffectiveContracts, releaseSshStoreCryptoSharedGate,
+  SSH_STORE_PLAIN_CONTRACT, sshStoreContractWriteUncertain, SshStoreContractPublication, SshStoreCryptoAccess,
+  SshStoreContractTarget, SshStoreEffectiveContract, SshStoreEffectiveContracts
+} from './ssh/SshStoreCryptoSharedGate';
+import { setSshStoreRecoveryPending } from './ssh/SshStoreCryptoFence';
+import { sshStoreCryptoSourceHash } from './ssh/SshStoreCryptoSource';
 /**
  * CloudStore.ets — 端云分布式数据库封装
  *
@@ -9,9 +26,23 @@
  *   sshkeys      — SSH 密钥
  *   totpentries  — 2FA TOTP 条目
  */
+import {
+  CANONICAL_RESTORE_PENDING_KEY,
+  CanonicalHandoffArchive,
+  STORE_IDENTITY_KEY,
+  STORE_OWNER_SCOPE_KEY,
+  STORE_PLATFORM_IDENTITY_KEY
+} from './CanonicalHandoffArchive';
+import { CanonicalHandoffSnapshot } from './CanonicalHandoffSnapshot';
+import { PortableSecretOpener, PortableSecretTranscodeTally } from './BackupManifestV3';
+import { VncTrustResetEpochRead, decodeVncTrustResetEpoch } from './VncRecordPolicy';
+import { util } from '@kit.ArkTS';
 import { relationalStore, preferences } from '@kit.ArkData';
-import { cloudData } from '@kit.ArkData';
-import { common } from '@kit.AbilityKit';
+import { RdbScopeSession, ScopedRdbRead } from './RdbScopeSession';
+import { RdbScopeSchema } from './RdbScopeSchema';
+import { cryptoUnlockAttemptPersistence } from './CryptoUnlockAttemptPreferences';
+import { fileIo } from '@kit.CoreFileKit';
+import { common, ConfigurationConstant } from '@kit.AbilityKit';
 import { BusinessError, deviceInfo } from '@kit.BasicServicesKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import {
@@ -19,6 +50,9 @@ import {
   RemoteHostJSON,
   DisplayConfig,
   DisplayConfigJSON,
+  normalizeMeshLinkKind,
+  normalizeMeshRoutePreference,
+  sanitizeHmlinkAddressesJson,
   normalizeRdpAuthMode,
   normalizeRdpCredentialStorageMode,
   normalizeRdpCredentialParts,
@@ -31,6 +65,7 @@ import {
   DYNAMIC_LAN_HOST_EXTENSION_TABLE,
   lanHostLocalOnlyStorageIsValid,
   lanLocalExtensionMayEnterPortableBackup,
+  lanLocalExtensionSurvivesRestore,
   lanRestrictedAdminSecretOwnedByScope,
   lanHostUsesDynamicAddressStorage,
   lanHostUsesLocalOnlyStorage,
@@ -46,7 +81,7 @@ import { RustDeskAccount, RustDeskAccountJSON } from '../model/RustDeskAccount';
 import { RdpCredential } from '../model/RdpCredential';
 import { SshKey, SshKeyType } from '../model/SshKey';
 import { TotpEntry, TotpAlgorithm } from '../model/TotpEntry';
-import { VncRecord } from '../model/VncRecord';
+import { VncRecord, VncRecordType } from '../model/VncRecord';
 import {
   MOONLIGHT_APP_CACHE_TABLE,
   MOONLIGHT_CLOUD_TABLE,
@@ -78,27 +113,21 @@ import {
   CloudSyncDirection
 } from './CloudSyncPolicy';
 import { CloudSyncCoordinator, CloudSyncCoordinatorHooks, CloudSyncOperationResult } from './CloudSyncCoordinator';
+import { CloudSyncExecutor, CloudSyncTableTransfer } from './CloudSyncExecutor';
 import {
-  CLOUD_SYNC_ACCEPT_TIMEOUT_MS,
-  CLOUD_SYNC_IDLE_TIMEOUT_MS,
-  CLOUD_SYNC_OVERALL_TIMEOUT_MS,
+  CloudSyncTerminalReceipts, EmptySnapshotReceipt, EmptySnapshotTerminalOutcome, EMPTY_SNAPSHOT_RECEIPT_PREFIX
+} from './CloudSyncTerminalReceipts';
+import {
   CloudSyncCallbackIdentity,
-  CloudSyncWatchdogState,
-  CloudSyncWatchdogTimeoutKind,
   cloudDataChangeShouldRequestPull,
-  cloudDistributedTableAutoSync,
+  CloudNetworkStrategyResetResult,
   cloudLocalMutationAllowed,
-  cloudSyncFailureMessage,
+  cloudSyncProgressFailureMessage,
   cloudSyncCallbackIdentityMatches,
   CloudSyncFailureKind,
+  CloudSyncSource,
   classifyCloudSyncFailure,
-  cloudSyncProgressFinished,
-  cloudSyncProgressSucceeded,
-  cloudSyncTargetTableCompleted,
-  cloudSyncWatchdogNextDelayMs,
-  cloudSyncWatchdogTimeoutKind,
   cloudSyncBlockedByLocalRestore,
-  classifyCloudSyncProgressCode,
   mergeMutationRevisionMaps,
   mutationRevisionsAfterAcknowledgement,
   shouldRejectAutomaticEmptyCloudSnapshot,
@@ -112,6 +141,10 @@ import { CloudSyncSelectionStore } from './CloudSyncSelectionStore';
 import {
   cloudSelectionAfterLocalCryptoTransition,
   cloudDownloadValidationMode,
+  cloudDownloadDowngradesSecrets,
+  cloudTableRequiresConfiguredCrypto,
+  cloudRowsFailOnlyOnPlaintextSecrets,
+  cloudTableDependsOnCryptoParams,
   cloudTableRowsAreDownloadCompatible,
   cloudTableRowsAreUploadSafe,
   moonlightPhysicalMutationShouldRemainPending,
@@ -124,25 +157,43 @@ import {
   rdbSingleRowAffected
 } from './CloudStoreMutationPolicy';
 import {
+  cloudUserSettingIsRuntimePreference,
   cloudUserSettingIsSyncable,
   CloudUserSettingValue
 } from './CloudSyncSettingsPolicy';
 import {
+  DeviceLocalImportPreparation,
+  DeviceLocalImportSource,
+  deviceLocalImportBlockedByEncryption,
+  deviceLocalImportLocalTableNames,
+  deviceLocalImportPlan,
+  DeviceLocalImportPlanResult,
+  deviceLocalImportTableNames,
+  deviceLocalImportTotal,
   LocalBackupDocument,
   localBackupColumnsForTable,
-  localBackupExtensionOwnerTable,
   localBackupLocalExtensionColumns,
   localBackupLocalTableColumns,
   localBackupLocalTableNames,
-  portableBackupScopeLeaseAllowed,
+  localBackupSha256,
   PortableBackupRestorePlan,
   PortableRestoreCryptoPlan,
   adaptLocalBackupDocumentForRestore,
+  openDeviceLocalImportSecrets,
   planForTargetCryptoContract,
   portableRestoreCryptoDecision,
   validateCloudDownloadRollbackSnapshot,
   validateLocalBackupSnapshot
 } from './LocalBackupPolicy';
+import {
+  PortableBackupSnapshot,
+  PortableBackupStore,
+  PortableExtensionPreRead,
+  PortablePrimaryRestoreMergeResult,
+  PORTABLE_RESTORE_CORRUPT_PAYLOAD,
+  PORTABLE_RESTORE_SEAL_FAILED
+} from './PortableBackupStore';
+import { LocalBackupRestoreReceipt, localBackupRestoreReceiptPrefix } from './LocalBackupRestoreReceipt';
 import {
   cryptoResetExtensionPayload,
   cryptoResetJournalTables,
@@ -153,6 +204,8 @@ import {
 } from './CryptoResetDataPolicy';
 import {
   BackupCryptoContract,
+  backupCryptoContractFromRows,
+  backupResetEpochFromRows,
   BackupCryptoRestoreDecision,
   backupCryptoContract
 } from './BackupCryptoContractPolicy';
@@ -162,6 +215,11 @@ import {
   DataMutationStage
 } from './DataMutationResult';
 import { recordDiagnosticEvent } from './DiagnosticCaptureRuntime';
+import {
+  CRYPTO_REASON_CONTRACT_CONFLICT,
+  cryptoFailureReason,
+  recordCryptoLifecycle
+} from './CryptoDiagnosticEvents';
 import { canonicalHostPassword } from './SensitiveDataMigrationPolicy';
 import { rustDeskRelayKeyForStorage, rustDeskRelayKeyFromStorage } from './RustDeskRelayKeyPolicy';
 import {
@@ -169,6 +227,9 @@ import {
   RustDeskRelayCloudSyncState,
   rustDeskRelayIdFingerprint,
 } from './RustDeskRelaySavePolicy';
+import { HostsSnapshotLoadResult, RemoteHostRepo } from './RemoteHostRepo';
+import { KeyVaultRepo, SshKeysSnapshotLoadResult, TotpSnapshotLoadResult } from './KeyVaultRepo';
+import { ExtensionRepo } from './ExtensionRepo';
 import {
   commitRustDeskRelayPersistence,
   RustDeskRelayPersistenceGate,
@@ -183,6 +244,7 @@ import {
 } from './RustDeskControlPlanePolicy';
 import {
   sensitiveWriteRequiresUnlock,
+  SecretFieldState,
   shouldRedactLockedCiphertext
 } from './SensitiveDataStatePolicy';
 import {
@@ -237,8 +299,6 @@ import {
   vncRecordIdentity,
   vncRecordIsValid,
   vncRecordContainsDevicePrivateEndpoint,
-  vncRecordIsScopeTombstone,
-  vncRecordToCloudRow,
   vncRecordWins,
   vncPayloadHashSha256,
   vncCanonicalJson,
@@ -255,6 +315,14 @@ import {
   vncRecordHasActiveEncryptedCiphertext
 } from './VncRecordPolicy';
 import { VncCloudSyncSelectionStore } from './VncCloudSyncSelectionStore';
+import {
+  vncPrivateOwnerKeys,
+  vncRecordFromIndexedResult,
+  vncRecordIsBoundToPrivateOwner,
+  vncRecordReadResetEpoch,
+  vncResultColumnIndexes,
+  VncRepo
+} from './VncRepo';
 import { VncCloudSyncService } from './VncCloudSyncService';
 import { decodePlainVncSecret, encodePlainVncSecret, vncSecretStorageModeFromPayload } from './VncSecretStoragePolicy';
 import {
@@ -277,13 +345,14 @@ import {
   AccountSessionLease,
   AccountScopeToken,
   ACCOUNT_CLOUD_STORE_IDENTITY,
+  accountScopeIdentityVerification,
   accountScopeRebindSucceeded,
-  accountSessionLease,
   accountSessionLeaseEquals,
   accountStoreIdentity,
   cloudAccountBindingForScope,
   cloneAccountSessionLease,
   cryptoParamCloudRecordId,
+  DEVICE_LOCAL_OWNER_SCOPE_ID,
   deviceLocalScopeToken,
   legacyScopedCryptoParamRecordId,
   ownerRecordWriteAllowed,
@@ -340,6 +409,7 @@ import {
 } from './CloudStoreRestoreResolutionWiring';
 import {
   CloudSelectionReenablePhase,
+  cloudSelectionActionableBarrierTables,
   cloudSelectionBarrierAfterRollback,
   cloudSelectionBarriersAfterAuthoritativePull,
   cloudSelectionAfterLocalPromotion,
@@ -350,6 +420,7 @@ import {
   vncSettingsRollbackJournal,
   vncSettingsRollbackRows
 } from './CloudSelectionReenablePolicy';
+import { AppColorModeGate } from './AppColorModeGate';
 import {
   CloudBootstrapRecordReconcileAction,
   cloudBootstrapMustRestoreWholeTable,
@@ -364,28 +435,47 @@ import {
 } from './CloudSyncLifecyclePolicy';
 import {
   MOONLIGHT_APP_CACHE_COLUMNS,
-  MOONLIGHT_APP_CACHE_SCHEMA,
   MOONLIGHT_CACHE_INTEGER_COLUMNS,
-  MOONLIGHT_LOCAL_RECORD_SCHEMA,
-  MOONLIGHT_OWNER_STORE_SCHEMA_VERSION,
-  MOONLIGHT_RECORD_INTEGER_COLUMNS,
-  MOONLIGHT_RECORD_SCHEMA,
-  MOONLIGHT_SCHEMA_MIGRATION_ID,
-  MoonlightStorageColumn,
-  moonlightAppCacheTableCreateSql,
-  moonlightCloudTableCreateSql,
-  moonlightLocalTableCreateSql,
-  moonlightOwnerStoreVersionAfterMigration,
-  moonlightStorageSchemaFingerprint,
-  moonlightStorageSchemaIsCompatible,
-  moonlightStorageSchemaContractIsExact
+  MOONLIGHT_RECORD_INTEGER_COLUMNS
 } from './MoonlightStoragePolicy';
 import { moonlightValidateRecord } from './MoonlightRecordPolicy';
 import { resolveMoonlightRecordConflict } from './MoonlightRecordConflictPolicy';
 import {
+  RustDeskTunnelCryptoFacts,
+  RustDeskTunnelSecretAccess,
+  rustDeskTunnelSecretAccess
+} from './rustdesktunnel/RustDeskTunnelSecretAccess';
+import {
+  LOCAL_SECRET_COUNT_UNKNOWN,
+  LocalSavedPasswordCounts
+} from './CryptoLocalSecretsNoticePolicy';
+import {
+  RUSTDESK_TERMINAL_PEERS_TABLE
+} from './rustdeskterminal/RustDeskTerminalPinPolicy';
+import {
+  RustDeskTerminalPinRead,
+  RustDeskTerminalPinRow,
+  RustDeskTerminalPinStore,
+  RustDeskTerminalPinWrite
+} from './rustdeskterminal/RustDeskTerminalPinStore';
+import { CloudStoreRustDeskTerminalPinPort } from './rustdeskterminal/CloudStoreRustDeskTerminalPinPort';
+import {
+  RUSTDESK_TUNNEL_HOSTS_TABLE,
+  RUSTDESK_TUNNEL_SECRETS_TABLE,
+  RustDeskTunnelHostRecord,
+  RustDeskTunnelLastSecure
+} from './rustdesktunnel/RustDeskTunnelHostPolicy';
+import {
+  RustDeskTunnelSecretField,
+  RustDeskTunnelSecretLoad,
+  RustDeskTunnelStoreResult,
+  RustDeskTunnelTableStore
+} from './rustdesktunnel/RustDeskTunnelTableStore';
+import { CloudStoreRustDeskTunnelPort } from './rustdesktunnel/CloudStoreRustDeskTunnelPort';
+import { isRustDeskTunnelHostId } from './rustdesktunnel/RustDeskTunnelRoutePolicy';
+import {
   MOONLIGHT_RESTORE_QUARANTINE_KEY,
   MoonlightRestoreActivationState,
-  moonlightBackupRowsRequireCloudActivation,
   moonlightCanonicalAliasTombstone,
   moonlightRestoreAliasFenceId,
   moonlightRestoreActivationState as
@@ -393,6 +483,7 @@ import {
   moonlightRestoreRuntimeAdmissionAllowed,
   moonlightRestoreTransferBlocked
 } from './MoonlightBackupPolicy';
+import { moonlightRecordFromStoredRow, MoonlightLocalReadSnapshot, MoonlightRepo } from './MoonlightRepo';
 import { MoonlightRepositoryReadResult } from './MoonlightRepository';
 import {
   MoonlightCloudLocalMutation,
@@ -442,20 +533,42 @@ import {
   MoonlightDeletionMutationResult
 } from './MoonlightDeletionCommandService';
 import {
-  CryptoCommittedState,
-  CryptoLifecycleDurableState,
-  cryptoLifecycleCanConfigure,
-  cryptoLifecycleCanDisable,
-  cryptoLifecycleCanMigrate,
-  cryptoLifecycleCanReset,
-  cryptoLifecycleMemoryStateChanged,
-  cryptoLifecycleOperationCommitted,
-  cryptoLifecycleOperationFailed,
-  cryptoLifecycleOperationStarted,
-  cryptoLifecycleSensitiveWriteAllowed,
-  newCryptoLifecycleDurableState,
-  recoverCryptoLifecycleDurableState
-} from './CryptoLifecyclePolicy';
+  MOONLIGHT_AUX_DELETION_PREFIX,
+  MoonlightAuxArtwork,
+  MoonlightAuxDeletionEntry,
+  MoonlightAuxDeletionReceipt,
+  moonlightAuxArtworkStamp,
+  parseMoonlightAuxDeletionReceipt
+} from './MoonlightAuxDeletionReceipt';
+import { notifyMoonlightHostDeleted } from './HostDeletionCascadeHooks';
+import {
+  CryptoCloudSelectionSnapshot, CryptoDisableRowsResult, CryptoLifecycleExecutor,
+  PreparedCryptoContractReseal, VNC_RESET_EPOCH_KEY
+} from './CryptoLifecycleExecutor';
+import { cryptoEnvelopeNeedsMigrationToV3 } from './CryptoEnvelopePolicy';
+import {
+  applySyncConflictChoice,
+  parseSyncConflicts,
+  parseSyncMergeBase,
+  serializeSyncConflicts,
+  SyncConflictChoice,
+  syncConflictKey,
+  SyncMergeBase,
+  syncMergeBaseFromRows,
+  SyncMergeConflict,
+  syncFieldDigest,
+  SyncTableMerge,
+  threeWayMergeTable
+} from './SyncThreeWayMergePolicy';
+import {
+  cloudCryptoContractDecision,
+  cryptoConflictHoldIsQuiet,
+  cryptoContractParamsFromRows,
+  CRYPTO_PREVIOUS_VERIFIER_KEY,
+  CryptoContractRotationRelation,
+  cryptoContractRotationRelation,
+  CryptoPasswordRotation
+} from './CryptoContractPolicy';
 import {
   ACCOUNT_SCOPED_SOURCE_CHANGED_ERROR,
   COMPATIBILITY_MUTATION_METADATA_PREFIX,
@@ -472,7 +585,6 @@ import {
 } from './LegacySharedStoreMigrationPolicy';
 import { AppCloneContext } from './AppCloneContext';
 import {
-  connectTimeRdpHostIdsFromRows,
   RdpConnectTimeRowSanitization,
   remoteHostMergeUsesConnectTimeRdpCredentials,
   remoteHostRowUsesConnectTimeRdpCredentials,
@@ -533,11 +645,10 @@ const DEVICE_LOCAL_HOST_SECRET_KEYS: string[] = [
 const LOCAL_METADATA_TABLE: string = 'localmetadata';
 const VNC_HOST_LOCAL_PERSONALIZATION_PREFIX: string =
   'vnc_host_local_personalization_v1:';
+const MOONLIGHT_HOST_MESH_LINK_PREFIX: string =
+  'moonlight_host_mesh_link_v1:';
 const LOCAL_MUTATION_JOURNAL_TABLE: string = 'localmutationjournal';
-const MIGRATION_RECEIPT_TABLE: string = 'migrationreceipts';
 const MIGRATION_QUARANTINE_TABLE: string = 'migrationquarantine';
-const ACCOUNT_STORE_SCHEMA_VERSION: number =
-  MOONLIGHT_OWNER_STORE_SCHEMA_VERSION;
 const CANONICAL_SECRET_STORAGE_VERSION_KEY: string = 'canonical_secret_storage_version';
 const CANONICAL_SECRET_STORAGE_VERSION: string = '3';
 const DEVICE_LOCAL_HOST_TRUST_MIGRATION_KEY: string =
@@ -548,59 +659,58 @@ const LEGACY_RELAY_JSON_MIGRATION_ID: string =
   'legacy-relay-cryptoparams-v1';
 const LEGACY_VNC_MIGRATION_ID: string =
   'legacy-vnc-table-v1';
-const CRYPTO_LIFECYCLE_DURABLE_STATE_KEY: string =
-  'crypto_lifecycle_durable_state_v1';
-const STORE_OWNER_SCOPE_KEY: string = 'store_owner_scope_id';
-const STORE_IDENTITY_KEY: string = 'store_identity';
 const STORE_SCHEMA_REVISION_KEY: string = 'store_schema_revision';
-const STORE_PLATFORM_IDENTITY_KEY: string =
-  'store_platform_cloud_identity_fingerprint';
 // Compatibility only: this table is never registered again. Existing rows are
 // copied into the device-local VNC overlay before the new `vncrecord` table is
 // registered, so a table-name correction cannot erase an installed user's data
 // or silently publish it to the replacement cloud table.
 const LEGACY_VNC_CLOUD_TABLE: string = 'vncrecords';
-/** Pre-rename cloud VNC table name (legacy source for one-time migration). */
-const LEGACY_VNC_CLOUD_RECORD_TABLE: string = 'vncrecord';
-const VNC_CLOUD_TABLE_RENAME_KEY: string =
-  'vnc_cloud_table_rename_v1';
 const VNC_LEGACY_MIGRATION_KEY: string = 'vnc_legacy_vncrecords_migrated_v1';
 const TABLE_MUTATION_RECORD_ID: string = '__table__';
-const VNC_RESET_EPOCH_KEY: string = 'vnc_reset_epoch';
 /** Per-table upload block written by a forgotten-password reset. */
 const CRYPTO_RESET_UPLOAD_BLOCK_PREFIX: string = 'crypto_reset_upload_block|';
+/** P0-6 / D2: Persisted non-empty row count watermark observed on the last successful sync. */
+const LAST_SYNCED_NONEMPTY_PREFIX: string = 'last_synced_nonempty_count|';
+/** P0-6 / D2: Per-table empty-cloud-snapshot protection marker awaiting explicit user choice. */
+const EMPTY_SNAPSHOT_PROTECTED_PREFIX: string = 'empty_snapshot_protected|';
+const EMPTY_SNAPSHOT_BEFORE_IMAGE_PREFIX: string = 'empty_snapshot_before_image_v1|';
+const EMPTY_SNAPSHOT_ROLLBACK_GUARD_PREFIX: string = 'empty_snapshot_rollback_guard_v1|';
 
-function vncPrivateOwnerKey(record: VncRecord): string {
-  if (record.deletedAt > 0 ||
-    (record.recordType !== 'host' && record.recordType !== 'gateway') ||
-    !vncRecordContainsDevicePrivateEndpoint(record)) {
-    return '';
-  }
-  return record.recordType + '|' + record.id;
+export interface EmptySnapshotTarget {
+  table: string;
+  protectionVersion: string;
 }
 
-function vncCompanionOwnerKey(record: VncRecord): string {
-  if (record.ownerType !== 'host' && record.ownerType !== 'gateway') { return ''; }
-  return record.ownerType + '|' + record.ownerId;
+export interface EmptySnapshotConfirmation {
+  lease: AccountSessionLease;
+  selectionRevision: number;
+  targets: EmptySnapshotTarget[];
 }
 
-function vncPrivateOwnerKeys(records: VncRecord[]): Set<string> {
-  const result: Set<string> = new Set<string>();
-  for (let i = 0; i < records.length; i++) {
-    const key: string = vncPrivateOwnerKey(records[i]);
-    if (key !== '') { result.add(key); }
-  }
-  return result;
+interface EmptySnapshotReviewItem {
+  table: string;
+  operationId: string;
+  direction: CloudSyncDirection;
+  protectionVersion: string;
 }
 
-function vncRecordIsBoundToPrivateOwner(record: VncRecord,
-  privateOwners: Set<string>): boolean {
-  const direct: string = vncPrivateOwnerKey(record);
-  if (direct !== '' && privateOwners.has(direct)) { return true; }
-  const companion: string = vncCompanionOwnerKey(record);
-  return companion !== '' && privateOwners.has(companion);
+export interface EmptySnapshotRecoveryReview {
+  lease: AccountSessionLease;
+  selectionRevision: number;
+  items: EmptySnapshotReviewItem[];
 }
 
+interface EmptySnapshotBeforeImage {
+  version: number;
+  operationId: string;
+  cloudRows: Array<relationalStore.ValuesBucket>;
+  localRows: Array<relationalStore.ValuesBucket>;
+  journalRows: Array<relationalStore.ValuesBucket>;
+  cryptoWaiting: boolean;
+}
+
+/** P2-4: Tables holding downloaded plaintext rows waiting for E2EE unlock to seal & push. */
+const CRYPTO_WAITING_TABLES_KEY: string = 'crypto_waiting_tables_v1';
 function diagnosticLocalMutationCode(code: DataMutationCode): number {
   switch (code) {
     case 'ok': return 0;
@@ -626,6 +736,46 @@ interface LegacyVncQuarantineItem {
   reason: LegacyVncRowMigrationDecision;
   payloadHashSha256: string;
 }
+class UnreadableSecretField {
+  readonly state: SecretFieldState;
+  readonly stored: string;
+
+  constructor(state: SecretFieldState, stored: string) {
+    this.state = state;
+    this.stored = stored;
+  }
+}
+
+function localExtensionKeyIsSensitive(table: string, key: string): boolean {
+  return (table === 'remotehosts' && (key === 'sshkeypassphrase' ||
+    key === 'sshproxypassword' || key === 'sshproxykeypassphrase')) ||
+    (table === DYNAMIC_LAN_HOST_EXTENSION_TABLE &&
+      DEVICE_LOCAL_HOST_SECRET_KEYS.indexOf(key) >= 0) ||
+    (table === RDP_RESTRICTED_ADMIN_SECRET_TABLE &&
+      (key === 'hash' || key === 'binding'));
+}
+
+// DAT-06: tables a version conflict is settled for by a field-level three-way merge instead of a whole-table block.
+const SYNC_MERGE_TABLES: string[] = ['remotehosts'];
+const SYNC_MERGE_IGNORED_COLUMNS: string[] = ['updatedat', 'syncversion', 'lastconnected', 'lasthealth', 'lastlatency'];
+const SYNC_MERGE_JSON_COLUMNS: string[] = ['displayconfig'];
+const SYNC_MERGE_BASE_PREFIX: string = 'sync_merge_base_v1:';
+const SYNC_MERGE_PENDING_PREFIX: string = 'sync_merge_pending_v1:';
+const SYNC_MERGE_CONFLICTS_PREFIX: string = 'sync_merge_conflicts_v1:';
+
+type SyncMergeOutcome = 'merged' | 'conflicts' | 'no_base' | 'storage' | 'pull_failed' | 'unsupported';
+
+/** What a version-conflict merge saved before its pull: the base it merges against and this device's changes. */
+interface SyncMergePending {
+  version: number;
+  base: SyncMergeBase;
+  localIds: string[];
+  dirtyRows: Array<Record<string, string>>;
+}
+
+const CRYPTO_CONTRACT_CONFLICT_KEY: string = 'crypto_contract_conflict';
+const CRYPTO_CONTRACT_GUARD_KEY: string = 'crypto_contract_guard';
+const CRYPTO_CONTRACT_ADOPT_PENDING_KEY: string = 'crypto_contract_adopt_pending';
 const CRYPTO_SECRET_PARAM_KEYS: string[] = [
   'crypto_salt',
   'crypto_verifier',
@@ -633,16 +783,52 @@ const CRYPTO_SECRET_PARAM_KEYS: string[] = [
   'crypto_kdf_iterations',
   'crypto_key_version',
   'crypto_verifier_version',
-  'crypto_envelope_version'
+  'crypto_envelope_version',
+  CRYPTO_PREVIOUS_VERIFIER_KEY
 ];
 const LOCAL_METADATA_COLUMNS: string[] = ['key', 'value', 'updatedat'];
 const LOCAL_MUTATION_JOURNAL_COLUMNS: string[] = [
   'id', 'tablename', 'recordid', 'operation', 'revision', 'createdat', 'updatedat'
 ];
 
-interface CryptoCloudSelectionSnapshot {
-  ordinary: string[];
-  vnc: string[];
+interface ResealRowWrite {
+  table: string;
+  id: string;
+  bucket: relationalStore.ValuesBucket;
+  journal: boolean;
+}
+
+interface ResealOwnerWrite {
+  table: string;
+  pkColumn: string;
+  pkValue: string;
+  ownerColumn: string;
+  ownerValue: string;
+  bucket: relationalStore.ValuesBucket;
+  deleteRow?: boolean;
+}
+
+interface ResealLocalExtWrite {
+  id: string;
+  deleteRow: boolean;
+  payload: string;
+}
+
+interface ResealVncWrite {
+  table: string;
+  id: string;
+  userId: string;
+  deleteRow: boolean;
+  bucket: relationalStore.ValuesBucket;
+  journal: boolean;
+}
+
+interface CryptoContractResealPlan {
+  rowWrites: ResealRowWrite[];
+  ownerWrites: ResealOwnerWrite[];
+  extWrites: ResealLocalExtWrite[];
+  vncWrites: ResealVncWrite[];
+  resealedCount: number;
 }
 
 export class RdpRestrictedAdminSecretResult {
@@ -698,18 +884,12 @@ interface IndeterminateCloudSyncOperation {
   direction: CloudSyncDirection;
   label: string;
   lease: AccountSessionLease;
+  scopedEmptySnapshot: boolean;
   terminalObserved: boolean;
-  terminalSucceeded: boolean;
+  terminalOutcome: EmptySnapshotTerminalOutcome;
 }
 
-export interface PortableBackupSnapshot {
-  accountScope: string;
-  rdbSchemaVersion: number;
-  sourceCryptoConfigured: boolean;
-  tables: Record<string, Array<Record<string, string>>>;
-  extensions: Array<Record<string, string>>;
-  localTables: Record<string, Array<Record<string, string>>>;
-}
+export { PortableBackupSnapshot } from './PortableBackupStore';
 
 interface SelectionReenableBarrierSnapshot {
   readable: boolean;
@@ -739,9 +919,25 @@ export interface CloudStoreWiringPorts {
   metadataQuery?: CloudStoreMetadataQueryPort;
 }
 
-export interface TotpSnapshotLoadResult {
+/**
+ * Authoritative vs routine origin of a CloudStore data-snapshot notification.
+ * Non-`cloud_event` reasons require service caches to discard local observation
+ * / tombstone guards and replace memory verbatim from RDB (P0-3).
+ */
+export type CloudSnapshotChangeReason =
+  'cloud_event' | 'crypto_lock' | 'crypto_unlock' | 'manual_download' | 'portable_restore' | 'scope_change';
+
+export { TotpSnapshotLoadResult, SshKeysSnapshotLoadResult } from './KeyVaultRepo';
+export { HostsSnapshotLoadResult } from './RemoteHostRepo';
+
+export interface RdpCredentialsSnapshotLoadResult {
   ok: boolean;
-  entries: TotpEntry[];
+  credentials: RdpCredential[];
+}
+
+export interface RelaysSnapshotLoadResult {
+  ok: boolean;
+  relays: RustDeskRelayConfig[];
 }
 
 export type MoonlightCloudScopeMutationCode =
@@ -776,6 +972,197 @@ export class CloudStore implements CryptoCloudStore, MoonlightRepositoryPort,
   MoonlightCloudSyncSelectionStorePort, MoonlightDeletionCommandPort,
   MoonlightDeletionSelectionPort {
   private static instance: CloudStore;
+  private readonly rdbScopeSession: RdbScopeSession = new RdbScopeSession();
+  private readonly cryptoLifecycle: CryptoLifecycleExecutor = new CryptoLifecycleExecutor({
+    store: (): relationalStore.RdbStore | null => this.store,
+    currentLease: (): AccountSessionLease | null => this.currentLease,
+    isLeaseCurrent: (lease: AccountSessionLease): boolean => this.isLeaseCurrent(lease),
+    currentOwnerScopeId: (): string => this.currentOwnerScopeId(),
+    readCryptoParamState: (key: string): CloudMetadataReadResult => this.readCryptoParamStateForCurrentStore(key),
+    cryptoParamBucket: (key: string, value: string): relationalStore.ValuesBucket => this.cryptoParamBucket(key, value),
+    readLocalMetadataStrict: (key: string): string => this.readLocalMetadataStrict(key),
+    writeLocalMetadata: (key: string, value: string): boolean => this.writeLocalMetadata(key, value),
+    localMutationAllowed: (): boolean => this.localMutationAllowed(),
+    localMutationEnvironmentAllowed: (): boolean => this.localMutationEnvironmentAllowed(),
+    mutationGateOpen: (): boolean => this.mutationGateOpen,
+    openLocalMutationGate: (): void => { this.mutationGateOpen = true; },
+    scopeQuiesceRequests: (): number => this.scopeQuiesceRequests,
+    quiesceScopeGate: (timeoutMs: number): Promise<boolean> => this.quiesceScopeGate(timeoutMs),
+    hasIndeterminateCloudSync: (): boolean => this.indeterminateCloudSyncOperation !== null,
+    reopenCoordinatorGate: (lease: AccountSessionLease): boolean =>
+      CloudSyncCoordinator.getInstance().reopenMutationGate(lease),
+    requeuePendingMutations: (): void => {
+      const pending: string[] = Object.keys(this.pendingMutationTableRevisions());
+      for (let i = 0; i < pending.length; i++) {
+        this.pushTable(pending[i]);
+      }
+    },
+    sshConfigurationReady: (lease: AccountSessionLease): boolean =>
+      this.readSharedSshStoreCryptoGate(lease) === null && this.readSshStoreCryptoTransition(lease) === null,
+    prepareSshConfigurationPublication: (lease: AccountSessionLease, verifier: string): SshStoreContractPublication | null =>
+      this.localSshStoreContractPublication(lease, sshStoreCryptoSourceHash(verifier), false),
+    saveSshContractPublication: (lease: AccountSessionLease, publication: SshStoreContractPublication | null): boolean =>
+      this.saveLocalSshStoreContractPublication(lease, publication),
+    migrateSensitiveRows: (crypto: DataCrypto, changedTables: string[]): number =>
+      this.migrateAllDataToScopedV3InTransaction(crypto, changedTables),
+    recordTableMutation: (table: string, action: string): boolean => this.recordTableMutation(table, action),
+    commitTrackedTransaction: (): void => this.commitTrackedTransaction(),
+    rollbackTrackedTransaction: (): void => this.rollbackTrackedTransaction(),
+    clearUnreadableSecretFields: (): void => this.unreadableSecretFields.clear(),
+    pushTable: (table: string): void => { this.pushTable(table); },
+    localTransition: {
+      prepareSshDisableTransition: (lease: AccountSessionLease | null, stageId: string): SshStoreCryptoReceipt | null =>
+        this.preparedSshStoreCryptoTransition(lease, stageId, 'disable'),
+      commitSshDisableTransition: (receipt: SshStoreCryptoReceipt): boolean => this.commitSshStoreCryptoTransition(receipt),
+      readSshTransition: (lease: AccountSessionLease): SshStoreCryptoReceipt | null | undefined =>
+        this.readSshStoreCryptoTransition(lease),
+      readSharedSshGate: (lease: AccountSessionLease): SshStoreCryptoOrigin | null | undefined =>
+        this.readSharedSshStoreCryptoGate(lease),
+      prepareSshResetPublication: (lease: AccountSessionLease): SshStoreContractPublication | null =>
+        this.localSshStoreContractPublication(lease, SSH_STORE_PLAIN_CONTRACT, true),
+      refreshSshRecoveryFence: (lease: AccountSessionLease | null): void => this.refreshSshCryptoRecoveryFence(lease),
+      pauseCloudSelection: (reset: boolean): CryptoCloudSelectionSnapshot | null =>
+        this.pauseCloudSelectionForLocalCryptoTransition(reset),
+      restoreCloudSelection: (snapshot: CryptoCloudSelectionSnapshot): void =>
+        this.restoreCloudSelectionAfterFailedCryptoTransition(snapshot),
+      decryptRowsForDisable: (crypto: DataCrypto, lease: AccountSessionLease | null): CryptoDisableRowsResult =>
+        this.decryptSensitiveRowsForDisable(crypto, lease),
+      readVncResetEpoch: (): number => this.readVncResetEpoch(),
+      clearResetSensitiveRows: (currentEpoch: number, nextEpoch: number): void =>
+        this.clearEncryptedSecretsInActiveTransaction(currentEpoch, nextEpoch),
+      clearCryptoSecrets: (): void => this.clearCryptoSecretsInActiveTransaction(),
+      clearCryptoContractHold: (): boolean => this.clearCryptoContractHoldInTransaction(),
+      clearCryptoContractConflict: (): void => { this.cryptoContractConflictUnsaved = false; },
+      notifyResetCommitted: (): void => {
+        // The reset transaction already removed its journal rows. Retire compatibility markers too.
+        this.discardMutationJournalForTables(cryptoResetJournalTables(VNC_CLOUD_TABLE, VNC_LOCAL_TABLE));
+        this.notifyCryptoReset();
+        this.notifyDataSnapshotChanged('crypto_lock');
+      },
+      pushCommittedTables: (reset: boolean): void => this.pushCryptoTransitionTables(reset)
+    },
+    contract: {
+      withheldRows: (): Array<Record<string, string>> => this.withheldCryptoContractRows(),
+      externalWriteAllowed: (lease: AccountSessionLease | null): boolean => this.externalCryptoContractWriteAllowed(lease),
+      prepareSshRekeyTransition: (lease: AccountSessionLease | null, stageId: string): SshStoreCryptoReceipt | null =>
+        this.preparedSshStoreCryptoTransition(lease, stageId, 'rekey'),
+      commitSshRekeyTransition: (receipt: SshStoreCryptoReceipt, verifier: string): boolean =>
+        this.commitSshStoreCryptoTransition(receipt, verifier),
+      writeIncomingParams: (rows: Array<Record<string, string>>, targetResetEpoch: number): void =>
+        this.writeWithheldCryptoContractRows(rows, targetResetEpoch),
+      clearDiscardedLocalSecrets: (): void => {
+        this.clearAllRustDeskTunnelSecretsInActiveTransaction();
+      },
+      bumpNonSecretVncEpoch: (localEpoch: number, targetEpoch: number): void =>
+        this.bumpNonSecretVncResetEpochInTransaction(localEpoch, targetEpoch),
+      keepLocalJournalTables: (): string[] => TABLES.filter((table: string): boolean =>
+        table === 'cryptoparams' || cloudTableDependsOnCryptoParams(table)),
+      recordAdoptionPending: (): boolean => {
+        const pending: string[] = CORE_CLOUD_TABLES.concat([VNC_CLOUD_TABLE, MOONLIGHT_CLOUD_TABLE])
+          .filter((table: string): boolean => table === 'cryptoparams' || cloudTableDependsOnCryptoParams(table));
+        return this.writeLocalMetadata(CRYPTO_CONTRACT_ADOPT_PENDING_KEY, JSON.stringify(pending));
+      },
+      prepareReseal: (crypto: DataCrypto, newKey: Uint8Array, localEpoch: number, targetEpoch: number,
+        clearUndecryptable: boolean): PreparedCryptoContractReseal =>
+        this.prepareCryptoContractReseal(crypto, newKey, localEpoch, targetEpoch, clearUndecryptable),
+      resyncAfterKeepLocal: (): void => this.resyncCloudAfterCryptoContractChange(true)
+    }
+  });
+  private readonly portableBackupStore: PortableBackupStore = new PortableBackupStore({
+    store: (): relationalStore.RdbStore | null => this.store,
+    scope: (): AccountScopeToken => this.currentScopeToken,
+    lease: (): AccountSessionLease | null => this.currentLease,
+    isLeaseCurrent: (lease: AccountSessionLease): boolean => this.isLeaseCurrent(lease),
+    metadataTable: LOCAL_METADATA_TABLE,
+    readMetadataState: (store: relationalStore.RdbStore, key: string): CloudMetadataReadResult =>
+      this.readLocalMetadataStateFromStore(store, key),
+    cloudTableInventory: (): string[] => this.cloudSnapshotInventory(),
+    moonlightStorageReady: (): boolean => this.moonlightStorageReady,
+    exportCloudRows: (table: string, store: relationalStore.RdbStore, owner: string): Array<Record<string, string>> =>
+      this.exportTableRows(table, false, store, owner),
+    exportLocalRows: (table: string, columns: string[], store: relationalStore.RdbStore | null,
+      owner: string): Array<Record<string, string>> => this.exportDeviceLocalRows(table, columns, store, owner),
+    extensionOwnerExists: (table: string, id: string, store: relationalStore.RdbStore, owner: string): boolean =>
+      this.portableRowExists(table, id, store, owner),
+    readCryptoStatus: (): string => this.getCryptoStatus(),
+    localExtensionKeyIsSensitive,
+    dynamicLanHostAadTable: DYNAMIC_LAN_HOST_AAD_TABLE,
+    deviceLocalHostSecretKeys: DEVICE_LOCAL_HOST_SECRET_KEYS,
+    primaryRestore: {
+      cloudTables: TABLES,
+      mergeRows: (requireRestoreTransaction: () => void, table: string, rows: Array<Record<string, string>>,
+        inserted: Set<string> | null, mergedOwners: Set<string>, mergedConnectTimeHostIds: Set<string>,
+        targetResetEpoch: number, mergeableSettingIds: Set<string> | null,
+        extensionPreRead: PortableExtensionPreRead, replaceDirectly: boolean): number =>
+        this.mergePortableRows(requireRestoreTransaction, table, rows, inserted, mergedOwners, mergedConnectTimeHostIds,
+          targetResetEpoch, mergeableSettingIds, extensionPreRead, replaceDirectly),
+      mergeExtensions: (requireRestoreTransaction: () => void, rows: Array<Record<string, string>>,
+        connectTimeHostIds: string[], inserted: Set<string> | null, extensionPreRead: PortableExtensionPreRead,
+        mergedOwners: Set<string>, mergedConnectTimeHostIds: Set<string>): number =>
+        this.mergePortableExtensions(requireRestoreTransaction, rows, connectTimeHostIds, inserted,
+          extensionPreRead, mergedOwners, mergedConnectTimeHostIds),
+      insertDynamicLanHosts: (requireRestoreTransaction: () => void, rows: Array<Record<string, string>>,
+        extensionPreRead: PortableExtensionPreRead, mergedOwners: Set<string>): number =>
+        this.insertImportedDynamicLanHosts(requireRestoreTransaction, rows, extensionPreRead, mergedOwners),
+      recordTableMutation: (requireRestoreTransaction: () => void, table: string, action: string): boolean =>
+        this.recordTableMutation(table, action, requireRestoreTransaction),
+      writeMetadata: (key: string, value: string): boolean => this.writeLocalMetadata(key, value),
+      bumpNonSecretVncResetEpoch: (requireRestoreTransaction: () => void, localEpoch: number, targetEpoch: number): void =>
+        this.bumpNonSecretVncResetEpochInTransaction(localEpoch, targetEpoch, requireRestoreTransaction),
+      clearCryptoSecrets: (requireRestoreTransaction: () => void): void =>
+        this.clearCryptoSecretsInActiveTransaction(requireRestoreTransaction)
+    },
+    stripSupersededEncryptedVncCloudRows: (tables: Record<string, Array<Record<string, string>>>,
+      localTables: Record<string, Array<Record<string, string>>>): void =>
+      this.stripSupersededEncryptedVncCloudRows(tables, localTables),
+    commitTrackedTransaction: (store: relationalStore.RdbStore): void => this.commitTrackedTransaction(store),
+    rollbackTrackedTransaction: (store: relationalStore.RdbStore, lease: AccountSessionLease): void =>
+      this.rollbackTrackedTransaction(store, lease)
+  });
+  private readonly remoteHostRepo: RemoteHostRepo = new RemoteHostRepo({
+    store: (): relationalStore.RdbStore | null => this.store,
+    lease: (): AccountSessionLease | null => this.currentAccountLease(),
+    isLeaseCurrent: (lease: AccountSessionLease): boolean =>
+      this.isLeaseCurrent(lease) && lease.ownerScopeId.trim() === this.currentOwnerScopeId(),
+    rowIsCloudDeleted: (rows: relationalStore.ResultSet, deletedIndex: number): boolean =>
+      this.rowIsCloudDeleted(rows, deletedIndex),
+    decodeHost: (rows: relationalStore.ResultSet, decrypt: boolean, scope: ScopedRdbRead): RemoteHost =>
+      decrypt ? this.rowToHost(rows, scope) : this.rowToHostRaw(rows),
+    mergeHostExtension: (host: RemoteHost, scope: ScopedRdbRead): RemoteHost =>
+      this.mergeHostExtension(host, scope)
+  });
+  private readonly keyVaultRepo: KeyVaultRepo = new KeyVaultRepo({
+    store: (): relationalStore.RdbStore | null => this.store,
+    lease: (): AccountSessionLease | null => this.currentAccountLease(),
+    isLeaseCurrent: (lease: AccountSessionLease): boolean =>
+      this.isLeaseCurrent(lease) && lease.ownerScopeId.trim() === this.currentOwnerScopeId(),
+    readSecret: (scope: ScopedRdbRead, table: string, id: string, field: string, stored: string): string =>
+      this.decryptIfReady(DataCrypto.getInstance(), table, id, field, stored, '', scope),
+    isCloudDeleted: (rows: relationalStore.ResultSet, deletedIndex: number): boolean =>
+      this.rowIsCloudDeleted(rows, deletedIndex)
+  });
+  private readonly vncRepo: VncRepo = new VncRepo({
+    store: (): relationalStore.RdbStore | null => this.store,
+    lease: (): AccountSessionLease | null => this.currentAccountLease(),
+    // Legacy mirror migration runs on the acquired store before initialized is set.
+    isLeaseCurrent: (lease: AccountSessionLease): boolean =>
+      this.rdbScopeSession.leaseIsCurrent(this.store, this.currentLease, lease) &&
+      lease.ownerScopeId.trim() === this.currentOwnerScopeId() &&
+      lease.generation === this.currentScopeToken.generation &&
+      lease.storeIdentity === this.currentScopeToken.storeIdentity,
+    readResetEpoch: (store: relationalStore.RdbStore, owner: string): number =>
+      vncRecordReadResetEpoch(this.readCryptoParamStateFromStore(store, owner, VNC_RESET_EPOCH_KEY).value),
+    cloudTableSelected: (): boolean => this.syncSelection.selectedBusinessTables().indexOf(VNC_CLOUD_TABLE) >= 0,
+    recordTypeSelected: (type: VncRecordType): boolean => this.vncSyncSelection.isRecordTypeSelected(type),
+    secretsAllowed: (): boolean => this.vncSyncSelection.secretsAllowed()
+  });
+  private readonly moonlightRepo: MoonlightRepo = new MoonlightRepo({
+    store: (): relationalStore.RdbStore | null => this.store,
+    isLeaseCurrent: (lease: AccountSessionLease): boolean => this.isLeaseCurrent(lease)
+  });
+  private readonly canonicalHandoffArchive: CanonicalHandoffArchive = new CanonicalHandoffArchive(
+    (rdb: relationalStore.RdbStore, table: string): boolean => this.storeTableExists(rdb, table),
+    LEGACY_VNC_CLOUD_TABLE);
   private store: relationalStore.RdbStore | null = null;
   private appContext: common.Context | null = null;
   private initialized: boolean = false;
@@ -792,13 +1179,19 @@ export class CloudStore implements CryptoCloudStore, MoonlightRepositoryPort,
   // prevent an upgraded user from opening or syncing the deployed tables.
   private moonlightStorageReady: boolean = false;
   private moonlightSchemaReceiptReady: boolean = false;
+  // SSH over RustDesk's two device-local tables (T-4). Failing to create or verify them disables that feature only.
+  private rustDeskTunnelStorageReady: boolean = false;
+  private rustDeskTunnelTables: RustDeskTunnelTableStore | null = null;
+  // The native terminal's device identity records (N-4): one device-local table, failing to make it disables the terminal only.
+  private rustDeskTerminalPinStorageReady: boolean = false;
+  private rustDeskTerminalPins: RustDeskTerminalPinStore | null = null;
   private moonlightCloudRegistrationError: string = '';
   private forwardCompatibleSchemaLocalOnly: boolean = false;
   private cloudRegistrationRetryPromise: Promise<boolean> | null = null;
   private moonlightCloudRegistrationRetryPromise: Promise<boolean> | null = null;
   private lastCloudRegistrationRetryAtMs: number = 0;
   private cloudServiceGuidanceNeeded: boolean = false;
-  private onChangeCallbacks: Array<() => void> = [];
+  private onChangeCallbacks: Array<(reason: CloudSnapshotChangeReason) => void> = [];
   private onCryptoResetCallbacks: Array<() => void> = [];
   // 同步状态追踪
   private lastSyncTime: number = 0;
@@ -807,9 +1200,19 @@ export class CloudStore implements CryptoCloudStore, MoonlightRepositoryPort,
   private lastError: string = '';
   private lastSyncProgressCode: number = -1;
   private lastSyncProgressTable: string = '';
-  // 诊断: 记录 createTables 当前执行的 DDL 步骤, 失败时精确定位语句
-  private schemaStep: string = '';
+  private lastSyncBusinessErrorCode: number = 0;
+  private lastTableSyncDiagnosticsTable: string = '';
+  private lastTableSyncProgressCode: number = -1;
+  private lastTableSyncBusinessErrorCode: number = 0;
+  private cloudNetworkStrategyResetApplied: boolean = false;
   private lastSyncFailureKind: CloudSyncFailureKind = 'none';
+  /** Sub-step of the last failed selection re-enable promotion (diagnostics). */
+  private lastSelectionPromotionFailure: string = '';
+  private activeManualReleaseResetUpload: boolean = false;
+  /** P1-18: Tables quietly held back by a crypto contract conflict during the latest sync. */
+  private lastSyncCryptoConflictDeferredTables: Set<string> = new Set<string>();
+  /** P2-4: Tables holding downloaded plaintext rows that still require post-unlock encryption & push. */
+  private cryptoWaitingTables: Set<string> = new Set<string>();
   private tableStatus: Record<string, TableSyncStatus> = {}
   private automaticPushSuppressed: boolean = false;
   private manualDownloadSnapshot: Record<string, Array<Record<string, string>>> | null = null;
@@ -836,8 +1239,16 @@ export class CloudStore implements CryptoCloudStore, MoonlightRepositoryPort,
   // by 1.0.7/1.0.8 with a raw UnionID.
   private currentVerifiedUnionId: string = '';
   private currentLease: AccountSessionLease | null = null;
-  private storeInstanceSequence: number = 0;
-  private cloudSyncOperationSequence: number = 0;
+  private readonly cloudSyncExecutor: CloudSyncExecutor = new CloudSyncExecutor();
+  private emptySnapshotResolutionLease: AccountSessionLease | null = null;
+  private readonly emptySnapshotRows: CanonicalHandoffSnapshot = new CanonicalHandoffSnapshot();
+  private readonly emptySnapshotTerminals: CloudSyncTerminalReceipts = new CloudSyncTerminalReceipts({
+    context: (): common.Context | null => this.appContext,
+    isLeaseCurrent: (lease: AccountSessionLease): boolean => this.isLeaseCurrent(lease),
+    readMetadata: (key: string): CloudMetadataReadResult => this.readLocalMetadataState(key),
+    writeMetadata: (key: string, value: string): boolean => this.writeLocalMetadata(key, value),
+    metadataValueMatches: (key: string, value: string): boolean => this.localMetadataValueMatches(key, value)
+  });
   private indeterminateCloudSyncOperation: IndeterminateCloudSyncOperation | null = null;
   private cloudDownloadActive: boolean = false;
   // SUBSCRIBE_TYPE_CLOUD may deliver this process' own materialization event
@@ -856,8 +1267,16 @@ export class CloudStore implements CryptoCloudStore, MoonlightRepositoryPort,
   private moonlightRestoreActivationLease:
     AccountSessionLease | null = null;
   private mutationGateOpen: boolean = false;
-  private exclusiveCryptoLease: AccountSessionLease | null = null;
-  private exclusiveCryptoReady: boolean = false;
+  private cryptoContractConflictUnsaved: boolean = false;
+  // Account and Moonlight transitions close the same gate and own reopening it.
+  private scopeQuiesceRequests: number = 0;
+  private cryptoMigrationSkippedRecords: number = 0;
+  // What each unreadable secret read as last time. Saving a record with the field
+  // still empty puts the stored bytes back, so an edit never destroys them.
+  private unreadableSecretFields: Map<string, UnreadableSecretField> =
+    new Map<string, UnreadableSecretField>();
+  private collectingUndecryptableRecords: boolean = false;
+  private undecryptableRecords: number = 0;
   private cloudChangeObserver: ((accounts: Array<string>) => void) | null = null;
   private cloudAccountBinding: CloudAccountBinding = unboundCloudAccountBinding();
   private cryptoStateListenerBound: boolean = false;
@@ -885,9 +1304,6 @@ export class CloudStore implements CryptoCloudStore, MoonlightRepositoryPort,
   private readonly vncSyncSelection: VncCloudSyncSelectionStore =
     VncCloudSyncSelectionStore.getInstance();
   private readonly moonlightSyncSelection: MoonlightCloudSyncSelectionStore;
-  // 加密状态追踪
-  private lastKnownCryptoStatus: string = '';
-  private cryptoLifecycleState: CryptoLifecycleDurableState | null = null;
   // A cloud-first apply may synchronously lock/unlock DataCrypto.  Hold its
   // state callback until the completed cloud snapshot is published once.
   private suppressCryptoStateSnapshot: boolean = false;
@@ -923,13 +1339,15 @@ export class CloudStore implements CryptoCloudStore, MoonlightRepositoryPort,
     parts.push("isReady=" + this.initialized.toString());
     if (this.store && this.initialized) {
       for (let i = 0; i < TABLES.length; i++) {
+        let rs: relationalStore.ResultSet | null = null;
         try {
           const predicates = new relationalStore.RdbPredicates(TABLES[i]);
-          const rs = this.store.querySync(predicates);
+          rs = this.store.querySync(predicates);
           parts.push(TABLES[i] + "=" + rs.rowCount.toString() + "rows");
-          rs.close();
         } catch (e) {
           parts.push(TABLES[i] + "=err");
+        } finally {
+          if (rs !== null) { rs.close(); }
         }
       }
     }
@@ -1012,39 +1430,60 @@ export class CloudStore implements CryptoCloudStore, MoonlightRepositoryPort,
         0, token.generation, 1, Math.max(0, Date.now() - rebindStartedAt));
       return true;
     }
-    if (this.initPromise !== null) { await this.initPromise; }
-    if (this.initialized && this.mutationGateOpen) {
-      this.lastScopeRebindFailure = 'transient';
-      hilog.error(0x0001, 'CloudSync',
-        '拒绝切换物理数据域：mutation gate 尚未关闭');
-      recordDiagnosticEvent('data.local_store', 'local_store_rebind', 'failed',
-        0, token.generation, -1, Math.max(0, Date.now() - rebindStartedAt));
-      return false;
-    }
-    if (!(await this.closeCurrentStore())) {
-      this.lastScopeRebindFailure = 'transient';
-      recordDiagnosticEvent('data.local_store', 'local_store_rebind', 'failed',
-        0, token.generation, -2, Math.max(0, Date.now() - rebindStartedAt));
-      return false;
-    }
-    this.initPromise = this.openScopeStore(
-      context, token, verifiedUnionId, platformProof,
-      preserveAccountCompatibilityStore);
+    // D1 P1-2: Serialize closeCurrentStore() + openScopeStore() behind this.initPromise
+    // synchronously BEFORE the first await so concurrent CloudStore.init() calls cannot
+    // open the old scope while rebindScope() is awaiting closeCurrentStore().
+    const priorInit: Promise<void> | null = this.initPromise;
+    let rebindResult: boolean = false;
+    const lifecycleTask: Promise<void> = (async (): Promise<void> => {
+      if (priorInit !== null) {
+        try { await priorInit; } catch (_priorErr) {
+          hilog.warn(0x0001, 'CloudSync', 'E_SCOPE_PRIOR_INIT_FAILED');
+        }
+      }
+      if (this.initialized &&
+        accountScopeRebindSucceeded(token, this.currentScopeToken)) {
+        rebindResult = true;
+        return;
+      }
+      if (this.initialized && this.mutationGateOpen) {
+        this.lastScopeRebindFailure = 'transient';
+        hilog.error(0x0001, 'CloudSync',
+          '拒绝切换物理数据域：mutation gate 尚未关闭');
+        recordDiagnosticEvent('data.local_store', 'local_store_rebind', 'failed',
+          0, token.generation, -1, Math.max(0, Date.now() - rebindStartedAt));
+        rebindResult = false;
+        return;
+      }
+      if (!(await this.closeCurrentStore())) {
+        this.lastScopeRebindFailure = 'transient';
+        recordDiagnosticEvent('data.local_store', 'local_store_rebind', 'failed',
+          0, token.generation, -2, Math.max(0, Date.now() - rebindStartedAt));
+        rebindResult = false;
+        return;
+      }
+      await this.openScopeStore(
+        context, token, verifiedUnionId, platformProof,
+        preserveAccountCompatibilityStore);
+      rebindResult = this.initialized && this.store !== null &&
+        accountScopeRebindSucceeded(token, this.currentScopeToken);
+    })();
+    this.initPromise = lifecycleTask;
     try {
-      await this.initPromise;
+      await lifecycleTask;
     } catch (error) {
       recordDiagnosticEvent('data.local_store', 'local_store_rebind', 'failed',
         0, token.generation, -3, Math.max(0, Date.now() - rebindStartedAt));
       throw new Error(safeError(error));
     } finally {
-      this.initPromise = null;
+      if (this.initPromise === lifecycleTask) {
+        this.initPromise = null;
+      }
     }
-    const rebound: boolean = this.initialized && this.store !== null &&
-      accountScopeRebindSucceeded(token, this.currentScopeToken);
     recordDiagnosticEvent('data.local_store', 'local_store_rebind',
-      rebound ? 'succeeded' : 'failed', 0, token.generation,
-      rebound ? 0 : -4, Math.max(0, Date.now() - rebindStartedAt));
-    return rebound;
+      rebindResult ? 'succeeded' : 'failed', 0, token.generation,
+      rebindResult ? 0 : -4, Math.max(0, Date.now() - rebindStartedAt));
+    return rebindResult;
   }
 
   currentScope(): AccountScopeToken {
@@ -1058,7 +1497,9 @@ export class CloudStore implements CryptoCloudStore, MoonlightRepositoryPort,
       schemaRevision: this.currentScopeToken.schemaRevision,
       selectionRevision: this.currentScopeToken.selectionRevision,
       platformIdentityFingerprint:
-        this.currentScopeToken.platformIdentityFingerprint
+        this.currentScopeToken.platformIdentityFingerprint,
+      identityVerification:
+        accountScopeIdentityVerification(this.currentScopeToken)
     };
   }
 
@@ -1076,11 +1517,18 @@ export class CloudStore implements CryptoCloudStore, MoonlightRepositoryPort,
     }
     return LegacySharedStoreMigrator.getInstance()
       .captureAccountScopedRecoveryBaseline(
-        this.store);
+        this.store,
+        this.appContext,
+        this.currentScopeToken.ownerScopeId,
+        this.currentScopeToken.storeIdentity);
   }
 
   currentAccountLease(): AccountSessionLease | null {
     return this.currentLease === null ? null : cloneAccountSessionLease(this.currentLease);
+  }
+
+  getAppContext(): common.Context | null {
+    return this.appContext;
   }
 
   private currentOwnerScopeId(): string {
@@ -1103,11 +1551,11 @@ export class CloudStore implements CryptoCloudStore, MoonlightRepositoryPort,
   }
 
   isLeaseCurrent(lease: AccountSessionLease): boolean {
-    return this.store !== null && this.initialized &&
-      accountSessionLeaseEquals(this.currentLease, lease);
+    return this.initialized && this.rdbScopeSession.leaseIsCurrent(this.store, this.currentLease, lease);
   }
 
   closeMutationGate(): boolean {
+    this.scopeQuiesceRequests++;
     const lease: AccountSessionLease | null = this.currentAccountLease();
     if (lease === null) {
       this.mutationGateOpen = false;
@@ -1120,6 +1568,11 @@ export class CloudStore implements CryptoCloudStore, MoonlightRepositoryPort,
   }
 
   async quiesceCurrentScope(timeoutMs: number = 15000): Promise<boolean> {
+    this.scopeQuiesceRequests++;
+    return await this.quiesceScopeGate(timeoutMs);
+  }
+
+  private async quiesceScopeGate(timeoutMs: number): Promise<boolean> {
     this.mutationGateOpen = false;
     const lease: AccountSessionLease | null = this.currentAccountLease();
     if (lease === null) { return true; }
@@ -1128,7 +1581,10 @@ export class CloudStore implements CryptoCloudStore, MoonlightRepositoryPort,
         '底层云同步仍处于不确定状态；拒绝切换账号或关闭物理库');
       return false;
     }
-    return await CloudSyncCoordinator.getInstance().quiesce(lease, timeoutMs);
+    const quiet: boolean =
+      await CloudSyncCoordinator.getInstance().quiesce(lease, timeoutMs);
+    // A transfer can turn indeterminate while the queue drains.
+    return quiet && this.indeterminateCloudSyncOperation === null;
   }
 
   activateScope(token: AccountScopeToken): boolean {
@@ -1147,6 +1603,7 @@ export class CloudStore implements CryptoCloudStore, MoonlightRepositoryPort,
       this.recoverMalformedMoonlightCloudDeletionCheckpoint(lease);
     }
     this.mutationGateOpen = this.localMutationAdmissionReady;
+    this.refreshSshCryptoRecoveryFence(lease);
     if (!this.localMutationAdmissionReady) {
       hilog.error(0x0001, 'CloudSync',
         '未终结云下载无法安全隔离；账号保持登录，本地数据只读等待恢复');
@@ -1215,7 +1672,9 @@ export class CloudStore implements CryptoCloudStore, MoonlightRepositoryPort,
       schemaRevision: this.store === null ? token.schemaRevision : this.store.version,
       selectionRevision: token.selectionRevision,
       platformIdentityFingerprint:
-        token.platformIdentityFingerprint
+        token.platformIdentityFingerprint,
+      identityVerification:
+        accountScopeIdentityVerification(token)
     };
     this.cloudAccountBinding = cloudAccountBindingForScope(this.currentScopeToken);
     return true;
@@ -1225,18 +1684,21 @@ export class CloudStore implements CryptoCloudStore, MoonlightRepositoryPort,
     const pendingRegistration: Promise<boolean> | null =
       this.cloudRegistrationRetryPromise;
     if (pendingRegistration !== null) {
-      try { await pendingRegistration; } catch (_registrationError) {}
+      try { await pendingRegistration; } catch (_registrationError) {
+        hilog.warn(0x0001, 'CloudSync', 'E_SCOPE_PRIOR_CLOUD_REGISTRATION_FAILED');
+      }
     }
     const pendingMoonlightRegistration: Promise<boolean> | null =
       this.moonlightCloudRegistrationRetryPromise;
     if (pendingMoonlightRegistration !== null) {
-      try { await pendingMoonlightRegistration; } catch (_registrationError) {}
+      try { await pendingMoonlightRegistration; } catch (_registrationError) {
+        hilog.warn(0x0001, 'CloudSync', 'E_SCOPE_PRIOR_MOONLIGHT_REGISTRATION_FAILED');
+      }
     }
     const closing: relationalStore.RdbStore | null = this.store;
     const closingLease: AccountSessionLease | null = this.currentAccountLease();
     this.mutationGateOpen = false;
-    this.exclusiveCryptoLease = null;
-    this.exclusiveCryptoReady = false;
+    this.cryptoLifecycle.clearExclusiveOperation();
     if (this.indeterminateCloudSyncOperation !== null) {
       hilog.error(0x0001, 'CloudSync',
         '底层云同步尚无终态；拒绝关闭或复用当前物理数据库');
@@ -1257,6 +1719,11 @@ export class CloudStore implements CryptoCloudStore, MoonlightRepositoryPort,
     this.initialized = false;
     this.cloudAvailable = false;
     this.moonlightCloudAvailable = false;
+    this.rustDeskTunnelStorageReady = false;
+    this.rustDeskTunnelTables = null;
+    this.rustDeskTerminalPinStorageReady = false;
+    this.rustDeskTerminalPins = null;
+    this.unreadableSecretFields.clear();
     this.moonlightStorageReady = false;
     this.moonlightSchemaReceiptReady = false;
     this.moonlightCloudRegistrationError = '';
@@ -1268,7 +1735,7 @@ export class CloudStore implements CryptoCloudStore, MoonlightRepositoryPort,
     this.cloudBootstrapCompleted = false;
     if (closing !== null) {
       try {
-        await closing.close();
+        await this.rdbScopeSession.closeStore(closing);
       } catch (err) {
         hilog.error(0x0001, 'CloudSync',
           '关闭旧账号物理库失败；保留旧 handle 并阻止打开新库: ' + safeError(err));
@@ -1283,7 +1750,7 @@ export class CloudStore implements CryptoCloudStore, MoonlightRepositoryPort,
     this.cloudRuntimeAdmissionReady = true;
     this.localMutationAdmissionReady = true;
     this.currentVerifiedUnionId = '';
-    this.cryptoLifecycleState = null;
+    this.cryptoLifecycle.discardRuntimeState();
     this.cloudDownloadActive = false;
     this.lastCloudFirstCompletedAtMs = 0;
     this.moonlightCloudApplyLease = null;
@@ -1292,6 +1759,9 @@ export class CloudStore implements CryptoCloudStore, MoonlightRepositoryPort,
     this.cloudRegistrationRetryPromise = null;
     this.moonlightCloudRegistrationRetryPromise = null;
     this.lastCloudRegistrationRetryAtMs = 0;
+    this.cloudNetworkStrategyResetApplied = false;
+    this.resetLastSyncDiagnostics();
+    this.lastSyncFailureKind = 'none';
     this.clearManualDownloadSnapshot();
     return true;
   }
@@ -1314,7 +1784,9 @@ export class CloudStore implements CryptoCloudStore, MoonlightRepositoryPort,
       schemaRevision: token.schemaRevision,
       selectionRevision: token.selectionRevision,
       platformIdentityFingerprint:
-        token.platformIdentityFingerprint
+        token.platformIdentityFingerprint,
+      identityVerification:
+        accountScopeIdentityVerification(token)
     };
     this.compatibilityMutationRevisions = {};
     this.compatibilityMutationRevisionsLoaded = false;
@@ -1325,6 +1797,11 @@ export class CloudStore implements CryptoCloudStore, MoonlightRepositoryPort,
     this.cloudAccountBinding = cloudAccountBindingForScope(this.currentScopeToken);
     this.startupSyncPending = true;
     this.moonlightCloudAvailable = false;
+    this.rustDeskTunnelStorageReady = false;
+    this.rustDeskTunnelTables = null;
+    this.rustDeskTerminalPinStorageReady = false;
+    this.rustDeskTerminalPins = null;
+    this.unreadableSecretFields.clear();
     this.moonlightStorageReady = false;
     this.moonlightSchemaReceiptReady = false;
     this.moonlightCloudRegistrationError = '';
@@ -1334,8 +1811,12 @@ export class CloudStore implements CryptoCloudStore, MoonlightRepositoryPort,
     this.moonlightCloudApplyLease = null;
     this.moonlightRestoreActivationLease = null;
     this.indeterminateCloudSyncOperation = null;
-    this.exclusiveCryptoLease = null;
-    this.exclusiveCryptoReady = false;
+    this.cryptoLifecycle.clearExclusiveOperation();
+    this.lastSyncCryptoConflictDeferredTables.clear();
+    this.cryptoWaitingTables.clear();
+    this.cloudNetworkStrategyResetApplied = false;
+    this.resetLastSyncDiagnostics();
+    this.lastSyncFailureKind = 'none';
     // 初始化表级同步状态
     for (let i = 0; i < TABLES.length; i++) {
       this.tableStatus[TABLES[i]] = new TableSyncStatus();
@@ -1351,67 +1832,93 @@ export class CloudStore implements CryptoCloudStore, MoonlightRepositoryPort,
           throw new Error(
             'CloudStore production initialization requires a context');
         }
-      const config: relationalStore.StoreConfig = {
-        name: this.currentScopeToken.storeIdentity,
-        securityLevel: relationalStore.SecurityLevel.S1,
-        // 系统自动同步关闭；显式 cloud-first 同步仍需将云端删除清理到当前已选表。
-        autoCleanDirtyData: false
-      };
-      this.store = await relationalStore.getRdbStore(context, config);
-      this.storeInstanceSequence++;
-      this.currentLease = accountSessionLease(
-        this.currentScopeToken, this.storeInstanceSequence);
+      this.store = await this.rdbScopeSession.openStore(context, this.currentScopeToken.storeIdentity);
+      this.currentLease = this.rdbScopeSession.nextLease(this.currentScopeToken);
       hilog.info(0x0001, 'CloudSync',
         "[DEBUG] 系统版本: " + deviceInfo.osFullName + ", RDB已创建");
 
+      // P1-3 & P1-17 (D1) & D1 P0-2: Inspect existing canonical owner (including unstamped
+      // 1.0.7/1.0.8 databases with foreign/local rows or foreign cryptoparams) BEFORE running
+      // createTables() or writing any DDL/receipts so a foreign account's physical store is
+      // NEVER mutated or registered for DISTRIBUTED_CLOUD.
+      if (this.currentScopeToken.kind === 'huawei_account' &&
+        this.currentScopeToken.storeIdentity === ACCOUNT_CLOUD_STORE_IDENTITY &&
+        this.store !== null) {
+        const storedOwner: string =
+          this.canonicalHandoffArchive.readStoreMetadataValue(this.store, STORE_OWNER_SCOPE_KEY);
+        let handoffSourceOwner: string = '';
+        let unstampedConflict: boolean = false;
+        if (storedOwner !== '' &&
+          storedOwner !== this.currentScopeToken.ownerScopeId) {
+          handoffSourceOwner = storedOwner;
+        } else if (storedOwner === '') {
+          const unstampedDisposition: string = this.canonicalHandoffArchive.inspectUnstampedCanonicalStoreOwner(
+            context, this.store, this.currentScopeToken.ownerScopeId, verifiedUnionId);
+          if (unstampedDisposition.indexOf('handoff:') === 0) {
+            handoffSourceOwner = unstampedDisposition.slice('handoff:'.length);
+          } else if (unstampedDisposition === 'conflict') {
+            unstampedConflict = true;
+          }
+        }
+        if (handoffSourceOwner !== '' || unstampedConflict) {
+          const freshCanonicalStore: relationalStore.RdbStore | null =
+            handoffSourceOwner !== ''
+              ? await this.canonicalHandoffArchive.handoffCanonicalStoreFromPreviousOwner(
+                  context, this.store, handoffSourceOwner,
+                  this.currentScopeToken.ownerScopeId)
+              : null;
+          if (freshCanonicalStore !== null) {
+            this.store = freshCanonicalStore;
+            this.currentLease = this.rdbScopeSession.nextLease(this.currentScopeToken);
+          } else {
+            const fallbackIdentity: string =
+              accountStoreIdentity(this.currentScopeToken.ownerScopeId);
+            if (fallbackIdentity.length === 0) {
+              throw new Error('account-scoped local store identity unavailable');
+            }
+            const foreignStore: relationalStore.RdbStore = this.store;
+            this.store = null;
+            this.currentLease = null;
+            try { await this.rdbScopeSession.closeStore(foreignStore); } catch (_closeError) {
+              hilog.warn(0x0001, 'CloudSync', 'E_SCOPE_FOREIGN_STORE_CLOSE_FAILED');
+            }
+            this.currentScopeToken.storeIdentity = fallbackIdentity;
+            preserveAccountCompatibilityStore = true;
+            this.currentScopeToken.cloudBindingState = 'blocked';
+            this.lastScopeRebindFailure = 'identity_conflict';
+            this.cloudAccountBinding =
+              cloudAccountBindingForScope(this.currentScopeToken);
+            // P1-3: Reset forward-compat / admission flags cleanly before opening fallback store.
+            this.forwardCompatibleSchemaLocalOnly = false;
+            this.cloudRuntimeAdmissionReady = true;
+            this.store = await this.rdbScopeSession.openStore(context, fallbackIdentity);
+            this.currentLease = this.rdbScopeSession.nextLease(this.currentScopeToken);
+            hilog.warn(0x0001, 'CloudSync',
+              '规范云库安全交接未通过，已回退到本地哈希作用域（云同步 fail-closed）');
+          }
+        }
+      }
       await this.createTables();
       if (this.forwardCompatibleSchemaLocalOnly) {
         this.cloudRuntimeAdmissionReady = false;
       }
       this.currentScopeToken.schemaRevision = this.store.version;
-      // Canonical cloud store admission control. The AGC cloud schema binds
-      // only to the store id `remotedesktop`; a per-account hashed store can
-      // never register distributed cloud tables (14800000). When the canonical
-      // store is already owned by a different account on this OS user, fall
-      // back to the local-only hashed store and keep cloud fail-closed.
+      // D1 round-trip: if this account previously handed off remotedesktop.db
+      // and has a verified archived store, restore it back into canonical now.
       if (this.currentScopeToken.kind === 'huawei_account' &&
         this.currentScopeToken.storeIdentity === ACCOUNT_CLOUD_STORE_IDENTITY &&
         this.store !== null) {
-        const storedOwner: string =
-          this.readLocalMetadataStrict(STORE_OWNER_SCOPE_KEY);
-        if (storedOwner !== '' &&
-          storedOwner !== this.currentScopeToken.ownerScopeId) {
-          const fallbackIdentity: string =
-            accountStoreIdentity(this.currentScopeToken.ownerScopeId);
-          if (fallbackIdentity.length === 0) {
-            throw new Error('account-scoped local store identity unavailable');
-          }
-          const foreignStore: relationalStore.RdbStore = this.store;
-          this.store = null;
-          this.currentLease = null;
-          try { await foreignStore.close(); } catch (_closeError) {}
-          this.currentScopeToken.storeIdentity = fallbackIdentity;
-          preserveAccountCompatibilityStore = true;
-          this.currentScopeToken.cloudBindingState = 'blocked';
-          this.lastScopeRebindFailure = 'identity_conflict';
-          this.cloudAccountBinding =
-            cloudAccountBindingForScope(this.currentScopeToken);
-          const fallbackConfig: relationalStore.StoreConfig = {
-            name: fallbackIdentity,
-            securityLevel: relationalStore.SecurityLevel.S1,
-            autoCleanDirtyData: false
-          };
-          this.store = await relationalStore.getRdbStore(context, fallbackConfig);
-          this.storeInstanceSequence++;
-          this.currentLease = accountSessionLease(
-            this.currentScopeToken, this.storeInstanceSequence);
-          await this.createTables();
-          if (this.forwardCompatibleSchemaLocalOnly) {
-            this.cloudRuntimeAdmissionReady = false;
-          }
-          this.currentScopeToken.schemaRevision = this.store.version;
-          hilog.warn(0x0001, 'CloudSync',
-            '规范云库属于其他账号，已回退到本地哈希作用域（云同步 fail-closed）');
+        const archiveRestoreOutcome: string = await this.canonicalHandoffArchive.restoreArchivedCanonicalStoreIfNeeded(
+          context, this.store, this.currentScopeToken.ownerScopeId);
+        if (archiveRestoreOutcome === 'failed') {
+          throw new Error('returning account handoff archive restore failed');
+        }
+        if (archiveRestoreOutcome === 'forward_schema') {
+          this.forwardCompatibleSchemaLocalOnly = true;
+          this.cloudRuntimeAdmissionReady = false;
+        }
+        if (archiveRestoreOutcome === 'none' || archiveRestoreOutcome === 'restored') {
+          this.deleteLocalMetadata(CANONICAL_RESTORE_PENDING_KEY);
         }
       }
       this.currentScopeToken = verifyAccountScopeCloudBinding(
@@ -1627,52 +2134,43 @@ export class CloudStore implements CryptoCloudStore, MoonlightRepositoryPort,
         hilog.warn(0x0001, 'CloudSync',
           'Moonlight 选择状态暂不可用；仅停用 Moonlight 云镜像');
       }
-      try {
-        this.cryptoLifecycleState =
-          this.recoverCryptoLifecycleState(lease);
-      } catch (cryptoRecoveryError) {
-        this.cryptoLifecycleState =
-          newCryptoLifecycleDurableState(
-            lease, this.committedCryptoState());
-        this.cryptoLifecycleState.lastFailure =
-          'crypto_lifecycle_metadata_rebuilt:' +
-          DataCrypto.errDetail(cryptoRecoveryError);
-        hilog.warn(0x0001, 'CloudSync',
-          '加密生命周期元数据已按已提交密码参数重建');
-      }
-      if (!this.forwardCompatibleSchemaLocalOnly &&
-        !this.persistCryptoLifecycleState(this.cryptoLifecycleState)) {
-        // Keep the reconstructed in-memory state. Sensitive writes still obey
-        // the committed lock/configuration state, while unrelated local data
-        // is no longer sealed by advisory metadata persistence.
-        hilog.warn(0x0001, 'CloudSync',
-          '加密生命周期状态暂未落盘；使用已提交密码参数继续本地访问');
-      }
+      // A crash during a parameter pull must not let the lifecycle read the cloud's parameters.
+      this.cryptoContractConflictUnsaved = false;
+      await this.settleCryptoContractGuard();
+      this.cryptoLifecycle.recoverAtStartup(lease, this.forwardCompatibleSchemaLocalOnly);
       const crypto: DataCrypto = DataCrypto.getInstance();
-      crypto.init(this, lease);
+      crypto.init(this, lease, cryptoUnlockAttemptPersistence(this.appContext));
       if (!this.cryptoStateListenerBound) {
         this.cryptoStateListenerBound = true;
-        crypto.onStateChange((_ready: boolean, _configured: boolean): void => {
+        crypto.onStateChange((ready: boolean, _configured: boolean): void => {
           if (!this.initialized) { return; }
           // Models may currently contain either decrypted values or locked-state
           // redactions. Reload them once from RDB for the new DEK state.
-          this.lastKnownCryptoStatus = this.getCryptoStatus();
+          this.cryptoLifecycle.rememberStatus(this.getCryptoStatus());
           if (!this.suppressCryptoStateSnapshot) {
-            this.notifyDataSnapshotChanged();
+            this.notifyDataSnapshotChanged(ready ? 'crypto_unlock' : 'crypto_lock');
+          }
+          if (ready) {
+            this.settlePendingCryptoWaitingTablesOnUnlock();
+            CloudSyncCoordinator.getInstance().retryAfterCryptoUnlock(
+              (table: string): boolean => this.nativeFirstTableIsSafe(table));
           }
         });
       }
+      this.restoreCryptoWaitingTables();
+      const settledEmptySnapshots: string[] = this.resumeEmptySnapshotSettlements(lease);
       const coordinatorBound: boolean = CloudSyncCoordinator.getInstance().bind(
         lease,
         this.cloudAccountBinding,
         (table: string, direction: CloudSyncDirection, label: string): Promise<boolean> =>
           this.executeSyncTable(table, direction, label),
-        (tables: string[]): void => { this.notifyCloudDataApplied(tables); },
+        (tables: string[], source?: CloudSyncSource): void => { this.notifyCloudDataApplied(tables, source); },
         this.coordinatorHooks()
       );
       if (!coordinatorBound) {
         throw new Error('CloudSyncCoordinator refused account lease');
       }
+      CloudSyncCoordinator.getInstance().finishRecoveredEmptySnapshotTables(settledEmptySnapshots);
       // A physical distributed table is the platform sync boundary. Never
       // register a shared/unbound store: SQL row filters cannot constrain what
       // setDistributedTables/cloudSync publishes for another account.
@@ -1685,11 +2183,7 @@ export class CloudStore implements CryptoCloudStore, MoonlightRepositoryPort,
         AppCloneContext.getInstance().cloudSyncAllowed() &&
         cloudDistributedRegistrationAllowed(this.cloudAccountBinding)) {
         try {
-          await this.store.setDistributedTables(
-            CORE_CLOUD_TABLES,
-            relationalStore.DistributedType.DISTRIBUTED_CLOUD,
-            { autoSync: cloudDistributedTableAutoSync() }
-          );
+          await this.cloudSyncExecutor.registerBaseline(this.store);
           hilog.info(0x0001, 'CloudSync',
             'setDistributedTables 成功 — 云同步已生效');
           this.cloudAvailable = true;
@@ -1710,17 +2204,9 @@ export class CloudStore implements CryptoCloudStore, MoonlightRepositoryPort,
           this.cloudServiceGuidanceNeeded = this.errorRequiresCloudServiceGuidance(be);
           this.lastError = 'setDistributedTables: code=' + be.code.toString() + ' msg=' + be.message;
         }
-        // 仅 WiFi 下同步；策略设置失败不能让本地数据库也不可用。
-        try {
-          await cloudData.setCloudStrategy(
-            cloudData.StrategyType.NETWORK,
-            [cloudData.NetWorkStrategy.WIFI]
-          );
-        } catch (e) {
-          const be: BusinessError = e as BusinessError;
-          this.lastError = 'setCloudStrategy: code=' + be.code.toString() + ' msg=' + be.message;
-          hilog.error(0x0001, 'CloudSync', this.lastError);
-        }
+        // 恢复系统默认网络策略，同时清理老版本持久化在 datamgr_service 中的「仅 Wi-Fi」限制，
+        // 避免鸿蒙 PC 有线以太网或蜂窝网络被 ProgressCode.BLOCKED_BY_NETWORK_STRATEGY (7) 拦截。
+        await this.resetCloudNetworkStrategy();
       } else {
         this.cloudAvailable = false;
         this.moonlightCloudAvailable = false;
@@ -1749,15 +2235,14 @@ export class CloudStore implements CryptoCloudStore, MoonlightRepositoryPort,
         CORE_CLOUD_TABLES.join(',') + ", autoSync=false (应用显式协调)");
       hilog.info(0x0001, 'CloudSync', '可选 Moonlight 云表=' +
         this.moonlightCloudAvailable.toString());
-      hilog.info(0x0001, 'CloudSync', "云策略: WIFI only");
-      // dump 本地行数
-      this.debugDump();
+      // Row counts are diagnostics only; querying every table here sat on the cold-start path
+      // (once for the device-local scope and again for the account scope). Call debugDump() on demand.
       // 订阅云端数据变更 (事件驱动, 替代定时轮询)
       if (this.cloudAvailable) {
         this.subscribeCloudChanges();
       }
       // 初始化加密状态追踪
-      this.lastKnownCryptoStatus = this.getCryptoStatus();
+      this.cryptoLifecycle.rememberStatus(this.getCryptoStatus());
       if (this.cloudAvailable) {
         hilog.info(0x0001, 'CloudSync',
           '云空间同步已就绪 — 请确认两台设备"设置→华为账号"为同一账号');
@@ -1775,8 +2260,7 @@ export class CloudStore implements CryptoCloudStore, MoonlightRepositoryPort,
       this.initialized = false;
       this.cloudAvailable = false;
       this.mutationGateOpen = false;
-      this.exclusiveCryptoLease = null;
-      this.exclusiveCryptoReady = false;
+      this.cryptoLifecycle.clearExclusiveOperation();
       const failedStore: relationalStore.RdbStore | null = this.store;
       const failedLease: AccountSessionLease | null = this.currentAccountLease();
       const coordinator: CloudSyncCoordinator = CloudSyncCoordinator.getInstance();
@@ -1787,14 +2271,16 @@ export class CloudStore implements CryptoCloudStore, MoonlightRepositoryPort,
       this.store = null;
       this.currentLease = null;
       if (failedStore !== null) {
-        try { await failedStore.close(); } catch (_closeError) {}
+        try { await this.rdbScopeSession.closeStore(failedStore); } catch (_closeError) {
+          hilog.warn(0x0001, 'CloudSync', 'E_SCOPE_FAILED_STORE_CLOSE_FAILED');
+        }
       }
       hilog.error(0x0001, 'CloudSync', "初始化失败: " + detail);
     }
   }
 
   /** 注册云端数据变更回调 (供 Service 层使用) */
-  onCloudChange(callback: () => void): void {
+  onCloudChange(callback: (reason: CloudSnapshotChangeReason) => void): void {
     this.onChangeCallbacks.push(callback);
   }
 
@@ -1813,10 +2299,10 @@ export class CloudStore implements CryptoCloudStore, MoonlightRepositoryPort,
     }
   }
 
-  private notifyDataSnapshotChanged(): void {
-    const callbacks: Array<() => void> = this.onChangeCallbacks.slice();
+  private notifyDataSnapshotChanged(reason: CloudSnapshotChangeReason = 'cloud_event'): void {
+    const callbacks: Array<(reason: CloudSnapshotChangeReason) => void> = this.onChangeCallbacks.slice();
     for (let i = 0; i < callbacks.length; i++) {
-      try { callbacks[i](); } catch (err) {
+      try { callbacks[i](reason); } catch (err) {
         hilog.warn(0x0001, 'CloudSync', '[CloudStore] data listener failed: ' + safeError(err));
       }
     }
@@ -1931,27 +2417,58 @@ export class CloudStore implements CryptoCloudStore, MoonlightRepositoryPort,
   }
 
   /** 用户确认后覆盖云端：强制本地优先，并等待每个表完成。 */
-  async uploadAllToCloud(): Promise<boolean> {
+  async uploadAllToCloud(releaseResetBlock: boolean = false): Promise<boolean> {
+    const result: CloudSyncOperationResult =
+      await this.uploadAllToCloudResult([], releaseResetBlock);
+    return result.ok;
+  }
+
+  async uploadAllToCloudResult(
+    resolvingEmptySnapshotTables: string[] = [],
+    releaseResetBlock: boolean = false
+  ): Promise<CloudSyncOperationResult> {
+    const emptyFailure: CloudSyncOperationResult = {
+      ok: false,
+      source: 'manualUpload',
+      tables: [],
+      failedTables: this.syncableTables(),
+      rollbackFailed: false,
+      failureKind: 'cloud_service'
+    };
     if (!this.isCloudAvailable()) {
       hilog.warn(0x0001, 'CloudSync', 'manual upload blocked: account-scoped cloud store unavailable');
-      return false;
+      this.resetLastSyncDiagnostics();
+      this.lastSyncFailureKind = 'cloud_service';
+      return emptyFailure;
     }
     if (!this.hasAnyBusinessRows() &&
-      !this.requiresRestoreDirectionDecision()) {
+      !this.requiresRestoreDirectionDecision() &&
+      resolvingEmptySnapshotTables.length === 0) {
       hilog.warn(0x0001, 'CloudSync', 'manual upload blocked: local business tables are empty');
-      return false;
+      this.resetLastSyncDiagnostics();
+      this.lastSyncFailureKind = 'cloud_service';
+      return emptyFailure;
     }
-    this.lastSyncProgressCode = -1;
-    this.lastSyncProgressTable = '';
-    const result = await CloudSyncCoordinator.getInstance().requestManualUpload();
-    this.lastSyncFailureKind = result.failureKind;
+    this.resetLastSyncDiagnostics();
+    const prevRelease: boolean = this.activeManualReleaseResetUpload;
+    if (releaseResetBlock) {
+      this.activeManualReleaseResetUpload = true;
+    }
+    let result: CloudSyncOperationResult;
+    try {
+      result = await CloudSyncCoordinator.getInstance()
+        .requestManualUpload(resolvingEmptySnapshotTables, releaseResetBlock);
+    } finally {
+      this.activeManualReleaseResetUpload = prevRelease;
+    }
+    this.applyOperationDiagnostics(result);
     hilog.info(0x0001, 'CloudSync',
       'manual upload result ok=' + result.ok.toString() +
       ' tables=' + result.tables.join(',') +
       ' failed=' + result.failedTables.join(',') +
       ' kind=' + result.failureKind +
       ' rollbackFailed=' + result.rollbackFailed.toString());
-    return result.ok;
+    return result;
   }
 
   /** 启动恢复或用户确认下载：强制云端优先，避免空白本地库覆盖云端。 */
@@ -1962,6 +2479,8 @@ export class CloudStore implements CryptoCloudStore, MoonlightRepositoryPort,
 
   async downloadAllFromCloudResult(): Promise<CloudSyncOperationResult> {
     if (!this.isCloudAvailable()) {
+      this.resetLastSyncDiagnostics();
+      this.lastSyncFailureKind = 'cloud_service';
       return {
         ok: false,
         source: 'manualDownload',
@@ -1971,15 +2490,720 @@ export class CloudStore implements CryptoCloudStore, MoonlightRepositoryPort,
         failureKind: 'cloud_service'
       };
     }
+    this.resetLastSyncDiagnostics();
     const result: CloudSyncOperationResult =
       await CloudSyncCoordinator.getInstance()
         .requestManualDownload();
-    this.lastSyncFailureKind = result.failureKind;
+    this.applyOperationDiagnostics(result);
     return result;
   }
 
   syncableTables(): string[] {
     return this.syncSelection.effectiveTables();
+  }
+
+  private readLastSyncedNonEmptyCount(table: string): number {
+    if (!this.store || table === '') { return 0; }
+    const raw: string = this.readLocalMetadata(LAST_SYNCED_NONEMPTY_PREFIX + table);
+    const parsed: number = Number(raw || '0');
+    return Number.isFinite(parsed) && parsed > 0 ? Math.floor(parsed) : 0;
+  }
+
+  /** Show only protected physical business tables currently admitted for sync. */
+  emptySnapshotProtectedTables(): string[] {
+    return this.syncSelection.selectedBusinessTables().filter((table: string): boolean => {
+      const marker: string = this.readLocalMetadata(EMPTY_SNAPSHOT_PROTECTED_PREFIX + table);
+      return marker !== '' && marker !== '0';
+    });
+  }
+
+  captureEmptySnapshotConfirmation(displayedTables: string[]): EmptySnapshotConfirmation | null {
+    const lease: AccountSessionLease | null = this.currentAccountLease();
+    if (lease === null || !this.isLeaseCurrent(lease)) { return null; }
+    const selected: string[] = this.syncSelection.selectedBusinessTables();
+    const targets: EmptySnapshotTarget[] = [];
+    for (let i = 0; i < displayedTables.length; i++) {
+      const table: string = displayedTables[i];
+      const marker: string = this.readLocalMetadata(EMPTY_SNAPSHOT_PROTECTED_PREFIX + table);
+      if (selected.indexOf(table) < 0 || marker === '' || marker === '0') { return null; }
+      if (!targets.some((target: EmptySnapshotTarget): boolean => target.table === table)) {
+        targets.push({ table, protectionVersion: marker });
+      }
+    }
+    if (targets.length === 0) { return null; }
+    // VNC and Moonlight both use a dependency-complete logical projection
+    // today. Their physical table is the smallest admissible write scope.
+    return { lease, selectionRevision: this.syncSelection.revision(), targets };
+  }
+
+  captureEmptySnapshotRecoveryReview(displayedTables: string[]): EmptySnapshotRecoveryReview | null {
+    const confirmation: EmptySnapshotConfirmation | null = this.captureEmptySnapshotConfirmation(displayedTables);
+    if (confirmation === null) { return null; }
+    const items: EmptySnapshotReviewItem[] = [];
+    for (const target of confirmation.targets) {
+      try {
+        const receipt: EmptySnapshotReceipt | null = this.readEmptySnapshotReceipt(target.table, confirmation.lease);
+        if (receipt !== null && receipt.phase === 'started' &&
+            receipt.protectionVersion === target.protectionVersion &&
+            this.emptySnapshotTerminals.readTerminalProof(confirmation.lease, receipt) === 'unknown') {
+          items.push({
+            table: target.table, operationId: receipt.id, direction: receipt.direction,
+            protectionVersion: target.protectionVersion
+          });
+        }
+      } catch (_error) {
+        hilog.warn(0x0001, 'CloudSync', 'E_EMPTY_SNAPSHOT_REVIEW_READ_FAILED');
+      }
+    }
+    return items.length > 0 ? { lease: confirmation.lease, selectionRevision: confirmation.selectionRevision, items } : null;
+  }
+
+  /** User verified the external result or chose to retain current local data.
+   * This retires only the incomplete request. It applies no data or transfer. */
+  completeEmptySnapshotRecoveryReview(review: EmptySnapshotRecoveryReview): boolean {
+    const store: relationalStore.RdbStore | null = this.store;
+    const lease: AccountSessionLease = review.lease;
+    if (store === null || !this.isLeaseCurrent(lease) || this.forwardCompatibleSchemaLocalOnly ||
+        this.syncSelection.revision() !== review.selectionRevision || review.items.length === 0 ||
+        this.emptySnapshotResolutionLease !== null || this.indeterminateCloudSyncOperation !== null ||
+        this.cloudDownloadActive || this.localRestoreActive || this.localRestorePending) { return false; }
+    const selected: string[] = this.syncSelection.selectedBusinessTables();
+    const receipts: EmptySnapshotReceipt[] = [];
+    try {
+      for (const item of review.items) {
+        if (selected.indexOf(item.table) < 0 ||
+            !this.localMetadataValueMatches(EMPTY_SNAPSHOT_PROTECTED_PREFIX + item.table, item.protectionVersion)) {
+          return false;
+        }
+        const receipt: EmptySnapshotReceipt | null = this.readEmptySnapshotReceipt(item.table, lease);
+        if (receipt === null || receipt.phase !== 'started' || receipt.id !== item.operationId ||
+            receipt.direction !== item.direction || receipt.protectionVersion !== item.protectionVersion ||
+            this.emptySnapshotTerminals.readTerminalProof(lease, receipt) !== 'unknown') { return false; }
+        receipt.phase = 'reviewed';
+        receipts.push(receipt);
+      }
+      store.beginTransaction();
+      for (const receipt of receipts) {
+        if (!this.writeLocalMetadata(EMPTY_SNAPSHOT_RECEIPT_PREFIX + receipt.table, JSON.stringify(receipt))) {
+          throw new Error('empty snapshot review write failed');
+        }
+      }
+      this.commitTrackedTransaction();
+      return receipts.every((receipt: EmptySnapshotReceipt): boolean =>
+        this.localMetadataValueMatches(EMPTY_SNAPSHOT_RECEIPT_PREFIX + receipt.table, JSON.stringify(receipt)));
+    } catch (_error) {
+      try { this.rollbackTrackedTransaction(); } catch (_rollbackError) {}
+      return false;
+    }
+  }
+
+  async resolveEmptySnapshotKeepLocalUpload(
+    confirmation: EmptySnapshotConfirmation | null
+  ): Promise<boolean> {
+    return (await this.resolveEmptySnapshot(confirmation, 'nativeFirst')).ok;
+  }
+
+  async resolveEmptySnapshotAcceptCloudEmpty(
+    confirmation: EmptySnapshotConfirmation | null
+  ): Promise<boolean> {
+    return (await this.resolveEmptySnapshot(confirmation, 'cloudFirst')).ok;
+  }
+
+  private emptySnapshotResult(
+    direction: CloudSyncDirection, table: string,
+    failureKind: CloudSyncFailureKind, rollbackFailed: boolean = false
+  ): CloudSyncOperationResult {
+    return {
+      ok: failureKind === 'none' && !rollbackFailed,
+      source: direction === 'nativeFirst' ? 'manualUpload' : 'manualDownload',
+      tables: table === '' ? [] : [table],
+      failedTables: failureKind === 'none' || table === '' ? [] : [table],
+      rollbackFailed,
+      failureKind
+    };
+  }
+
+  private async resolveEmptySnapshot(
+    confirmation: EmptySnapshotConfirmation | null, direction: CloudSyncDirection
+  ): Promise<CloudSyncOperationResult> {
+    const changed: CloudSyncOperationResult =
+      this.emptySnapshotResult(direction, '', 'empty_snapshot_changed');
+    if (confirmation === null || !this.emptySnapshotSelectionCurrent(confirmation) ||
+        accountSessionLeaseEquals(this.emptySnapshotResolutionLease, confirmation.lease)) {
+      this.applyOperationDiagnostics(changed);
+      return changed;
+    }
+    if (!this.isCloudAvailable()) {
+      const unavailable: CloudSyncOperationResult =
+        this.emptySnapshotResult(direction, '', 'cloud_service');
+      this.applyOperationDiagnostics(unavailable);
+      return unavailable;
+    }
+    const targets: EmptySnapshotTarget[] = confirmation.targets.map(
+      (target: EmptySnapshotTarget): EmptySnapshotTarget => ({
+        table: target.table, protectionVersion: target.protectionVersion
+      }));
+    const captured: EmptySnapshotConfirmation = {
+      lease: cloneAccountSessionLease(confirmation.lease),
+      selectionRevision: confirmation.selectionRevision,
+      targets
+    };
+    this.emptySnapshotResolutionLease = captured.lease;
+    try {
+      const result: CloudSyncOperationResult = await CloudSyncCoordinator.getInstance()
+        .requestEmptySnapshotResolution(captured.lease, direction,
+          targets.map((target: EmptySnapshotTarget): string => target.table), {
+            isCurrent: (): boolean => this.emptySnapshotSelectionCurrent(captured),
+            runTable: (table: string): Promise<CloudSyncOperationResult> =>
+              this.resolveEmptySnapshotTable(captured, direction, table)
+          });
+      if (this.isLeaseCurrent(captured.lease)) { this.applyOperationDiagnostics(result); }
+      return result;
+    } finally {
+      if (this.emptySnapshotResolutionLease === captured.lease) {
+        this.emptySnapshotResolutionLease = null;
+      }
+    }
+  }
+
+  private emptySnapshotSelectionCurrent(confirmation: EmptySnapshotConfirmation): boolean {
+    return this.isLeaseCurrent(confirmation.lease) &&
+      confirmation.selectionRevision === this.syncSelection.revision();
+  }
+
+  private readEmptySnapshotReceipt(table: string, lease: AccountSessionLease): EmptySnapshotReceipt | null {
+    return this.emptySnapshotTerminals.readEmptySnapshotReceipt(table, lease);
+  }
+
+  private emptySnapshotReceiptBlocks(table: string): boolean {
+    const lease: AccountSessionLease | null = this.currentLease;
+    if (lease === null) { return true; }
+    try {
+      const receipt: EmptySnapshotReceipt | null = this.readEmptySnapshotReceipt(table, lease);
+      return receipt !== null && (receipt.phase === 'started' || receipt.phase === 'acknowledged');
+    } catch (_error) {
+      return true;
+    }
+  }
+
+  private emptySnapshotBlocksAutomaticSync(table: string): boolean {
+    const marker: CloudMetadataReadResult =
+      this.readLocalMetadataState(EMPTY_SNAPSHOT_PROTECTED_PREFIX + table);
+    return marker.state === 'error' ||
+      (marker.state === 'present' && marker.value !== '' && marker.value !== '0') ||
+      this.emptySnapshotReceiptBlocks(table);
+  }
+
+  private async resolveEmptySnapshotTable(
+    confirmation: EmptySnapshotConfirmation, direction: CloudSyncDirection, table: string
+  ): Promise<CloudSyncOperationResult> {
+    const lease: AccountSessionLease = confirmation.lease;
+    const target: EmptySnapshotTarget | undefined = confirmation.targets.find(
+      (candidate: EmptySnapshotTarget): boolean => candidate.table === table);
+    if (target === undefined || !this.emptySnapshotSelectionCurrent(confirmation) ||
+        !this.localMetadataValueMatches(EMPTY_SNAPSHOT_PROTECTED_PREFIX + table, target.protectionVersion)) {
+      return this.emptySnapshotResult(direction, table, 'empty_snapshot_changed');
+    }
+    let receipt: EmptySnapshotReceipt | null;
+    try {
+      receipt = this.readEmptySnapshotReceipt(table, lease);
+    } catch (_error) {
+      return this.emptySnapshotResult(direction, table, 'unknown');
+    }
+    if (receipt !== null && receipt.phase === 'started') {
+      receipt = this.recoverEmptySnapshotTerminal(lease, receipt);
+    }
+    if (receipt !== null && receipt.phase === 'started') {
+      if (receipt.direction === 'cloudFirst') {
+        const restored: boolean = this.rollbackEmptySnapshotDownload(lease, receipt);
+        return this.emptySnapshotResult(direction, table, restored
+          ? 'empty_snapshot_changed' : 'empty_snapshot_unverified');
+      }
+      return this.emptySnapshotResult(direction, table,
+        this.emptySnapshotTerminals.readTerminalProof(lease, receipt) === 'unknown' ? 'empty_snapshot_unverified' : 'empty_snapshot_finalize');
+    }
+    if (receipt !== null && receipt.phase === 'acknowledged') {
+      if (receipt.protectionVersion !== target.protectionVersion) {
+        return this.emptySnapshotResult(direction, table, 'empty_snapshot_changed');
+      }
+      return this.finishEmptySnapshotReceipt(lease, receipt, direction);
+    }
+    if (direction === 'nativeFirst' && this.cryptoResetUploadBlocked(table)) {
+      return this.emptySnapshotResult(direction, table, 'crypto_reset_pending');
+    }
+    const visible: number = this.countVisibleTableRows(table);
+    if (visible < 0) { return this.emptySnapshotResult(direction, table, 'unknown'); }
+    receipt = {
+      version: 1,
+      id: util.generateRandomUUID(),
+      ownerScopeId: lease.ownerScopeId,
+      storeIdentity: lease.storeIdentity,
+      table,
+      protectionVersion: target.protectionVersion,
+      direction,
+      coveredRevision: this.pendingMutationTableRevisions()[table] || 0,
+      watermark: direction === 'cloudFirst' ? '0' : (visible > 0 ? visible.toString() : ''),
+      lifecycleRevision: this.emptySnapshotLifecycleRevision(),
+      phase: 'started'
+    };
+    const download: boolean = direction === 'cloudFirst';
+    if (!this.beginEmptySnapshotAttempt(lease, receipt)) {
+      return this.emptySnapshotResult(direction, table, 'unknown');
+    }
+    let transferred: boolean = false;
+    try {
+      transferred = await this.executeSyncTable(
+        table, direction, download ? 'manualDownload' : 'manualUpload', true);
+    } catch (_error) {
+      this.lastSyncFailureKind = 'unknown';
+    }
+    if (!this.isLeaseCurrent(lease)) {
+      return this.emptySnapshotResult(direction, table, 'empty_snapshot_changed');
+    }
+    if (!transferred) {
+      const failure: CloudSyncFailureKind = this.lastSyncFailureKind;
+      if (failure === 'indeterminate') { return this.emptySnapshotResult(direction, table, failure); }
+      if (download) {
+        if (!this.recordEmptySnapshotRollbackGuard(lease, receipt) ||
+            !this.rollbackEmptySnapshotDownload(lease, receipt)) {
+          // The platform has stopped. A pending rollback is table-local and
+          // is only replayable while the persisted full-table witness matches.
+          return this.emptySnapshotResult(direction, table, 'empty_snapshot_unverified');
+        }
+      } else if (failure !== 'empty_snapshot_unverified') {
+        this.recordEmptySnapshotTerminal(lease, receipt, 'failed');
+      }
+      return this.emptySnapshotResult(direction, table, failure === 'none' ? 'unknown' : failure);
+    }
+
+    // Record the terminal outcome separately from local settlement. An
+    // acknowledged pull keeps its scoped before-image until settlement commits.
+    if (!this.recordEmptySnapshotTerminal(lease, receipt, 'acknowledged')) {
+      return this.emptySnapshotResult(direction, table, 'empty_snapshot_finalize');
+    }
+    if (!this.emptySnapshotSelectionCurrent(confirmation)) {
+      return this.emptySnapshotResult(direction, table, 'empty_snapshot_changed');
+    }
+    return this.finishEmptySnapshotReceipt(lease, receipt, direction);
+  }
+
+  private emptySnapshotOverlayTable(table: string): string {
+    if (table === MOONLIGHT_CLOUD_TABLE) { return MOONLIGHT_LOCAL_TABLE; }
+    return table === VNC_CLOUD_TABLE ? VNC_LOCAL_TABLE : '';
+  }
+
+  private beginEmptySnapshotAttempt(lease: AccountSessionLease, receipt: EmptySnapshotReceipt): boolean {
+    const store: relationalStore.RdbStore | null = this.store;
+    if (store === null || !this.isLeaseCurrent(lease)) { return false; }
+    const table: string = receipt.table;
+    const key: string = EMPTY_SNAPSHOT_RECEIPT_PREFIX + table;
+    const beforeImageKey: string = EMPTY_SNAPSHOT_BEFORE_IMAGE_PREFIX + table;
+    const encoded: string = JSON.stringify(receipt);
+    let checkpoint: string = '';
+    try {
+      if (receipt.direction === 'cloudFirst') {
+        const beforeImage: EmptySnapshotBeforeImage = this.readEmptySnapshotImage(receipt, false);
+        const envelope: CloudDownloadTransactionEnvelope | null =
+          cloudDownloadTransactionEnvelope('manual_download', lease.ownerScopeId, lease.storeIdentity,
+            lease.generation, JSON.stringify(beforeImage));
+        if (envelope === null) { return false; }
+        checkpoint = JSON.stringify(envelope);
+      }
+      store.beginTransaction();
+      if (!this.writeLocalMetadata(key, encoded) ||
+          (checkpoint !== '' && (!this.writeLocalMetadata(beforeImageKey, checkpoint) ||
+            !this.deleteLocalMetadata(EMPTY_SNAPSHOT_ROLLBACK_GUARD_PREFIX + table)))) {
+        throw new Error('empty snapshot before-image write failed');
+      }
+      this.commitTrackedTransaction();
+      return this.localMetadataValueMatches(key, encoded) &&
+        (checkpoint === '' || (this.localMetadataValueMatches(beforeImageKey, checkpoint) &&
+          cloudMetadataAbsentProven(this.readLocalMetadataState(EMPTY_SNAPSHOT_ROLLBACK_GUARD_PREFIX + table))));
+    } catch (_error) {
+      try { this.rollbackTrackedTransaction(); } catch (_rollbackError) {}
+      return false;
+    }
+  }
+
+  private readEmptySnapshotRows(
+    store: relationalStore.RdbStore, table: string, witness: boolean
+  ): Array<relationalStore.ValuesBucket> {
+    const rows: Array<relationalStore.ValuesBucket> =
+      this.emptySnapshotRows.readStoreTableRowSnapshot(store, table, undefined, true);
+    const deletedFlag: string = relationalStore.Field.DELETED_FLAG_FIELD;
+    const captured: Array<relationalStore.ValuesBucket> = [];
+    for (const row of rows) {
+      if (!witness && row[deletedFlag] !== 0) {
+        // The client cannot faithfully recreate the platform's soft-delete record.
+        throw new Error('empty snapshot cannot capture a platform tombstone');
+      }
+      const values: relationalStore.ValuesBucket = {};
+      for (const column of Object.keys(row)) {
+        if (row[column] instanceof Uint8Array) {
+          throw new Error('empty snapshot cannot serialize a binary column');
+        }
+        if (witness || column !== deletedFlag) { values[column] = row[column]; }
+      }
+      captured.push(values);
+    }
+    return captured;
+  }
+
+  private readEmptySnapshotImage(receipt: EmptySnapshotReceipt, witness: boolean): EmptySnapshotBeforeImage {
+    const store: relationalStore.RdbStore | null = this.store;
+    if (store === null) { throw new Error('empty snapshot store unavailable'); }
+    const table: string = receipt.table;
+    const overlay: string = this.emptySnapshotOverlayTable(table);
+    return {
+      version: 2,
+      operationId: receipt.id,
+      cloudRows: this.readEmptySnapshotRows(store, table, witness),
+      localRows: overlay === '' ? [] : this.readEmptySnapshotRows(store, overlay, witness)
+        .filter((row: relationalStore.ValuesBucket): boolean => row['userid'] === receipt.ownerScopeId),
+      journalRows: this.readEmptySnapshotRows(store, LOCAL_MUTATION_JOURNAL_TABLE, witness)
+        .filter((row: relationalStore.ValuesBucket): boolean =>
+          row['tablename'] === table || (overlay !== '' && row['tablename'] === overlay)),
+      cryptoWaiting: this.cryptoWaitingTables.has(table)
+    };
+  }
+
+  private emptySnapshotRowsStamp(rows: Array<relationalStore.ValuesBucket>): string {
+    const encoded: string[] = [];
+    for (const row of rows) {
+      const fields: string[] = [];
+      for (const column of Object.keys(row).sort()) {
+        fields.push(JSON.stringify(column) + ':' + JSON.stringify(row[column]));
+      }
+      encoded.push(JSON.stringify(fields));
+    }
+    return JSON.stringify(encoded.sort());
+  }
+
+  private emptySnapshotRollbackWitness(receipt: EmptySnapshotReceipt): string {
+    const store: relationalStore.RdbStore | null = this.store;
+    if (store === null) { throw new Error('empty snapshot store unavailable'); }
+    const image: EmptySnapshotBeforeImage = this.readEmptySnapshotImage(receipt, true);
+    const extensions: Array<relationalStore.ValuesBucket> = this.readEmptySnapshotRows(store, 'localextensions', true)
+      .filter((row: relationalStore.ValuesBucket): boolean => row['tablename'] === receipt.table);
+    const revisions: Record<string, number> = this.pendingMutationTableRevisions();
+    const overlay: string = this.emptySnapshotOverlayTable(receipt.table);
+    const fields: string[] = [
+      receipt.ownerScopeId, receipt.storeIdentity, receipt.id, receipt.table,
+      this.emptySnapshotRowsStamp(image.cloudRows),
+      this.emptySnapshotRowsStamp(image.localRows),
+      this.emptySnapshotRowsStamp(image.journalRows),
+      this.emptySnapshotRowsStamp(extensions),
+      image.cryptoWaiting.toString(),
+      (revisions[receipt.table] || 0).toString(), (revisions[overlay] || 0).toString()
+    ];
+    return receipt.id + '|' + localBackupSha256(JSON.stringify(fields));
+  }
+
+  /** Only the live terminal callback can establish a rollback witness. */
+  private recordEmptySnapshotRollbackGuard(lease: AccountSessionLease, receipt: EmptySnapshotReceipt): boolean {
+    if (!this.isLeaseCurrent(lease) || receipt.direction !== 'cloudFirst') { return false; }
+    const key: string = EMPTY_SNAPSHOT_ROLLBACK_GUARD_PREFIX + receipt.table;
+    try {
+      const previous: string = this.readLocalMetadataStrict(key);
+      const witness: string = this.emptySnapshotRollbackWitness(receipt);
+      if (previous !== '') { return previous === witness; }
+      return this.writeLocalMetadata(key, witness) && this.localMetadataValueMatches(key, witness);
+    } catch (_error) {
+      return false;
+    }
+  }
+
+  private emptySnapshotRestoreRows(
+    store: relationalStore.RdbStore, table: string, rows: Array<relationalStore.ValuesBucket>
+  ): boolean {
+    const columns: string[] = this.tableColumns(table);
+    const ids: Set<string> = new Set();
+    for (const row of rows) {
+      const id = row['id'];
+      if (typeof id !== 'string' || id === '' || ids.has(id) || Object.keys(row).length !== columns.length) {
+        return false;
+      }
+      ids.add(id);
+      for (const column of columns) {
+        const value = row[column];
+        if (value !== null && typeof value !== 'number' && typeof value !== 'string') { return false; }
+        if (typeof value === 'number' && (!Number.isFinite(value) ||
+            (Number.isInteger(value) && !Number.isSafeInteger(value)))) { return false; }
+      }
+      if (!rdbInsertSucceeded(store.insertSync(table, row, relationalStore.ConflictResolution.ON_CONFLICT_REPLACE))) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  private rollbackEmptySnapshotDownload(
+    lease: AccountSessionLease, receipt: EmptySnapshotReceipt
+  ): boolean {
+    const store: relationalStore.RdbStore | null = this.store;
+    if (store === null || !this.isLeaseCurrent(lease) || receipt.direction !== 'cloudFirst' ||
+        receipt.phase !== 'started' ||
+        !this.localMetadataValueMatches(EMPTY_SNAPSHOT_PROTECTED_PREFIX + receipt.table, receipt.protectionVersion)) {
+      return false;
+    }
+    const table: string = receipt.table;
+    const key: string = EMPTY_SNAPSHOT_RECEIPT_PREFIX + table;
+    const beforeImageKey: string = EMPTY_SNAPSHOT_BEFORE_IMAGE_PREFIX + table;
+    if (!this.localMetadataValueMatches(key, JSON.stringify(receipt))) { return false; }
+    const overlay: string = this.emptySnapshotOverlayTable(table);
+    const guardKey: string = EMPTY_SNAPSHOT_ROLLBACK_GUARD_PREFIX + table;
+    const waitingBefore: boolean = this.cryptoWaitingTables.has(table);
+    try {
+      const witness: string = this.readLocalMetadataStrict(guardKey);
+      if (!witness.startsWith(receipt.id + '|')) { return false; }
+      const checkpoint: string = this.readLocalMetadataStrict(beforeImageKey);
+      // The durable preimage and terminal witness both belong to this physical
+      // DB and operation. Process-local lease generations can restart at 1.
+      const envelope: CloudDownloadTransactionEnvelope | null =
+        parseCloudDownloadTransactionEnvelope(checkpoint, lease.ownerScopeId, lease.storeIdentity);
+      if (envelope === null || envelope.operation !== 'manual_download') { return false; }
+      const beforeImage: EmptySnapshotBeforeImage = JSON.parse(envelope.payloadJson) as EmptySnapshotBeforeImage;
+      if (beforeImage.version !== 2 || beforeImage.operationId !== receipt.id ||
+          typeof beforeImage.cryptoWaiting !== 'boolean' || !Array.isArray(beforeImage.cloudRows) ||
+          !Array.isArray(beforeImage.localRows) || !Array.isArray(beforeImage.journalRows) ||
+          beforeImage.localRows.some((row: relationalStore.ValuesBucket): boolean =>
+            overlay === '' || row['userid'] !== receipt.ownerScopeId) ||
+          beforeImage.journalRows.some((row: relationalStore.ValuesBucket): boolean =>
+            row['tablename'] !== table && (overlay === '' || row['tablename'] !== overlay))) {
+        return false;
+      }
+      store.beginTransaction();
+      // Acquire this DB's write lock before comparing committed rows. A
+      // successful edit through any writer, including restore or native
+      // protocol storage, invalidates the witness before the first row delete.
+      if (!this.writeLocalMetadata(guardKey, witness) ||
+        !this.localMetadataValueMatches(EMPTY_SNAPSHOT_PROTECTED_PREFIX + table, receipt.protectionVersion) ||
+        this.emptySnapshotRollbackWitness(receipt) !== witness) {
+        throw new Error('empty snapshot rollback witness changed');
+      }
+      if (store.deleteSync(new relationalStore.RdbPredicates(table)) < 0 ||
+          !this.emptySnapshotRestoreRows(store, table, beforeImage.cloudRows)) {
+        throw new Error('empty snapshot table rollback failed');
+      }
+      if (overlay !== '') {
+        const overlayPredicates = new relationalStore.RdbPredicates(overlay);
+        this.addCurrentOwnerPredicate(overlayPredicates);
+        if (store.deleteSync(overlayPredicates) < 0 ||
+            !this.emptySnapshotRestoreRows(store, overlay, beforeImage.localRows)) {
+          throw new Error('empty snapshot overlay rollback failed');
+        }
+      }
+      const journalTables: string[] = overlay === '' ? [table] : [table, overlay];
+      for (let i = 0; i < journalTables.length; i++) {
+        const journalPredicates = new relationalStore.RdbPredicates(LOCAL_MUTATION_JOURNAL_TABLE);
+        journalPredicates.equalTo('tablename', journalTables[i]);
+        if (store.deleteSync(journalPredicates) < 0) { throw new Error('empty snapshot journal delete failed'); }
+      }
+      if (!this.emptySnapshotRestoreRows(store, LOCAL_MUTATION_JOURNAL_TABLE, beforeImage.journalRows)) {
+        throw new Error('empty snapshot journal rollback failed');
+      }
+      if (beforeImage.cryptoWaiting) { this.cryptoWaitingTables.add(table); }
+      else { this.cryptoWaitingTables.delete(table); }
+      const waiting: string[] = Array.from(this.cryptoWaitingTables.values());
+      if (!(waiting.length > 0
+        ? this.writeLocalMetadata(CRYPTO_WAITING_TABLES_KEY, JSON.stringify(waiting))
+        : this.deleteLocalMetadata(CRYPTO_WAITING_TABLES_KEY)) ||
+          !this.deleteLocalMetadata(beforeImageKey) || !this.deleteLocalMetadata(guardKey) ||
+          !this.deleteLocalMetadata(key)) {
+        throw new Error('empty snapshot rollback bookkeeping failed');
+      }
+      this.commitTrackedTransaction();
+      return cloudMetadataAbsentProven(this.readLocalMetadataState(key)) &&
+        cloudMetadataAbsentProven(this.readLocalMetadataState(beforeImageKey)) &&
+        cloudMetadataAbsentProven(this.readLocalMetadataState(guardKey));
+    } catch (_error) {
+      try { this.rollbackTrackedTransaction(); } catch (_rollbackError) {}
+      if (waitingBefore) { this.cryptoWaitingTables.add(table); }
+      else { this.cryptoWaitingTables.delete(table); }
+      return false;
+    }
+  }
+
+  private recordEmptySnapshotTerminal(
+    lease: AccountSessionLease, receipt: EmptySnapshotReceipt, outcome: EmptySnapshotTerminalOutcome
+  ): boolean {
+    return this.emptySnapshotTerminals.recordEmptySnapshotTerminal(lease, receipt, outcome);
+  }
+
+  private recoverEmptySnapshotTerminal(lease: AccountSessionLease, receipt: EmptySnapshotReceipt): EmptySnapshotReceipt {
+    return this.emptySnapshotTerminals.recoverEmptySnapshotTerminal(lease, receipt);
+  }
+
+  private finishEmptySnapshotReceipt(
+    lease: AccountSessionLease, receipt: EmptySnapshotReceipt, direction: CloudSyncDirection
+  ): CloudSyncOperationResult {
+    if (receipt.direction !== direction) {
+      return this.emptySnapshotResult(direction, receipt.table, 'empty_snapshot_finalize');
+    }
+    const settled: boolean = this.settleEmptySnapshotReceipt(lease, receipt);
+    return this.emptySnapshotResult(direction, receipt.table, settled ? 'none' : 'empty_snapshot_finalize');
+  }
+
+  private settleEmptySnapshotReceipt(lease: AccountSessionLease, receipt: EmptySnapshotReceipt): boolean {
+    const store: relationalStore.RdbStore | null = this.store;
+    const marker: string = EMPTY_SNAPSHOT_PROTECTED_PREFIX + receipt.table;
+    const watermark: string = LAST_SYNCED_NONEMPTY_PREFIX + receipt.table;
+    const key: string = EMPTY_SNAPSHOT_RECEIPT_PREFIX + receipt.table;
+    const beforeImage: string = EMPTY_SNAPSHOT_BEFORE_IMAGE_PREFIX + receipt.table;
+    const download: boolean = receipt.direction === 'cloudFirst';
+    if (store === null || !this.isLeaseCurrent(lease) || receipt.phase !== 'acknowledged' ||
+        !this.localMetadataValueMatches(marker, receipt.protectionVersion)) {
+      return false;
+    }
+    try {
+      if ((download && this.readLocalMetadataStrict(beforeImage) === '') ||
+          (receipt.coveredRevision > 0 && !this.acknowledgeMutationJournal(receipt.table, receipt.coveredRevision))) {
+        return false;
+      }
+      const settled: EmptySnapshotReceipt = {
+        version: receipt.version,
+        id: receipt.id,
+        ownerScopeId: receipt.ownerScopeId,
+        storeIdentity: receipt.storeIdentity,
+        table: receipt.table,
+        protectionVersion: receipt.protectionVersion,
+        direction: receipt.direction,
+        coveredRevision: receipt.coveredRevision,
+        watermark: receipt.watermark,
+        lifecycleRevision: this.emptySnapshotLifecycleRevision(),
+        phase: 'settled'
+      };
+      const encoded: string = JSON.stringify(settled);
+      store.beginTransaction();
+      const markerPredicate = new relationalStore.RdbPredicates(LOCAL_METADATA_TABLE);
+      markerPredicate.equalTo('key', marker);
+      markerPredicate.equalTo('value', receipt.protectionVersion);
+      if (store.deleteSync(markerPredicate) !== 1 ||
+          (receipt.watermark !== '' && !this.writeLocalMetadata(watermark, receipt.watermark)) ||
+          (download && !this.deleteLocalMetadata(beforeImage)) ||
+          !this.writeLocalMetadata(key, encoded)) {
+        throw new Error('empty snapshot settlement write failed');
+      }
+      this.commitTrackedTransaction();
+      return this.localMetadataValueMatches(key, encoded) &&
+        cloudMetadataAbsentProven(this.readLocalMetadataState(marker)) &&
+        (!download || cloudMetadataAbsentProven(this.readLocalMetadataState(beforeImage))) &&
+        (receipt.watermark === '' || this.localMetadataValueMatches(watermark, receipt.watermark));
+    } catch (_error) {
+      try { this.rollbackTrackedTransaction(); } catch (_rollbackError) {}
+      return false;
+    }
+  }
+
+  private emptySnapshotLifecycleRevision(): number {
+    const state: CloudSyncDurableState | null = this.loadCloudSyncDurableState();
+    return state !== null && Number.isSafeInteger(state.revision) ? state.revision : 0;
+  }
+
+  private resumeEmptySnapshotSettlements(lease: AccountSessionLease): string[] {
+    const settled: string[] = [];
+    if (this.forwardCompatibleSchemaLocalOnly || !this.isLeaseCurrent(lease)) { return settled; }
+    const state: CloudSyncDurableState | null = this.loadCloudSyncDurableState();
+    for (let i = 0; i < TABLES.length; i++) {
+      const table: string = TABLES[i];
+      try {
+        const original: EmptySnapshotReceipt | null = this.readEmptySnapshotReceipt(table, lease);
+        if (original === null) { continue; }
+        const receipt: EmptySnapshotReceipt = this.recoverEmptySnapshotTerminal(lease, original);
+        if (receipt.phase === 'acknowledged' && this.settleEmptySnapshotReceipt(lease, receipt)) {
+          settled.push(table);
+        } else if (receipt.phase === 'settled' && state !== null &&
+          (state.revision === receipt.lifecycleRevision || state.revision === receipt.lifecycleRevision + 1) &&
+          state.lastDirection === receipt.direction &&
+          state.lastSource === (receipt.direction === 'cloudFirst' ? 'manualDownload' : 'manualUpload') &&
+          cloudMetadataAbsentProven(this.readLocalMetadataState(EMPTY_SNAPSHOT_PROTECTED_PREFIX + table)) &&
+          (receipt.watermark === '' || this.localMetadataValueMatches(LAST_SYNCED_NONEMPTY_PREFIX + table, receipt.watermark))) {
+          // A committed settlement may precede the coordinator's dirty/block
+          // publication. A newer lifecycle operation owns its own barriers.
+          settled.push(table);
+        } else if (receipt.phase === 'started' && receipt.direction === 'cloudFirst') {
+          // Replay only an unmodified table with a durable terminal witness.
+          // A reboot on its own does not prove that this before-image is current.
+          this.rollbackEmptySnapshotDownload(lease, receipt);
+        }
+      } catch (_error) {
+        // Malformed or unreadable receipts block only the affected table.
+        hilog.warn(0x0001, 'CloudSync', 'E_EMPTY_SNAPSHOT_SETTLEMENT_DEFERRED');
+      }
+    }
+    return settled;
+  }
+
+  private restoreCryptoWaitingTables(): void {
+    if (!this.store) { return; }
+    const stored: CloudMetadataReadResult = this.readLocalMetadataState(CRYPTO_WAITING_TABLES_KEY);
+    if (stored.state === 'error') {
+      this.suspendCloudAfterStorageFailure('E_CRYPTO_WAITING_READ_FAILED');
+      return;
+    }
+    const waiting: Set<string> = new Set<string>();
+    if (stored.state === 'present' && stored.value !== '') {
+      try {
+        const parsed: Object = JSON.parse(stored.value) as Object;
+        if (!Array.isArray(parsed)) { throw new Error('invalid crypto waiting list'); }
+        const list: Object[] = parsed as Object[];
+        for (let i = 0; i < list.length; i++) {
+          if (typeof list[i] !== 'string') { throw new Error('invalid crypto waiting entry'); }
+          const table: string = list[i] as string;
+          if (TABLES.indexOf(table) >= 0) { waiting.add(table); }
+        }
+      } catch (_error) {
+        // A corrupt recovery marker cannot authorize uploading rows that were
+        // materialized while their target encryption key was unavailable.
+        this.suspendCloudAfterStorageFailure('E_CRYPTO_WAITING_PAYLOAD_INVALID');
+        return;
+      }
+    }
+    this.cryptoWaitingTables = waiting;
+  }
+
+  private persistCryptoWaitingTables(): void {
+    if (!this.store) { return; }
+    const list: string[] = Array.from(this.cryptoWaitingTables);
+    if (list.length === 0) {
+      this.deleteLocalMetadata(CRYPTO_WAITING_TABLES_KEY);
+    } else {
+      this.writeLocalMetadata(CRYPTO_WAITING_TABLES_KEY, JSON.stringify(list));
+    }
+  }
+
+  private markTableCryptoWaiting(table: string): void {
+    if (table === '' || TABLES.indexOf(table) < 0) { return; }
+    if (!this.cryptoWaitingTables.has(table)) {
+      this.cryptoWaitingTables.add(table);
+      this.persistCryptoWaitingTables();
+    }
+  }
+
+  private clearTableCryptoWaiting(table: string): void {
+    if (this.cryptoWaitingTables.delete(table)) {
+      this.persistCryptoWaitingTables();
+    }
+  }
+
+  /** P2-4 / D3 P2-9: Seal any plaintext cloud rows downloaded while E2EE was locked and queue upload. */
+  private settlePendingCryptoWaitingTablesOnUnlock(): void {
+    if (!this.store || this.cryptoWaitingTables.size === 0 ||
+        !DataCrypto.getInstance().isReady() || !this.localMutationAllowed()) {
+      return;
+    }
+    const tables: string[] = Array.from(this.cryptoWaitingTables);
+    for (let i = 0; i < tables.length; i++) {
+      const table: string = tables[i];
+      if (this.downloadedTableIsCompatible(table)) {
+        this.clearTableCryptoWaiting(table);
+        continue;
+      }
+      const outcome: CloudSyncFailureKind = this.settlePlaintextSecrets(table, []);
+      if (outcome === 'none') {
+        this.clearTableCryptoWaiting(table);
+      }
+    }
   }
 
   selectionReenableBarrierPhase(
@@ -2157,30 +3381,47 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
       cloudMetadataCheckpointBlocks(
         this.readLocalMetadataState(
           VNC_SELECTION_REENABLE_TRANSACTION_KEY))) {
+      this.resetLastSyncDiagnostics();
+      this.lastSyncFailureKind = 'unknown';
+      hilog.warn(0x0001, 'CloudSync',
+        'selection re-enable refused table=' + table + ' step=vnc-checkpoint');
       return {
         ok: false,
         source: 'selectionReenable',
         tables: [table],
         failedTables: [table],
         rollbackFailed: true,
-        failureKind: 'unknown'
+        failureKind: 'unknown',
+        failureStep: 'vnc-checkpoint'
       };
     }
+    this.resetLastSyncDiagnostics();
     const result: CloudSyncOperationResult =
       await CloudSyncCoordinator.getInstance()
         .requestSelectionReenableCloudFirst(table);
+    this.applyOperationDiagnostics(result);
     if (!result.ok) { return result; }
-    if (!this.markSelectionReenablePulled(
-      result.tables.length > 0 ? result.tables : [table]) ||
-      !this.prepareSelectionReenablePromotions() ||
-      !this.releaseSelectionReenableBarriers()) {
+    this.lastSelectionPromotionFailure = '';
+    const step: string = !this.markSelectionReenablePulled(
+      result.tables.length > 0 ? result.tables : [table]) ? 'mark-pulled' :
+      !this.prepareSelectionReenablePromotions() ?
+        'promote-' + (this.lastSelectionPromotionFailure !== '' ?
+          this.lastSelectionPromotionFailure : 'unknown') :
+      !this.releaseSelectionReenableBarriers() ? 'release' : '';
+    if (step !== '') {
+      hilog.warn(0x0001, 'CloudSync',
+        'selection re-enable after pull failed table=' + table +
+        ' step=' + step + ' barriers=' + this.selectionReenableBarrierSummary());
+      this.resetLastSyncDiagnostics();
+      this.lastSyncFailureKind = 'unknown';
       return {
         ok: false,
         source: result.source,
         tables: result.tables.slice(),
         failedTables: [table],
         rollbackFailed: false,
-        failureKind: 'unknown'
+        failureKind: 'unknown',
+        failureStep: step
       };
     }
     return result;
@@ -2259,7 +3500,9 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
     const snapshot:
       SelectionReenableBarrierSnapshot =
       this.selectionReenableBarrierSnapshot();
-    if (!snapshot.readable) { return false; }
+    if (!snapshot.readable) {
+      return this.failSelectionPromotion('unreadable');
+    }
     const tables: string[] =
       Object.keys(snapshot.barriers)
       .filter((table: string): boolean =>
@@ -2268,15 +3511,17 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
     if (tables.length === 0) { return true; }
     if (tables.indexOf(VNC_CLOUD_TABLE) >= 0 &&
       !this.reconcileVncSyncSelection(true)) {
-      return false;
+      return this.failSelectionPromotion('vnc');
     }
     if (tables.indexOf(MOONLIGHT_CLOUD_TABLE) >= 0) {
       const lease: AccountSessionLease | null =
         this.currentAccountLease();
-      if (lease === null) { return false; }
+      if (lease === null) {
+        return this.failSelectionPromotion('moonlight-account');
+      }
       const internalApply: boolean = this.cloudDownloadActive;
       if (internalApply && !this.beginMoonlightCloudApply(lease)) {
-        return false;
+        return this.failSelectionPromotion('moonlight-apply');
       }
       try {
         const activationAuthorized: boolean =
@@ -2285,13 +3530,15 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
           const promoted: MoonlightCloudMaterializationResult =
             this.moonlightCloudService().promoteSelectedLocalRecords(
               lease, this.moonlightCloudGates());
-          if (!promoted.ok) { return false; }
+          if (!promoted.ok) {
+            return this.failSelectionPromotion('moonlight-records');
+          }
         }
         // Explicit restore activation first completes an authoritative pull
         // without promoting the restored local-only rows. The durable marker
         // is removed only by the caller after this barrier has committed.
         if (!this.moonlightSyncSelection.reconcileProjection(lease)) {
-          return false;
+          return this.failSelectionPromotion('moonlight-projection');
         }
       } finally {
         if (internalApply) { this.endMoonlightCloudApply(lease); }
@@ -2302,8 +3549,29 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
         cloudSelectionAfterLocalPromotion(
           'pull_complete');
     }
-    return this.persistSelectionReenableBarriers(
-      snapshot.barriers);
+    if (!this.persistSelectionReenableBarriers(snapshot.barriers)) {
+      return this.failSelectionPromotion('persist');
+    }
+    return true;
+  }
+
+  /** Records which promotion sub-step failed so the page can name it. */
+  private failSelectionPromotion(reason: string): boolean {
+    this.lastSelectionPromotionFailure = reason;
+    hilog.warn(0x0001, 'CloudSync',
+      'selection re-enable promotion failed reason=' + reason);
+    return false;
+  }
+
+  /** `table:state` pairs of the durable re-enable barriers, for logs only. */
+  private selectionReenableBarrierSummary(): string {
+    const snapshot: SelectionReenableBarrierSnapshot =
+      this.selectionReenableBarrierSnapshot();
+    if (!snapshot.readable) { return 'unreadable'; }
+    const keys: string[] = Object.keys(snapshot.barriers);
+    if (keys.length === 0) { return 'none'; }
+    return keys.map((key: string): string =>
+      key + ':' + snapshot.barriers[key]).join(',');
   }
 
   releaseSelectionReenableBarriers(): boolean {
@@ -2334,11 +3602,24 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
     return true;
   }
 
+  /**
+   * Only barriers an automatic cloud-first can advance count as pending. A
+   * barrier of a table outside the runtime-admitted selection (Moonlight under
+   * restore quarantine, an unregistered optional schema) remains durable and
+   * keeps that table blocked until its own activation pull.
+   */
   hasPendingSelectionReenableBarriers(): boolean {
     const snapshot: SelectionReenableBarrierSnapshot =
       this.selectionReenableBarrierSnapshot();
     return !snapshot.readable ||
-      Object.keys(snapshot.barriers).length > 0;
+      this.actionableSelectionReenableTables(snapshot).length > 0;
+  }
+
+  private actionableSelectionReenableTables(
+    snapshot: SelectionReenableBarrierSnapshot
+  ): string[] {
+    return cloudSelectionActionableBarrierTables(
+      snapshot.barriers, this.syncSelection.selectedBusinessTables());
   }
 
   /**
@@ -2349,11 +3630,27 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
   resumeSelectionReenableAfterCloudFirst(
     pulledTables: string[]
   ): boolean {
-    return this.markStartupSelectionReenablePulled(
-      pulledTables) &&
-      this.prepareSelectionReenablePromotions() &&
-      this.releaseSelectionReenableBarriers() &&
-      !this.hasPendingSelectionReenableBarriers();
+    const step: string = !this.markStartupSelectionReenablePulled(pulledTables) ? 'mark_pulled' :
+      !this.prepareSelectionReenablePromotions() ? 'promote' :
+      !this.releaseSelectionReenableBarriers() ? 'release' :
+      this.hasPendingSelectionReenableBarriers() ? 'pending' : '';
+    if (step !== '') {
+      // Diagnostic only: which step held the barrier and each table's barrier state.
+      const snapshot: SelectionReenableBarrierSnapshot = this.selectionReenableBarrierSnapshot();
+      const states: string[] = snapshot.readable ? Object.keys(snapshot.barriers)
+        .map((table: string): string => table + ':' + snapshot.barriers[table]) : ['unreadable'];
+      hilog.warn(0x0001, 'CloudSync', 'selection promotion held step=' + step + ' pulled=' +
+        pulledTables.join(',') + ' barriers=' + states.join(','));
+      return false;
+    }
+    const remaining: SelectionReenableBarrierSnapshot = this.selectionReenableBarrierSnapshot();
+    const deferred: string[] = Object.keys(remaining.barriers);
+    if (deferred.length > 0) {
+      hilog.info(0x0001, 'CloudSync', 'selection promotion complete; deferred barriers=' +
+        deferred.map((table: string): string => table + ':' + remaining.barriers[table]).join(',') +
+        ' (not runtime-admitted, table stays blocked)');
+    }
+    return true;
   }
 
   setAutomaticPushSuppressed(suppressed: boolean): void {
@@ -2379,7 +3676,7 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
     const snapshot: SelectionReenableBarrierSnapshot =
       this.selectionReenableBarrierSnapshot();
     if (snapshot.readable) {
-      const tables: string[] = Object.keys(snapshot.barriers);
+      const tables: string[] = this.actionableSelectionReenableTables(snapshot);
       if (tables.length > 0) {
         const vncBlocked: boolean =
           tables.indexOf(VNC_CLOUD_TABLE) >= 0;
@@ -2588,10 +3885,7 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
   private cryptoLifecycleMutationAllowed(
     lease: AccountSessionLease | null
   ): boolean {
-    return this.exclusiveCryptoReady &&
-      accountSessionLeaseEquals(this.exclusiveCryptoLease, lease) &&
-      this.cryptoLeaseIsCurrent(lease) &&
-      this.localMutationEnvironmentAllowed();
+    return this.cryptoLifecycle.cryptoLifecycleMutationAllowed(lease);
   }
 
   private finalizeStartupDownloadTransaction(
@@ -2726,7 +4020,7 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
           dirtyTables, completedTables, 'partial');
       },
       setRestorePending: (pending: boolean): void => { this.localRestorePending = pending; },
-      setCloudDownloadPending: (pending: boolean): void => {
+      setCloudDownloadPending: (pending: boolean, resolvingEmptySnapshot: boolean = false): void => {
         // A watchdog timeout releases the coordinator queue but cannot cancel
         // the native RDB transfer. Keep local writes frozen until the exact
         // late terminal callback clears the indeterminate fence.
@@ -2736,6 +4030,10 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
         this.cloudDownloadActive = pending;
         if (completedCloudFirst) {
           this.lastCloudFirstCompletedAtMs = Date.now();
+          if (!resolvingEmptySnapshot &&
+              this.cryptoWaitingTables.size > 0 && DataCrypto.getInstance().isReady()) {
+            this.settlePendingCryptoWaitingTablesOnUnlock();
+          }
         }
       },
       settlePendingIndeterminate: (): void => {
@@ -2747,9 +4045,15 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
       discardMutationJournalForTables: (tables: string[]): boolean =>
         this.discardMutationJournalForTables(tables),
       pendingMutationTableRevisions: (): Record<string, number> => this.pendingMutationTableRevisions(),
+      emptySnapshotBlocked: (table: string): boolean => this.emptySnapshotBlocksAutomaticSync(table),
+      emptySnapshotSettlementPending: (table: string): boolean => this.emptySnapshotReceiptBlocks(table),
       acknowledgeMutationJournal: (table: string, revision: number): boolean =>
         this.acknowledgeMutationJournal(table, revision),
       failureKindForTable: (_table: string): CloudSyncFailureKind => this.lastSyncFailureKind,
+      progressCodeForTable: (table: string): number =>
+        this.lastTableSyncDiagnosticsTable === table ? this.lastTableSyncProgressCode : -1,
+      businessErrorCodeForTable: (table: string): number =>
+        this.lastTableSyncDiagnosticsTable === table ? this.lastTableSyncBusinessErrorCode : 0,
       hasRestoredNotUploaded: (): boolean => this.hasRestoredNotUploaded(),
       pendingRestoreTables: (): string[] | null =>
         this.restoredTablesAwaitingDecision(),
@@ -2766,8 +4070,18 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
           this.persistCloudSyncDurableState(state),
       selectionReenableBlocked: (table: string): boolean =>
         this.selectionReenableBlocked(table),
+      clearSelectionReenableBarrier: (table: string): boolean =>
+        this.abortSelectionReenableBarrier(table),
       cryptoResetUploadBlocked: (table: string): boolean =>
-        this.cryptoResetUploadBlocked(table)
+        this.cryptoResetUploadBlocked(table),
+      releaseCryptoResetUploadBlock: (): boolean =>
+        this.releaseCryptoResetUploadBlock(),
+      wasTableDeferredByCryptoConflict: (table: string): boolean =>
+        this.lastSyncCryptoConflictDeferredTables.has(table),
+      hasPendingCloudRestoreQuarantine: (): boolean =>
+        this.hasRestoredNotUploaded(),
+      hasCryptoWaitingTables: (): boolean =>
+        this.cryptoWaitingTables.size > 0
     };
   }
 
@@ -3198,6 +4512,10 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
     const store: relationalStore.RdbStore =
       this.store;
     let records: VncRecord[] = [];
+    // P1-7: Pre-read selection barrier snapshot BEFORE beginTransaction() and track
+    // phase transitions in memory so the single transaction stays pure-write (zero querySync).
+    let barriersState: Record<string, string> = {};
+    let barriersReadable: boolean = false;
     const port:
       CloudStoreVncSelectionFinalizationPort = {
       checkpointIdentity:
@@ -3208,40 +4526,50 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
           CloudMetadataReadResult =>
           this.readLocalMetadataState(key),
       preparePromotion: (): boolean => {
+        const snapshot: SelectionReenableBarrierSnapshot =
+          this.selectionReenableBarrierSnapshot();
+        barriersReadable = snapshot.readable;
+        barriersState = {};
+        if (snapshot.readable) {
+          const keys: string[] = Object.keys(snapshot.barriers);
+          for (let i = 0; i < keys.length; i++) {
+            barriersState[keys[i]] = snapshot.barriers[keys[i]];
+          }
+        }
         records = this.mergeVncRecords(
           true,
           this.currentOwnerScopeId(),
           false);
-        return true;
+        return barriersReadable;
       },
       beginTransaction: (): boolean => {
         store.beginTransaction();
         return true;
       },
-      persistPullComplete: (): boolean =>
-        this.persistVncSelectionBarrierPhase(
-          'pending_pull', 'pull_complete'),
+      persistPullComplete: (): boolean => {
+        if (!barriersReadable || barriersState[VNC_CLOUD_TABLE] !== 'pending_pull') {
+          return false;
+        }
+        barriersState[VNC_CLOUD_TABLE] = 'pull_complete';
+        return this.persistSelectionReenableBarriers(barriersState, false);
+      },
       promote: (): boolean =>
         this.promoteVncSelectionWithinTransaction(
           records),
-      persistPromotionComplete: (): boolean =>
-        this.persistVncSelectionBarrierPhase(
-          'pull_complete',
-          'promotion_complete'),
-      releaseBarrier: (): boolean => {
-        const snapshot:
-          SelectionReenableBarrierSnapshot =
-          this.selectionReenableBarrierSnapshot();
-        if (!snapshot.readable ||
-          snapshot.barriers[
-            VNC_CLOUD_TABLE] !==
-          'promotion_complete') {
+      persistPromotionComplete: (): boolean => {
+        if (!barriersReadable || barriersState[VNC_CLOUD_TABLE] !== 'pull_complete') {
           return false;
         }
-        return this.persistSelectionReenableBarriers(
-          this.selectionReenableBarriersWithout(
-            snapshot.barriers,
-            [VNC_CLOUD_TABLE]), false);
+        barriersState[VNC_CLOUD_TABLE] = 'promotion_complete';
+        return this.persistSelectionReenableBarriers(barriersState, false);
+      },
+      releaseBarrier: (): boolean => {
+        if (!barriersReadable || barriersState[VNC_CLOUD_TABLE] !== 'promotion_complete') {
+          return false;
+        }
+        barriersState = this.selectionReenableBarriersWithout(
+          barriersState, [VNC_CLOUD_TABLE]);
+        return this.persistSelectionReenableBarriers(barriersState, false);
       },
       deleteCheckpoint: (): boolean =>
         this.deleteLocalMetadata(
@@ -3430,10 +4758,14 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
   ): Promise<boolean> {
     const failedMoonlight: boolean =
       failedTables.indexOf(MOONLIGHT_CLOUD_TABLE) >= 0;
-    if (!failedMoonlight) { return true; }
+    const failedVnc: boolean =
+      failedTables.indexOf(VNC_CLOUD_TABLE) >= 0;
+    if (!failedMoonlight && !failedVnc) { return true; }
     if (failedTables.some(
       (table: string): boolean =>
-        table !== MOONLIGHT_CLOUD_TABLE)) {
+        table !== MOONLIGHT_CLOUD_TABLE &&
+        table !== VNC_CLOUD_TABLE &&
+        !(failedVnc && table === 'cryptoparams'))) {
       return false;
     }
     const payload: CloudDownloadTransactionPayload | null =
@@ -3444,90 +4776,184 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
         !this.isLeaseCurrent(lease) ||
         !validateCloudDownloadRollbackSnapshot(
           payload.snapshot, payload.extensions,
-          payload.localTables) ||
-        payload.snapshot[MOONLIGHT_CLOUD_TABLE] === undefined ||
-        payload.localTables[MOONLIGHT_LOCAL_TABLE] === undefined) {
+          payload.localTables)) {
       return false;
     }
-    // Every failed selected optional pull retains a durable table-local
-    // cloud-first barrier. This includes prerelease persisted selections that
-    // predate the current barrier metadata.
-    if (!this.selectionReenableBlocked(
-      MOONLIGHT_CLOUD_TABLE) &&
-        !this.beginSelectionReenableBarrier(
-          MOONLIGHT_CLOUD_TABLE)) {
+    if (failedMoonlight &&
+        (payload.snapshot[MOONLIGHT_CLOUD_TABLE] === undefined ||
+         payload.localTables[MOONLIGHT_LOCAL_TABLE] === undefined)) {
       return false;
     }
-    const cloudRows: Array<Record<string, string>> =
-      payload.snapshot[MOONLIGHT_CLOUD_TABLE];
-    const localRows: Array<Record<string, string>> =
-      payload.localTables[MOONLIGHT_LOCAL_TABLE];
-    const journalRows: Array<Record<string, string>> =
-      this.moonlightJournalRows(
-        payload.mutationJournal);
-    if (!this.deviceLocalRowsValid(
-      localRows, localBackupLocalTableColumns(
-        MOONLIGHT_LOCAL_TABLE), 'id') ||
-        !this.deviceLocalRowsValid(
-          journalRows, LOCAL_MUTATION_JOURNAL_COLUMNS,
-          'id')) {
+    if (failedVnc &&
+        (payload.snapshot[VNC_CLOUD_TABLE] === undefined ||
+         payload.localTables[VNC_LOCAL_TABLE] === undefined)) {
       return false;
     }
+    // Every failed isolated pull retains a durable table-local cloud-first barrier
+    // so healthy core tables commit while the failing table waits safely.
+    if (failedMoonlight &&
+        !this.selectionReenableBlocked(MOONLIGHT_CLOUD_TABLE) &&
+        !this.beginSelectionReenableBarrier(MOONLIGHT_CLOUD_TABLE)) {
+      return false;
+    }
+    if (failedVnc &&
+        !this.selectionReenableBlocked(VNC_CLOUD_TABLE) &&
+        !this.beginSelectionReenableBarrier(VNC_CLOUD_TABLE)) {
+      return false;
+    }
+    const cloudRows: Array<Record<string, string>> = failedMoonlight
+      ? payload.snapshot[MOONLIGHT_CLOUD_TABLE] : [];
+    const localRows: Array<Record<string, string>> = failedMoonlight
+      ? payload.localTables[MOONLIGHT_LOCAL_TABLE] : [];
+    const journalRows: Array<Record<string, string>> = failedMoonlight
+      ? this.moonlightJournalRows(payload.mutationJournal) : [];
+    if (failedMoonlight &&
+        (!this.deviceLocalRowsValid(
+          localRows, localBackupLocalTableColumns(MOONLIGHT_LOCAL_TABLE), 'id') ||
+         !this.deviceLocalRowsValid(
+          journalRows, LOCAL_MUTATION_JOURNAL_COLUMNS, 'id'))) {
+      return false;
+    }
+    const vncCloudRows: Array<Record<string, string>> = failedVnc
+      ? payload.snapshot[VNC_CLOUD_TABLE] : [];
+    const vncLocalRows: Array<Record<string, string>> = failedVnc
+      ? payload.localTables[VNC_LOCAL_TABLE] : [];
+    const vncJournalRows: Array<Record<string, string>> = failedVnc
+      ? payload.mutationJournal.filter((row: Record<string, string>): boolean =>
+          row['tablename'] === VNC_CLOUD_TABLE || row['tablename'] === VNC_LOCAL_TABLE)
+      : [];
+    if (failedVnc &&
+        (!this.deviceLocalRowsValid(
+          vncLocalRows, localBackupLocalTableColumns(VNC_LOCAL_TABLE), 'id') ||
+         !this.deviceLocalRowsValid(
+          vncJournalRows, LOCAL_MUTATION_JOURNAL_COLUMNS, 'id'))) {
+      return false;
+    }
+    this.localRestoreActive = true;
     try {
       this.store.beginTransaction();
-      await this.store.executeSql(
-        'DELETE FROM ' + MOONLIGHT_CLOUD_TABLE);
-      if (!this.insertSnapshotRowsWithinTransaction(
-        MOONLIGHT_CLOUD_TABLE,
-        localBackupColumnsForTable(MOONLIGHT_CLOUD_TABLE),
-        cloudRows)) {
-        throw new Error(
-          'Moonlight optional cloud before-image insert failed');
+      if (failedMoonlight) {
+        if (this.store.deleteSync(new relationalStore.RdbPredicates(MOONLIGHT_CLOUD_TABLE)) < 0) {
+          throw new Error('Moonlight optional cloud before-image clear failed');
+        }
+        if (!this.insertSnapshotRowsWithinTransaction(
+          MOONLIGHT_CLOUD_TABLE,
+          localBackupColumnsForTable(MOONLIGHT_CLOUD_TABLE),
+          cloudRows)) {
+          throw new Error(
+            'Moonlight optional cloud before-image insert failed');
+        }
+        if (this.store.deleteSync(new relationalStore.RdbPredicates(MOONLIGHT_LOCAL_TABLE)) < 0) {
+          throw new Error('Moonlight optional local before-image clear failed');
+        }
+        if (!this.insertSnapshotRowsWithinTransaction(
+          MOONLIGHT_LOCAL_TABLE,
+          localBackupLocalTableColumns(MOONLIGHT_LOCAL_TABLE),
+          localRows)) {
+          throw new Error(
+            'Moonlight optional local before-image insert failed');
+        }
+        const cloudJournal = new relationalStore.RdbPredicates(
+          LOCAL_MUTATION_JOURNAL_TABLE);
+        cloudJournal.equalTo('tablename', MOONLIGHT_CLOUD_TABLE);
+        if (this.store.deleteSync(cloudJournal) < 0) {
+          throw new Error('Moonlight cloud journal delete failed');
+        }
+        const localJournal = new relationalStore.RdbPredicates(
+          LOCAL_MUTATION_JOURNAL_TABLE);
+        localJournal.equalTo('tablename', MOONLIGHT_LOCAL_TABLE);
+        if (this.store.deleteSync(localJournal) < 0) {
+          throw new Error('Moonlight local journal delete failed');
+        }
+        if (!this.insertSnapshotRowsWithinTransaction(
+          LOCAL_MUTATION_JOURNAL_TABLE,
+          LOCAL_MUTATION_JOURNAL_COLUMNS,
+          journalRows) || !this.isLeaseCurrent(lease)) {
+          throw new Error(
+            'Moonlight optional journal before-image insert failed');
+        }
       }
-      await this.store.executeSql(
-        'DELETE FROM ' + MOONLIGHT_LOCAL_TABLE);
-      if (!this.insertSnapshotRowsWithinTransaction(
-        MOONLIGHT_LOCAL_TABLE,
-        localBackupLocalTableColumns(MOONLIGHT_LOCAL_TABLE),
-        localRows)) {
-        throw new Error(
-          'Moonlight optional local before-image insert failed');
-      }
-      const cloudJournal = new relationalStore.RdbPredicates(
-        LOCAL_MUTATION_JOURNAL_TABLE);
-      cloudJournal.equalTo('tablename', MOONLIGHT_CLOUD_TABLE);
-      this.store.deleteSync(cloudJournal);
-      const localJournal = new relationalStore.RdbPredicates(
-        LOCAL_MUTATION_JOURNAL_TABLE);
-      localJournal.equalTo('tablename', MOONLIGHT_LOCAL_TABLE);
-      this.store.deleteSync(localJournal);
-      if (!this.insertSnapshotRowsWithinTransaction(
-        LOCAL_MUTATION_JOURNAL_TABLE,
-        LOCAL_MUTATION_JOURNAL_COLUMNS,
-        journalRows) || !this.isLeaseCurrent(lease)) {
-        throw new Error(
-          'Moonlight optional journal before-image insert failed');
+      if (failedVnc) {
+        if (this.store.deleteSync(new relationalStore.RdbPredicates(VNC_CLOUD_TABLE)) < 0) {
+          throw new Error('VNC isolated cloud before-image clear failed');
+        }
+        if (!this.insertSnapshotRowsWithinTransaction(
+          VNC_CLOUD_TABLE,
+          localBackupColumnsForTable(VNC_CLOUD_TABLE),
+          vncCloudRows)) {
+          throw new Error('VNC isolated cloud before-image insert failed');
+        }
+        if (this.store.deleteSync(new relationalStore.RdbPredicates(VNC_LOCAL_TABLE)) < 0) {
+          throw new Error('VNC isolated local before-image clear failed');
+        }
+        if (!this.insertSnapshotRowsWithinTransaction(
+          VNC_LOCAL_TABLE,
+          localBackupLocalTableColumns(VNC_LOCAL_TABLE),
+          vncLocalRows)) {
+          throw new Error('VNC isolated local before-image insert failed');
+        }
+        const vncCloudJournal = new relationalStore.RdbPredicates(
+          LOCAL_MUTATION_JOURNAL_TABLE);
+        vncCloudJournal.equalTo('tablename', VNC_CLOUD_TABLE);
+        if (this.store.deleteSync(vncCloudJournal) < 0) {
+          throw new Error('VNC cloud journal delete failed');
+        }
+        const vncLocalJournal = new relationalStore.RdbPredicates(
+          LOCAL_MUTATION_JOURNAL_TABLE);
+        vncLocalJournal.equalTo('tablename', VNC_LOCAL_TABLE);
+        if (this.store.deleteSync(vncLocalJournal) < 0) {
+          throw new Error('VNC local journal delete failed');
+        }
+        if (!this.insertSnapshotRowsWithinTransaction(
+          LOCAL_MUTATION_JOURNAL_TABLE,
+          LOCAL_MUTATION_JOURNAL_COLUMNS,
+          vncJournalRows) || !this.isLeaseCurrent(lease)) {
+          throw new Error('VNC isolated journal before-image insert failed');
+        }
       }
       this.commitTrackedTransaction();
       if (!this.isLeaseCurrent(lease)) { return false; }
-      const currentCloud: Array<Record<string, string>> =
-        this.exportTableRows(MOONLIGHT_CLOUD_TABLE, true);
-      const currentLocal: Array<Record<string, string>> =
-        this.exportDeviceLocalRows(
-          MOONLIGHT_LOCAL_TABLE,
-          localBackupLocalTableColumns(MOONLIGHT_LOCAL_TABLE));
-      const currentJournal: Array<Record<string, string>> =
-        this.moonlightJournalRows(
-          this.exportMutationJournalRows());
-      return JSON.stringify(currentCloud) === JSON.stringify(cloudRows) &&
-        JSON.stringify(currentLocal) === JSON.stringify(localRows) &&
-        JSON.stringify(currentJournal) === JSON.stringify(journalRows);
+      if (failedMoonlight) {
+        const currentCloud: Array<Record<string, string>> =
+          this.exportTableRows(MOONLIGHT_CLOUD_TABLE, true);
+        const currentLocal: Array<Record<string, string>> =
+          this.exportDeviceLocalRows(
+            MOONLIGHT_LOCAL_TABLE,
+            localBackupLocalTableColumns(MOONLIGHT_LOCAL_TABLE));
+        const currentJournal: Array<Record<string, string>> =
+          this.moonlightJournalRows(
+            this.exportMutationJournalRows());
+        if (JSON.stringify(currentCloud) !== JSON.stringify(cloudRows) ||
+            JSON.stringify(currentLocal) !== JSON.stringify(localRows) ||
+            JSON.stringify(currentJournal) !== JSON.stringify(journalRows)) {
+          return false;
+        }
+      }
+      if (failedVnc) {
+        const currentVncCloud: Array<Record<string, string>> =
+          this.exportTableRows(VNC_CLOUD_TABLE, true);
+        const currentVncLocal: Array<Record<string, string>> =
+          this.exportDeviceLocalRows(
+            VNC_LOCAL_TABLE,
+            localBackupLocalTableColumns(VNC_LOCAL_TABLE));
+        const currentVncJournal: Array<Record<string, string>> =
+          this.exportMutationJournalRows().filter((row: Record<string, string>): boolean =>
+            row['tablename'] === VNC_CLOUD_TABLE || row['tablename'] === VNC_LOCAL_TABLE);
+        if (JSON.stringify(currentVncCloud) !== JSON.stringify(vncCloudRows) ||
+            JSON.stringify(currentVncLocal) !== JSON.stringify(vncLocalRows) ||
+            JSON.stringify(currentVncJournal) !== JSON.stringify(vncJournalRows)) {
+          return false;
+        }
+      }
+      return true;
     } catch (error) {
       try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
       hilog.warn(0x0001, 'CloudSync',
-        'Moonlight optional pull before-image restore failed: ' +
+        'Isolated cloud pull before-image restore failed: ' +
         safeError(error));
       return false;
+    } finally {
+      this.localRestoreActive = false;
     }
   }
 
@@ -4312,23 +5738,45 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
   }
 
   getLastSyncErrorMessage(): string {
-    if (this.lastSyncFailureKind === 'none') { return ''; }
-    if (this.lastSyncProgressCode === 6) {
-      return '华为云空间拒绝了 ' + this.lastSyncProgressTable +
-        ' 的上传（系统进度码 6：云端空间不足）。其他表的结果已保留；请勿反复覆盖上传。';
+    return cloudSyncProgressFailureMessage(
+      this.lastSyncProgressCode,
+      this.lastSyncProgressTable,
+      this.lastSyncFailureKind
+    );
+  }
+
+  private resetLastSyncDiagnostics(): void {
+    this.lastSyncProgressCode = -1;
+    this.lastSyncProgressTable = '';
+    this.lastSyncBusinessErrorCode = 0;
+    this.lastTableSyncDiagnosticsTable = '';
+    this.lastTableSyncProgressCode = -1;
+    this.lastTableSyncBusinessErrorCode = 0;
+  }
+
+  private applyOperationDiagnostics(result: CloudSyncOperationResult): void {
+    this.lastSyncFailureKind = result.failureKind;
+    if (result.ok) {
+      this.lastSyncProgressCode = -1;
+      this.lastSyncProgressTable = '';
+      this.lastSyncBusinessErrorCode = 0;
+      return;
     }
-    if (this.lastSyncProgressCode === 5) {
-      return '华为云空间中的 ' + this.lastSyncProgressTable +
-        ' 已达到记录上限，其他表的结果已保留。';
-    }
-    if (this.lastSyncProgressCode === 4) {
-      return '华为云空间中的 ' + this.lastSyncProgressTable +
-        ' 正被其他同步任务占用，请稍后重试。';
-    }
-    if (this.lastSyncProgressCode === 3) {
-      return '系统已关闭华为云空间同步，请在系统设置中启用后重试。';
-    }
-    return cloudSyncFailureMessage(this.lastSyncFailureKind);
+    const code: number = result.progressCode !== undefined &&
+      Number.isSafeInteger(result.progressCode) && result.progressCode > 0
+      ? result.progressCode : -1;
+    this.lastSyncProgressCode = code;
+    this.lastSyncProgressTable = code > 0 && result.progressTable !== undefined
+      ? result.progressTable : '';
+    this.lastSyncBusinessErrorCode = result.businessErrorCode !== undefined &&
+      Number.isSafeInteger(result.businessErrorCode) && result.businessErrorCode > 0
+      ? result.businessErrorCode : 0;
+  }
+
+  private async resetCloudNetworkStrategy(): Promise<CloudNetworkStrategyResetResult> {
+    const mode: CloudNetworkStrategyResetResult = await this.cloudSyncExecutor.resetNetworkStrategy();
+    this.cloudNetworkStrategyResetApplied = (mode !== 'unchanged');
+    return mode;
   }
 
   pendingSyncTableCount(): number {
@@ -4337,15 +5785,7 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
 
   /** 本地备份专用：以稳定列顺序导出云表，不触发云同步。 */
   exportAllTableRows(): Record<string, Array<Record<string, string>>> {
-    if (!this.store) {
-      throw new Error('portable backup store unavailable');
-    }
-    const snapshot: Record<string, Array<Record<string, string>>> = {};
-    const inventory: string[] = this.cloudSnapshotInventory();
-    for (let i = 0; i < inventory.length; i++) {
-      snapshot[inventory[i]] = this.exportTableRows(inventory[i]);
-    }
-    return snapshot;
+    return this.portableBackupStore.exportAllTableRows(this.store, this.currentOwnerScopeId());
   }
 
   /**
@@ -4359,23 +5799,29 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
 
   private exportTableRows(
     table: string,
-    includeAllPhysicalOwners: boolean = false
+    includeAllPhysicalOwners: boolean = false,
+    store: relationalStore.RdbStore | null = this.store,
+    owner: string = this.currentOwnerScopeId()
   ): Array<Record<string, string>> {
     const result: Array<Record<string, string>> = [];
-    if (!this.store) {
+    if (store === null) {
       throw new Error('portable backup store unavailable');
     }
     let rows: relationalStore.ResultSet | null = null;
     try {
       const predicates = new relationalStore.RdbPredicates(table);
       if (table !== 'cryptoparams' && !includeAllPhysicalOwners) {
-        this.addCurrentOwnerPredicate(predicates);
+        predicates.equalTo('userid', owner);
       }
-      rows = this.store.querySync(predicates);
+      rows = store.querySync(predicates);
       const columns: string[] = localBackupColumnsForTable(table);
+      // Column positions are fixed for a result set: look them up once, not per row (each failed lookup also
+      // writes a native error log line, thousands of them during the startup cloud pull).
+      const deletedIndex: number =
+        rows.getColumnIndex(relationalStore.Field.DELETED_FLAG_FIELD);
+      const resultSet: relationalStore.ResultSet = rows;
+      const columnIndexes: number[] = columns.map((column: string): number => resultSet.getColumnIndex(column));
       while (rows.goToNextRow()) {
-        const deletedIndex: number =
-          rows.getColumnIndex(relationalStore.Field.DELETED_FLAG_FIELD);
         // Cloud deleted rows have no portable application-level tombstone
         // contract. Exclude them instead of stripping the system flag and
         // accidentally restoring them as live records.
@@ -4384,7 +5830,7 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
         }
         const row: Record<string, string> = {};
         for (let c = 0; c < columns.length; c++) {
-          const index: number = rows.getColumnIndex(columns[c]);
+          const index: number = columnIndexes[c];
           // Keep nullable migration columns absent instead of converting NULL
           // into an invalid typed value during a safety restore.
           if (index >= 0 && !rows.isColumnNull(index)) { row[columns[c]] = rows.getString(index); }
@@ -4403,35 +5849,53 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
     return result;
   }
 
+  private rowIsCloudDeleted(
+    rows: relationalStore.ResultSet,
+    deletedFlagIndex?: number
+  ): boolean {
+    const idx: number = deletedFlagIndex !== undefined
+      ? deletedFlagIndex : rows.getColumnIndex(relationalStore.Field.DELETED_FLAG_FIELD);
+    return idx >= 0 && rows.getLong(idx) !== 0;
+  }
+
   private countVisibleTableRows(table: string): number {
-    if (!this.store) { return 0; }
+    if (!this.store) { return -1; }
     let count: number = 0;
+    let rows: relationalStore.ResultSet | null = null;
     try {
-      const rows = this.store.querySync(new relationalStore.RdbPredicates(table));
+      rows = this.store.querySync(new relationalStore.RdbPredicates(table));
       const deletedIndex: number = rows.getColumnIndex(relationalStore.Field.DELETED_FLAG_FIELD);
       while (rows.goToNextRow()) {
-        if (deletedIndex < 0 || rows.getLong(deletedIndex) === 0) { count++; }
+        if (!this.rowIsCloudDeleted(rows, deletedIndex)) { count++; }
       }
-      rows.close();
+      return count;
     } catch (err) {
       hilog.warn(0x0001, 'CloudSync', '[CloudStore] count visible rows failed table=' + table +
         ' err=' + safeError(err));
+      return -1;
+    } finally {
+      if (rows !== null) { rows.close(); }
     }
-    return count;
   }
 
   private countCloudDeletedRows(table: string): number {
-    if (!this.store) { return 0; }
+    if (!this.store) { return -1; }
     let count: number = 0;
+    let rows: relationalStore.ResultSet | null = null;
     try {
-      const rows = this.store.querySync(new relationalStore.RdbPredicates(table));
+      rows = this.store.querySync(new relationalStore.RdbPredicates(table));
       const deletedIndex: number = rows.getColumnIndex(relationalStore.Field.DELETED_FLAG_FIELD);
       while (rows.goToNextRow()) {
-        if (deletedIndex >= 0 && rows.getLong(deletedIndex) !== 0) { count++; }
+        if (this.rowIsCloudDeleted(rows, deletedIndex)) { count++; }
       }
-      rows.close();
-    } catch (_e) { return 0; }
-    return count;
+      return count;
+    } catch (err) {
+      hilog.warn(0x0001, 'CloudSync', '[CloudStore] count deleted rows failed table=' + table +
+        ' err=' + safeError(err));
+      return -1;
+    } finally {
+      if (rows !== null) { rows.close(); }
+    }
   }
 
   private async restoreProtectedTableRows(table: string,
@@ -4442,7 +5906,9 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
     try {
       const columns: string[] = localBackupColumnsForTable(table);
       this.store.beginTransaction();
-      await this.store.executeSql('DELETE FROM ' + table);
+      if (this.store.deleteSync(new relationalStore.RdbPredicates(table)) < 0) {
+        throw new Error('restore delete failed');
+      }
       for (let i = 0; i < rows.length; i++) {
         const bucket: relationalStore.ValuesBucket = {};
         const keys: string[] = Object.keys(rows[i]);
@@ -4486,27 +5952,43 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
     const tables: string[] = ['usersettings', 'remotehosts', 'rdpcredentials', 'rustdeskrelays',
       'sshkeys', 'totpentries', VNC_CLOUD_TABLE];
     for (let i = 0; i < tables.length; i++) {
+      let rows: relationalStore.ResultSet | null = null;
       try {
-        const rows = this.store.querySync(new relationalStore.RdbPredicates(tables[i]));
-        const hasRows: boolean = rows.rowCount > 0;
-        rows.close();
-        if (hasRows) { return true; }
-      } catch (_e) {}
+        const predicates = new relationalStore.RdbPredicates(tables[i]);
+        this.addCurrentOwnerPredicate(predicates);
+        if (tables[i] === VNC_CLOUD_TABLE) {
+          predicates.equalTo('deletedat', 0);
+        }
+        rows = this.store.querySync(predicates);
+        const deletedIndex: number = rows.getColumnIndex(relationalStore.Field.DELETED_FLAG_FIELD);
+        while (rows.goToNextRow()) {
+          if (!this.rowIsCloudDeleted(rows, deletedIndex)) {
+            return true;
+          }
+        }
+      } catch (_queryError) {
+        hilog.warn(0x0001, 'CloudSync', 'E_UPLOAD_BUSINESS_ROWS_UNREADABLE');
+      } finally {
+        if (rows !== null) { rows.close(); }
+      }
     }
     // Moonlight owns a local-first overlay rather than writing directly into
     // its optional distributed table. Without this final probe, an account
     // containing only Moonlight hosts/settings is incorrectly reported empty
     // and can never enter the confirmed manual-upload path.
+    let moonlightRows: relationalStore.ResultSet | null = null;
     try {
       const predicates = new relationalStore.RdbPredicates(
         MOONLIGHT_LOCAL_TABLE);
       predicates.equalTo('userid', this.currentOwnerScopeId());
       predicates.equalTo('deletedat', 0);
-      const rows = this.store.querySync(predicates);
-      const hasMoonlightRows: boolean = rows.rowCount > 0;
-      rows.close();
-      if (hasMoonlightRows) { return true; }
-    } catch (_error) {}
+      moonlightRows = this.store.querySync(predicates);
+      if (moonlightRows.rowCount > 0) { return true; }
+    } catch (_queryError) {
+      hilog.warn(0x0001, 'CloudSync', 'E_UPLOAD_MOONLIGHT_ROWS_UNREADABLE');
+    } finally {
+      if (moonlightRows !== null) { moonlightRows.close(); }
+    }
     return false;
   }
 
@@ -4524,16 +6006,18 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
       const compatibilityTable: boolean = tables[i] === LEGACY_VNC_CLOUD_TABLE;
       try {
         const rows = this.store.querySync(new relationalStore.RdbPredicates(tables[i]));
-        const deletedFlagIndex: number = rows.getColumnIndex(relationalStore.Field.DELETED_FLAG_FIELD);
-        while (rows.goToNextRow()) {
-          if (deletedFlagIndex >= 0 && rows.getLong(deletedFlagIndex) === 1) { continue; }
-          const record: VncRecord = this.vncRecordFromResult(rows);
-          if (vncRecordHasActiveEncryptedCiphertext(record)) {
-            rows.close();
-            return true;
+        try {
+          const deletedFlagIndex: number = rows.getColumnIndex(relationalStore.Field.DELETED_FLAG_FIELD);
+          while (rows.goToNextRow()) {
+            if (deletedFlagIndex >= 0 && rows.getLong(deletedFlagIndex) === 1) { continue; }
+            const record: VncRecord = this.vncRecordFromResult(rows);
+            if (vncRecordHasActiveEncryptedCiphertext(record)) {
+              return true;
+            }
           }
+        } finally {
+          rows.close();
         }
-        rows.close();
       } catch (err) {
         if (!compatibilityTable) {
           hilog.error(0x0001, 'CloudSync', '[CloudStore] VNC crypto guard read failed table=' + tables[i] +
@@ -4548,118 +6032,270 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
   }
 
   exportLocalExtensionRows(): Array<Record<string, string>> {
-    const result: Array<Record<string, string>> = [];
-    if (!this.store) {
-      throw new Error('portable backup store unavailable');
+    return this.portableBackupStore.exportLocalExtensionRows(this.store, this.currentOwnerScopeId());
+  }
+
+  exportAllLocalTableRows(): Record<string, Array<Record<string, string>>> {
+    return this.portableBackupStore.exportAllLocalTableRows(this.store, this.currentOwnerScopeId());
+  }
+
+  /** Capture one local-scope, transaction-consistent portable snapshot. */
+  createPortableBackupSnapshot(): PortableBackupSnapshot {
+    return this.portableBackupStore.createSnapshot();
+  }
+
+  /**
+   * Reads the offline (device-local) store read-only and plans copying its own
+   * rows into the signed-in account. The offline store is never written, so
+   * leaving the account always shows the original offline data again.
+   */
+  async prepareDeviceLocalImport(
+    openSecret: PortableSecretOpener | null = null
+  ): Promise<DeviceLocalImportPreparation> {
+    const owner: string = this.currentOwnerScopeId();
+    const unavailable: DeviceLocalImportPreparation =
+      { state: 'unavailable', ownerScopeId: owner, plan: null, counts: null };
+    const context: common.Context | null = this.appContext;
+    const sourceName: string = deviceLocalScopeToken(1).storeIdentity;
+    if (context === null || !this.store || !this.initialized || this.currentLease === null ||
+      this.currentScopeToken.kind !== 'huawei_account' ||
+      this.currentScopeToken.storeIdentity === sourceName) {
+      return unavailable;
     }
-    let rows: relationalStore.ResultSet | null = null;
+    if (!fileIo.accessSync(context.databaseDir + '/rdb/' + sourceName)) {
+      return { state: 'absent', ownerScopeId: owner, plan: null, counts: null };
+    }
+    const lease: AccountSessionLease = cloneAccountSessionLease(this.currentLease);
+    let source: relationalStore.RdbStore | null = null;
+    let data: DeviceLocalImportSource | null = null;
     try {
-      rows = this.store.querySync(
-        new relationalStore.RdbPredicates('localextensions'));
-      const columns: string[] = localBackupLocalExtensionColumns();
+      source = await relationalStore.getRdbStore(context, {
+        name: sourceName,
+        securityLevel: relationalStore.SecurityLevel.S1,
+        isReadOnly: true
+      });
+      data = this.readDeviceLocalImportSource(source);
+    } catch (error) {
+      hilog.warn(0x0001, 'CloudSync', 'device-local import read failed: ' + safeError(error));
+    } finally {
+      if (source !== null) {
+        try { await source.close(); } catch (_closeError) {
+          hilog.warn(0x0001, 'CloudSync', 'E_OFFLINE_IMPORT_SOURCE_CLOSE_FAILED');
+        }
+      }
+    }
+    if (data === null || !this.store || !accountSessionLeaseEquals(this.currentLease, lease)) {
+      return unavailable;
+    }
+    const tally: PortableSecretTranscodeTally = { opened: 0, unreadable: 0, withheld: 0 };
+    if (openSecret !== null) { data = openDeviceLocalImportSecrets(data, openSecret, tally); }
+    if (deviceLocalImportBlockedByEncryption(data)) {
+      return {
+        state: 'encrypted', ownerScopeId: owner, plan: null, counts: null,
+        sourceCryptoRows: data.tables['cryptoparams'] || []
+      };
+    }
+    const existingIds: Record<string, string[]> = {};
+    const targetTables: string[] =
+      deviceLocalImportTableNames().concat(deviceLocalImportLocalTableNames());
+    for (let i = 0; i < targetTables.length; i++) {
+      existingIds[targetTables[i]] = this.physicalRowIds(targetTables[i]);
+    }
+    existingIds['localextensions'] = this.physicalRowIds('localextensions');
+    const existingUserSettings: Record<string, string> = {};
+    const planned: DeviceLocalImportPlanResult | null =
+      deviceLocalImportPlan(data, owner, existingIds, existingUserSettings);
+    if (planned === null) { return unavailable; }
+    return {
+      state: deviceLocalImportTotal(planned.counts) > 0 ? 'ready' : 'empty',
+      ownerScopeId: owner,
+      plan: planned.plan,
+      counts: planned.counts,
+      skippedSecrets: openSecret === null ? undefined : tally.unreadable + tally.withheld
+    };
+  }
+
+  private readDeviceLocalImportSource(source: relationalStore.RdbStore): DeviceLocalImportSource {
+    const tables: Record<string, Array<Record<string, string>>> = {};
+    const tableNames: string[] = deviceLocalImportTableNames().concat(['cryptoparams']);
+    for (let i = 0; i < tableNames.length; i++) {
+      if (this.storeTableExists(source, tableNames[i])) {
+        tables[tableNames[i]] = this.readImportRows(
+          source, tableNames[i], localBackupColumnsForTable(tableNames[i]), true);
+      }
+    }
+    const localTables: Record<string, Array<Record<string, string>>> = {};
+    const localNames: string[] = deviceLocalImportLocalTableNames();
+    for (let i = 0; i < localNames.length; i++) {
+      if (this.storeTableExists(source, localNames[i])) {
+        localTables[localNames[i]] = this.readImportRows(
+          source, localNames[i], localBackupLocalTableColumns(localNames[i]), false);
+      }
+    }
+    const extensions: Array<Record<string, string>> = [];
+    const dynamicLanHosts: Array<Record<string, string>> = [];
+    if (this.storeTableExists(source, 'localextensions')) {
+      const rows: Array<Record<string, string>> = this.readImportRows(
+        source, 'localextensions', localBackupLocalExtensionColumns(), true);
+      for (let i = 0; i < rows.length; i++) {
+        const extensionTable: string = rows[i]['tablename'] || '';
+        if (extensionTable === DYNAMIC_LAN_HOST_EXTENSION_TABLE) {
+          dynamicLanHosts.push(rows[i]);
+        } else if (lanLocalExtensionMayEnterPortableBackup(extensionTable)) {
+          extensions.push(rows[i]);
+        }
+      }
+    }
+    const cryptoContractRows: Array<Record<string, string>> = tables['cryptoparams'] || [];
+    const sourceHasActiveCrypto: boolean =
+      backupCryptoContractFromRows(cryptoContractRows).configured;
+    if (!sourceHasActiveCrypto) {
+      this.stripSupersededEncryptedVncCloudRows(tables, localTables);
+    }
+    return { tables, extensions, localTables, dynamicLanHosts };
+  }
+
+  /**
+   * D2 P0-2 defense-in-depth: When E2EE is disabled, strip any stale encrypted_v2/v3 secret row
+   * in vncrecordv2 whose id is superseded by a winning plain_explicit_v1 row in vnclocalrecords.
+   */
+  private stripSupersededEncryptedVncCloudRows(
+    tables: Record<string, Array<Record<string, string>>>,
+    localTables: Record<string, Array<Record<string, string>>>
+  ): void {
+    const cloudRows: Array<Record<string, string>> | undefined = tables[VNC_CLOUD_TABLE];
+    const localRows: Array<Record<string, string>> | undefined = localTables[VNC_LOCAL_TABLE];
+    if (!cloudRows || cloudRows.length === 0 || !localRows || localRows.length === 0) { return; }
+    const plainLocalById: Map<string, VncRecord> = new Map<string, VncRecord>();
+    for (let i = 0; i < localRows.length; i++) {
+      const rec: VncRecord = vncRecordFromCloudRow(localRows[i]);
+      if (rec.recordType === 'secret' && !vncRecordHasActiveEncryptedCiphertext(rec)) {
+        const existing: VncRecord | undefined = plainLocalById.get(rec.id);
+        if (existing === undefined || vncRecordWins(rec, existing)) {
+          plainLocalById.set(rec.id, rec);
+        }
+      }
+    }
+    if (plainLocalById.size === 0) { return; }
+    tables[VNC_CLOUD_TABLE] = cloudRows.filter((row: Record<string, string>): boolean => {
+      const cloudRec: VncRecord = vncRecordFromCloudRow(row);
+      if (cloudRec.recordType !== 'secret' || !vncRecordHasActiveEncryptedCiphertext(cloudRec)) {
+        return true;
+      }
+      const localPlain: VncRecord | undefined = plainLocalById.get(cloudRec.id);
+      return !(localPlain !== undefined && vncRecordWins(localPlain, cloudRec));
+    });
+  }
+
+  /** Same projection as the portable backup export (tables skip NULLs; local tables keep them). */
+  private readImportRows(source: relationalStore.RdbStore, table: string, columns: string[],
+    skipNulls: boolean): Array<Record<string, string>> {
+    const result: Array<Record<string, string>> = [];
+    const rows: relationalStore.ResultSet = source.querySync(new relationalStore.RdbPredicates(table));
+    try {
+      const deletedIndex: number = rows.getColumnIndex(relationalStore.Field.DELETED_FLAG_FIELD);
       while (rows.goToNextRow()) {
+        if (deletedIndex >= 0 && rows.getLong(deletedIndex) !== 0) { continue; }
         const row: Record<string, string> = {};
-        for (let i = 0; i < columns.length; i++) {
-          const index: number = rows.getColumnIndex(columns[i]);
-          if (index >= 0 && !rows.isColumnNull(index)) { row[columns[i]] = rows.getString(index); }
-        }
-        const extensionTable: string = row['tablename'] || '';
-        const recordId: string = row['recordid'] || '';
-        if (!lanLocalExtensionMayEnterPortableBackup(extensionTable)) {
-          // Dynamic discovery records are deliberately bound to this device.
-          // They must neither query a non-existent owner table nor travel in
-          // a portable backup to another device.
-          continue;
-        }
-        const ownerTable: string =
-          localBackupExtensionOwnerTable(extensionTable);
-        // Historical deletes could leave a non-distributed extension behind.
-        // It has no restorable owner and must not make the entire portable
-        // backup unusable. Keep the local row untouched; omit it only from the
-        // exported snapshot and retain strict import validation.
-        if (recordId !== '' && ownerTable !== '' &&
-          !this.portableRowExists(ownerTable, recordId)) {
-          hilog.warn(0x0001, 'LocalBackup',
-            'portable backup skipped orphan extension table=' +
-            extensionTable + ' ownerTable=' + ownerTable);
-          continue;
+        for (let c = 0; c < columns.length; c++) {
+          const index: number = rows.getColumnIndex(columns[c]);
+          if (index >= 0 && (!skipNulls || !rows.isColumnNull(index))) { row[columns[c]] = rows.getString(index); }
         }
         result.push(row);
       }
-      result.sort((a: Record<string, string>, b: Record<string, string>): number =>
-        (a['id'] || '').localeCompare(b['id'] || ''));
-    } catch (err) {
-      throw new Error(
-        'portable backup local extension export failed — ' +
-        safeError(err));
     } finally {
-      if (rows !== null) { rows.close(); }
+      rows.close();
     }
     return result;
   }
 
-  exportAllLocalTableRows(): Record<string, Array<Record<string, string>>> {
-    const snapshot: Record<string, Array<Record<string, string>>> = {};
-    const names: string[] = localBackupLocalTableNames();
-    for (let i = 0; i < names.length; i++) {
-      if (names[i] === MOONLIGHT_LOCAL_TABLE &&
-          !this.moonlightStorageReady) {
-        continue;
-      }
-      snapshot[names[i]] = this.exportDeviceLocalRows(names[i], localBackupLocalTableColumns(names[i]));
+  private storeTableExists(source: relationalStore.RdbStore, table: string): boolean {
+    const rows: relationalStore.ResultSet = source.querySqlSync(
+      "SELECT name FROM sqlite_master WHERE type='table' AND name=?", [table]);
+    try {
+      return rows.goToFirstRow();
+    } finally {
+      rows.close();
     }
-    return snapshot;
   }
 
   /**
-   * Capture one local-scope, transaction-consistent portable snapshot.
-   * Any section failure aborts the artifact; an empty fallback is forbidden.
+   * Offline-import only: device-stored LAN/SSH hosts. They stay in
+   * localextensions, never enter a mutation journal and are never uploaded.
+   * Uses pre-transaction committed snapshots (`extensionPreRead`) plus in-tx
+   * `mergedOwners` so ZERO querySync() calls occur inside the open transaction (I-01).
    */
-  createPortableBackupSnapshot(): PortableBackupSnapshot {
-    const backupStartedAt: number = Date.now();
-    recordDiagnosticEvent('data.local_store', 'local_backup_export', 'started',
-      0, this.currentScopeToken.generation);
-    if (!this.store || !portableBackupScopeLeaseAllowed(
-      this.currentScopeToken, this.currentLease)) {
-      recordDiagnosticEvent('data.local_store', 'local_backup_export', 'failed',
-        0, this.currentScopeToken.generation, -1,
-        Math.max(0, Date.now() - backupStartedAt));
-      throw new Error('portable backup requires an active local scope lease');
-    }
-    try {
-      this.store.beginTransaction();
-      const portableTables:
-        Record<string, Array<Record<string, string>>> =
-        this.exportAllTableRows();
-      // The optional Moonlight projection is included in the portable
-      // artifact even when its AGC table is unavailable. Restore resolves it
-      // into the device-local overlay first; it never publishes implicitly.
-      const snapshot: PortableBackupSnapshot = {
-        accountScope: this.currentOwnerScopeId(),
-        rdbSchemaVersion: this.store.version,
-        sourceCryptoConfigured: this.getCryptoStatus() === 'active',
-        tables: portableTables,
-        extensions: this.exportLocalExtensionRows(),
-        localTables: this.exportAllLocalTableRows()
-      };
-      this.commitTrackedTransaction();
-      let rowCount: number = 0;
-      const tableNames: string[] = Object.keys(snapshot.tables);
-      for (let index: number = 0; index < tableNames.length; index++) {
-        rowCount += snapshot.tables[tableNames[index]].length;
+  private insertImportedDynamicLanHosts(
+    requireRestoreTransaction: () => void,
+    rows: Array<Record<string, string>>,
+    extensionPreRead: PortableExtensionPreRead,
+    mergedOwners: Set<string>
+  ): number {
+    requireRestoreTransaction();
+    const store: relationalStore.RdbStore | null = this.store;
+    if (store === null) { throw new Error('portable restore store unavailable'); }
+    const allowed: string[] = localBackupLocalExtensionColumns();
+    let inserted: number = 0;
+    for (let i = 0; i < rows.length; i++) {
+      requireRestoreTransaction();
+      const id: string = rows[i]['id'] || '';
+      const recordId: string = rows[i]['recordid'] || '';
+      if (rows[i]['tablename'] !== DYNAMIC_LAN_HOST_EXTENSION_TABLE ||
+        id !== DYNAMIC_LAN_HOST_EXTENSION_TABLE + ':' + recordId) {
+        throw new Error('offline import dynamic host identity invalid');
       }
-      recordDiagnosticEvent('data.local_store', 'local_backup_export', 'succeeded',
-        0, this.currentScopeToken.generation, snapshot.rdbSchemaVersion,
-        Math.max(0, Date.now() - backupStartedAt), rowCount);
-      return snapshot;
-    } catch (err) {
-      try { this.rollbackTrackedTransaction(); } catch (_rollbackError) {}
-      recordDiagnosticEvent('data.local_store', 'local_backup_export', 'failed',
-        0, this.currentScopeToken.generation, -2,
-        Math.max(0, Date.now() - backupStartedAt));
-      throw new Error(
-        'portable backup snapshot failed — ' + safeError(err));
+      const payload: Record<string, string> =
+        this.portableBackupStore.parsePortableExtensionPayload(rows[i]['payload'], DYNAMIC_LAN_HOST_EXTENSION_TABLE);
+      if (payload['ownerid'] !== this.currentOwnerScopeId()) {
+        throw new Error('offline import dynamic host owner mismatch');
+      }
+      if (extensionPreRead.existingPayloads.has(id) ||
+        extensionPreRead.existingPhysicalHostIds.has(recordId) ||
+        mergedOwners.has('remotehosts:' + recordId)) {
+        continue;
+      }
+      const bucket: relationalStore.ValuesBucket = {};
+      const keys: string[] = Object.keys(rows[i]);
+      for (let k = 0; k < keys.length; k++) {
+        if (allowed.indexOf(keys[k]) < 0) {
+          throw new Error('offline import dynamic host unknown column: ' + keys[k]);
+        }
+        bucket[keys[k]] = keys[k] === 'updatedat' ? Number(rows[i][keys[k]]) || Date.now() : rows[i][keys[k]];
+      }
+      if (!rdbInsertSucceeded(store.insertSync('localextensions', bucket,
+        relationalStore.ConflictResolution.ON_CONFLICT_ABORT))) {
+        throw new Error('offline import dynamic host insert failed');
+      }
+      extensionPreRead.existingPayloads.set(id, rows[i]['payload'] || '{}');
+      inserted++;
     }
+    return inserted;
+  }
+
+  private physicalRowExists(table: string, id: string): boolean {
+    if (!this.store) { return false; }
+    const predicates = new relationalStore.RdbPredicates(table);
+    predicates.equalTo('id', id);
+    const rows: relationalStore.ResultSet = this.store.querySync(predicates, ['id']);
+    try {
+      return rows.goToFirstRow();
+    } finally {
+      rows.close();
+    }
+  }
+
+  /** Every id physically present in the current store, for any owner or delete state. */
+  private physicalRowIds(table: string): string[] {
+    const ids: string[] = [];
+    if (!this.store || !this.storeTableExists(this.store, table)) { return ids; }
+    const rows: relationalStore.ResultSet =
+      this.store.querySync(new relationalStore.RdbPredicates(table), ['id']);
+    try {
+      while (rows.goToNextRow()) { ids.push(rows.getString(rows.getColumnIndex('id'))); }
+    } finally {
+      rows.close();
+    }
+    return ids;
   }
 
   private portableOwnerTable(table: string): boolean {
@@ -4672,16 +6308,17 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
   }
 
   private portableRowExists(
-    table: string, id: string
+    table: string, id: string, store: relationalStore.RdbStore | null = this.store,
+    owner: string = this.currentOwnerScopeId()
   ): boolean {
-    if (!this.store) { return false; }
+    if (store === null) { return false; }
     const predicates = new relationalStore.RdbPredicates(table);
     predicates.equalTo('id', id);
     if (this.portableOwnerTable(table)) {
-      this.addCurrentOwnerPredicate(predicates);
+      predicates.equalTo('userid', owner);
     }
     const rows: relationalStore.ResultSet =
-      this.store.querySync(predicates);
+      store.querySync(predicates);
     try {
       return rows.goToFirstRow();
     } finally {
@@ -4691,50 +6328,94 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
 
   private portableRemoteHostMergeUsesConnectTimeCredentials(
     hostId: string,
-    incoming: Record<string, string>
+    incoming: Record<string, string>,
+    extensionPreRead: PortableExtensionPreRead | null = null
   ): boolean {
     if (!this.store || hostId === '') { return false; }
-    const existing: Record<string, string> = {};
-    const predicates = new relationalStore.RdbPredicates('remotehosts');
-    predicates.equalTo('id', hostId);
-    this.addCurrentOwnerPredicate(predicates);
-    const rows: relationalStore.ResultSet = this.store.querySync(predicates);
-    try {
-      if (rows.goToFirstRow()) {
-        existing['protocol'] = rows.getString(rows.getColumnIndex('protocol'));
-        existing['displayconfig'] = rows.getString(
-          rows.getColumnIndex('displayconfig'));
+    let existing: Record<string, string> = {};
+    if (extensionPreRead !== null) {
+      existing = extensionPreRead.existingHostMetadata.get(hostId) || {};
+    } else {
+      const predicates = new relationalStore.RdbPredicates('remotehosts');
+      predicates.equalTo('id', hostId);
+      this.addCurrentOwnerPredicate(predicates);
+      const rows: relationalStore.ResultSet = this.store.querySync(predicates);
+      try {
+        if (rows.goToFirstRow()) {
+          existing['protocol'] = rows.getString(rows.getColumnIndex('protocol'));
+          existing['displayconfig'] = rows.getString(
+            rows.getColumnIndex('displayconfig'));
+        }
+      } finally {
+        rows.close();
       }
-    } finally {
-      rows.close();
     }
     return remoteHostMergeUsesConnectTimeRdpCredentials(existing, incoming);
   }
 
-  /** Caller owns the portable-restore transaction. */
-  private scrubStoredRemoteHostExtensionCredentialReference(hostId: string): void {
-    const existing: Record<string, string> =
-      this.loadLocalExtension('remotehosts', hostId);
+  /**
+   * Caller owns the portable-restore transaction.
+   * P0-3: Only scrub when a pre-existing `remotehosts:<hostId>` extension row actually exists,
+   * and update `extensionPreRead.existingPayloads` so `mergePortableExtensions` sees the written
+   * row and uses `updateSync` instead of colliding on `ON_CONFLICT_ABORT`.
+   */
+  private scrubStoredRemoteHostExtensionCredentialReference(
+    hostId: string,
+    extensionPreRead: PortableExtensionPreRead | null = null
+  ): void {
+    const extId: string = 'remotehosts:' + hostId;
+    let existing: Record<string, string> = {};
+    if (extensionPreRead !== null) {
+      const existingRaw: string | undefined = extensionPreRead.existingPayloads.get(extId);
+      if (existingRaw === undefined) {
+        return;
+      }
+      try {
+        existing = JSON.parse(existingRaw || '{}') as Record<string, string>;
+      } catch (_e) {
+        existing = {};
+      }
+    } else {
+      existing = this.loadLocalExtension('remotehosts', hostId);
+    }
     const extensionRow: Record<string, string> = {};
-    extensionRow['id'] = 'remotehosts:' + hostId;
+    extensionRow['id'] = extId;
     extensionRow['tablename'] = 'remotehosts';
     extensionRow['recordid'] = hostId;
     extensionRow['payload'] = JSON.stringify(existing);
     const sanitized: RdpConnectTimeRowSanitization =
       sanitizeRemoteHostExtensionForRdpCredentialPolicy(
         extensionRow, [hostId]);
+    const nextPayload: string = sanitized.row['payload'] || '{}';
     const values: Record<string, string> =
-      JSON.parse(sanitized.row['payload'] || '{}') as Record<string, string>;
+      JSON.parse(nextPayload) as Record<string, string>;
     if (!this.saveLocalExtension('remotehosts', hostId, values)) {
       throw new Error(
         'portable restore connect_time extension scrub failed: ' + hostId);
     }
+    if (extensionPreRead !== null) {
+      extensionPreRead.existingPayloads.set(extId, nextPayload);
+    }
   }
 
+  /**
+   * With `inserted` (offline import) the merge is insert-only: an id already in
+   * the table for any owner is left untouched, re-checked inside the transaction.
+   */
   private mergePortableRows(
-    table: string, rows: Array<Record<string, string>>
+    requireRestoreTransaction: () => void,
+    table: string, rows: Array<Record<string, string>>,
+    inserted: Set<string> | null = null,
+    mergedOwners: Set<string> | null = null,
+    mergedConnectTimeHostIds: Set<string> | null = null,
+    targetResetEpoch: number = 0,
+    mergeableSettingIds: Set<string> | null = null,
+    extensionPreRead: PortableExtensionPreRead | null = null,
+    replaceDirectly: boolean = false
   ): number {
-    if (!this.store) {
+    requireRestoreTransaction();
+    const store: relationalStore.RdbStore | null = this.store;
+    if (store === null) {
       throw new Error('portable restore store unavailable');
     }
     const allowed: string[] =
@@ -4743,6 +6424,7 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
       : localBackupColumnsForTable(table);
     let changed: number = 0;
     for (let i = 0; i < rows.length; i++) {
+      requireRestoreTransaction();
       let source: Record<string, string> = table === 'remotehosts'
         ? sanitizeRemoteHostRowForRdpCredentialPolicy(rows[i]).row
         : rows[i];
@@ -4750,12 +6432,15 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
       if (id === '') {
         throw new Error('portable restore row identity missing: ' + table);
       }
+      const allowMergedSettingUpdate: boolean = table === 'usersettings' &&
+        mergeableSettingIds !== null && mergeableSettingIds.has(id);
+      if (inserted !== null && !allowMergedSettingUpdate && !replaceDirectly && this.physicalRowExists(table, id)) { continue; }
       if (this.portableOwnerTable(table) &&
         source['userid'] !== this.currentOwnerScopeId()) {
         throw new Error('portable restore owner mismatch: ' + table);
       }
       const connectTimeRemoteHost: boolean = table === 'remotehosts' &&
-        this.portableRemoteHostMergeUsesConnectTimeCredentials(id, source);
+        this.portableRemoteHostMergeUsesConnectTimeCredentials(id, source, extensionPreRead);
       if (table === MOONLIGHT_LOCAL_TABLE) {
         if (source['localonly'] !== '1' ||
             Object.keys(source).length !==
@@ -4853,14 +6538,20 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
         bucket['passward'] = '';
         bucket['rdpcredentialid'] = '';
       }
+      if (table === 'cryptoparams' && source['key'] === 'vnc_reset_epoch') {
+        const incomingEpochRaw: number = Number(source['value'] || '');
+        const incomingEpoch: number = Number.isFinite(incomingEpochRaw) && incomingEpochRaw > 0
+          ? Math.floor(incomingEpochRaw) : 0;
+        const clampedEpoch: number = Math.max(targetResetEpoch, incomingEpoch);
+        bucket['value'] = clampedEpoch.toString();
+      }
       if (table === VNC_CLOUD_TABLE || table === VNC_LOCAL_TABLE) {
-        bucket['resetepoch'] = this.readVncResetEpoch();
+        bucket['resetepoch'] = targetResetEpoch;
         const validationRow: Record<string, string> = {};
         for (let k = 0; k < keys.length; k++) {
           validationRow[keys[k]] = source[keys[k]];
         }
-        validationRow['resetepoch'] =
-          this.readVncResetEpoch().toString();
+        validationRow['resetepoch'] = targetResetEpoch.toString();
         if (!vncRecordIsValid(vncRecordFromCloudRow(validationRow))) {
           throw new Error('portable restore invalid VNC row: ' + id);
         }
@@ -4870,97 +6561,159 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
         // plan manually rather than through LocalBackupPolicy.
         bucket['localonly'] = 1;
       }
-      const exists: boolean = this.portableRowExists(table, id);
-      if (exists) {
-        const predicates = new relationalStore.RdbPredicates(table);
-        predicates.equalTo('id', id);
-        if (this.portableOwnerTable(table)) {
-          this.addCurrentOwnerPredicate(predicates);
-        }
-        if (!rdbSingleRowAffected(
-          this.store.updateSync(bucket, predicates))) {
+      requireRestoreTransaction();
+      if (replaceDirectly) {
+        // P0-2 / I-01: When adopting cryptoparams after clearCryptoSecretsInActiveTransaction(),
+        // never call portableRowExists() (querySync) inside the same open transaction; replace directly.
+        if (!rdbInsertSucceeded(
+          store.insertSync(
+            table, bucket,
+            relationalStore.ConflictResolution.ON_CONFLICT_REPLACE))) {
           throw new Error(
-            'portable restore update failed: ' + table + '/' + id);
+            'portable restore replace failed: ' + table + '/' + id);
         }
-      } else if (!rdbInsertSucceeded(
-        this.store.insertSync(
-          table, bucket,
-          relationalStore.ConflictResolution.ON_CONFLICT_ABORT))) {
-        throw new Error(
-          'portable restore insert failed: ' + table + '/' + id);
+      } else {
+        const exists: boolean = this.portableRowExists(table, id);
+        requireRestoreTransaction();
+        if (exists) {
+          const predicates = new relationalStore.RdbPredicates(table);
+          predicates.equalTo('id', id);
+          if (this.portableOwnerTable(table)) {
+            this.addCurrentOwnerPredicate(predicates);
+          }
+          if (!rdbSingleRowAffected(
+            store.updateSync(bucket, predicates))) {
+            throw new Error(
+              'portable restore update failed: ' + table + '/' + id);
+          }
+        } else if (!rdbInsertSucceeded(
+          store.insertSync(
+            table, bucket,
+            relationalStore.ConflictResolution.ON_CONFLICT_ABORT))) {
+          throw new Error(
+            'portable restore insert failed: ' + table + '/' + id);
+        }
+      }
+      if (inserted !== null) { inserted.add(table + ':' + id); }
+      if (mergedOwners !== null &&
+        (table === 'remotehosts' || table === 'rdpcredentials' || table === 'sshkeys')) {
+        mergedOwners.add(table + ':' + id);
       }
       if (connectTimeRemoteHost) {
+        if (mergedConnectTimeHostIds !== null) { mergedConnectTimeHostIds.add(id); }
         // The extension section may be absent or omit this host. Clear an
         // already-durable local reference in this same atomic transaction;
         // startup cleanup is only a legacy fallback, never the correctness
         // boundary for a successful restore.
-        this.scrubStoredRemoteHostExtensionCredentialReference(id);
+        requireRestoreTransaction();
+        this.scrubStoredRemoteHostExtensionCredentialReference(id, extensionPreRead);
       }
       changed++;
     }
     return changed;
   }
 
-  private portableExtensionOwnerExists(
-    table: string, recordId: string
-  ): boolean {
-    if (!this.store) { return false; }
-    const ownerTable: string =
-      table === RDP_RESTRICTED_ADMIN_SECRET_TABLE
-        ? 'remotehosts' : table;
-    if ([
-      'remotehosts', 'rdpcredentials', 'sshkeys'
-    ].indexOf(ownerTable) < 0) {
-      return false;
-    }
-    const predicates =
-      new relationalStore.RdbPredicates(ownerTable);
-    predicates.equalTo('id', recordId);
-    this.addCurrentOwnerPredicate(predicates);
-    const rows: relationalStore.ResultSet =
-      this.store.querySync(predicates);
-    try {
-      return rows.goToFirstRow();
-    } finally {
-      rows.close();
-    }
-  }
-
-  private storedRemoteHostUsesConnectTimeRdpCredentials(hostId: string): boolean {
-    if (!this.store || hostId === '') { return false; }
-    const predicates = new relationalStore.RdbPredicates('remotehosts');
-    predicates.equalTo('id', hostId);
-    this.addCurrentOwnerPredicate(predicates);
-    const rows: relationalStore.ResultSet = this.store.querySync(predicates);
-    try {
-      if (!rows.goToFirstRow()) { return false; }
-      const source: Record<string, string> = {};
-      source['id'] = hostId;
-      source['protocol'] = rows.getString(rows.getColumnIndex('protocol'));
-      source['displayconfig'] = rows.getString(
-        rows.getColumnIndex('displayconfig'));
-      return remoteHostRowUsesConnectTimeRdpCredentials(source);
-    } finally {
-      rows.close();
-    }
-  }
-
-  private mergePortableExtensions(
-    rows: Array<Record<string, string>>,
-    connectTimeHostIds: string[]
-  ): number {
+  private preReadPortableExtensionContext(): PortableExtensionPreRead {
+    const existingOwners: Set<string> = new Set<string>();
+    const existingConnectTimeHostIds: Set<string> = new Set<string>();
+    const existingPayloads: Map<string, string> = new Map<string, string>();
+    const existingPhysicalHostIds: Set<string> = new Set<string>();
+    const existingHostMetadata: Map<string, Record<string, string>> = new Map<string, Record<string, string>>();
     if (!this.store) {
+      return {
+        existingOwners, existingConnectTimeHostIds, existingPayloads,
+        existingPhysicalHostIds, existingHostMetadata
+      };
+    }
+    const physHostRows: relationalStore.ResultSet =
+      this.store.querySync(new relationalStore.RdbPredicates('remotehosts'), ['id']);
+    try {
+      const idIdx: number = physHostRows.getColumnIndex('id');
+      while (physHostRows.goToNextRow()) {
+        const id: string = idIdx >= 0 ? physHostRows.getString(idIdx) : '';
+        if (id !== '') { existingPhysicalHostIds.add(id); }
+      }
+    } finally {
+      physHostRows.close();
+    }
+    const ownerTables: string[] = ['remotehosts', 'rdpcredentials', 'sshkeys'];
+    for (let t = 0; t < ownerTables.length; t++) {
+      const table: string = ownerTables[t];
+      const predicates = new relationalStore.RdbPredicates(table);
+      this.addCurrentOwnerPredicate(predicates);
+      const rows: relationalStore.ResultSet = this.store.querySync(predicates);
+      try {
+        const idIdx: number = rows.getColumnIndex('id');
+        const protoIdx: number = table === 'remotehosts' ? rows.getColumnIndex('protocol') : -1;
+        const dcIdx: number = table === 'remotehosts' ? rows.getColumnIndex('displayconfig') : -1;
+        while (rows.goToNextRow()) {
+          const id: string = idIdx >= 0 ? rows.getString(idIdx) : '';
+          if (id === '') { continue; }
+          existingOwners.add(table + ':' + id);
+          if (table === 'remotehosts') {
+            const source: Record<string, string> = {};
+            source['id'] = id;
+            source['protocol'] = protoIdx >= 0 ? rows.getString(protoIdx) : '';
+            source['displayconfig'] = dcIdx >= 0 ? rows.getString(dcIdx) : '';
+            existingHostMetadata.set(id, source);
+            if (remoteHostRowUsesConnectTimeRdpCredentials(source)) {
+              existingConnectTimeHostIds.add(id);
+            }
+          }
+        }
+      } finally {
+        rows.close();
+      }
+    }
+    const extRows: relationalStore.ResultSet =
+      this.store.querySync(new relationalStore.RdbPredicates('localextensions'));
+    try {
+      const idIdx: number = extRows.getColumnIndex('id');
+      const payloadIdx: number = extRows.getColumnIndex('payload');
+      while (extRows.goToNextRow()) {
+        const id: string = idIdx >= 0 ? extRows.getString(idIdx) : '';
+        if (id === '') { continue; }
+        existingPayloads.set(id, payloadIdx >= 0 ? extRows.getString(payloadIdx) : '{}');
+      }
+    } finally {
+      extRows.close();
+    }
+    return {
+      existingOwners, existingConnectTimeHostIds, existingPayloads,
+      existingPhysicalHostIds, existingHostMetadata
+    };
+  }
+
+  /**
+   * P0-5 / I-01: Uses pre-transaction committed snapshots (`preRead`) combined with
+   * owners merged inside this transaction (`mergedOwners`, `mergedConnectTimeHostIds`)
+   * so ZERO querySync() calls occur inside the uncommitted transaction.
+   */
+  private mergePortableExtensions(
+    requireRestoreTransaction: () => void,
+    rows: Array<Record<string, string>>,
+    connectTimeHostIds: string[],
+    inserted: Set<string> | null = null,
+    preRead: PortableExtensionPreRead | null = null,
+    mergedOwners: Set<string> | null = null,
+    mergedConnectTimeHostIds: Set<string> | null = null
+  ): number {
+    requireRestoreTransaction();
+    const store: relationalStore.RdbStore | null = this.store;
+    if (store === null) {
       throw new Error('portable extension restore store unavailable');
     }
     const allowed: string[] = localBackupLocalExtensionColumns();
     let changed: number = 0;
     for (let i = 0; i < rows.length; i++) {
+      requireRestoreTransaction();
       const rawTable: string = rows[i]['tablename'] || '';
       const rawRecordId: string = rows[i]['recordid'] || '';
       const effectiveConnectTimeHostIds: string[] = connectTimeHostIds.slice();
-      if (rawTable === 'remotehosts' && rawRecordId !== '' &&
-        effectiveConnectTimeHostIds.indexOf(rawRecordId) < 0 &&
-        this.storedRemoteHostUsesConnectTimeRdpCredentials(rawRecordId)) {
+      const storedConnectTime: boolean = rawTable === 'remotehosts' && rawRecordId !== '' &&
+        ((preRead !== null && preRead.existingConnectTimeHostIds.has(rawRecordId)) ||
+          (mergedConnectTimeHostIds !== null && mergedConnectTimeHostIds.has(rawRecordId)));
+      if (storedConnectTime && effectiveConnectTimeHostIds.indexOf(rawRecordId) < 0) {
         effectiveConnectTimeHostIds.push(rawRecordId);
       }
       const source: Record<string, string> =
@@ -4969,36 +6722,40 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
       const id: string = source['id'] || '';
       const table: string = source['tablename'] || '';
       const recordId: string = source['recordid'] || '';
+      const extensionExistsBefore: boolean = preRead !== null ? preRead.existingPayloads.has(id) : false;
+      // Insert-only: extensions follow only owner rows inserted by this merge.
+      if (inserted !== null &&
+        (!inserted.has(table + ':' + recordId) || extensionExistsBefore)) {
+        continue;
+      }
+      const ownerTable: string = table === RDP_RESTRICTED_ADMIN_SECRET_TABLE ? 'remotehosts' : table;
+      const ownerKey: string = ownerTable + ':' + recordId;
+      const validOwnerTable: boolean =
+        ownerTable === 'remotehosts' || ownerTable === 'rdpcredentials' || ownerTable === 'sshkeys';
+      const ownerExists: boolean = validOwnerTable && (
+        (preRead !== null && preRead.existingOwners.has(ownerKey)) ||
+        (mergedOwners !== null && mergedOwners.has(ownerKey))
+      );
       if (id !== table + ':' + recordId ||
         table === RDP_RESTRICTED_ADMIN_SECRET_TABLE ||
-        !this.portableExtensionOwnerExists(table, recordId)) {
-        // A dangling/malformed extension row (or a restricted-admin secret,
-        // which is intentionally never restored) must not fail the whole
-        // portable restore. Skip and count it, matching the VNC row
-        // quarantine semantics; legitimate rows still merge below.
+        !ownerExists) {
         hilog.warn(0x0001, 'CloudSync',
           'portable extension skipped (invalid owner/reference): ' + id);
         continue;
       }
       const incomingPayload: Record<string, string> =
-        JSON.parse(source['payload'] || '{}') as
-          Record<string, string>;
-      const predicates =
-        new relationalStore.RdbPredicates('localextensions');
-      predicates.equalTo('id', id);
-      const existingRows: relationalStore.ResultSet =
-        this.store.querySync(predicates);
-      let exists: boolean = false;
+        this.portableBackupStore.parsePortableExtensionPayload(source['payload'], table);
+      const existingRaw: string | undefined = preRead !== null ? preRead.existingPayloads.get(id) : undefined;
+      const exists: boolean = existingRaw !== undefined;
       let merged: Record<string, string> = {};
-      try {
-        exists = existingRows.goToFirstRow();
-        if (exists) {
-          merged = JSON.parse(existingRows.getString(
-            existingRows.getColumnIndex('payload'))) as
-            Record<string, string>;
+      if (table === 'remotehosts') {
+        merged = this.portableBackupStore.parsePortableExtensionPayload(existingRaw, table);
+      } else if (exists) {
+        try {
+          merged = this.portableBackupStore.parsePortableExtensionPayload(existingRaw, table);
+        } catch (_error) {
+          hilog.warn(0x0001, 'CloudSync', 'portable restore replacing unreadable display metadata');
         }
-      } finally {
-        existingRows.close();
       }
       // Restored SSH/RDP trust arrives as candidates; it never replaces a
       // trust decision this device already made.
@@ -5026,19 +6783,25 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
         }
         bucket[keys[k]] = source[keys[k]];
       }
-      bucket['payload'] = safeMerged['payload'] || '{}';
+      const finalPayload: string = safeMerged['payload'] || '{}';
+      bucket['payload'] = finalPayload;
+      const predicates = new relationalStore.RdbPredicates('localextensions');
+      predicates.equalTo('id', id);
       if (exists) {
         if (!rdbSingleRowAffected(
-          this.store.updateSync(bucket, predicates))) {
+          store.updateSync(bucket, predicates))) {
           throw new Error(
             'portable extension update failed: ' + id);
         }
       } else if (!rdbInsertSucceeded(
-        this.store.insertSync(
+        store.insertSync(
           'localextensions', bucket,
           relationalStore.ConflictResolution.ON_CONFLICT_ABORT))) {
         throw new Error(
           'portable extension insert failed: ' + id);
+      }
+      if (preRead !== null) {
+        preRead.existingPayloads.set(id, finalPayload);
       }
       changed++;
     }
@@ -5060,16 +6823,30 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
   portableBackupCryptoRestoreDecision(
     document: LocalBackupDocument
   ): BackupCryptoRestoreDecision {
+    const targetResetEpoch: number = this.readVncResetEpoch();
     const plan: PortableBackupRestorePlan | null = adaptLocalBackupDocumentForRestore(
       document, this.currentOwnerScopeId(), document.version < 3);
     if (plan !== null) {
-      return planForTargetCryptoContract(plan, this.currentCryptoContract()).decision;
+      return planForTargetCryptoContract(plan, this.currentCryptoContract(), targetResetEpoch).decision;
     }
     return portableRestoreCryptoDecision({
       tables: document.tables,
       extensions: document.extensions || [],
       localTables: document.localTables || {}
-    }, this.currentCryptoContract());
+    }, this.currentCryptoContract(), targetResetEpoch);
+  }
+
+  readPortableBackupRestoreReceipt(digest: string, lease: AccountSessionLease): CloudMetadataReadResult {
+    return this.portableBackupStore.readRestoreReceipt(digest, lease);
+  }
+
+  storePortableBackupRestoreProgress(receipt: LocalBackupRestoreReceipt,
+    previous: string, lease: AccountSessionLease): boolean {
+    return this.portableBackupStore.storeRestoreProgress(receipt, previous, lease);
+  }
+
+  countPendingPortableBackupRestores(lease: AccountSessionLease): number {
+    return this.portableBackupStore.countPendingRestores(lease);
   }
 
   /** Decision applied by the last successful portable restore ('' before any). */
@@ -5084,170 +6861,141 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
    * master-password contract is never replaced (see BackupCryptoContractPolicy).
    */
   async mergePortableBackup(
-    sourcePlan: PortableBackupRestorePlan
+    sourcePlan: PortableBackupRestorePlan,
+    restoreLease: AccountSessionLease | null = null,
+    receipt: LocalBackupRestoreReceipt | null = null,
+    completedReceipt: string | null = null
   ): Promise<boolean> {
+    if (!this.portableBackupStore.admitRestoreReceipt(receipt, restoreLease, completedReceipt)) {
+      return false;
+    }
     let plan: PortableBackupRestorePlan = sourcePlan;
+    // Read before the crypto plan rebuilds the object without the optional fields.
+    const inserted: Set<string> | null = sourcePlan.insertOnly === true ? new Set<string>() : null;
+    const mergeableSettingIds: Set<string> | null =
+      sourcePlan.mergeableSettingIds !== undefined && sourcePlan.mergeableSettingIds.length > 0
+        ? new Set<string>(sourcePlan.mergeableSettingIds) : null;
     const fullBackup: boolean =
       plan.sensitivityMode === 'full';
-    if (!this.store ||
+    const restoreStore: relationalStore.RdbStore | null = this.store;
+    if (restoreStore === null ||
       plan.restoreMode !== 'merge' ||
       plan.targetAccountScope !== this.currentOwnerScopeId() ||
       (!fullBackup &&
         plan.presentTables.indexOf('cryptoparams') >= 0)) {
       return false;
     }
+    const transactionLease: AccountSessionLease | null = this.currentAccountLease();
+    const ownsRestoreTransaction = (): boolean =>
+      this.store === restoreStore && accountSessionLeaseEquals(this.currentLease, transactionLease) &&
+      (restoreLease === null || this.isLeaseCurrent(restoreLease));
+    const requireRestoreTransaction = (): void => {
+      if (!ownsRestoreTransaction()) { throw new Error('portable restore lease expired'); }
+    };
     this.setAutomaticPushSuppressed(true);
     this.localRestoreActive = true;
+    let transactionStarted: boolean = false;
     let transactionCommitted: boolean = false;
-    let changed: number = 0;
-    let moonlightRestoreChanged: boolean = false;
     let cryptoDecision: BackupCryptoRestoreDecision = 'keep_target';
     try {
-      this.store.beginTransaction();
-      // Decided inside the transaction from the committed target contract.
+      // Pre-read committed target contract, reset epoch, and extension owners BEFORE
+      // beginTransaction() so zero in-tx querySync() calls depend on uncommitted rows (P0-5 / I-01).
+      const targetResetEpoch: number = this.readVncResetEpoch();
       if (fullBackup) {
         const resolved: PortableRestoreCryptoPlan =
-          planForTargetCryptoContract(plan, this.currentCryptoContract());
+          planForTargetCryptoContract(plan, this.currentCryptoContract(), targetResetEpoch);
         plan = resolved.plan;
         cryptoDecision = resolved.decision;
+        if (cryptoDecision === 'adopt' && !this.externalCryptoContractWriteAllowed(this.currentLease)) {
+          return false;
+        }
         hilog.info(0x0001, 'CloudSync',
           'portable restore crypto decision=' + cryptoDecision);
       }
-      let cloudQuarantineChanged: number = 0;
-      for (let i = 0; i < plan.presentTables.length; i++) {
-        const table: string = plan.presentTables[i];
-        if (TABLES.indexOf(table) < 0 ||
-          (table === 'cryptoparams' && !fullBackup)) {
-          throw new Error(
-            'portable restore table is not mergeable: ' + table);
+      // D2 P0-1: When adopting a backup's higher reset epoch, all merged VNC rows AND pre-existing
+      // target non-secret VNC rows must align with the adopted effectiveResetEpoch so restored VNC
+      // records are never hidden by loadVncRecordsFromTable (resetEpoch !== currentResetEpoch).
+      const effectiveResetEpoch: number = cryptoDecision === 'adopt'
+        ? Math.max(targetResetEpoch, backupResetEpochFromRows(plan.tables['cryptoparams'] || []))
+        : targetResetEpoch;
+      // P1-10 / P2-7 / P2-1: Seal plaintext secrets in memory BEFORE writing SQLite when target E2EE
+      // is configured; fail closed if E2EE relocked (TOCTOU) while the plan carries unsealed secrets.
+      const activeCrypto: DataCrypto = DataCrypto.getInstance();
+      if (cryptoDecision === 'adopt' || (activeCrypto.isSetupComplete() && !activeCrypto.isReady())) {
+        if (this.portableBackupStore.portablePlanHasUnsealedSecrets(plan)) {
+          hilog.warn(0x0001, 'CloudSync', 'portable restore refused: unsealed or unreadable secrets');
+          return false;
         }
-        const rows: Array<Record<string, string>> =
-          plan.tables[table] || [];
-        if (rows.length === 0) { continue; }
-        const tableChanged: number =
-          this.mergePortableRows(table, rows);
-        changed += tableChanged;
-        cloudQuarantineChanged += tableChanged;
-        if (!this.recordTableMutation(
-          table, 'portable_restore_merge')) {
-          throw new Error(
-            'portable restore journal failed: ' + table);
-        }
-        if (!this.writeLocalMetadata(
-          RESTORED_NOT_UPLOADED_TABLE_PREFIX + table, '1')) {
-          throw new Error(
-            'portable restore table quarantine failed: ' + table);
-        }
+      } else if (activeCrypto.isSetupComplete()) {
+        plan = this.portableBackupStore.sealPortablePlanInMemory(
+          plan, activeCrypto, this.currentOwnerScopeId(), effectiveResetEpoch);
       }
-      if (plan.extensionsPresent) {
-        const connectTimeHostIds: string[] = connectTimeRdpHostIdsFromRows(
-          plan.tables['remotehosts'] || []);
-        const extensionChanged: number =
-          this.mergePortableExtensions(plan.extensions, connectTimeHostIds);
-        changed += extensionChanged;
-        cloudQuarantineChanged += extensionChanged;
-        if (extensionChanged > 0) {
-          const extensionTables: string[] = [];
-          for (let i = 0; i < plan.extensions.length; i++) {
-            const table: string =
-              plan.extensions[i]['tablename'] || '';
-            if (TABLES.indexOf(table) >= 0 &&
-              extensionTables.indexOf(table) < 0) {
-              extensionTables.push(table);
-            }
-          }
-          for (let i = 0; i < extensionTables.length; i++) {
-            if (!this.recordTableMutation(
-              extensionTables[i],
-              'portable_restore_extension_merge') ||
-              !this.writeLocalMetadata(
-                RESTORED_NOT_UPLOADED_TABLE_PREFIX +
-                extensionTables[i], '1')) {
-              throw new Error(
-                'portable extension quarantine failed: ' +
-                extensionTables[i]);
-            }
-          }
-        }
+      // P1-1: Read dynamicLanHosts AFTER planForTargetCryptoContract() and sealPortablePlanInMemory()
+      // so secrets are redacted when withheld and sealed in memory before touching SQLite.
+      const dynamicLanHosts: Array<Record<string, string>> = plan.dynamicLanHosts ?? [];
+      const extensionPreRead: PortableExtensionPreRead = this.preReadPortableExtensionContext();
+
+      if (!ownsRestoreTransaction()) { return false; }
+      restoreStore.beginTransaction();
+      transactionStarted = true;
+      const merged: PortablePrimaryRestoreMergeResult = this.portableBackupStore.applyPrimaryRestoreRows(plan, {
+        requireRestoreTransaction, fullBackup, cryptoDecision, targetResetEpoch, effectiveResetEpoch,
+        inserted, mergeableSettingIds, dynamicLanHosts, extensionPreRead
+      });
+      if (receipt !== null) {
+        receipt.cryptoDecision = fullBackup ? cryptoDecision : '';
+        receipt.sections[0].applied = merged.appliedRows;
+        this.portableBackupStore.writePrimaryRestoreReceipt(restoreStore, restoreLease, receipt, completedReceipt);
       }
-      for (let i = 0;
-        i < plan.presentLocalTables.length; i++) {
-        const table: string = plan.presentLocalTables[i];
-        if (localBackupLocalTableNames().indexOf(table) < 0) {
-          throw new Error(
-            'portable local table is not mergeable: ' + table);
-        }
-        const localChanged: number = this.mergePortableRows(
-          table, plan.localTables[table] || []);
-        changed += localChanged;
-        if (localChanged > 0 && table === VNC_LOCAL_TABLE) {
-          cloudQuarantineChanged += localChanged;
-          if (!this.recordTableMutation(
-            VNC_CLOUD_TABLE,
-            'portable_restore_local_vnc_merge') ||
-            !this.writeLocalMetadata(
-              RESTORED_NOT_UPLOADED_TABLE_PREFIX +
-              VNC_CLOUD_TABLE, '1')) {
-            throw new Error(
-              'portable local VNC quarantine failed');
-          }
-        }
-        const moonlightActivationRequired: boolean =
-          localChanged > 0 && table === MOONLIGHT_LOCAL_TABLE &&
-          moonlightBackupRowsRequireCloudActivation(
-            plan.localTables[table] || []);
-        if (moonlightActivationRequired &&
-          !this.writeLocalMetadata(
-            MOONLIGHT_RESTORE_QUARANTINE_KEY, '1')) {
-          throw new Error(
-            'portable Moonlight restore quarantine failed');
-        }
-        if (moonlightActivationRequired) {
-          moonlightRestoreChanged = true;
-        }
-      }
-      if (cloudQuarantineChanged > 0 && !this.writeLocalMetadata(
-        RESTORED_NOT_UPLOADED_KEY, '1')) {
-        throw new Error(
-          'portable restore quarantine marker failed');
-      }
-      this.commitTrackedTransaction();
+      requireRestoreTransaction();
+      restoreStore.commit();
       transactionCommitted = true;
+      // Successful RDB commit is the result even when the owner or the
+      // best-effort state refresh changes before this call finishes.
+      if (!ownsRestoreTransaction()) { return true; }
       this.lastPortableCryptoDecision = fullBackup ? cryptoDecision : '';
-      // The durable RDB commit is the operation truth. Runtime selection,
-      // notification, and logging are post-commit conveniences and must never
-      // turn a successful restore into a reported rollback/failure.
+      // Release before callbacks so they can use the local mutation gate.
+      this.localRestoreActive = false;
       try {
-        if (moonlightRestoreChanged) {
+        this.confirmStagedCompatibilityMutations();
+        if (fullBackup && cryptoDecision === 'adopt') {
+          this.cryptoLifecycle.rememberStatus(this.getCryptoStatus());
+        }
+        if (merged.moonlightQuarantined) {
           this.syncSelection.setRuntimeTableAvailable(
             MOONLIGHT_CLOUD_TABLE, false);
         }
-        this.notifyDataSnapshotChanged();
+        if (fullBackup && cryptoDecision === 'adopt') {
+          DataCrypto.getInstance().republishState();
+        }
+        this.notifyDataSnapshotChanged('portable_restore');
         hilog.info(0x0001, 'CloudSync',
-          'portable backup merged rows=' + changed.toString() +
+          'portable backup merged rows=' + merged.appliedRows.toString() +
           ' quarantined=' + plan.quarantinedRows.toString());
-      } catch (postCommitError) {
-        hilog.warn(0x0001, 'CloudSync',
-          'portable backup committed; post-commit refresh deferred err=' +
-          safeError(postCommitError));
+      } catch (_postCommitError) {
+        hilog.warn(0x0001, 'CloudSync', 'portable backup committed; post-commit refresh deferred');
       }
       return true;
     } catch (err) {
       if (transactionCommitted) {
-        hilog.warn(0x0001, 'CloudSync',
-          'portable backup already committed; deferred refresh err=' +
-          safeError(err));
+        hilog.warn(0x0001, 'CloudSync', 'portable backup already committed; deferred refresh');
         return true;
       }
       let rollbackFailed: boolean = false;
-      try {
-        this.rollbackTrackedTransaction();
-      } catch (_rollbackError) {
-        rollbackFailed = true;
+      if (transactionStarted) {
+        try {
+          this.rollbackTrackedTransaction(restoreStore, transactionLease);
+        } catch (_rollbackError) {
+          rollbackFailed = true;
+        }
+      }
+      let reason: string = transactionStarted ? 'E_BACKUP_WRITE_FAILED' : 'E_BACKUP_PREPARE_FAILED';
+      if (err instanceof Error &&
+        (err.message === PORTABLE_RESTORE_CORRUPT_PAYLOAD || err.message === PORTABLE_RESTORE_SEAL_FAILED)) {
+        reason = err.message;
       }
       hilog.error(0x0001, 'CloudSync',
-        'portable backup merge failed rollbackFailed=' +
-        rollbackFailed.toString() + ' err=' + safeError(err));
+        'portable backup merge failed rollbackFailed=' + rollbackFailed.toString() + ' reason=' + reason);
       if (rollbackFailed) {
         // The RDB state is indeterminate. Throwing preserves the
         // coordinator's already-persisted restore quarantine; returning false
@@ -5259,6 +7007,13 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
     } finally {
       this.localRestoreActive = false;
       this.setAutomaticPushSuppressed(false);
+      if (transactionCommitted) {
+        try {
+          if (ownsRestoreTransaction()) { this.reconcileCryptoLifecycleWithCommittedParams(); }
+        } catch (_refreshError) {
+          hilog.warn(0x0001, 'CloudSync', 'portable backup committed; crypto lifecycle refresh deferred');
+        }
+      }
     }
   }
 
@@ -5320,8 +7075,22 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
     }
     // A local backup may predate a crypto reset. Preserve the current VNC
     // generation across restore so an old backup cannot make stale VNC rows
-    // readable again.
+    // readable again. Compute snapshotVncResetEpoch in memory BEFORE beginTransaction()
+    // so zero querySync() calls depend on uncommitted writes under API 23 snapshot isolation (D1 P1-1).
     const protectedVncResetEpoch: number = this.readVncResetEpoch();
+    const snapshotVncResetEpoch: number = backupResetEpochFromRows(snapshot['cryptoparams'] || []);
+    // D3 P0-1: Preserve any active D2 empty-cloud protection markers written during the
+    // just-rolled-back download so rollback never erases D2 protection or hides the recovery UI.
+    const preservedEmptySnapshotMarkers: Array<Array<string>> = [];
+    if (metadata !== null) {
+      for (let t = 0; t < TABLES.length; t++) {
+        const key: string = EMPTY_SNAPSHOT_PROTECTED_PREFIX + TABLES[t];
+        const val: string = this.readLocalMetadata(key);
+        if (val !== '' && val !== '0') {
+          preservedEmptySnapshotMarkers.push([key, val]);
+        }
+      }
+    }
     const snapshotContainsMoonlight: boolean =
       Object.keys(snapshot).indexOf(
         MOONLIGHT_CLOUD_TABLE) >= 0;
@@ -5330,10 +7099,37 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
       cloudRollbackRequiresOptionalQuarantine(
         snapshotContainsMoonlight,
         this.moonlightStorageReady);
+    // P1-1 / I-01 / I-02: Pre-read current localextensions and bootstrap metadata BEFORE
+    // opening the transaction so the transaction stays 100% synchronous and pure-write.
+    const existingExtensionSummary: string[][] | null =
+      this.readLocalExtensionSummaryForRestore();
+    if (existingExtensionSummary === null) { return false; }
+    let restoredBootstrapCompleted: boolean = false;
+    if (metadata !== null) {
+      for (let m = 0; m < metadata.length; m++) {
+        if (metadata[m]['key'] === CLOUD_BOOTSTRAP_COMPLETED_KEY &&
+            metadata[m]['value'] === '1') {
+          restoredBootstrapCompleted = true;
+          break;
+        }
+      }
+    } else {
+      const bootstrapMetadata: CloudMetadataReadResult =
+        this.readLocalMetadataState(CLOUD_BOOTSTRAP_COMPLETED_KEY);
+      if (!cloudMetadataBoundaryReadable(bootstrapMetadata)) {
+        return false;
+      }
+      restoredBootstrapCompleted =
+        bootstrapMetadata.state === 'present' &&
+        bootstrapMetadata.value === '1';
+    }
     this.setAutomaticPushSuppressed(true);
     this.localRestoreActive = true;
+    let transactionStarted: boolean = false;
+    let transactionCommitted: boolean = false;
     try {
       this.store.beginTransaction();
+      transactionStarted = true;
       // A portable backup intentionally does not grant token handoff on this
       // device. Manual cloud-download rollback passes its metadata snapshot.
       if (metadata === null && !this.clearRustDeskRelayControlPlaneProfiles()) {
@@ -5349,7 +7145,9 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
         CORE_CLOUD_TABLES;
       for (let i = 0; i < restoreTables.length; i++) {
         const table: string = restoreTables[i];
-        await this.store.executeSql('DELETE FROM ' + table);
+        if (this.store.deleteSync(new relationalStore.RdbPredicates(table)) < 0) {
+          throw new Error('restore clear failed table=' + table);
+        }
         const rows: Array<Record<string, string>> = snapshot[table];
         for (let r = 0; r < rows.length; r++) {
           const bucket: relationalStore.ValuesBucket = {};
@@ -5365,7 +7163,9 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
           }
         }
       }
-      if (!(await this.restoreDeviceLocalRows('localextensions', localBackupLocalExtensionColumns(), extensions))) {
+      if (!this.restoreDeviceLocalRowsSync(
+        'localextensions', localBackupLocalExtensionColumns(), extensions,
+        existingExtensionSummary)) {
         throw new Error('restore local extensions failed');
       }
       const localTableNames: string[] = localBackupLocalTableNames();
@@ -5381,17 +7181,23 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
         }
         const localRows: Array<Record<string, string>> = localTables === undefined
           ? [] : (localTables[localTable] || []);
-        if (!(await this.restoreDeviceLocalRows(localTable, localBackupLocalTableColumns(localTable), localRows))) {
+        if (!this.restoreDeviceLocalRowsSync(localTable, localBackupLocalTableColumns(localTable), localRows)) {
           throw new Error('restore local table failed table=' + localTable);
         }
       }
-      if (metadata !== null && !(await this.restoreDeviceLocalRows(
-        LOCAL_METADATA_TABLE, LOCAL_METADATA_COLUMNS, metadata))) {
+      if (metadata !== null && !this.restoreDeviceLocalRowsSync(
+        LOCAL_METADATA_TABLE, LOCAL_METADATA_COLUMNS, metadata)) {
         throw new Error('restore local metadata failed');
       }
+      for (let p = 0; p < preservedEmptySnapshotMarkers.length; p++) {
+        if (!this.writeLocalMetadata(
+          preservedEmptySnapshotMarkers[p][0], preservedEmptySnapshotMarkers[p][1])) {
+          throw new Error('preserve empty snapshot protection marker failed');
+        }
+      }
       if (journal !== null) {
-        if (!(await this.restoreDeviceLocalRows(
-          LOCAL_MUTATION_JOURNAL_TABLE, LOCAL_MUTATION_JOURNAL_COLUMNS, journal))) {
+        if (!this.restoreDeviceLocalRowsSync(
+          LOCAL_MUTATION_JOURNAL_TABLE, LOCAL_MUTATION_JOURNAL_COLUMNS, journal)) {
           throw new Error('restore mutation journal failed');
         }
       } else if (!this.clearMutationJournal()) {
@@ -5403,8 +7209,14 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
         throw new Error(
           'quarantine unavailable Moonlight rollback failed');
       }
-      if (!this.ensureVncResetEpochAtLeast(protectedVncResetEpoch)) {
-        throw new Error('preserve VNC reset epoch failed');
+      if (protectedVncResetEpoch > snapshotVncResetEpoch) {
+        const epochBucket: relationalStore.ValuesBucket =
+          this.cryptoParamBucket(VNC_RESET_EPOCH_KEY, protectedVncResetEpoch.toString());
+        if (!rdbInsertSucceeded(this.store.insertSync('cryptoparams', epochBucket,
+          relationalStore.ConflictResolution.ON_CONFLICT_REPLACE)) ||
+          !this.recordTableMutation('cryptoparams', 'preserve_vnc_reset_epoch')) {
+          throw new Error('preserve VNC reset epoch failed');
+        }
       }
       if (markRestoredNotUploaded &&
         !writeFullRestoreQuarantineMarkers(
@@ -5415,20 +7227,8 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
               key, value))) {
         throw new Error('set restored upload marker failed');
       }
-      const bootstrapMetadata:
-        CloudMetadataReadResult =
-        this.readLocalMetadataState(
-          CLOUD_BOOTSTRAP_COMPLETED_KEY);
-      if (!cloudMetadataBoundaryReadable(
-        bootstrapMetadata)) {
-        throw new Error(
-          'restored bootstrap metadata query failed');
-      }
-      const restoredBootstrapCompleted:
-        boolean =
-        bootstrapMetadata.state === 'present' &&
-        bootstrapMetadata.value === '1';
       this.commitTrackedTransaction();
+      transactionCommitted = true;
       if (quarantineUnavailableMoonlightRollback) {
         this.syncSelection.setRuntimeTableAvailable(
           MOONLIGHT_CLOUD_TABLE, false);
@@ -5437,16 +7237,28 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
         restoredBootstrapCompleted;
       this.localRestoreActive = false;
       if (publishReload) {
-        // A restored crypto parameter set can belong to another password. Do
-        // not retain any previous decrypted cache, and publish one snapshot.
-        this.lastKnownCryptoStatus = this.getCryptoStatus();
+        // Clear the old DEK before any fallible status read or notification.
         const changedCryptoState: boolean = DataCrypto.getInstance().lock();
-        if (!changedCryptoState) { this.notifyDataSnapshotChanged(); }
+        this.cryptoLifecycle.rememberStatus(this.getCryptoStatus());
+        if (!changedCryptoState) { this.notifyDataSnapshotChanged('portable_restore'); }
       }
+      this.reconcileCryptoLifecycleWithCommittedParams();
       return true;
-    } catch (err) {
-      try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
-      hilog.error(0x0001, 'CloudSync', '[CloudStore] atomic restore failed: ' + safeError(err));
+    } catch (_error) {
+      if (transactionCommitted) {
+        // A refresh failure cannot undo committed data or its quarantine.
+        this.suspendCloudAfterStorageFailure('E_ATOMIC_RESTORE_REFRESH_DEFERRED');
+        return true;
+      }
+      if (transactionStarted) {
+        try {
+          this.rollbackTrackedTransaction();
+        } catch (_rollbackError) {
+          this.suspendCloudAfterStorageFailure('E_ATOMIC_RESTORE_ROLLBACK_FAILED');
+          throw new Error('atomic restore rollback failed; cloud quarantine retained');
+        }
+      }
+      hilog.error(0x0001, 'CloudSync', 'E_ATOMIC_RESTORE_WRITE_FAILED');
       return false;
     } finally {
       this.localRestoreActive = false;
@@ -5455,8 +7267,271 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
   }
 
   /** Coordinator-only adapter for the Huawei one-table cloudSync API. */
-  private executeSyncTable(table: string, direction: CloudSyncDirection, label: string): Promise<boolean> {
-    return this.syncTableAsync(table, direction, label);
+  private async executeSyncTable(
+    table: string, direction: CloudSyncDirection, label: string,
+    resolvingEmptySnapshot: boolean = false
+  ): Promise<boolean> {
+    this.lastTableSyncDiagnosticsTable = table;
+    this.lastTableSyncProgressCode = -1;
+    this.lastTableSyncBusinessErrorCode = 0;
+    this.lastSyncCryptoConflictDeferredTables.delete(table);
+    if (!resolvingEmptySnapshot && this.emptySnapshotReceiptBlocks(table)) {
+      this.lastSyncFailureKind = 'empty_snapshot_finalize';
+      return false;
+    }
+    const cryptoTable: boolean = table === 'cryptoparams' || cloudTableDependsOnCryptoParams(table);
+    if (this.readLocalMetadata(CRYPTO_CONTRACT_GUARD_KEY) !== '') {
+      // An exact decision cannot settle or transfer its crypto dependency.
+      const unresolved: boolean = this.indeterminateCloudSyncOperation !== null;
+      const restored: boolean = !resolvingEmptySnapshot && !unresolved && await this.settleCryptoContractGuard();
+      if (!restored && cryptoTable) {
+        this.lastSyncFailureKind = unresolved ? 'indeterminate' : 'unsafe_payload';
+        this.lastError = label + ' ' + table + ': local crypto parameters are not settled';
+        return false;
+      }
+    }
+    if (this.cryptoContractConflictHolds(table)) {
+      return this.holdForCryptoContractConflict(table, label);
+    }
+    if (direction === 'nativeFirst' && this.cryptoContractAdoptPending().indexOf(table) >= 0) {
+      this.lastSyncFailureKind = 'crypto_waiting';
+      this.lastError = label + ' ' + table + ': waiting for the cloud rows of the adopted password';
+      return false;
+    }
+    if (SYNC_MERGE_TABLES.indexOf(table) >= 0 && !resolvingEmptySnapshot &&
+      this.readLocalMetadata(SYNC_MERGE_PENDING_PREFIX + table) !== '') {
+      // A merge was interrupted after saving this device's changes: finish it before anything else moves.
+      await this.finishPendingSyncMerge(table);
+    }
+    let ok: boolean =
+      table === 'cryptoparams' && direction === 'cloudFirst' && this.currentCryptoContract().configured
+        ? await this.pullCryptoParamsGuarded(label)
+        : await this.syncTableAsync(table, direction, label, resolvingEmptySnapshot);
+    if (ok && direction === 'cloudFirst') { this.noteCryptoContractAdoptPulled(table); }
+    if (!ok && direction === 'nativeFirst' && this.lastSyncFailureKind === 'version_conflict' &&
+      SYNC_MERGE_TABLES.indexOf(table) >= 0 && !resolvingEmptySnapshot) {
+      const outcome: SyncMergeOutcome = await this.mergeAfterVersionConflict(table);
+      hilog.info(0x0001, 'CloudSync', 'version conflict merge table=' + table + ' outcome=' + outcome);
+      if (outcome === 'merged') {
+        ok = await this.syncTableAsync(table, 'nativeFirst', label);
+      } else {
+        // Same-field changes wait for the user; without a base the table is blocked as before.
+        this.lastSyncFailureKind = 'version_conflict';
+      }
+    }
+    return ok;
+  }
+
+  private syncMergeConflictsKey(table: string): string {
+    return SYNC_MERGE_CONFLICTS_PREFIX + table;
+  }
+
+  /** Same-field changes waiting for the user's choice after a merge (DAT-06). */
+  syncMergeConflicts(table: string): SyncMergeConflict[] {
+    return SYNC_MERGE_TABLES.indexOf(table) < 0 ? [] :
+      parseSyncConflicts(this.readLocalMetadata(this.syncMergeConflictsKey(table)));
+  }
+
+  /** The agreed state after a successful transfer: digests only, never values. Unresolved choices are settled by it. */
+  private recordSyncMergeBase(table: string): void {
+    if (SYNC_MERGE_TABLES.indexOf(table) < 0 || this.store === null) { return; }
+    try {
+      const base: SyncMergeBase = syncMergeBaseFromRows(this.exportTableRows(table), 'id',
+        SYNC_MERGE_IGNORED_COLUMNS, syncFieldDigest, SYNC_MERGE_JSON_COLUMNS);
+      const key: string = SYNC_MERGE_BASE_PREFIX + table;
+      const value: string = JSON.stringify(base);
+      if (!this.writeLocalMetadata(key, value) || !this.localMetadataValueMatches(key, value)) {
+        // An unreadable base only means the next conflict blocks the table as it used to.
+        this.writeLocalMetadata(key, '');
+      }
+    } catch (_error) {
+      this.writeLocalMetadata(SYNC_MERGE_BASE_PREFIX + table, '');
+    }
+  }
+
+  /**
+   * DAT-06: a push refused with a version conflict. This device's changes (rows that differ from the base, and
+   * which rows it still has) are saved durably with the base first; then the cloud's rows are pulled and the
+   * three are merged in memory: a field changed on one side only is taken from that side, a field changed on
+   * both is a conflict for the user. The merged rows and the conflicts commit in one transaction with the
+   * pending record cleared. Any failure keeps the pending record, so the next sync of the table finishes it.
+   */
+  private async mergeAfterVersionConflict(table: string): Promise<SyncMergeOutcome> {
+    if (SYNC_MERGE_TABLES.indexOf(table) < 0 || this.store === null) { return 'unsupported'; }
+    const base: SyncMergeBase | null = parseSyncMergeBase(this.readLocalMetadata(SYNC_MERGE_BASE_PREFIX + table));
+    if (base === null) { return 'no_base'; }
+    const pendingKey: string = SYNC_MERGE_PENDING_PREFIX + table;
+    if (this.readLocalMetadata(pendingKey) === '') {
+      let pending: SyncMergePending;
+      try {
+        const local: Array<Record<string, string>> = this.exportTableRows(table);
+        const current: SyncMergeBase = syncMergeBaseFromRows(local, 'id', SYNC_MERGE_IGNORED_COLUMNS,
+          syncFieldDigest, SYNC_MERGE_JSON_COLUMNS);
+        pending = {
+          version: 1, base: base,
+          localIds: local.map((row: Record<string, string>): string => row['id'] || ''),
+          dirtyRows: local.filter((row: Record<string, string>): boolean =>
+            JSON.stringify(current.rows[row['id'] || ''] ?? {}) !== JSON.stringify(base.rows[row['id'] || ''] ?? null))
+        };
+      } catch (_error) {
+        return 'storage';
+      }
+      const text: string = JSON.stringify(pending);
+      if (!this.writeLocalMetadata(pendingKey, text) || !this.localMetadataValueMatches(pendingKey, text)) {
+        this.writeLocalMetadata(pendingKey, '');
+        return 'storage';
+      }
+    }
+    if (!(await this.syncTableAsync(table, 'cloudFirst', 'cloudEvent'))) { return 'pull_failed'; }
+    return await this.finishPendingSyncMerge(table);
+  }
+
+  private async finishPendingSyncMerge(table: string): Promise<SyncMergeOutcome> {
+    const pendingKey: string = SYNC_MERGE_PENDING_PREFIX + table;
+    const store: relationalStore.RdbStore | null = this.store;
+    if (store === null) { return 'storage'; }
+    let pending: SyncMergePending;
+    try {
+      pending = JSON.parse(this.readLocalMetadata(pendingKey)) as SyncMergePending;
+      if (pending === null || pending.version !== 1 || parseSyncMergeBase(JSON.stringify(pending.base)) === null ||
+        !Array.isArray(pending.localIds) || !Array.isArray(pending.dirtyRows)) {
+        throw new Error('pending merge unreadable');
+      }
+    } catch (_error) {
+      // Nothing usable was saved: the table falls back to the old block, its rows are untouched.
+      this.writeLocalMetadata(pendingKey, '');
+      return 'storage';
+    }
+    let plan: SyncTableMerge;
+    try {
+      const remote: Array<Record<string, string>> = this.exportTableRows(table);
+      const remoteById: Map<string, Record<string, string>> = new Map<string, Record<string, string>>();
+      remote.forEach((row: Record<string, string>): void => { remoteById.set(row['id'] || '', row); });
+      const dirtyById: Map<string, Record<string, string>> = new Map<string, Record<string, string>>();
+      pending.dirtyRows.forEach((row: Record<string, string>): void => { dirtyById.set(row['id'] || '', row); });
+      // A row this device did not change equals the base, so the cloud's version of it is the merge result.
+      const local: Array<Record<string, string>> = [];
+      pending.localIds.forEach((id: string): void => {
+        const row: Record<string, string> | undefined = dirtyById.get(id) ?? remoteById.get(id);
+        if (row !== undefined) { local.push(row); }
+      });
+      plan = threeWayMergeTable(pending.base, local, remote, remote, 'id', SYNC_MERGE_IGNORED_COLUMNS,
+        syncFieldDigest, SYNC_MERGE_JSON_COLUMNS);
+    } catch (_error) {
+      return 'storage';
+    }
+    const owner: string = this.currentOwnerScopeId();
+    const previousConflicts: SyncMergeConflict[] = this.syncMergeConflicts(table);
+    const conflictKeys: Set<string> = new Set<string>(plan.conflicts.map((c: SyncMergeConflict): string => syncConflictKey(c)));
+    const conflicts: SyncMergeConflict[] = plan.conflicts.concat(previousConflicts.filter(
+      (c: SyncMergeConflict): boolean => !conflictKeys.has(syncConflictKey(c))));
+    try {
+      store.beginTransaction();
+      for (let i = 0; i < plan.upserts.length; i++) {
+        if (!this.writeSyncMergeRowInTransaction(store, table, plan.upserts[i], owner)) {
+          throw new Error('sync merge row write failed');
+        }
+      }
+      for (let i = 0; i < plan.deletes.length; i++) {
+        const predicates = new relationalStore.RdbPredicates(table);
+        predicates.equalTo('id', plan.deletes[i]);
+        predicates.equalTo('userid', owner);
+        if (!rdbSingleRowAffected(store.deleteSync(predicates)) ||
+          !this.recordLocalMutation(table, plan.deletes[i], 'sync_merge_delete')) {
+          throw new Error('sync merge delete failed');
+        }
+      }
+      const conflictText: string = conflicts.length === 0 ? '' : serializeSyncConflicts(conflicts);
+      if (!this.writeLocalMetadata(this.syncMergeConflictsKey(table), conflictText) ||
+        !this.writeLocalMetadata(pendingKey, '')) {
+        throw new Error('sync merge metadata write failed');
+      }
+      this.commitTrackedTransaction();
+    } catch (err) {
+      try { this.rollbackTrackedTransaction(); } catch (_rollback) {}
+      hilog.error(0x0001, 'CloudSync', 'sync merge rolled back table=' + table + ' err=' + safeError(err));
+      return 'storage';
+    }
+    if (plan.upserts.length > 0 || plan.deletes.length > 0) {
+      this.notifyDataSnapshotChanged();
+    }
+    return conflicts.length > 0 ? 'conflicts' : 'merged';
+  }
+
+  /** Caller owns the transaction. Writes one merged row as text (column affinity converts), journaled for upload. */
+  private writeSyncMergeRowInTransaction(store: relationalStore.RdbStore, table: string,
+    row: Record<string, string>, owner: string): boolean {
+    const id: string = row['id'] || '';
+    if (id === '' || (row['userid'] || owner) !== owner) { return false; }
+    const columns: string[] = localBackupColumnsForTable(table);
+    const bucket: relationalStore.ValuesBucket = {};
+    const keys: string[] = Object.keys(row);
+    for (let k = 0; k < keys.length; k++) {
+      if (columns.indexOf(keys[k]) < 0) { return false; }
+      bucket[keys[k]] = row[keys[k]];
+    }
+    bucket['userid'] = owner;
+    const predicates = new relationalStore.RdbPredicates(table);
+    predicates.equalTo('id', id);
+    predicates.equalTo('userid', owner);
+    const updated: number = store.updateSync(bucket, predicates);
+    if (updated === 0) {
+      if (!rdbInsertSucceeded(store.insertSync(table, bucket, relationalStore.ConflictResolution.ON_CONFLICT_ABORT))) {
+        return false;
+      }
+    } else if (!rdbSingleRowAffected(updated)) {
+      return false;
+    }
+    return this.recordLocalMutation(table, id, 'sync_merge');
+  }
+
+  /**
+   * The user's choice for one conflict: the row is rewritten (or deleted for a row-level choice) and journaled
+   * in one transaction with the remaining conflicts. Returns the conflicts still open, or -1 on failure (nothing
+   * changed). At 0 the caller releases the table's block and uploads.
+   */
+  resolveSyncMergeConflict(table: string, conflict: SyncMergeConflict, choice: SyncConflictChoice): number {
+    const store: relationalStore.RdbStore | null = this.store;
+    if (store === null || SYNC_MERGE_TABLES.indexOf(table) < 0) { return -1; }
+    const open: SyncMergeConflict[] = this.syncMergeConflicts(table);
+    const key: string = syncConflictKey(conflict);
+    const match: SyncMergeConflict | undefined = open.find((c: SyncMergeConflict): boolean => syncConflictKey(c) === key);
+    if (match === undefined) { return -1; }
+    const owner: string = this.currentOwnerScopeId();
+    try {
+      const current: Record<string, string> | undefined = this.exportTableRows(table)
+        .find((row: Record<string, string>): boolean => row['id'] === match.recordId);
+      const next: Record<string, string> | null =
+        applySyncConflictChoice(current ?? null, match, choice, SYNC_MERGE_JSON_COLUMNS);
+      const remaining: SyncMergeConflict[] = open.filter((c: SyncMergeConflict): boolean => syncConflictKey(c) !== key);
+      store.beginTransaction();
+      try {
+        if (next === null && current !== undefined) {
+          const predicates = new relationalStore.RdbPredicates(table);
+          predicates.equalTo('id', match.recordId);
+          predicates.equalTo('userid', owner);
+          if (!rdbSingleRowAffected(store.deleteSync(predicates)) ||
+            !this.recordLocalMutation(table, match.recordId, 'sync_merge_delete')) {
+            throw new Error('sync conflict delete failed');
+          }
+        } else if (next !== null && !this.writeSyncMergeRowInTransaction(store, table, next, owner)) {
+          throw new Error('sync conflict write failed');
+        }
+        if (!this.writeLocalMetadata(this.syncMergeConflictsKey(table),
+          remaining.length === 0 ? '' : serializeSyncConflicts(remaining))) {
+          throw new Error('sync conflict metadata write failed');
+        }
+        this.commitTrackedTransaction();
+      } catch (err) {
+        try { this.rollbackTrackedTransaction(); } catch (_rollback) {}
+        throw new Error(safeError(err));
+      }
+      this.notifyDataSnapshotChanged();
+      return remaining.length;
+    } catch (err) {
+      hilog.error(0x0001, 'CloudSync', 'sync conflict choice failed table=' + table + ' err=' + safeError(err));
+      return -1;
+    }
   }
 
   private markCloudSyncIndeterminate(
@@ -5465,7 +7540,8 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
     capturedLease: AccountSessionLease,
     table: string,
     direction: CloudSyncDirection,
-    label: string
+    label: string,
+    scopedEmptySnapshot: boolean = false
   ): boolean {
     if (this.store !== capturedStore || !this.isLeaseCurrent(capturedLease)) {
       return false;
@@ -5484,8 +7560,9 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
       direction,
       label,
       lease: cloneAccountSessionLease(capturedLease),
+      scopedEmptySnapshot,
       terminalObserved: false,
-      terminalSucceeded: false
+      terminalOutcome: 'unknown'
     };
     this.cloudDownloadActive = this.cloudDownloadActive ||
       direction === 'cloudFirst';
@@ -5520,7 +7597,7 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
     operationId: number,
     capturedStore: relationalStore.RdbStore,
     capturedLease: AccountSessionLease,
-    terminalSucceeded: boolean
+    terminalOutcome: EmptySnapshotTerminalOutcome
   ): void {
     if (!this.indeterminateCloudSyncMatches(
       operationId, capturedStore, capturedLease)) {
@@ -5530,7 +7607,7 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
       this.indeterminateCloudSyncOperation;
     if (pending === null) { return; }
     pending.terminalObserved = true;
-    pending.terminalSucceeded = terminalSucceeded;
+    pending.terminalOutcome = terminalOutcome;
     setTimeout((): void => {
       this.trySettlePendingIndeterminate();
     }, 0);
@@ -5543,9 +7620,27 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
       !this.isLeaseCurrent(pending.lease)) {
       return;
     }
+    if (pending.scopedEmptySnapshot) {
+      try {
+        const receipt: EmptySnapshotReceipt | null = this.readEmptySnapshotReceipt(pending.table, pending.lease);
+        if (receipt !== null && receipt.phase === 'started' && receipt.direction === pending.direction) {
+          if (pending.direction === 'cloudFirst') {
+            if (this.recordEmptySnapshotRollbackGuard(pending.lease, receipt)) {
+              this.rollbackEmptySnapshotDownload(pending.lease, receipt);
+            }
+          } else {
+            this.recordEmptySnapshotTerminal(pending.lease, receipt, pending.terminalOutcome);
+          }
+        }
+      } catch (_error) {
+        // The matching native attempt has stopped. Preserve its durable
+        // per-table barrier even when its receipt cannot be read now.
+        hilog.warn(0x0001, 'CloudSync', 'E_EMPTY_SNAPSHOT_TERMINAL_SETTLEMENT_DEFERRED');
+      }
+    }
     const coordinator: CloudSyncCoordinator =
       CloudSyncCoordinator.getInstance();
-    if (!coordinator.recoverIndeterminateTransfer(pending.lease)) {
+    if (!coordinator.recoverIndeterminateTransfer(pending.lease) && !pending.scopedEmptySnapshot) {
       return;
     }
     this.indeterminateCloudSyncOperation = null;
@@ -5553,11 +7648,12 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
     this.lastCloudFirstCompletedAtMs = Date.now();
     this.moonlightCloudApplyLease = null;
     this.moonlightRestoreActivationLease = null;
+    this.cryptoLifecycle.settleDeferredGateReopen(pending.lease);
     hilog.warn(0x0001, 'CloudSync',
       '已接收匹配的迟到终态并解除物理库隔离 operation=' +
       pending.operationId.toString() + ' table=' + pending.table +
-      ' terminalSuccess=' + pending.terminalSucceeded.toString());
-    if (pending.direction === 'cloudFirst' || pending.terminalSucceeded) {
+      ' terminalOutcome=' + pending.terminalOutcome);
+    if (!pending.scopedEmptySnapshot && (pending.direction === 'cloudFirst' || pending.terminalOutcome === 'acknowledged')) {
       setTimeout((): void => {
         if (!this.isLeaseCurrent(pending.lease)) { return; }
         coordinator.requestCloudEventPull()
@@ -5576,7 +7672,7 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
     }
   }
 
-  private notifyCloudDataApplied(tables: string[]): void {
+  private notifyCloudDataApplied(tables: string[], source?: CloudSyncSource): void {
     this.suppressCryptoStateSnapshot = true;
     let resetClearPending: boolean = false;
     try {
@@ -5598,7 +7694,37 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
     }
     // A reset clears data asynchronously. Its completion publishes the first
     // valid empty snapshot; publishing here would expose stale rows first.
-    if (!resetClearPending) { this.notifyDataSnapshotChanged(); }
+    if (!resetClearPending) {
+      this.notifyDataSnapshotChanged(source === 'manualDownload' ? 'manual_download' : 'cloud_event');
+    }
+  }
+
+  /**
+   * A synced theme takes effect whole: 跟随系统 shows the system's mode, a manual theme also sets the app's colour
+   * mode. Writing the synced `currentTheme` alone left the app's colours in one mode and the system's in the other.
+   */
+  private applySyncedTheme(syncedFollow: CloudUserSettingValue | undefined,
+    syncedTheme: CloudUserSettingValue | undefined): void {
+    const follow: boolean = typeof syncedFollow === 'boolean' ? syncedFollow :
+      (AppStorage.get<boolean>('followSystem') ?? true);
+    let dark: boolean;
+    if (follow) {
+      dark = AppStorage.get<number>('systemColorMode') === ConfigurationConstant.ColorMode.COLOR_MODE_DARK;
+    } else if (syncedTheme === 'dark' || syncedTheme === 'light') {
+      dark = syncedTheme === 'dark';
+    } else {
+      dark = AppStorage.get<string>('currentTheme') === 'dark';
+    }
+    AppStorage.setOrCreate<boolean>('followSystem', follow);
+    AppStorage.setOrCreate<string>('currentTheme', dark ? 'dark' : 'light');
+    try {
+      if (!this.appContext) { return; }
+      AppColorModeGate.apply(this.appContext.getApplicationContext(), follow ?
+        ConfigurationConstant.ColorMode.COLOR_MODE_NOT_SET :
+        (dark ? ConfigurationConstant.ColorMode.COLOR_MODE_DARK : ConfigurationConstant.ColorMode.COLOR_MODE_LIGHT));
+    } catch (_e) {
+      hilog.warn(0x0001, 'CloudSync', 'E_SYNCED_THEME_APPLY_FAILED');
+    }
   }
 
   private applyCloudUserSettingsToRuntime(): void {
@@ -5628,11 +7754,14 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
         : currentSshAppearance;
       for (let i = 0; i < keys.length; i++) {
         const key: string = keys[i];
-        if (!cloudUserSettingIsSyncable(key)) { continue; }
+        if (!cloudUserSettingIsRuntimePreference(key)) { continue; }
         if (isSshTerminalAppearanceKey(key)) { continue; }
         prefs.putSync(key, settings[key]);
+        // The theme pair is applied below as one decision, together with the app's colour mode.
+        if (key === 'currentTheme' || key === 'followSystem') { continue; }
         AppStorage.setOrCreate(key, settings[key]);
       }
+      this.applySyncedTheme(settings['followSystem'], settings['currentTheme']);
       if (hasSshSettings) {
         prefs.putSync(SSH_TERMINAL_FOREGROUND_COLOR_KEY, nextSshAppearance.foregroundColor);
         prefs.putSync(SSH_TERMINAL_FONT_SIZE_KEY, nextSshAppearance.fontSize);
@@ -5654,48 +7783,155 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
     }
   }
 
+  /**
+   * Remove active plain-v1 VNC secrets from the distributed cloud table. Plain storage is device-local consent and
+   * must never sit in the cloud (builds from August 2026 could mirror it there). The physical cloud row is deleted
+   * (the sync engine then deletes the cloud copy); the device-local row is kept, and on a device without data
+   * encryption a missing local copy is restored from the cloud row first so this device keeps its password.
+   */
+  private purgePlainVncSecretsFromCloudTable(): number {
+    if (!this.store) { return 0; }
+    const purge: VncRecord[] = [];
+    let rows: relationalStore.ResultSet | null = null;
+    try {
+      const predicates = new relationalStore.RdbPredicates(VNC_CLOUD_TABLE);
+      this.addCurrentOwnerPredicate(predicates);
+      rows = this.store.querySync(predicates);
+      const deletedIndex: number = rows.getColumnIndex(relationalStore.Field.DELETED_FLAG_FIELD);
+      while (rows.goToNextRow()) {
+        if (this.rowIsCloudDeleted(rows, deletedIndex)) { continue; }
+        const record: VncRecord = this.vncRecordFromResult(rows);
+        if (record.recordType === 'secret' && record.deletedAt <= 0 &&
+          !vncRecordHasActiveEncryptedCiphertext(record) &&
+          (record.envelopeVersion === VNC_PLAIN_SECRET_ENVELOPE_VERSION ||
+            vncSecretStorageModeFromPayload(record.payload) === 'plain_explicit_v1')) {
+          purge.push(record);
+        }
+      }
+    } catch (err) {
+      hilog.error(0x0001, 'CloudSync', 'VNC plain secret scan failed: ' + safeError(err));
+      return 0;
+    } finally {
+      if (rows !== null) { rows.close(); }
+    }
+    if (purge.length === 0) { return 0; }
+    const keepLocalCopy: boolean = !DataCrypto.getInstance().isSetupComplete();
+    const existingLocalIds: Set<string> = new Set<string>();
+    if (keepLocalCopy) {
+      for (let i = 0; i < purge.length; i++) {
+        if (this.vncLocalRecordExists(purge[i].id)) {
+          existingLocalIds.add(purge[i].id);
+        }
+      }
+    }
+    let purged: number = 0;
+    try {
+      this.store.beginTransaction();
+      for (let i = 0; i < purge.length; i++) {
+        const record: VncRecord = purge[i];
+        if (keepLocalCopy && !existingLocalIds.has(record.id)) {
+          if (!this.upsertVncRecordInternal(record, true)) {
+            throw new Error('VNC local copy before purge failed');
+          }
+          existingLocalIds.add(record.id);
+        }
+        const target = new relationalStore.RdbPredicates(VNC_CLOUD_TABLE);
+        target.equalTo('id', record.id);
+        this.addCurrentOwnerPredicate(target);
+        const deleted: number = this.store.deleteSync(target);
+        if (deleted > 0) {
+          if (!this.recordLocalMutation(VNC_CLOUD_TABLE, record.id, 'delete')) {
+            throw new Error('VNC plain secret purge journal failed');
+          }
+          purged += deleted;
+        }
+      }
+      this.commitTrackedTransaction();
+    } catch (err) {
+      try { this.rollbackTrackedTransaction(); } catch (_rollbackError) {}
+      hilog.error(0x0001, 'CloudSync', 'VNC plain secret purge failed: ' + safeError(err));
+      return 0;
+    }
+    hilog.warn(0x0001, 'CloudSync', 'VNC plain secrets purged from cloud table count=' + purged.toString() +
+      ' localCopyKept=' + (keepLocalCopy ? '1' : '0'));
+    if (purged > 0) {
+      CloudSyncCoordinator.getInstance().requestAutomaticPush(VNC_CLOUD_TABLE)
+        .then((_result: CloudSyncOperationResult): void => {}, (): void => {});
+    }
+    return purged;
+  }
+
+  private vncLocalRecordExists(id: string): boolean {
+    if (!this.store) { return false; }
+    let rows: relationalStore.ResultSet | null = null;
+    try {
+      const predicates = new relationalStore.RdbPredicates(VNC_LOCAL_TABLE);
+      predicates.equalTo('id', id);
+      this.addCurrentOwnerPredicate(predicates);
+      rows = this.store.querySync(predicates);
+      return rows.rowCount > 0;
+    } finally {
+      if (rows !== null) { rows.close(); }
+    }
+  }
+
   private vncCloudRowsAreUploadSafe(): boolean {
     if (!this.store) { return false; }
+    let rows: relationalStore.ResultSet | null = null;
     try {
       const privateOwners: Set<string> = vncPrivateOwnerKeys(
         this.loadVncRecordsFromTable(
           VNC_LOCAL_TABLE, true, this.currentOwnerScopeId(), false));
+      const epochState: CloudMetadataReadResult =
+        this.readCryptoParamStateForCurrentStore(VNC_RESET_EPOCH_KEY);
+      if (epochState.state === 'error') { return false; }
+      const currentEpoch: number = this.readVncResetEpoch();
       const predicates =
         new relationalStore.RdbPredicates(VNC_CLOUD_TABLE);
       this.addCurrentOwnerPredicate(predicates);
-      const rows: relationalStore.ResultSet =
-        this.store.querySync(predicates);
+      rows = this.store.querySync(predicates);
       const deletedIndex: number = rows.getColumnIndex(
         relationalStore.Field.DELETED_FLAG_FIELD);
-      const currentEpoch: number = this.readVncResetEpoch();
       while (rows.goToNextRow()) {
-        if (deletedIndex >= 0 && rows.getLong(deletedIndex) === 1) {
+        if (this.rowIsCloudDeleted(rows, deletedIndex)) {
           continue;
         }
         const record: VncRecord = this.vncRecordFromResult(rows);
-        if (!vncRecordIsValid(record) ||
-          record.resetEpoch !== currentEpoch ||
-          vncRecordContainsDevicePrivateEndpoint(record) ||
-          vncRecordIsBoundToPrivateOwner(record, privateOwners) ||
-          (record.recordType === 'secret' &&
-            record.deletedAt <= 0 &&
-            !vncRecordHasActiveEncryptedCiphertext(record))) {
-          rows.close();
+        // Diagnostic only: which rule a row broke, never its address or secret.
+        const reason: string = !vncRecordIsValid(record) ? 'invalid_record' :
+          record.resetEpoch !== currentEpoch ? 'reset_epoch' :
+          vncRecordContainsDevicePrivateEndpoint(record) ? 'device_private_endpoint' :
+          vncRecordIsBoundToPrivateOwner(record, privateOwners) ? 'private_owner' :
+          (record.recordType === 'secret' && record.deletedAt <= 0 &&
+            !vncRecordHasActiveEncryptedCiphertext(record)) ? 'secret_without_ciphertext' : '';
+        if (reason !== '') {
+          hilog.warn(0x0001, 'CloudSync', 'VNC cloud row rejected reason=' + reason +
+            ' type=' + record.recordType + ' idHash=' + hashForLog(record.id) +
+            ' epoch=' + record.resetEpoch.toString() + '/' + currentEpoch.toString() +
+            ' deleted=' + (record.deletedAt > 0 ? '1' : '0') +
+            ' secretKind=' + record.secretKind + ' owner=' + record.ownerType +
+            ' ct=' + (record.ciphertext.trim() === '' ? 'empty' : 'len' + record.ciphertext.length.toString()) +
+            ' meta=' + record.envelopeVersion.toString() + '/' + record.cryptoVersion.toString() + '/' +
+            record.keyVersion.toString() + '/' + record.aadVersion.toString() +
+            ' crypto=' + (DataCrypto.getInstance().isSetupComplete() ? 'setup' : 'off') +
+            ' updatedAt=' + record.updatedAt.toString());
           return false;
         }
       }
-      rows.close();
       return true;
     } catch (err) {
       hilog.error(0x0001, 'CloudSync',
         'VNC native-first safety scan failed: ' + safeError(err));
       return false;
+    } finally {
+      if (rows !== null) { rows.close(); }
     }
   }
 
   private nativeFirstTableIsSafe(table: string): boolean {
     if (!this.store) { return false; }
     if (table === VNC_CLOUD_TABLE) {
+      this.purgePlainVncSecretsFromCloudTable();
       return this.vncCloudRowsAreUploadSafe();
     }
     try {
@@ -5782,6 +8018,962 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
       this, (value: string): boolean => crypto.isEncrypted(value));
   }
 
+  /**
+   * A secret in the clear on an encrypted account has two honest outcomes: with
+   * the key, encrypt it here and let the normal push repair the cloud; without
+   * it, wait. Anything else about the rows, or a download replacing local
+   * ciphertext with plaintext, stays unsafe.
+   */
+  private settlePlaintextSecrets(
+    table: string,
+    beforeRows: Array<Record<string, string>>
+  ): CloudSyncFailureKind {
+    try {
+      const crypto: DataCrypto = DataCrypto.getInstance();
+      const probe: (value: string) => boolean =
+        (value: string): boolean => crypto.isEncrypted(value);
+      const rows: Array<Record<string, string>> = this.exportTableRows(table);
+      if (!crypto.isSetupComplete() ||
+        !cloudRowsFailOnlyOnPlaintextSecrets(table, rows, probe) ||
+        cloudDownloadDowngradesSecrets(table, beforeRows, rows, probe)) {
+        return 'unsafe_payload';
+      }
+      if (!crypto.isReady()) { return 'crypto_waiting'; }
+      const changed: number = this.encryptPlaintextSecretsInCloudTable(crypto, table);
+      if (!cloudTableRowsAreDownloadCompatible(table, this.exportTableRows(table), true, probe)) {
+        return 'unsafe_payload';
+      }
+      if (changed > 0) {
+        const capturedLease: AccountSessionLease | null =
+          this.currentLease === null ? null : cloneAccountSessionLease(this.currentLease);
+        setTimeout((): void => {
+          if (capturedLease !== null && this.isLeaseCurrent(capturedLease)) {
+            CloudSyncCoordinator.getInstance().requestAutomaticPush(table)
+              .then((_result: CloudSyncOperationResult): void => {}, (): void => {});
+          }
+        }, 0);
+      }
+      return 'none';
+    } catch (err) {
+      hilog.error(0x0001, 'CloudSync', 'plaintext secret repair failed table=' + table +
+        ' err=' + safeError(err));
+      return 'unsafe_payload';
+    }
+  }
+
+  private encryptPlaintextSecretsInCloudTable(crypto: DataCrypto, table: string): number {
+    if (!this.store) { throw new Error('crypto repair store unavailable'); }
+    const changedTables: string[] = [];
+    this.store.beginTransaction();
+    try {
+      let count: number = 0;
+      if (table === 'remotehosts') {
+        count += this.migrateLegacyHostPasswordToScopedV3(crypto, changedTables);
+        count += this.migrateScalarTableToScopedV3(crypto, table,
+          ['passward', 'sshkeydata', 'sshkeypassphrase'], changedTables);
+      } else if (table === 'rustdeskrelays') {
+        count += this.migrateScalarTableToScopedV3(crypto, table, ['apipassword', 'key'], changedTables);
+        count += this.migrateRelayAccountsToScopedV3(crypto, changedTables);
+      } else if (table === 'rdpcredentials') {
+        count += this.migrateScalarTableToScopedV3(crypto, table, ['password'], changedTables);
+      } else if (table === 'sshkeys') {
+        count += this.migrateScalarTableToScopedV3(crypto, table, ['privatekey'], changedTables);
+      } else if (table === 'totpentries') {
+        count += this.migrateScalarTableToScopedV3(crypto, table, ['secret'], changedTables);
+      }
+      this.commitTrackedTransaction();
+      return count;
+    } catch (err) {
+      this.rollbackTrackedTransaction();
+      throw new Error(safeError(err));
+    }
+  }
+
+  private cryptoContractConflictHolds(table: string): boolean {
+    return (table === 'cryptoparams' || cloudTableDependsOnCryptoParams(table)) &&
+      this.cryptoContractInConflict();
+  }
+
+  /**
+   * Automatic work simply does not touch these tables during a conflict, so the
+   * rest of the account keeps syncing. Resolving the conflict pushes and pulls
+   * all of them. Something the user asked for gets an honest failure instead.
+   */
+  private holdForCryptoContractConflict(table: string, label: string): boolean {
+    if (cryptoConflictHoldIsQuiet(label)) {
+      this.lastSyncCryptoConflictDeferredTables.add(table);
+      this.lastSyncFailureKind = 'none';
+      this.lastTableSyncProgressCode = -1;
+      this.lastTableSyncBusinessErrorCode = 0;
+      return true;
+    }
+    this.lastSyncFailureKind = 'crypto_waiting';
+    this.lastError = label + ' ' + table + ': waiting for the crypto parameter conflict to be resolved';
+    hilog.warn(0x0001, 'CloudSync', this.lastError);
+    return false;
+  }
+
+  /**
+   * The platform writes downloaded parameters straight into the table, so the
+   * local ones are saved durably first: a crash or a failed sync at any point
+   * still finds them, and data sealed with them stays openable.
+   */
+  private async pullCryptoParamsGuarded(label: string): Promise<boolean> {
+    let saved: boolean = false;
+    try {
+      const rows: Array<Record<string, string>> = this.exportTableRows('cryptoparams', true);
+      saved = rows.length > 0 && this.writeLocalMetadata(CRYPTO_CONTRACT_GUARD_KEY, JSON.stringify(rows));
+    } catch (err) {
+      hilog.error(0x0001, 'CloudSync', 'crypto parameter guard failed err=' + safeError(err));
+    }
+    if (!saved) {
+      this.lastSyncFailureKind = 'unknown';
+      this.lastError = label + ' cryptoparams: local parameters could not be saved before the pull';
+      return false;
+    }
+    const ok: boolean = await this.syncTableAsync('cryptoparams', 'cloudFirst', label);
+    const failure: CloudSyncFailureKind = this.lastSyncFailureKind;
+    // The platform may still deliver rows after an indeterminate result; the guard stays until it settles.
+    if (!ok && failure === 'indeterminate') { return false; }
+    if (!(await this.settleCryptoContractGuard())) {
+      this.lastSyncFailureKind = 'unsafe_payload';
+      this.lastTableSyncProgressCode = -1;
+      this.lastTableSyncBusinessErrorCode = 0;
+      this.lastError = label + ' cryptoparams: local crypto parameters could not be restored';
+      return false;
+    }
+    if (this.cryptoContractInConflict()) {
+      return this.holdForCryptoContractConflict('cryptoparams', label);
+    }
+    this.lastSyncFailureKind = failure;
+    return ok;
+  }
+
+  /** False only when the local parameters are still displaced; the guard then stays for the next try. */
+  private async settleCryptoContractGuard(): Promise<boolean> {
+    const saved: string = this.readLocalMetadata(CRYPTO_CONTRACT_GUARD_KEY);
+    if (saved === '') { return true; }
+    try {
+      const local: Array<Record<string, string>> = JSON.parse(saved) as Array<Record<string, string>>;
+      const current: Array<Record<string, string>> = this.exportTableRows('cryptoparams', true);
+      if (cloudCryptoContractDecision(backupCryptoContractFromRows(local),
+        backupCryptoContractFromRows(current)) !== 'conflict') {
+        this.writeLocalMetadata(CRYPTO_CONTRACT_GUARD_KEY, '');
+        return true;
+      }
+      // Set before the restore so nothing uploads in between, whatever the metadata write does.
+      this.cryptoContractConflictUnsaved = true;
+      if (this.writeLocalMetadata(CRYPTO_CONTRACT_CONFLICT_KEY, JSON.stringify(current))) {
+        this.cryptoContractConflictUnsaved = false;
+      }
+      recordCryptoLifecycle('failed', this.cryptoLifecycle.phase(), 0, CRYPTO_REASON_CONTRACT_CONFLICT);
+      if (!(await this.restoreProtectedTableRows('cryptoparams', local))) { return false; }
+      this.writeLocalMetadata(CRYPTO_CONTRACT_GUARD_KEY, '');
+      if (this.initialized) { this.notifyDataSnapshotChanged(); }
+      return true;
+    } catch (err) {
+      hilog.error(0x0001, 'CloudSync', 'crypto parameter guard settle failed err=' + safeError(err));
+      return false;
+    }
+  }
+
+  unreadableSecretFieldCount(): number {
+    return this.unreadableSecretFields.size;
+  }
+
+  /** Why the last enable, disable or reset failed, for its message. */
+  lastCryptoFailureReason(): number {
+    return this.cryptoLifecycle.lastFailureReason();
+  }
+
+  /** Whether the cloud holds different parameters than the ones this device keeps. */
+  cryptoContractInConflict(): boolean {
+    return this.cryptoContractConflictUnsaved ||
+      this.readLocalMetadata(CRYPTO_CONTRACT_CONFLICT_KEY) !== '';
+  }
+
+  resyncCloudAfterCryptoContractChange(pushFirst: boolean): void {
+    CloudSyncCoordinator.getInstance().resyncAfterCryptoContractChange(pushFirst);
+  }
+
+  /** The withheld cloud parameters; null when the cloud has none to join. */
+  cryptoContractConflictParams(): Record<string, string> | null {
+    return cryptoContractParamsFromRows(this.withheldCryptoContractRows());
+  }
+
+  private withheldCryptoContractRows(): Array<Record<string, string>> {
+    const saved: string = this.readLocalMetadata(CRYPTO_CONTRACT_CONFLICT_KEY);
+    if (saved === '') { return []; }
+    try {
+      return JSON.parse(saved) as Array<Record<string, string>>;
+    } catch (_e) {
+      return [];
+    }
+  }
+
+  /** Caller owns the transaction, so a conflict cannot outlive the state it was about. */
+  private clearCryptoContractHoldInTransaction(): boolean {
+    return this.writeLocalMetadata(CRYPTO_CONTRACT_CONFLICT_KEY, '') &&
+      this.writeLocalMetadata(CRYPTO_CONTRACT_GUARD_KEY, '') &&
+      this.writeLocalMetadata(CRYPTO_CONTRACT_ADOPT_PENDING_KEY, '');
+  }
+
+  private cryptoContractAdoptPending(): string[] {
+    const saved: string = this.readLocalMetadata(CRYPTO_CONTRACT_ADOPT_PENDING_KEY);
+    if (saved === '') { return []; }
+    try {
+      return JSON.parse(saved) as string[];
+    } catch (_e) {
+      return [];
+    }
+  }
+
+  private noteCryptoContractAdoptPulled(table: string): void {
+    const pending: string[] = this.cryptoContractAdoptPending();
+    if (pending.indexOf(table) < 0) { return; }
+    this.writeLocalMetadata(CRYPTO_CONTRACT_ADOPT_PENDING_KEY, JSON.stringify(
+      pending.filter((name: string): boolean => name !== table)));
+  }
+
+  /** Caller owns the active RDB transaction. P0-2: clears stale local crypto params before replacing. */
+  private writeWithheldCryptoContractRows(
+    rows: Array<Record<string, string>>,
+    targetResetEpoch: number = 0
+  ): void {
+    if (!this.store || rows.length === 0) { throw new Error('crypto contract rows unavailable'); }
+    // P0-2: Remove stale local KDF/verifier/envelope parameters (e.g. v3 600k iterations)
+    // before writing an incoming v1/v3 cloud contract so mixed params can never lock out the account.
+    this.clearCryptoSecretsInActiveTransaction();
+    let wroteEpoch: boolean = false;
+    for (let i = 0; i < rows.length; i++) {
+      const key: string = rows[i]['key'] || '';
+      let value: string = rows[i]['value'] || '';
+      if (key === 'vnc_reset_epoch') {
+        const incomingRaw: number = Number(value);
+        const incomingEpoch: number = Number.isFinite(incomingRaw) && incomingRaw > 0
+          ? Math.floor(incomingRaw) : 0;
+        value = Math.max(targetResetEpoch, incomingEpoch).toString();
+        wroteEpoch = true;
+      }
+      const bucket: relationalStore.ValuesBucket = {
+        id: rows[i]['id'], key, value
+      };
+      if (!rdbInsertSucceeded(this.store.insertSync('cryptoparams', bucket,
+        relationalStore.ConflictResolution.ON_CONFLICT_REPLACE))) {
+        throw new Error('crypto contract parameter write failed');
+      }
+    }
+    if (!wroteEpoch && targetResetEpoch > 0) {
+      const epochBucket: relationalStore.ValuesBucket =
+        this.cryptoParamBucket('vnc_reset_epoch', targetResetEpoch.toString());
+      if (!rdbInsertSucceeded(this.store.insertSync('cryptoparams', epochBucket,
+        relationalStore.ConflictResolution.ON_CONFLICT_REPLACE))) {
+        throw new Error('crypto contract epoch write failed');
+      }
+    }
+    if (!this.recordTableMutation('cryptoparams', 'crypto_contract_adopt')) {
+      throw new Error('crypto contract journal failed');
+    }
+  }
+
+  /**
+   * Caller owns the active RDB transaction. Keeps non-secret VNC records visible when
+   * joining a cloud crypto contract whose vnc_reset_epoch is higher than localEpoch (P1-9).
+   */
+  private bumpNonSecretVncResetEpochInTransaction(localEpoch: number, targetEpoch: number,
+    requireRestoreTransaction: (() => void) | null = null): void {
+    if (!this.store || targetEpoch <= localEpoch) { return; }
+    const vncTables: string[] = [VNC_CLOUD_TABLE, VNC_LOCAL_TABLE];
+    for (let i = 0; i < vncTables.length; i++) {
+      requireRestoreTransaction?.();
+      const predicates = new relationalStore.RdbPredicates(vncTables[i]);
+      this.addCurrentOwnerPredicate(predicates);
+      predicates.notEqualTo('recordtype', 'secret');
+      predicates.equalTo('resetepoch', localEpoch);
+      const bucket: relationalStore.ValuesBucket = { resetepoch: targetEpoch };
+      this.store.updateSync(bucket, predicates);
+    }
+  }
+
+  /**
+   * Keep this device's parameters and overwrite the cloud's. Other devices see
+   * their own conflict afterwards. Journaled so a crash before the pushes still
+   * publishes everything the hold kept back.
+   */
+  async resolveCryptoContractKeepLocal(lease: AccountSessionLease | null): Promise<boolean> {
+    return await this.cryptoLifecycle.resolveCryptoContractKeepLocal(lease);
+  }
+
+  /**
+   * Take the cloud's parameters and leave local rows untouched: what the cloud
+   * also holds is replaced by the next pull, the rest reads as unreadable until
+   * replaced. Local ciphertext must not reach the cloud before that pull, so
+   * those tables wait for it.
+   */
+  adoptCloudCryptoContract(lease: AccountSessionLease | null, stageId: string = ''): boolean {
+    return this.cryptoLifecycle.adoptCloudCryptoContract(lease, stageId);
+  }
+
+  private prepareCryptoContractReseal(
+    crypto: DataCrypto, newKey: Uint8Array, localEpoch: number, targetEpoch: number, clearUndecryptable: boolean
+  ): PreparedCryptoContractReseal {
+    this.undecryptableRecords = 0;
+    this.collectingUndecryptableRecords = true;
+    try {
+      const plan: CryptoContractResealPlan =
+        this.buildCryptoContractResealPlan(crypto, newKey, localEpoch, targetEpoch, clearUndecryptable);
+      return {
+        resealedCount: plan.resealedCount,
+        applyInTransaction: (): void => this.applyCryptoContractResealPlanInTransaction(plan)
+      };
+    } finally {
+      this.collectingUndecryptableRecords = false;
+    }
+  }
+
+  /**
+   * P0-1 / I-01 / D5: Two-phase in-memory reseal planner that runs strictly BEFORE
+   * beginTransaction(). Phase 1 reads committed RDB rows and decrypts every secret
+   * using the currently installed old DEK (counting any undecryptable rows without
+   * mutating SQLite). Phase 2 encrypts all secrets in memory under newKey + targetEpoch
+   * (including remotehosts.sshkeypassphrase, vncrecordv2, and D5 local secrets:
+   * rdprestrictedadminsecrets, rustdesktunnelsecrets).
+   */
+  private buildCryptoContractResealPlan(
+    crypto: DataCrypto,
+    newKey: Uint8Array,
+    localEpoch: number,
+    targetEpoch: number,
+    clearUndecryptable: boolean
+  ): CryptoContractResealPlan {
+    if (!this.store) { throw new Error('crypto contract store unavailable'); }
+    const owner: string = this.currentOwnerScopeId();
+    const now: number = Date.now();
+    const openOld = (table: string, recordId: string, field: string, value: string): string => {
+      if (value === '' || !crypto.isEncrypted(value)) { return value; }
+      try {
+        return crypto.decryptScopedOrLegacy(owner, table, recordId, field, value, localEpoch);
+      } catch (err) {
+        // A row the target contract already sealed (pulled after another device changed the
+        // password) is current, not damaged: it must not count as undecryptable or be cleared.
+        try {
+          return crypto.withTemporaryKey(newKey, (): string =>
+            crypto.decryptScopedOrLegacy(owner, table, recordId, field, value, targetEpoch));
+        } catch (_targetErr) {
+          this.noteUndecryptableRecord(err as Object);
+          return '';
+        }
+      }
+    };
+
+    // Phase 1: Collect decrypted plaintexts purely in memory (zero DB writes).
+    const hostItems: Array<Record<string, string>> = [];
+    const hostPred = new relationalStore.RdbPredicates('remotehosts');
+    this.addCurrentOwnerPredicate(hostPred);
+    const hostRs: relationalStore.ResultSet = this.store.querySync(hostPred);
+    try {
+      const idIdx: number = hostRs.getColumnIndex('id');
+      const passwardIdx: number = hostRs.getColumnIndex('passward');
+      const legacyPwdIdx: number = hostRs.getColumnIndex('password');
+      const sshDataIdx: number = hostRs.getColumnIndex('sshkeydata');
+      const sshPassIdx: number = hostRs.getColumnIndex('sshkeypassphrase');
+      const delIdx: number = hostRs.getColumnIndex(relationalStore.Field.DELETED_FLAG_FIELD);
+      while (hostRs.goToNextRow()) {
+        if (delIdx >= 0 && hostRs.getLong(delIdx) === 1) { continue; }
+        const id: string = idIdx >= 0 ? hostRs.getString(idIdx) : '';
+        if (id === '') { continue; }
+        const canonicalPwd: string = passwardIdx >= 0 && !hostRs.isColumnNull(passwardIdx) ? hostRs.getString(passwardIdx) : '';
+        const legacyPwd: string = legacyPwdIdx >= 0 && !hostRs.isColumnNull(legacyPwdIdx) ? hostRs.getString(legacyPwdIdx) : '';
+        const effectivePwd: string = canonicalPwd !== '' ? canonicalPwd : legacyPwd;
+        const sshData: string = sshDataIdx >= 0 && !hostRs.isColumnNull(sshDataIdx) ? hostRs.getString(sshDataIdx) : '';
+        const sshPass: string = sshPassIdx >= 0 && !hostRs.isColumnNull(sshPassIdx) ? hostRs.getString(sshPassIdx) : '';
+        if (effectivePwd === '' && legacyPwd === '' && sshData === '' && sshPass === '') { continue; }
+        const entry: Record<string, string> = {};
+        entry['id'] = id;
+        entry['hasLegacyPwd'] = legacyPwdIdx >= 0 && legacyPwd !== '' ? '1' : '0';
+        entry['passward'] = openOld('remotehosts', id, 'passward', effectivePwd);
+        entry['hasPassward'] = effectivePwd !== '' ? '1' : '0';
+        entry['sshkeydata'] = openOld('remotehosts', id, 'sshkeydata', sshData);
+        entry['hasSshData'] = sshData !== '' ? '1' : '0';
+        entry['sshkeypassphrase'] = openOld('remotehosts', id, 'sshkeypassphrase', sshPass);
+        entry['hasSshPass'] = sshPass !== '' ? '1' : '0';
+        hostItems.push(entry);
+      }
+    } finally {
+      hostRs.close();
+    }
+
+    const rdpItems: Array<Record<string, string>> = [];
+    const rdpPred = new relationalStore.RdbPredicates('rdpcredentials');
+    this.addCurrentOwnerPredicate(rdpPred);
+    const rdpRs: relationalStore.ResultSet = this.store.querySync(rdpPred);
+    try {
+      const idIdx: number = rdpRs.getColumnIndex('id');
+      const pwdIdx: number = rdpRs.getColumnIndex('password');
+      const delIdx: number = rdpRs.getColumnIndex(relationalStore.Field.DELETED_FLAG_FIELD);
+      while (rdpRs.goToNextRow()) {
+        if (delIdx >= 0 && rdpRs.getLong(delIdx) === 1) { continue; }
+        const id: string = idIdx >= 0 ? rdpRs.getString(idIdx) : '';
+        const pwd: string = pwdIdx >= 0 && !rdpRs.isColumnNull(pwdIdx) ? rdpRs.getString(pwdIdx) : '';
+        if (id === '' || pwd === '') { continue; }
+        const entry: Record<string, string> = {};
+        entry['id'] = id;
+        entry['password'] = openOld('rdpcredentials', id, 'password', pwd);
+        rdpItems.push(entry);
+      }
+    } finally {
+      rdpRs.close();
+    }
+
+    const sshKeyItems: Array<Record<string, string>> = [];
+    const keyPred = new relationalStore.RdbPredicates('sshkeys');
+    this.addCurrentOwnerPredicate(keyPred);
+    const keyRs: relationalStore.ResultSet = this.store.querySync(keyPred);
+    try {
+      const idIdx: number = keyRs.getColumnIndex('id');
+      const pkIdx: number = keyRs.getColumnIndex('privatekey');
+      const delIdx: number = keyRs.getColumnIndex(relationalStore.Field.DELETED_FLAG_FIELD);
+      while (keyRs.goToNextRow()) {
+        if (delIdx >= 0 && keyRs.getLong(delIdx) === 1) { continue; }
+        const id: string = idIdx >= 0 ? keyRs.getString(idIdx) : '';
+        const pk: string = pkIdx >= 0 && !keyRs.isColumnNull(pkIdx) ? keyRs.getString(pkIdx) : '';
+        if (id === '' || pk === '') { continue; }
+        const entry: Record<string, string> = {};
+        entry['id'] = id;
+        entry['privatekey'] = openOld('sshkeys', id, 'privatekey', pk);
+        sshKeyItems.push(entry);
+      }
+    } finally {
+      keyRs.close();
+    }
+
+    const totpItems: Array<Record<string, string>> = [];
+    const totpPred = new relationalStore.RdbPredicates('totpentries');
+    this.addCurrentOwnerPredicate(totpPred);
+    const totpRs: relationalStore.ResultSet = this.store.querySync(totpPred);
+    try {
+      const idIdx: number = totpRs.getColumnIndex('id');
+      const secIdx: number = totpRs.getColumnIndex('secret');
+      const delIdx: number = totpRs.getColumnIndex(relationalStore.Field.DELETED_FLAG_FIELD);
+      while (totpRs.goToNextRow()) {
+        if (delIdx >= 0 && totpRs.getLong(delIdx) === 1) { continue; }
+        const id: string = idIdx >= 0 ? totpRs.getString(idIdx) : '';
+        const sec: string = secIdx >= 0 && !totpRs.isColumnNull(secIdx) ? totpRs.getString(secIdx) : '';
+        if (id === '' || sec === '') { continue; }
+        const entry: Record<string, string> = {};
+        entry['id'] = id;
+        entry['secret'] = openOld('totpentries', id, 'secret', sec);
+        totpItems.push(entry);
+      }
+    } finally {
+      totpRs.close();
+    }
+
+    const relayItems: Array<Record<string, string>> = [];
+    const relayPred = new relationalStore.RdbPredicates('rustdeskrelays');
+    this.addCurrentOwnerPredicate(relayPred);
+    const relayRs: relationalStore.ResultSet = this.store.querySync(relayPred);
+    try {
+      const idIdx: number = relayRs.getColumnIndex('id');
+      const apiIdx: number = relayRs.getColumnIndex('apipassword');
+      const keyIdx: number = relayRs.getColumnIndex('key');
+      const accIdx: number = relayRs.getColumnIndex('accountsjson');
+      const delIdx: number = relayRs.getColumnIndex(relationalStore.Field.DELETED_FLAG_FIELD);
+      while (relayRs.goToNextRow()) {
+        if (delIdx >= 0 && relayRs.getLong(delIdx) === 1) { continue; }
+        const id: string = idIdx >= 0 ? relayRs.getString(idIdx) : '';
+        if (id === '') { continue; }
+        const apiPwd: string = apiIdx >= 0 && !relayRs.isColumnNull(apiIdx) ? relayRs.getString(apiIdx) : '';
+        const serverKey: string = keyIdx >= 0 && !relayRs.isColumnNull(keyIdx) ? relayRs.getString(keyIdx) : '';
+        const accJson: string = accIdx >= 0 && !relayRs.isColumnNull(accIdx) ? relayRs.getString(accIdx) : '';
+        let openedAccJson: string = '';
+        let hasAccounts: boolean = false;
+        if (accJson !== '') {
+          try {
+            const accounts: Array<RustDeskAccountJSON | null> =
+              JSON.parse(accJson) as Array<RustDeskAccountJSON | null>;
+            if (!Array.isArray(accounts)) { throw new Error('invalid relay accounts'); }
+            const validAccounts: RustDeskAccountJSON[] = [];
+            for (let a = 0; a < accounts.length; a++) {
+              const account: RustDeskAccountJSON | null = accounts[a];
+              if (account === null || typeof account !== 'object' || Array.isArray(account)) {
+                this.noteUndecryptableRecord(new Error('invalid relay account'));
+                hasAccounts = true;
+                continue;
+              }
+              if (typeof account.password === 'string' && account.password !== '') {
+                if (!account.id) { account.id = util.generateRandomUUID(); }
+                account.password = openOld(
+                  'rustdeskrelays', id, 'accounts/' + account.id + '/password', account.password);
+                hasAccounts = true;
+              } else if (account.password !== undefined && typeof account.password !== 'string') {
+                this.noteUndecryptableRecord(new Error('invalid relay account password'));
+                account.password = '';
+                hasAccounts = true;
+              }
+              validAccounts.push(account);
+            }
+            if (hasAccounts) { openedAccJson = JSON.stringify(validAccounts); }
+          } catch (err) {
+            this.noteUndecryptableRecord(err as Object);
+            openedAccJson = '[]';
+            hasAccounts = true;
+          }
+        }
+        if (apiPwd === '' && serverKey === '' && !hasAccounts) { continue; }
+        const entry: Record<string, string> = {};
+        entry['id'] = id;
+        entry['hasApi'] = apiPwd !== '' ? '1' : '0';
+        entry['apipassword'] = openOld('rustdeskrelays', id, 'apipassword', apiPwd);
+        entry['hasKey'] = serverKey !== '' ? '1' : '0';
+        entry['key'] = openOld('rustdeskrelays', id, 'key', serverKey);
+        entry['hasAccounts'] = hasAccounts ? '1' : '0';
+        entry['accountsjson'] = openedAccJson;
+        relayItems.push(entry);
+      }
+    } finally {
+      relayRs.close();
+    }
+
+    // Local extensions (including D5 in-place re-encryption of RDP Restricted Admin NTLM hashes).
+    const extItems: Array<Record<string, string>> = [];
+    const extRs: relationalStore.ResultSet = this.store.querySync(new relationalStore.RdbPredicates('localextensions'));
+    try {
+      const idIdx: number = extRs.getColumnIndex('id');
+      const tblIdx: number = extRs.getColumnIndex('tablename');
+      const recIdx: number = extRs.getColumnIndex('recordid');
+      const payIdx: number = extRs.getColumnIndex('payload');
+      while (extRs.goToNextRow()) {
+        const id: string = idIdx >= 0 ? extRs.getString(idIdx) : '';
+        const table: string = tblIdx >= 0 ? extRs.getString(tblIdx) : '';
+        const recordId: string = recIdx >= 0 ? extRs.getString(recIdx) : '';
+        const payloadRaw: string = payIdx >= 0 ? extRs.getString(payIdx) : '';
+        if (id === '' || recordId === '' || payloadRaw === '') { continue; }
+        if (table !== 'remotehosts' && table !== DYNAMIC_LAN_HOST_EXTENSION_TABLE &&
+          table !== RDP_RESTRICTED_ADMIN_SECRET_TABLE) {
+          continue;
+        }
+        let source: Record<string, string> = {};
+        try {
+          const parsed: Object = JSON.parse(payloadRaw) as Object;
+          if (!parsed || Array.isArray(parsed)) { throw new Error('invalid local extension payload JSON'); }
+          source = parsed as Record<string, string>;
+        } catch (err) {
+          this.noteUndecryptableRecord(err as Object);
+          const delEntry: Record<string, string> = {};
+          delEntry['id'] = id;
+          delEntry['deleteRow'] = '1';
+          extItems.push(delEntry);
+          continue;
+        }
+        if (!this.localExtensionInMigrationScope(table, recordId, source)) { continue; }
+        const aadTable: string = table === 'remotehosts'
+          ? 'localextensions/remotehosts'
+          : (table === DYNAMIC_LAN_HOST_EXTENSION_TABLE ? DYNAMIC_LAN_HOST_AAD_TABLE : RDP_RESTRICTED_ADMIN_SECRET_TABLE);
+        const opened: Record<string, string> = {};
+        const keys: string[] = Object.keys(source);
+        let touched: boolean = false;
+        let restrictedAdminBroken: boolean = false;
+        for (let k = 0; k < keys.length; k++) {
+          const key: string = keys[k];
+          const val: string = source[key];
+          if (table === 'remotehosts' && key === 'password') { touched = true; continue; }
+          if (localExtensionKeyIsSensitive(table, key) && val !== '') {
+            let plain: string = '';
+            if (table === 'remotehosts' && key === 'sshkeypassphrase' && val.startsWith('3:')) {
+              try {
+                plain = crypto.decryptScopedOrLegacy(
+                  owner, aadTable, recordId, key, val, localEpoch);
+              } catch (_extAadErr) {
+                plain = openOld('remotehosts', recordId, key, val);
+              }
+            } else {
+              plain = openOld(aadTable, recordId, key, val);
+            }
+            if (table === RDP_RESTRICTED_ADMIN_SECRET_TABLE && plain === '') {
+              restrictedAdminBroken = true;
+            }
+            opened[key] = plain;
+            touched = true;
+          } else {
+            opened[key] = val;
+          }
+        }
+        if (!touched) { continue; }
+        const entry: Record<string, string> = {};
+        entry['id'] = id;
+        entry['table'] = table;
+        entry['recordId'] = recordId;
+        entry['aadTable'] = aadTable;
+        entry['deleteRow'] = restrictedAdminBroken || Object.keys(opened).length === 0 ? '1' : '0';
+        entry['payload'] = JSON.stringify(opened);
+        extItems.push(entry);
+      }
+    } finally {
+      extRs.close();
+    }
+
+    // VNC secret rows across ALL 3 tables (local mirror, vncrecordv2 cloud table, legacy vncrecords).
+    const vncTables: string[] = [VNC_LOCAL_TABLE, VNC_CLOUD_TABLE, LEGACY_VNC_CLOUD_TABLE];
+    const vncRecordsToReseal: VncRecord[] = [];
+    const vncTableNames: string[] = [];
+    const vncPlaintexts: string[] = [];
+    const vncDeleteFlags: boolean[] = [];
+    for (let t = 0; t < vncTables.length; t++) {
+      const table: string = vncTables[t];
+      let rows: relationalStore.ResultSet | null = null;
+      try {
+        const pred = new relationalStore.RdbPredicates(table);
+        this.addCurrentOwnerPredicate(pred);
+        rows = this.store.querySync(pred);
+      } catch (err) {
+        if (table === LEGACY_VNC_CLOUD_TABLE) { continue; }
+        throw new Error('VNC reseal read failed: ' + table + ' — ' + safeError(err));
+      }
+      try {
+        const delIdx: number = rows.getColumnIndex(relationalStore.Field.DELETED_FLAG_FIELD);
+        while (rows.goToNextRow()) {
+          if (delIdx >= 0 && rows.getLong(delIdx) === 1) { continue; }
+          const record: VncRecord = this.vncRecordFromResult(rows);
+          if (record.recordType !== 'secret' || record.ciphertext === '' || record.deletedAt > 0) { continue; }
+          const mode: string = vncSecretStorageModeFromPayload(record.payload);
+          let plain: string = '';
+          let deleteRow: boolean = false;
+          try {
+            if (!vncRecordIsValid(record)) { throw new Error('invalid VNC secret row'); }
+            if (mode === 'encrypted_v3') {
+              plain = crypto.decryptVncFieldV3(
+                record.userId, VNC_CLOUD_TABLE, record.id, 'ciphertext',
+                record.ciphertext, record.resetEpoch);
+            } else if (mode === 'encrypted_v2') {
+              plain = crypto.decryptLegacyVncFieldV2(
+                'remotedesktop|vnc', VNC_CLOUD_TABLE, record.id, 'ciphertext', record.ciphertext);
+            } else if (mode === 'plain_explicit_v1') {
+              plain = decodePlainVncSecret(record.ciphertext) || '';
+            } else {
+              plain = crypto.decrypt(record.ciphertext);
+            }
+            if (plain === '') { throw new Error('VNC secret plaintext invalid'); }
+          } catch (err) {
+            plain = '';
+            if (mode === 'encrypted_v3' && vncRecordIsValid(record)) {
+              try {
+                plain = crypto.withTemporaryKey(newKey, (): string => crypto.decryptVncFieldV3(
+                  record.userId, VNC_CLOUD_TABLE, record.id, 'ciphertext', record.ciphertext, record.resetEpoch));
+              } catch (_targetErr) {
+                plain = '';
+              }
+            }
+            if (plain === '') {
+              this.noteUndecryptableRecord(err as Object);
+              deleteRow = true;
+            }
+          }
+          vncRecordsToReseal.push(record);
+          vncTableNames.push(table);
+          vncPlaintexts.push(plain);
+          vncDeleteFlags.push(deleteRow);
+        }
+      } finally {
+        rows.close();
+      }
+    }
+
+    // D5: RustDesk Tunnel local secrets (in-place re-encryption under new cloud DEK).
+    const tunnelItems: Array<Record<string, string>> = [];
+    if (this.tableColumns(RUSTDESK_TUNNEL_SECRETS_TABLE).length > 0) {
+      const tunPred = new relationalStore.RdbPredicates(RUSTDESK_TUNNEL_SECRETS_TABLE);
+      tunPred.equalTo('ownerid', owner);
+      const tunRs: relationalStore.ResultSet = this.store.querySync(tunPred);
+      try {
+        const hostIdx: number = tunRs.getColumnIndex('hostid');
+        const pwdIdx: number = tunRs.getColumnIndex('password');
+        const passIdx: number = tunRs.getColumnIndex('passphrase');
+        while (tunRs.goToNextRow()) {
+          const hostId: string = hostIdx >= 0 ? tunRs.getString(hostIdx) : '';
+          const pwd: string = pwdIdx >= 0 && !tunRs.isColumnNull(pwdIdx) ? tunRs.getString(pwdIdx) : '';
+          const pass: string = passIdx >= 0 && !tunRs.isColumnNull(passIdx) ? tunRs.getString(passIdx) : '';
+          if (hostId === '' || (pwd === '' && pass === '')) { continue; }
+          const entry: Record<string, string> = {};
+          entry['hostid'] = hostId;
+          entry['password'] = openOld(RUSTDESK_TUNNEL_SECRETS_TABLE, hostId, 'password', pwd);
+          entry['passphrase'] = openOld(RUSTDESK_TUNNEL_SECRETS_TABLE, hostId, 'passphrase', pass);
+          tunnelItems.push(entry);
+        }
+      } finally {
+        tunRs.close();
+      }
+    }
+
+    // Check undecryptable consent BEFORE any encryption or DB writes.
+    if (this.undecryptableRecords > 0 && !clearUndecryptable) {
+      throw new Error('undecryptable records need consent');
+    }
+
+    // Phase 2: Encrypt every secret purely in memory using newKey + targetEpoch (zero DB mutation).
+    const rowWrites: ResealRowWrite[] = [];
+    const ownerWrites: ResealOwnerWrite[] = [];
+    const extWrites: ResealLocalExtWrite[] = [];
+    const vncWrites: ResealVncWrite[] = [];
+    let resealedCount: number = 0;
+
+    crypto.withTemporaryKey(newKey, (): void => {
+      const seal = (table: string, recordId: string, field: string, plain: string): string => {
+        if (plain === '') { return ''; }
+        return crypto.encryptScoped(owner, table, recordId, field, plain, targetEpoch);
+      };
+
+      for (let i = 0; i < hostItems.length; i++) {
+        const item: Record<string, string> = hostItems[i];
+        const id: string = item['id'];
+        const vb: relationalStore.ValuesBucket = {};
+        if (item['hasPassward'] === '1') {
+          vb['passward'] = seal('remotehosts', id, 'passward', item['passward']);
+        }
+        if (item['hasLegacyPwd'] === '1') {
+          vb['password'] = '';
+        }
+        if (item['hasSshData'] === '1') {
+          vb['sshkeydata'] = seal('remotehosts', id, 'sshkeydata', item['sshkeydata']);
+        }
+        if (item['hasSshPass'] === '1') {
+          vb['sshkeypassphrase'] = seal('remotehosts', id, 'sshkeypassphrase', item['sshkeypassphrase']);
+        }
+        rowWrites.push({ table: 'remotehosts', id, bucket: vb, journal: true });
+        resealedCount++;
+      }
+
+      for (let i = 0; i < rdpItems.length; i++) {
+        const item: Record<string, string> = rdpItems[i];
+        const vb: relationalStore.ValuesBucket = {
+          password: seal('rdpcredentials', item['id'], 'password', item['password'])
+        };
+        rowWrites.push({ table: 'rdpcredentials', id: item['id'], bucket: vb, journal: true });
+        resealedCount++;
+      }
+
+      for (let i = 0; i < sshKeyItems.length; i++) {
+        const item: Record<string, string> = sshKeyItems[i];
+        const vb: relationalStore.ValuesBucket = {
+          privatekey: seal('sshkeys', item['id'], 'privatekey', item['privatekey'])
+        };
+        rowWrites.push({ table: 'sshkeys', id: item['id'], bucket: vb, journal: true });
+        resealedCount++;
+      }
+
+      for (let i = 0; i < totpItems.length; i++) {
+        const item: Record<string, string> = totpItems[i];
+        const vb: relationalStore.ValuesBucket = {
+          secret: seal('totpentries', item['id'], 'secret', item['secret'])
+        };
+        rowWrites.push({ table: 'totpentries', id: item['id'], bucket: vb, journal: true });
+        resealedCount++;
+      }
+
+      for (let i = 0; i < relayItems.length; i++) {
+        const item: Record<string, string> = relayItems[i];
+        const id: string = item['id'];
+        const vb: relationalStore.ValuesBucket = {};
+        if (item['hasApi'] === '1') {
+          vb['apipassword'] = seal('rustdeskrelays', id, 'apipassword', item['apipassword']);
+        }
+        if (item['hasKey'] === '1') {
+          vb['key'] = seal('rustdeskrelays', id, 'key', item['key']);
+        }
+        if (item['hasAccounts'] === '1') {
+          const accounts: RustDeskAccountJSON[] = JSON.parse(item['accountsjson']) as RustDeskAccountJSON[];
+          for (let a = 0; a < accounts.length; a++) {
+            if (accounts[a].password) {
+              accounts[a].password = seal(
+                'rustdeskrelays', id, 'accounts/' + accounts[a].id + '/password', accounts[a].password);
+            }
+          }
+          vb['accountsjson'] = JSON.stringify(accounts);
+          vb['updatedat'] = now;
+        }
+        rowWrites.push({ table: 'rustdeskrelays', id, bucket: vb, journal: true });
+        resealedCount++;
+      }
+
+      for (let i = 0; i < extItems.length; i++) {
+        const item: Record<string, string> = extItems[i];
+        if (item['deleteRow'] === '1') {
+          extWrites.push({ id: item['id'], deleteRow: true, payload: '' });
+          resealedCount++;
+          continue;
+        }
+        const table: string = item['table'];
+        const recordId: string = item['recordId'];
+        const aadTable: string = item['aadTable'];
+        const parsed: Record<string, string> = JSON.parse(item['payload']) as Record<string, string>;
+        const keys: string[] = Object.keys(parsed);
+        for (let k = 0; k < keys.length; k++) {
+          const key: string = keys[k];
+          if (localExtensionKeyIsSensitive(table, key) && parsed[key] !== '') {
+            parsed[key] = seal(aadTable, recordId, key, parsed[key]);
+          }
+        }
+        extWrites.push({ id: item['id'], deleteRow: false, payload: JSON.stringify(parsed) });
+        resealedCount++;
+      }
+
+      for (let i = 0; i < vncRecordsToReseal.length; i++) {
+        const table: string = vncTableNames[i];
+        const record: VncRecord = vncRecordsToReseal[i];
+        if (vncDeleteFlags[i]) {
+          vncWrites.push({
+            table, id: record.id, userId: record.userId, deleteRow: true, bucket: {},
+            journal: table === VNC_CLOUD_TABLE
+          });
+          resealedCount++;
+          continue;
+        }
+        const metadata: Record<string, Object> | null = vncPayloadObject(record.payload);
+        if (metadata === null) { throw new Error('VNC secret metadata invalid'); }
+        metadata['storageMode'] = 'encrypted_v3';
+        record.payload = vncCanonicalJson(metadata);
+        record.resetEpoch = targetEpoch;
+        record.ciphertext = crypto.encryptVncFieldV3(
+          record.userId, VNC_CLOUD_TABLE, record.id, 'ciphertext', vncPlaintexts[i],
+          targetEpoch, record.schemaVersion > 0 ? record.schemaVersion : 1);
+        record.envelopeVersion = VNC_SECRET_ENVELOPE_VERSION;
+        record.cryptoVersion = VNC_CRYPTO_VERSION;
+        record.keyVersion = VNC_KEY_VERSION;
+        record.aadVersion = VNC_AAD_VERSION;
+        record.syncVersion = Math.max(0, record.syncVersion) + 1;
+        record.updatedAt = now;
+        record.payloadHashSha256 = vncPayloadHashSha256(record.payload);
+        const bucket: relationalStore.ValuesBucket = this.vncRecordToBucket(record, table === VNC_LOCAL_TABLE);
+        vncWrites.push({
+          table, id: record.id, userId: record.userId, deleteRow: false, bucket,
+          journal: table === VNC_CLOUD_TABLE
+        });
+        resealedCount++;
+      }
+
+      for (let i = 0; i < tunnelItems.length; i++) {
+        const item: Record<string, string> = tunnelItems[i];
+        const sealedPwd: string = seal(RUSTDESK_TUNNEL_SECRETS_TABLE, item['hostid'], 'password', item['password']);
+        const sealedPass: string = seal(RUSTDESK_TUNNEL_SECRETS_TABLE, item['hostid'], 'passphrase', item['passphrase']);
+        const vb: relationalStore.ValuesBucket = {
+          password: sealedPwd,
+          passphrase: sealedPass,
+          updatedat: now
+        };
+        ownerWrites.push({
+          table: RUSTDESK_TUNNEL_SECRETS_TABLE, pkColumn: 'hostid', pkValue: item['hostid'],
+          ownerColumn: 'ownerid', ownerValue: owner, bucket: vb,
+          deleteRow: sealedPwd === '' && sealedPass === ''
+        });
+        resealedCount++;
+      }
+    });
+
+    return { rowWrites, ownerWrites, extWrites, vncWrites, resealedCount };
+  }
+
+  /**
+   * Phase 3: Pure-write transaction executor for moveDataToCloudCryptoContract (zero querySync).
+   */
+  private applyCryptoContractResealPlanInTransaction(plan: CryptoContractResealPlan): void {
+    if (!this.store) { throw new Error('crypto contract store unavailable'); }
+    const now: number = Date.now();
+    for (let i = 0; i < plan.rowWrites.length; i++) {
+      const op: ResealRowWrite = plan.rowWrites[i];
+      const pred = new relationalStore.RdbPredicates(op.table);
+      pred.equalTo('id', op.id);
+      this.addCurrentOwnerPredicate(pred);
+      if (!rdbSingleRowAffected(this.store.updateSync(op.bucket, pred))) {
+        throw new Error('crypto contract reseal update failed: ' + op.table + '/' + op.id);
+      }
+      if (op.journal && !this.recordLocalMutation(op.table, op.id, 'crypto_migrate_v3')) {
+        throw new Error('crypto contract reseal journal failed: ' + op.table + '/' + op.id);
+      }
+    }
+    for (let i = 0; i < plan.extWrites.length; i++) {
+      const op: ResealLocalExtWrite = plan.extWrites[i];
+      const pred = new relationalStore.RdbPredicates('localextensions');
+      pred.equalTo('id', op.id);
+      if (op.deleteRow) {
+        if (!rdbSingleRowAffected(this.store.deleteSync(pred))) {
+          throw new Error('crypto contract extension delete failed: ' + op.id);
+        }
+      } else {
+        const vb: relationalStore.ValuesBucket = { payload: op.payload, updatedat: now };
+        if (!rdbSingleRowAffected(this.store.updateSync(vb, pred))) {
+          throw new Error('crypto contract extension update failed: ' + op.id);
+        }
+      }
+    }
+    for (let i = 0; i < plan.vncWrites.length; i++) {
+      const op: ResealVncWrite = plan.vncWrites[i];
+      const pred = new relationalStore.RdbPredicates(op.table);
+      pred.equalTo('id', op.id);
+      pred.equalTo('userid', op.userId);
+      if (op.deleteRow) {
+        if (!rdbSingleRowAffected(this.store.deleteSync(pred))) {
+          throw new Error('crypto contract VNC delete failed: ' + op.table + '/' + op.id);
+        }
+      } else {
+        if (!rdbSingleRowAffected(this.store.updateSync(op.bucket, pred))) {
+          throw new Error('crypto contract VNC update failed: ' + op.table + '/' + op.id);
+        }
+      }
+      if (op.journal && !this.recordLocalMutation(op.table, op.id, 'crypto_migrate_v3')) {
+        throw new Error('crypto contract VNC journal failed: ' + op.table + '/' + op.id);
+      }
+    }
+    for (let i = 0; i < plan.ownerWrites.length; i++) {
+      const op: ResealOwnerWrite = plan.ownerWrites[i];
+      const pred = new relationalStore.RdbPredicates(op.table);
+      pred.equalTo(op.pkColumn, op.pkValue);
+      pred.equalTo(op.ownerColumn, op.ownerValue);
+      if (op.deleteRow === true) {
+        if (!rdbSingleRowAffected(this.store.deleteSync(pred))) {
+          throw new Error('crypto contract local secret delete failed: ' + op.table + '/' + op.pkValue);
+        }
+      } else if (!rdbSingleRowAffected(this.store.updateSync(op.bucket, pred))) {
+        throw new Error('crypto contract local secret update failed: ' + op.table + '/' + op.pkValue);
+      }
+    }
+  }
+
+  /**
+   * Reseal every secret under the cloud's key using three-phase in-memory planning
+   * followed by a single pure-write transaction (zero in-tx querySync, zero plaintext
+   * ever written to SQLite — P0-1 / I-01 / D5). installKey switches DataCrypto to
+   * newKey only after commitTrackedTransaction() succeeds.
+   */
+  moveDataToCloudCryptoContract(
+    crypto: DataCrypto,
+    lease: AccountSessionLease | null,
+    clearUndecryptable: boolean,
+    newKey: Uint8Array,
+    installKey: () => void,
+    stageId: string = ''
+  ): number {
+    return this.cryptoLifecycle.moveDataToCloudCryptoContract(
+      crypto, lease, clearUndecryptable, newKey, installKey, stageId);
+  }
+
+  /**
+   * Before setting a new password, look once for one this account already has,
+   * so the second device joins instead of starting a conflict. Offline or slow
+   * answers false and the later pull still protects both sides.
+   */
+  async cryptoConfiguredInCloudBeforeEnable(timeoutMs: number): Promise<boolean> {
+    if (DataCrypto.getInstance().isSetupComplete()) { return true; }
+    let timer: number = -1;
+    const timeout: Promise<void> = new Promise<void>((resolve: () => void): void => {
+      timer = setTimeout(resolve, timeoutMs);
+    });
+    const pull: Promise<void> = CloudSyncCoordinator.getInstance().requestCloudEventPull()
+      .then((_result: CloudSyncOperationResult): void => {}, (): void => {});
+    await Promise.race([pull, timeout]);
+    clearTimeout(timer);
+    return DataCrypto.getInstance().isSetupComplete();
+  }
+
   private downloadedTableIsCompatible(table: string): boolean {
     if (cloudDownloadValidationMode(table) === 'record_isolation') {
       // MoonlightCloudSyncService has already validated every row and
@@ -5792,6 +8984,10 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
     if (table === VNC_CLOUD_TABLE) {
       // VNC owns its record/envelope validator. A cloud physical row must not
       // bypass that validator merely because its logical scope is hidden.
+      // Plaintext passwords that older builds mirrored to the cloud are purged
+      // first: they are never valid cloud data, and keeping them failed every
+      // cloud recovery (and held relay saves) on every foreground.
+      this.purgePlainVncSecretsFromCloudTable();
       return this.vncCloudRowsAreUploadSafe();
     }
     try {
@@ -5836,8 +9032,14 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
     return true;
   }
 
-  private syncTableAsync(table: string, direction: CloudSyncDirection, label: string): Promise<boolean> {
+  private syncTableAsync(
+    table: string, direction: CloudSyncDirection, label: string,
+    resolvingEmptySnapshot: boolean = false
+  ): Promise<boolean> {
     return new Promise<boolean>((resolve) => {
+      this.lastTableSyncDiagnosticsTable = table;
+      this.lastTableSyncProgressCode = -1;
+      this.lastTableSyncBusinessErrorCode = 0;
       if (!this.store || !this.cloudAvailable || this.currentLease === null) {
         this.lastSyncFailureKind = 'cloud_service';
         resolve(false);
@@ -5848,6 +9050,13 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
         this.lastSyncFailureKind = 'cloud_service';
         this.lastError = label + ' ' + table +
           ': optional Moonlight cloud table unavailable';
+        resolve(false);
+        return;
+      }
+      if (table === 'cryptoparams' && direction === 'cloudFirst' &&
+        !this.externalCryptoContractWriteAllowed(this.currentLease)) {
+        this.lastSyncFailureKind = 'restore_pending';
+        this.lastError = label + ': pending SSH store key transition';
         resolve(false);
         return;
       }
@@ -5867,7 +9076,7 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
           return;
         }
         moonlightDeletionCheckpoint = deletion.checkpoint;
-        if (direction === 'cloudFirst' &&
+        if ((direction === 'cloudFirst' || resolvingEmptySnapshot) &&
             moonlightDeletionCheckpoint !== null) {
           this.lastSyncFailureKind = 'restore_pending';
           this.lastError = label + ' ' + table +
@@ -5899,7 +9108,9 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
           return;
         }
       }
-      if (direction === 'nativeFirst' && this.cryptoResetUploadBlocked(table)) {
+      const allowResetRelease: boolean =
+        this.activeManualReleaseResetUpload && label === 'manualUpload';
+      if (direction === 'nativeFirst' && !allowResetRelease && this.cryptoResetUploadBlocked(table)) {
         this.lastSyncFailureKind = 'crypto_reset_pending';
         this.lastError = label + ' ' + table +
           ': upload blocked after a forgotten-password reset';
@@ -5907,9 +9118,11 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
         resolve(false);
         return;
       }
-      if (direction === 'nativeFirst' &&
-          !this.nativeFirstTableIsSafe(table)) {
-        this.lastSyncFailureKind = 'unsafe_payload';
+      const uploadFailure: CloudSyncFailureKind =
+        direction === 'nativeFirst' && !this.nativeFirstTableIsSafe(table)
+          ? this.settlePlaintextSecrets(table, []) : 'none';
+      if (uploadFailure !== 'none') {
+        this.lastSyncFailureKind = uploadFailure;
         this.lastError = label + ' ' + table +
           ': UNSAFE_CLOUD_PAYLOAD native-first blocked';
         if (this.tableStatus[table]) {
@@ -5930,51 +9143,47 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
       const capturedStore: relationalStore.RdbStore = this.store;
       const capturedLease: AccountSessionLease =
         cloneAccountSessionLease(this.currentLease);
-      const operationId: number = ++this.cloudSyncOperationSequence;
+      const operationId: number = this.cloudSyncExecutor.nextOperationId();
       const operationIsCurrent = (): boolean =>
         this.store === capturedStore && this.isLeaseCurrent(capturedLease);
-      const mode: relationalStore.SyncMode = direction === 'cloudFirst'
-        ? relationalStore.SyncMode.SYNC_MODE_CLOUD_FIRST
-        : relationalStore.SyncMode.SYNC_MODE_NATIVE_FIRST;
       this.lastSyncFailureKind = 'none';
+      this.lastTableSyncProgressCode = -1;
+      this.lastTableSyncBusinessErrorCode = 0;
       // Every automatic cloud-first read is an authoritative snapshot. A new
       // device must not publish its startup defaults merely because the first
       // cloud callback happens to report an empty table. Explicit manual
       // download is the only operation allowed to intentionally replace local
       // rows with an empty cloud snapshot.
       const protectsEmptySnapshot: boolean = direction === 'cloudFirst' &&
-        (label === 'startup' || label === 'foreground' || label === 'cloudEvent');
+        (label === 'startup' || label === 'foreground' || label === 'cloudEvent' ||
+          label === 'selectionReenable');
       const beforeVisibleRows: number = protectsEmptySnapshot ? this.countVisibleTableRows(table) : 0;
+      if (protectsEmptySnapshot && beforeVisibleRows < 0) {
+        this.lastSyncFailureKind = 'unknown';
+        this.lastError = label + ' ' + table + ': VISIBLE_ROW_COUNT_UNAVAILABLE';
+        resolve(false);
+        return;
+      }
       const protectedRows: Array<Record<string, string>> = protectsEmptySnapshot
         ? this.exportTableRows(table, true) : [];
+      // What a download must not downgrade, whichever request brought it.
+      const secretBaseline: Array<Record<string, string>> =
+        !protectsEmptySnapshot && direction === 'cloudFirst' && table !== 'cryptoparams' &&
+          cloudTableRequiresConfiguredCrypto(table) && DataCrypto.getInstance().isSetupComplete()
+          ? this.exportTableRows(table, true) : protectedRows;
       if (protectsEmptySnapshot && beforeVisibleRows > 0 && protectedRows.length === 0) {
         this.lastSyncFailureKind = 'empty_snapshot';
         this.lastError = label + ' ' + table + ': EMPTY_CLOUD_SNAPSHOT safety snapshot unavailable';
         resolve(false);
         return;
       }
-      let settled: boolean = false;
+      const transfer: CloudSyncTableTransfer = this.cloudSyncExecutor.createTableTransfer({
+        store: capturedStore, table, direction, label, resolvingEmptySnapshot
+      });
       let conflictRecoveryStarted: boolean = false;
       let moonlightPushNeeded: boolean = false;
-      let watchdogTimer: number = -1;
-      const watchdogStartedAt: number = Date.now();
-      const watchdogState: CloudSyncWatchdogState = {
-        startedAt: watchdogStartedAt,
-        lastSignalAt: watchdogStartedAt,
-        signalObserved: false,
-        settled: false
-      };
-      const clearWatchdog = (): void => {
-        if (watchdogTimer >= 0) {
-          clearTimeout(watchdogTimer);
-          watchdogTimer = -1;
-        }
-      };
       const finishFailure = (message: string, kind: CloudSyncFailureKind): void => {
-        if (settled) { return; }
-        settled = true;
-        watchdogState.settled = true;
-        clearWatchdog();
+        if (!transfer.finish()) { return; }
         if (!operationIsCurrent()) {
           resolve(false);
           return;
@@ -5988,7 +9197,7 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
         resolve(false);
       };
       const recordFailure = (message: string, forcedKind?: CloudSyncFailureKind): void => {
-        if (settled) { return; }
+        if (transfer.isSettled()) { return; }
         const kind: CloudSyncFailureKind = forcedKind || classifyCloudSyncFailure(message);
         if (kind === 'version_conflict' && !conflictRecoveryStarted) {
           conflictRecoveryStarted = true;
@@ -6002,7 +9211,7 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
         finishFailure(message, kind);
       };
       const recordSuccess = (): void => {
-        if (settled) { return; }
+        if (transfer.isSettled()) { return; }
         if (table === MOONLIGHT_CLOUD_TABLE &&
             direction === 'nativeFirst' &&
             moonlightDeletionCheckpoint !== null &&
@@ -6012,9 +9221,7 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
             'MOONLIGHT_CLOUD_DELETE_FINALIZE failed', 'unknown');
           return;
         }
-        settled = true;
-        watchdogState.settled = true;
-        clearWatchdog();
+        transfer.finish();
         if (!operationIsCurrent()) {
           resolve(false);
           return;
@@ -6022,10 +9229,42 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
         this.lastSyncTime = Date.now();
         this.syncSuccessCount++;
         this.lastSyncFailureKind = 'none';
+        this.lastTableSyncProgressCode = -1;
+        this.lastTableSyncBusinessErrorCode = 0;
         this.cloudServiceGuidanceNeeded = false;
         if (this.tableStatus[table]) {
           this.tableStatus[table].ok++;
           this.tableStatus[table].last = Date.now();
+        }
+        // P0-6 / D2: Track persisted non-empty watermark on every successful sync.
+        // Legacy upgrades without a watermark initialize silently on non-empty sync.
+        try {
+          const syncedVisibleRows: number = this.countVisibleTableRows(table);
+          if (!resolvingEmptySnapshot && (syncedVisibleRows > 0 ||
+              (syncedVisibleRows === 0 && direction === 'cloudFirst' && label === 'manualDownload'))) {
+            const watermarkKey: string = LAST_SYNCED_NONEMPTY_PREFIX + table;
+            const value: string = syncedVisibleRows.toString();
+            if (!this.writeLocalMetadata(watermarkKey, value) ||
+              !this.localMetadataValueMatches(watermarkKey, value) ||
+              !this.deleteLocalMetadata(EMPTY_SNAPSHOT_PROTECTED_PREFIX + table)) {
+              throw new Error('cloud watermark reconciliation failed');
+            }
+          }
+        } catch (_watermarkError) {
+          hilog.warn(0x0001, 'CloudSync', 'E_CLOUD_WATERMARK_REFRESH_DEFERRED');
+        }
+        // DAT-06: both sides now agree on this table; that is the base of the next merge. A user-chosen upload
+        // or download also settles choices still open for it.
+        try {
+          if (!resolvingEmptySnapshot && SYNC_MERGE_TABLES.indexOf(table) >= 0) {
+            this.recordSyncMergeBase(table);
+            if (label === 'manualUpload' || label === 'manualDownload') {
+              this.writeLocalMetadata(this.syncMergeConflictsKey(table), '');
+            }
+          }
+        } catch (_mergeBaseError) {
+          // The transfer itself succeeded; a missing base only means the next conflict blocks as before.
+          hilog.warn(0x0001, 'CloudSync', 'sync merge base not recorded table=' + table);
         }
         hilog.info(0x0001, 'CloudSync', label + ' transfer complete table=' + table);
         if (moonlightPushNeeded) {
@@ -6039,42 +9278,6 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
         }
         resolve(true);
       };
-      const armWatchdog = (): void => {
-        clearWatchdog();
-        if (settled) { return; }
-        const delay: number =
-          cloudSyncWatchdogNextDelayMs(watchdogState, Date.now());
-        if (delay < 0) { return; }
-        watchdogTimer = setTimeout((): void => {
-          watchdogTimer = -1;
-          if (settled) { return; }
-          const timeoutKind: CloudSyncWatchdogTimeoutKind =
-            cloudSyncWatchdogTimeoutKind(watchdogState, Date.now());
-          if (timeoutKind === 'none') {
-            armWatchdog();
-            return;
-          }
-          if (!this.markCloudSyncIndeterminate(
-            operationId, capturedStore, capturedLease,
-            table, direction, label)) {
-            finishFailure('WATCHDOG_' + timeoutKind.toUpperCase() +
-              ' stale operation', 'unknown');
-            return;
-          }
-          finishFailure(
-            'WATCHDOG_' + timeoutKind.toUpperCase() +
-            ' acceptMs=' + CLOUD_SYNC_ACCEPT_TIMEOUT_MS.toString() +
-            ' idleMs=' + CLOUD_SYNC_IDLE_TIMEOUT_MS.toString() +
-            ' overallMs=' + CLOUD_SYNC_OVERALL_TIMEOUT_MS.toString(),
-            'indeterminate');
-        }, delay) as number;
-      };
-      const signalWatchdog = (): void => {
-        if (settled) { return; }
-        watchdogState.signalObserved = true;
-        watchdogState.lastSignalAt = Date.now();
-        armWatchdog();
-      };
       const finishCloudFirstSuccess = (): void => {
         if (!operationIsCurrent()) {
           finishFailure('stale account lease', 'unknown');
@@ -6086,6 +9289,14 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
         }
         const cloudVisibleRowsBeforeMaterialization: number =
           this.countVisibleTableRows(table);
+        if (cloudVisibleRowsBeforeMaterialization < 0) {
+          recordFailure('VISIBLE_ROW_COUNT_AFTER_PULL failed table=' + table, 'unknown');
+          return;
+        }
+        if (resolvingEmptySnapshot && cloudVisibleRowsBeforeMaterialization !== 0) {
+          recordFailure('EMPTY_CLOUD_SNAPSHOT changed before confirmation', 'empty_snapshot_changed');
+          return;
+        }
         if (table === MOONLIGHT_CLOUD_TABLE &&
             shouldProtectMoonlightBeforeEmptyCloudMaterialization(
               label, direction, beforeVisibleRows,
@@ -6093,6 +9304,9 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
           // Stop before materialize/promote/reconcile. Restoring the protected
           // physical rows is deliberately local-only for this failed transfer;
           // recordSuccess() is never reached, so no automatic push can follow.
+          this.writeLocalMetadata(
+            EMPTY_SNAPSHOT_PROTECTED_PREFIX + table,
+            beforeVisibleRows.toString() + '|' + util.generateRandomUUID());
           this.restoreProtectedTableRows(
             table, protectedRows).then((restored: boolean): void => {
               recordFailure(
@@ -6192,20 +9406,36 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
           }
         }
         const afterVisibleRows: number = this.countVisibleTableRows(table);
-        // API 23 gives no separate "empty snapshot" token. The strongest
-        // available proof is the conjunction of an independently verified
-        // platform account binding, successful distributed-table
-        // registration (permission/schema), a current lease, and the exact
-        // target table's terminal successful progress record. This callback
-        // is reached only after those terminal progress checks passed.
+        if (afterVisibleRows < 0) {
+          recordFailure('VISIBLE_ROW_COUNT_AFTER_PULL failed table=' + table, 'unknown');
+          return;
+        }
+        // P0-6 / P2-4 / D2: API 23 gives no cryptographic "empty snapshot" proof token.
+        // Never auto-trust an empty cloud snapshot for a legacy upgrade (no watermark yet),
+        // a table with a non-empty synced watermark (> 0), an unverified identity binding,
+        // or a table holding pending local mutations. Only an explicitly user-confirmed '0'
+        // baseline with independent platform proof and zero dirty local edits is authoritative.
+        const lastSyncedNonEmptyRaw: string =
+          this.readLocalMetadata(LAST_SYNCED_NONEMPTY_PREFIX + table);
+        const lastSyncedNonEmptyCount: number =
+          this.readLastSyncedNonEmptyCount(table);
+        const hasSyncedNonEmptyWatermark: boolean =
+          lastSyncedNonEmptyCount > 0;
+        const hasExplicitZeroBaseline: boolean =
+          lastSyncedNonEmptyRaw === '0';
+        const hasPlatformEmptyProof: boolean =
+          this.cloudAccountBinding.identityVerification === 'platform';
+        const hasPendingLocalEdit: boolean =
+          (this.pendingMutationTableRevisions()[table] || 0) > 0;
         const authoritativeEmptyProof: boolean =
-          this.cloudAvailable &&
-          cloudAccountBindingIsValid(
-            this.cloudAccountBinding) &&
-          operationIsCurrent();
+          !hasSyncedNonEmptyWatermark && hasExplicitZeroBaseline &&
+          hasPlatformEmptyProof && !hasPendingLocalEdit;
         if (shouldRejectAutomaticEmptyCloudSnapshot(label, direction,
           beforeVisibleRows, afterVisibleRows,
           authoritativeEmptyProof)) {
+          this.writeLocalMetadata(
+            EMPTY_SNAPSHOT_PROTECTED_PREFIX + table,
+            beforeVisibleRows.toString() + '|' + util.generateRandomUUID());
           this.restoreProtectedTableRows(table, protectedRows).then((restored: boolean): void => {
             recordFailure('EMPTY_CLOUD_SNAPSHOT before=' + beforeVisibleRows.toString() +
               ' after=' + afterVisibleRows.toString() + ' restored=' + restored.toString(), 'empty_snapshot');
@@ -6246,22 +9476,34 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
             return;
           }
         }
-        if (!this.downloadedTableIsCompatible(table)) {
+        const downloadFailure: CloudSyncFailureKind =
+          this.downloadedTableIsCompatible(table)
+            ? 'none' : this.settlePlaintextSecrets(table, secretBaseline);
+        // P2-4: Persist crypto_waiting marker so unlocking E2EE later seals and pushes
+        // these downloaded plaintext rows instead of leaving them unencrypted on disk.
+        if (downloadFailure === 'crypto_waiting') {
+          this.markTableCryptoWaiting(table);
+        } else if (downloadFailure === 'none') {
+          this.clearTableCryptoWaiting(table);
+        }
+        // crypto_waiting: the rows are stored and safe here. The upload gate holds
+        // them until an unlock seals them, so this pull itself is complete.
+        if (downloadFailure !== 'none' && downloadFailure !== 'crypto_waiting') {
           const message: string =
             'UNSAFE_CLOUD_PAYLOAD incompatible table=' + table;
-          if (!protectsEmptySnapshot) {
-            recordFailure(message, 'unsafe_payload');
+          if (secretBaseline.length === 0 && !protectsEmptySnapshot) {
+            recordFailure(message, downloadFailure);
             return;
           }
           this.restoreProtectedTableRows(
-            table, protectedRows).then((restored: boolean): void => {
+            table, secretBaseline).then((restored: boolean): void => {
               recordFailure(
                 message + ' restored=' + restored.toString(),
-                'unsafe_payload');
+                downloadFailure);
             }, (): void => {
               recordFailure(
                 message + ' restored=false',
-                'unsafe_payload');
+                downloadFailure);
             });
           return;
         }
@@ -6293,6 +9535,10 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
           }
         }
         const dirtyRows: number = this.countCloudDeletedRows(table);
+        if (dirtyRows < 0) {
+          recordFailure('TOMBSTONE_COUNT_FAILED table=' + table, 'tombstone_cleanup');
+          return;
+        }
         if (dirtyRows > 0) {
           this.cleanCloudDeletedRows(table).then((cleaned: boolean): void => {
             if (!cleaned) {
@@ -6307,750 +9553,74 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
         }
         recordSuccess();
       };
-      armWatchdog();
-      try {
-        capturedStore.cloudSync(mode, [table],
-          (progress: relationalStore.ProgressDetails): void => {
-            if (settled) {
-              if (progress) {
-                const lateSchedule: number = progress.schedule as number;
-                const lateCode: number = progress.code as number;
-                if (cloudSyncProgressFinished(lateSchedule)) {
-                  const lateSucceeded: boolean =
-                    cloudSyncProgressSucceeded(lateSchedule, lateCode) &&
-                    cloudSyncTargetTableCompleted(progress.details, table);
-                  this.settleLateCloudSyncTerminal(
-                    operationId, capturedStore, capturedLease, lateSucceeded);
-                }
-              }
-              return;
-            }
-            if (!operationIsCurrent()) {
-              finishFailure('stale account lease', 'unknown');
-              return;
-            }
-            if (!progress) {
-              this.markCloudSyncIndeterminate(
-                operationId, capturedStore, capturedLease,
-                table, direction, label);
-              finishFailure('progress details missing', 'indeterminate');
-              return;
-            }
-            const schedule: number = progress.schedule as number;
-            const code: number = progress.code as number;
-            signalWatchdog();
-            hilog.info(0x0001, 'CloudSync', label + ' progress table=' + table +
-              ' schedule=' + schedule.toString() + ' code=' + code.toString());
-            if (!cloudSyncProgressFinished(schedule)) { return; }
-            const tableDetails: relationalStore.TableDetails | undefined =
-              progress.details ? progress.details[table] : undefined;
-            const statistic: relationalStore.Statistic | undefined =
-              tableDetails === undefined ? undefined :
-                (direction === 'nativeFirst' ? tableDetails.upload :
-                  tableDetails.download);
-            if (statistic !== undefined) {
-              hilog.info(0x0001, 'CloudSync', label +
-                ' terminal statistics table=' + table +
-                ' total=' + statistic.total.toString() +
-                ' successful=' + statistic.successful.toString() +
-                ' failed=' + statistic.failed.toString() +
-                ' remained=' + statistic.remained.toString());
-            }
-            clearWatchdog();
-            if (cloudSyncProgressSucceeded(schedule, code)) {
-              if (!cloudSyncTargetTableCompleted(progress.details, table)) {
-                recordFailure('target table progress statistics incomplete', 'unknown');
-                return;
-              }
-              if (direction === 'cloudFirst') { finishCloudFirstSuccess(); }
-              else { recordSuccess(); }
-            } else {
-              this.lastSyncProgressCode = code;
-              this.lastSyncProgressTable = table;
-              recordFailure('progressCode=' + code.toString(),
-                classifyCloudSyncProgressCode(code));
-            }
-          },
-          (err: BusinessError | undefined): void => {
-            if (settled) {
-              if (err) {
-                this.settleLateCloudSyncTerminal(
-                  operationId, capturedStore, capturedLease, false);
-              }
-              return;
-            }
-            if (!operationIsCurrent()) {
-              finishFailure('stale account lease', 'unknown');
-              return;
-            }
-            if (err) {
-              clearWatchdog();
-              this.cloudServiceGuidanceNeeded = this.cloudServiceGuidanceNeeded || this.errorRequiresCloudServiceGuidance(err);
-              recordFailure('code=' + err.code.toString() + ' msg=' + err.message);
-              return;
-            }
-            // On this device the completion callback confirms that the task was
-            // accepted, while Progress.SYNC_FINISH arrives after the real transfer.
-            signalWatchdog();
-            hilog.info(0x0001, 'CloudSync', label + ' accepted table=' + table);
+      transfer.start({
+        isCurrent: operationIsCurrent,
+        markIndeterminate: (): boolean => this.markCloudSyncIndeterminate(
+          operationId, capturedStore, capturedLease, table, direction, label, resolvingEmptySnapshot),
+        lateTerminal: (outcome: EmptySnapshotTerminalOutcome): void => {
+          this.settleLateCloudSyncTerminal(operationId, capturedStore, capturedLease, outcome);
+        },
+        finishFailure,
+        recordFailure,
+        recordSuccess: (): void => {
+          if (direction === 'cloudFirst') { finishCloudFirstSuccess(); }
+          else { recordSuccess(); }
+        },
+        reportProgressFailure: (code: number, blockedByNetworkStrategy: boolean): void => {
+          this.lastTableSyncDiagnosticsTable = table;
+          this.lastTableSyncProgressCode = code;
+          this.lastSyncProgressCode = code;
+          this.lastSyncProgressTable = table;
+          if (blockedByNetworkStrategy && !this.cloudNetworkStrategyResetApplied) {
+            void this.resetCloudNetworkStrategy();
           }
-        );
-      } catch (err) {
-        clearWatchdog();
-        recordFailure('exception=' + safeError(err));
-      }
+        },
+        reportBusinessError: (code: number, acceptedError?: BusinessError): void => {
+          if (code > 0) {
+            this.lastTableSyncBusinessErrorCode = code;
+            this.lastSyncBusinessErrorCode = code;
+          }
+          if (acceptedError !== undefined) {
+            this.cloudServiceGuidanceNeeded =
+              this.cloudServiceGuidanceNeeded || this.errorRequiresCloudServiceGuidance(acceptedError);
+          }
+        }
+      });
     });
   }
 
   private tableColumns(table: string): string[] {
-    const schema: MoonlightStorageColumn[] = this.tableSchema(table);
-    const result: string[] = [];
-    for (let i = 0; i < schema.length; i++) {
-      result.push(schema[i].name);
-    }
-    return result;
-  }
-
-  private tableSchema(table: string): MoonlightStorageColumn[] {
-    if (!this.store) { throw new Error('RDB store unavailable'); }
-    let rows: relationalStore.ResultSet | null = null;
-    const result: MoonlightStorageColumn[] = [];
-    try {
-      rows = this.store.querySqlSync(
-        'PRAGMA table_info(' + table + ')');
-      const nameIndex: number = rows.getColumnIndex('name');
-      const typeIndex: number = rows.getColumnIndex('type');
-      const primaryKeyIndex: number = rows.getColumnIndex('pk');
-      if (nameIndex < 0 || typeIndex < 0 || primaryKeyIndex < 0) {
-        throw new Error('RDB table_info shape unavailable');
-      }
-      while (rows.goToNextRow()) {
-        result.push({
-          name: rows.getString(nameIndex),
-          sqlType: rows.getString(typeIndex).trim().toUpperCase(),
-          primaryKey: rows.getLong(primaryKeyIndex) > 0
-        });
-      }
-      return result;
-    } finally {
-      if (rows !== null) {
-        try { rows.close(); } catch (_ignored) {}
-      }
-    }
+    return RdbScopeSchema.tableColumns(this.store, table);
   }
 
   private tableExists(table: string): boolean {
-    if (!this.store) { throw new Error('RDB store unavailable'); }
-    const rows: relationalStore.ResultSet = this.store.querySqlSync(
-      "SELECT name FROM sqlite_master WHERE type='table' AND name='" + table + "'");
-    const exists: boolean = rows.goToFirstRow();
-    rows.close();
-    return exists;
-  }
-
-  private async ensureColumn(table: string, columnDefinition: string): Promise<void> {
-    if (!this.store) { throw new Error('RDB store unavailable'); }
-    const separator: number = columnDefinition.indexOf(' ');
-    const column: string = separator < 0
-      ? columnDefinition : columnDefinition.substring(0, separator);
-    if (column.length === 0) { throw new Error('empty schema column'); }
-    this.schemaStep = 'ensureColumn:PRAGMA:' + table;
-    const columns: string[] = this.tableColumns(table);
-    if (columns.indexOf(column) >= 0) { return; }
-    this.schemaStep = 'ensureColumn:ALTER:' + table + '.' + column;
-    await this.store.executeSql(
-      'ALTER TABLE ' + table + ' ADD COLUMN ' + columnDefinition);
-  }
-
-  private async ensureMoonlightColumns(table: string,
-    expected: MoonlightStorageColumn[]): Promise<void> {
-    const actualNames: string[] = this.tableColumns(table);
-    for (let i = 0; i < expected.length; i++) {
-      if (actualNames.indexOf(expected[i].name) >= 0) { continue; }
-      if (expected[i].primaryKey) {
-        throw new Error('Moonlight legacy table is missing primary key ' +
-          table + '.' + expected[i].name);
-      }
-      await this.ensureColumn(table,
-        expected[i].name + ' ' + expected[i].sqlType);
-    }
+    return RdbScopeSchema.tableExists(this.store, table);
   }
 
   private writeMoonlightSchemaReceipt(): boolean {
-    if (!this.store || this.currentLease === null ||
-        !this.moonlightStorageReady) { return false; }
-    const now: number = Date.now();
-    const receiptId: string = MOONLIGHT_SCHEMA_MIGRATION_ID + ':' +
-      this.currentLease.ownerScopeId;
-    const sourceFingerprint: string =
-      moonlightStorageSchemaFingerprint();
-    const bucket: relationalStore.ValuesBucket = {
-      id: receiptId,
-      migrationid: MOONLIGHT_SCHEMA_MIGRATION_ID,
-      sourcestore: this.currentLease.storeIdentity,
-      sourcefingerprint: sourceFingerprint,
-      targetowner: this.currentLease.ownerScopeId,
-      targetstore: this.currentLease.storeIdentity,
-      status: 'completed',
-      countsjson: '{"cloudColumns":19,"localColumns":20,"cacheColumns":16}',
-      errordetail: '',
-      startedat: now,
-      updatedat: now,
-      completedat: now
-    };
-    let rows: relationalStore.ResultSet | null = null;
-    try {
-      if (!rdbInsertSucceeded(this.store.insertSync(
-        MIGRATION_RECEIPT_TABLE, bucket,
-        relationalStore.ConflictResolution.ON_CONFLICT_REPLACE))) {
-        return false;
-      }
-      const predicates = new relationalStore.RdbPredicates(
-        MIGRATION_RECEIPT_TABLE);
-      predicates.equalTo('id', receiptId);
-      rows = this.store.querySync(predicates);
-      if (!rows.goToFirstRow()) { return false; }
-      return rows.getString(rows.getColumnIndex('migrationid')) ===
-          MOONLIGHT_SCHEMA_MIGRATION_ID &&
-        rows.getString(rows.getColumnIndex('sourcefingerprint')) ===
-          sourceFingerprint &&
-        rows.getString(rows.getColumnIndex('targetowner')) ===
-          this.currentLease.ownerScopeId &&
-        rows.getString(rows.getColumnIndex('targetstore')) ===
-          this.currentLease.storeIdentity &&
-        rows.getString(rows.getColumnIndex('status')) === 'completed';
-    } catch (_error) {
-      return false;
-    } finally {
-      if (rows !== null) {
-        try { rows.close(); } catch (_ignored) {}
-      }
-    }
+    return this.moonlightStorageReady && RdbScopeSchema.writeMoonlightSchemaReceipt(this.store, this.currentLease);
   }
 
-  /** Atomic schema migration. RdbStore.version is the only schema truth. */
   private async createTables(): Promise<void> {
-    const schemaStartedAt: number = Date.now();
-    recordDiagnosticEvent('data.local_store', 'local_store_schema', 'started',
-      0, this.currentScopeToken.generation);
-    if (!this.store) {
-      recordDiagnosticEvent('data.local_store', 'local_store_schema', 'skipped',
-        0, this.currentScopeToken.generation, -1,
-        Math.max(0, Date.now() - schemaStartedAt));
-      return;
-    }
-    const currentVersion: number = this.store.version;
-    let moonlightCloudTableReady: boolean = false;
-    let moonlightLocalTableReady: boolean = false;
-    let moonlightAppCacheTableReady: boolean = false;
-    if (currentVersion > ACCOUNT_STORE_SCHEMA_VERSION) {
-      // A newer app may have added columns or tables that this build does not
-      // understand. Opening the RDB read/write against the known column subset
-      // is forward-compatible; mutating its schema or registering it to cloud
-      // is not. Preserve every row and run this physical store local-only.
+    const schema = new RdbScopeSchema(this.store, this.currentLease, this.currentScopeToken.generation);
+    await schema.createTables({
+      readLocalMetadataStrict: (key: string): string => this.readLocalMetadataStrict(key),
+      writeLocalMetadata: (key: string, value: string): boolean => this.writeLocalMetadata(key, value)
+    });
+    if (this.store === null) { return; }
+    this.moonlightStorageReady = schema.moonlightStorageReady;
+    this.moonlightSchemaReceiptReady = schema.moonlightSchemaReceiptReady;
+    this.moonlightCloudRegistrationError = schema.moonlightCloudRegistrationError;
+    if (!this.moonlightStorageReady) { this.moonlightCloudAvailable = false; }
+    if (schema.forwardCompatibleSchemaLocalOnly) {
       this.forwardCompatibleSchemaLocalOnly = true;
-      this.moonlightStorageReady = false;
-      this.moonlightCloudAvailable = false;
-      this.moonlightSchemaReceiptReady = false;
-      this.moonlightCloudRegistrationError =
-        'newer local schema preserved without cloud registration';
-      hilog.warn(0x0001, 'CloudSync',
-        '检测到更高版本数据结构 version=' +
-        currentVersion.toString() +
-        '；保留数据并以本地兼容模式打开');
-      recordDiagnosticEvent('data.local_store', 'local_store_schema', 'succeeded',
-        0, this.currentScopeToken.generation, currentVersion,
-        Math.max(0, Date.now() - schemaStartedAt));
-      return;
-    }
-    // 平台约束（已真机验证）: OpenHarmony RDB 服务在 beginTransaction() 内执行
-    // DDL (CREATE/ALTER) 不会物化表, 后续 ALTER 报 14800021 "no such table"。
-    // 因此 schema 迁移不包手动事务; 所有 DDL 均幂等 (IF NOT EXISTS + 列检测),
-    // 中途失败重跑可自愈, 不再依赖事务回滚保证原子性。
-    try {
-    this.schemaStep = 'create:remotehosts';
-    await this.store.executeSql(`
-      CREATE TABLE IF NOT EXISTS remotehosts (
-        id TEXT PRIMARY KEY,
-        userid TEXT,
-        label TEXT,
-        protocol TEXT,
-        host TEXT,
-        port INTEGER,
-        username TEXT,
-        password TEXT,
-        passward TEXT,
-        customhostname TEXT,
-        sshusekey INTEGER,
-        sshkeypath TEXT,
-        sshkeydata TEXT,
-        sshkeypassphrase TEXT,
-        sshkeyid TEXT,
-        sshhostkeyalgorithm TEXT,
-        sshhostkeyfingerprintsha256 TEXT,
-        sshhostkeyrawbase64 TEXT,
-        sshhostkeytrustedat INTEGER,
-        sshhostkeytrustmode INTEGER,
-        rdpcertificatefingerprintsha256 TEXT,
-        rdpcertificatesubject TEXT,
-        rdpcertificateissuer TEXT,
-        rdpcertificatecommonname TEXT,
-        rdpcertificatenotbeforems INTEGER,
-        rdpcertificatenotafterms INTEGER,
-        rdpcertificatetrustedat INTEGER,
-        rdpcertificatetrustmode INTEGER,
-        rdpcertificateallowuntrustedroot INTEGER,
-        rdpcertificateallowhostmismatch INTEGER,
-        rdpcertificaterouteidentity TEXT,
-        rdpgatewaycertificatefingerprintsha256 TEXT,
-        rdpgatewaycertificatesubject TEXT,
-        rdpgatewaycertificateissuer TEXT,
-        rdpgatewaycertificatecommonname TEXT,
-        rdpgatewaycertificatenotbeforems INTEGER,
-        rdpgatewaycertificatenotafterms INTEGER,
-        rdpgatewaycertificatetrustedat INTEGER,
-        rdpgatewaycertificatetrustmode INTEGER,
-        rdpgatewaycertificateallowuntrustedroot INTEGER,
-        rdpgatewaycertificateallowhostmismatch INTEGER,
-        rdpgatewaycertificaterouteidentity TEXT,
-        proxyhost TEXT,
-        proxyport INTEGER,
-        proxyusername TEXT,
-        gatewayhost TEXT,
-        gatewayport INTEGER,
-        displayconfig TEXT,
-        locked INTEGER,
-        locktype INTEGER,
-        isfavorite INTEGER,
-        groupid TEXT,
-        sortorder INTEGER,
-        icon TEXT,
-        lastconnected INTEGER,
-        lasthealth INTEGER,
-        lastlatency INTEGER,
-        syncversion INTEGER,
-        rustdeskrelayid TEXT,
-        rustdeskaccountid TEXT,
-        rustdeskpasswordmode INTEGER,
-        rustdeskauthmode TEXT,
-        rustdeskdirectenabled INTEGER,
-        rustdeskdirecthost TEXT,
-        rustdeskdirectport INTEGER,
-        rdpcredentialid TEXT,
-        sourcetype TEXT,
-        rustdeskproaccountid TEXT,
-        rustdeskpropeerid TEXT,
-        rustdeskproplatform TEXT,
-        rustdeskpromanaged INTEGER,
-        rustdeskprolastseenat INTEGER,
-        rustdeskprosyncerror TEXT,
-        createdat INTEGER,
-        updatedat INTEGER
-      )
-    `);
-    await this.ensureColumn('remotehosts', 'sshkeypassphrase TEXT');
-    await this.ensureColumn('remotehosts', 'sshkeyid TEXT');
-    // 迁移: T-210 SSH host key trust 字段 (2026-06-23)
-    const hostKeyCols: string[] = [
-      'sshhostkeyalgorithm TEXT',
-      'sshhostkeyfingerprintsha256 TEXT',
-      'sshhostkeyrawbase64 TEXT',
-      'sshhostkeytrustedat INTEGER',
-      'sshhostkeytrustmode INTEGER',
-      'rdpcertificatefingerprintsha256 TEXT',
-      'rdpcertificatesubject TEXT',
-      'rdpcertificateissuer TEXT',
-      'rdpcertificatecommonname TEXT',
-      'rdpcertificatenotbeforems INTEGER',
-      'rdpcertificatenotafterms INTEGER',
-      'rdpcertificatetrustedat INTEGER',
-      'rdpcertificatetrustmode INTEGER',
-      'rdpcertificateallowuntrustedroot INTEGER',
-      'rdpcertificateallowhostmismatch INTEGER',
-      'rdpcertificaterouteidentity TEXT',
-      'rdpgatewaycertificatefingerprintsha256 TEXT',
-      'rdpgatewaycertificatesubject TEXT',
-      'rdpgatewaycertificateissuer TEXT',
-      'rdpgatewaycertificatecommonname TEXT',
-      'rdpgatewaycertificatenotbeforems INTEGER',
-      'rdpgatewaycertificatenotafterms INTEGER',
-      'rdpgatewaycertificatetrustedat INTEGER',
-      'rdpgatewaycertificatetrustmode INTEGER',
-      'rdpgatewaycertificateallowuntrustedroot INTEGER',
-      'rdpgatewaycertificateallowhostmismatch INTEGER',
-      'rdpgatewaycertificaterouteidentity TEXT'
-    ];
-    for (const colDef of hostKeyCols) {
-      await this.ensureColumn('remotehosts', colDef);
-    }
-    this.schemaStep = 'create:rdpcredentials';
-    await this.store.executeSql(`
-      CREATE TABLE IF NOT EXISTS rdpcredentials (
-        id TEXT PRIMARY KEY,
-        userid TEXT,
-        label TEXT,
-        username TEXT,
-        password TEXT,
-        createdat INTEGER,
-        updatedat INTEGER
-      )
-    `);
-    await this.ensureColumn('rdpcredentials', 'userid TEXT');
-    this.schemaStep = 'create:sshkeys';
-    await this.store.executeSql(`
-      CREATE TABLE IF NOT EXISTS sshkeys (
-        id TEXT PRIMARY KEY,
-        userid TEXT,
-        label TEXT,
-        keytype INTEGER,
-        publickey TEXT,
-        privatekey TEXT,
-        fingerprint TEXT,
-        comment TEXT,
-        locked INTEGER,
-        locktype INTEGER,
-        syncversion INTEGER,
-        createdat INTEGER,
-        updatedat INTEGER,
-        formatversion INTEGER,
-        privatekeyencrypted INTEGER
-      )
-    `);
-    await this.ensureColumn('sshkeys', 'formatversion INTEGER');
-    await this.ensureColumn('sshkeys', 'privatekeyencrypted INTEGER');
-    this.schemaStep = 'create:totpentries';
-    await this.store.executeSql(`
-      CREATE TABLE IF NOT EXISTS totpentries (
-        id TEXT PRIMARY KEY,
-        userid TEXT,
-        issuer TEXT,
-        account TEXT,
-        displayname TEXT,
-        secret TEXT,
-        algorithm INTEGER,
-        digits INTEGER,
-        period INTEGER,
-        iconurl TEXT,
-        locked INTEGER,
-        locktype INTEGER,
-        syncversion INTEGER,
-        createdat INTEGER,
-        updatedat INTEGER
-      )
-    `);
-    await this.ensureColumn('totpentries', 'displayname TEXT');
-    // 密码学参数表 (盐值+验证器, 云同步以实现跨设备解密)
-    this.schemaStep = 'create:cryptoparams';
-    await this.store.executeSql(`
-      CREATE TABLE IF NOT EXISTS cryptoparams (
-        id TEXT PRIMARY KEY,
-        key TEXT,
-        value TEXT
-      )
-    `);
-    this.schemaStep = 'create:usersettings';
-    await this.store.executeSql(`
-      CREATE TABLE IF NOT EXISTS usersettings (
-        id TEXT PRIMARY KEY,
-        userid TEXT,
-        key TEXT,
-        value TEXT,
-        payload TEXT,
-        schemaversion INTEGER,
-        updatedat INTEGER
-      )
-    `);
-    await this.ensureColumn('remotehosts', 'passward TEXT');
-    await this.ensureColumn('usersettings', 'payload TEXT');
-    await this.ensureColumn('usersettings', 'schemaversion INTEGER');
-    // RustDesk 中继服务器配置表 (本地缓存, 云同步通过 cryptoparams)
-    this.schemaStep = 'create:rustdeskrelays';
-    await this.store.executeSql(`
-      CREATE TABLE IF NOT EXISTS rustdeskrelays (
-        id TEXT PRIMARY KEY,
-        userid TEXT,
-        idserver TEXT,
-        idserverport INTEGER,
-        relayserver TEXT,
-        relayport INTEGER,
-        apiserver TEXT,
-        apiusername TEXT,
-        apipassword TEXT,
-        key TEXT,
-        healthstatus TEXT,
-        healthlatency INTEGER,
-        healthcheckedat INTEGER,
-        apiloginstatus TEXT,
-        accountsjson TEXT,
-        syncversion INTEGER,
-        createdat INTEGER,
-        updatedat INTEGER
-      )
-    `);
-    // VNC owns exactly one cloud table. Logical settings, hosts, gateways,
-    // secrets and trust rows are separated by recordtype; no existing protocol
-    // table is extended with VNC-specific fields.
-    this.schemaStep = 'create:' + VNC_CLOUD_TABLE;
-    await this.store.executeSql(`
-      CREATE TABLE IF NOT EXISTS ${VNC_CLOUD_TABLE} (
-        id TEXT PRIMARY KEY,
-        userid TEXT,
-        recordtype TEXT,
-        ownerid TEXT,
-        ownertype TEXT,
-        secretkind TEXT,
-        payload TEXT,
-        ciphertext TEXT,
-        envelopeversion INTEGER,
-        cryptoversion INTEGER,
-        keyversion INTEGER,
-        aadversion INTEGER,
-        payloadhashsha256 TEXT,
-        syncversion INTEGER,
-        schemaversion INTEGER,
-        resetepoch INTEGER,
-        createdat INTEGER,
-        updatedat INTEGER,
-        deletedat INTEGER
-      )
-    `);
-    // One-time rename migration: old `vncrecord` rows (created before the
-    // AGC cloud table was recreated with a primary key) move into the new
-    // table name. Both schemas are identical, so INSERT OR IGNORE keeps the
-    // new table authoritative and is safe to re-run.
-    try {
-      if (this.tableExists(LEGACY_VNC_CLOUD_RECORD_TABLE)) {
-        if (this.readLocalMetadataStrict(
-          VNC_CLOUD_TABLE_RENAME_KEY) !== '1') {
-          this.schemaStep = 'migrate:' + VNC_CLOUD_TABLE;
-          await this.store.executeSql(
-            'INSERT OR IGNORE INTO ' + VNC_CLOUD_TABLE +
-            ' SELECT * FROM ' + LEGACY_VNC_CLOUD_RECORD_TABLE);
-          if (!this.writeLocalMetadata(
-            VNC_CLOUD_TABLE_RENAME_KEY, '1')) {
-            throw new Error(
-              'VNC cloud table rename marker write failed');
-          }
-        }
-      }
-    } catch (vncRenameError) {
-      // The old table is copy-only input and is never deleted here. Keep all
-      // non-VNC data available and retry the idempotent VNC copy later.
-      hilog.warn(0x0001, 'CloudSync',
-        'VNC旧表重命名迁移已延后，源表保持不变: ' +
-        safeError(vncRenameError));
-    }
-    await this.ensureColumn('rustdeskrelays', 'accountsjson TEXT');
-    await this.ensureColumn('rustdeskrelays', 'updatedat INTEGER');
-    await this.ensureColumn('remotehosts', 'rustdeskrelayid TEXT');
-    await this.ensureColumn('remotehosts', 'rustdeskaccountid TEXT');
-    await this.ensureColumn('remotehosts', 'rustdeskpasswordmode INTEGER');
-    // 迁移: RustDesk 直连字段 (2026-06-23 引入, 旧库/新库都必须与 hostToBucket 对齐)
-    const rustDeskDirectCols: string[] = [
-      'rustdeskdirectenabled INTEGER',
-      'rustdeskdirecthost TEXT',
-      'rustdeskdirectport INTEGER'
-    ];
-    for (const colDef of rustDeskDirectCols) {
-      await this.ensureColumn('remotehosts', colDef);
-    }
-    await this.ensureColumn('remotehosts', 'rdpcredentialid TEXT');
-    await this.ensureColumn('remotehosts', 'rustdeskauthmode TEXT');
-    const rustDeskProCols: string[] = [
-      'sourcetype TEXT',
-      'rustdeskproaccountid TEXT',
-      'rustdeskpropeerid TEXT',
-      'rustdeskproplatform TEXT',
-      'rustdeskpromanaged INTEGER',
-      'rustdeskprolastseenat INTEGER',
-      'rustdeskprosyncerror TEXT'
-    ];
-    for (const colDef of rustDeskProCols) {
-      await this.ensureColumn('remotehosts', colDef);
-    }
-    // 本地扩展表不参与 setDistributedTables；它保存云表没有的字段。
-    this.schemaStep = 'create:localextensions';
-    await this.store.executeSql(`
-      CREATE TABLE IF NOT EXISTS localextensions (
-        id TEXT PRIMARY KEY,
-        tablename TEXT,
-        recordid TEXT,
-        payload TEXT,
-        updatedat INTEGER
-      )
-    `);
-    // Device-local recovery state. These tables are never registered as cloud
-    // tables, so the existing Huawei schema remains unchanged.
-    this.schemaStep = 'create:localmetadata';
-    await this.store.executeSql(`
-      CREATE TABLE IF NOT EXISTS localmetadata (
-        key TEXT PRIMARY KEY,
-        value TEXT,
-        updatedat INTEGER
-      )
-    `);
-    this.schemaStep = 'create:localmutationjournal';
-    await this.store.executeSql(`
-      CREATE TABLE IF NOT EXISTS localmutationjournal (
-        id TEXT PRIMARY KEY,
-        tablename TEXT,
-        recordid TEXT,
-        operation TEXT,
-        revision INTEGER,
-        createdat INTEGER,
-        updatedat INTEGER
-      )
-    `);
-    this.schemaStep = 'create:migrationreceipts';
-    await this.store.executeSql(`
-      CREATE TABLE IF NOT EXISTS migrationreceipts (
-        id TEXT PRIMARY KEY,
-        migrationid TEXT,
-        sourcestore TEXT,
-        sourcefingerprint TEXT,
-        targetowner TEXT,
-        targetstore TEXT,
-        status TEXT,
-        countsjson TEXT,
-        errordetail TEXT,
-        startedat INTEGER,
-        updatedat INTEGER,
-        completedat INTEGER
-      )
-    `);
-    this.schemaStep = 'create:migrationquarantine';
-    await this.store.executeSql(`
-      CREATE TABLE IF NOT EXISTS migrationquarantine (
-        id TEXT PRIMARY KEY,
-        migrationid TEXT,
-        tablename TEXT,
-        recordid TEXT,
-        reason TEXT,
-        payloadhashsha256 TEXT,
-        payloadciphertext TEXT,
-        redactedsummary TEXT,
-        createdat INTEGER
-      )
-    `);
-    // Moonlight gets one optional distributed envelope table, one permanently
-    // local source-of-truth overlay, and one rebuildable local cache. Only the
-    // first table may be registered, and its registration is isolated from
-    // the already-deployed eight-table baseline.
-    this.moonlightStorageReady = false;
-    try {
-      if (!moonlightStorageSchemaContractIsExact()) {
-        throw new Error('Moonlight in-memory schema contract mismatch');
-      }
-      this.schemaStep = 'create:' + MOONLIGHT_CLOUD_TABLE;
-      await this.store.executeSql(moonlightCloudTableCreateSql());
-      this.schemaStep = 'create:' + MOONLIGHT_LOCAL_TABLE;
-      await this.store.executeSql(moonlightLocalTableCreateSql());
-      this.schemaStep = 'create:' + MOONLIGHT_APP_CACHE_TABLE;
-      await this.store.executeSql(moonlightAppCacheTableCreateSql());
-      this.schemaStep = 'repair:' + MOONLIGHT_CLOUD_TABLE;
-      await this.ensureMoonlightColumns(
-        MOONLIGHT_CLOUD_TABLE, MOONLIGHT_RECORD_SCHEMA);
-      this.schemaStep = 'repair:' + MOONLIGHT_LOCAL_TABLE;
-      await this.ensureMoonlightColumns(
-        MOONLIGHT_LOCAL_TABLE, MOONLIGHT_LOCAL_RECORD_SCHEMA);
-      this.schemaStep = 'repair:' + MOONLIGHT_APP_CACHE_TABLE;
-      await this.ensureMoonlightColumns(
-        MOONLIGHT_APP_CACHE_TABLE, MOONLIGHT_APP_CACHE_SCHEMA);
-      this.schemaStep = 'verify:moonlight-schema';
-      moonlightCloudTableReady = moonlightStorageSchemaIsCompatible(
-        this.tableSchema(MOONLIGHT_CLOUD_TABLE), MOONLIGHT_RECORD_SCHEMA);
-      moonlightLocalTableReady = moonlightStorageSchemaIsCompatible(
-        this.tableSchema(MOONLIGHT_LOCAL_TABLE), MOONLIGHT_LOCAL_RECORD_SCHEMA);
-      moonlightAppCacheTableReady = moonlightStorageSchemaIsCompatible(
-        this.tableSchema(MOONLIGHT_APP_CACHE_TABLE), MOONLIGHT_APP_CACHE_SCHEMA);
-      if (!moonlightCloudTableReady || !moonlightLocalTableReady ||
-          !moonlightAppCacheTableReady) {
-        throw new Error(
-          'Moonlight table is missing a required v1 column/type/primary-key contract');
-      }
-      this.moonlightStorageReady = true;
-      this.moonlightCloudRegistrationError = '';
-    } catch (moonlightSchemaError) {
-      // Moonlight is an additive v5 feature. Keep the v4 owner data and its
-      // eight cloud registrations operational if a prerelease Moonlight table
-      // has an incompatible shape or this optional DDL cannot be admitted.
-      this.moonlightStorageReady = false;
-      this.moonlightCloudAvailable = false;
-      this.moonlightSchemaReceiptReady = false;
-      this.moonlightCloudRegistrationError =
-        'Moonlight local schema unavailable: ' +
-        DataCrypto.errDetail(moonlightSchemaError);
-      hilog.error(0x0001, 'CloudSync',
-        'Moonlight optional schema isolated; legacy account data remains usable');
-    }
-    // Device-local VNC rows never enter setDistributedTables. They are used
-    // for non-syncable caches and local key/trust mirrors only.
-    this.schemaStep = 'create:vnclocalrecords';
-    await this.store.executeSql(`
-      CREATE TABLE IF NOT EXISTS vnclocalrecords (
-        id TEXT PRIMARY KEY,
-        userid TEXT,
-        recordtype TEXT,
-        ownerid TEXT,
-        ownertype TEXT,
-        secretkind TEXT,
-        payload TEXT,
-        ciphertext TEXT,
-        envelopeversion INTEGER,
-        cryptoversion INTEGER,
-        keyversion INTEGER,
-        aadversion INTEGER,
-        payloadhashsha256 TEXT,
-        syncversion INTEGER,
-        schemaversion INTEGER,
-        resetepoch INTEGER,
-        createdat INTEGER,
-        updatedat INTEGER,
-        deletedat INTEGER,
-        localonly INTEGER
-      )
-    `);
-    // Version 5 is a completion receipt, not merely evidence that the three
-    // idempotent CREATE statements were attempted. A v4 install keeps its
-    // version and all core data if any optional table/shape/receipt step
-    // fails; the next start retries without DROP/DELETE/ALTER.
-    if (this.moonlightStorageReady) {
-      this.schemaStep = 'receipt:moonlight-schema';
-      this.moonlightSchemaReceiptReady =
-        this.writeMoonlightSchemaReceipt();
-    }
-    const completedVersion: number =
-      moonlightOwnerStoreVersionAfterMigration(
-        currentVersion,
-        moonlightCloudTableReady,
-        moonlightLocalTableReady,
-        moonlightAppCacheTableReady,
-        this.moonlightSchemaReceiptReady);
-    if (completedVersion > currentVersion) {
-      this.schemaStep = 'setVersion';
-      this.store.version = completedVersion;
-    } else if (completedVersion === ACCOUNT_STORE_SCHEMA_VERSION &&
-        this.moonlightStorageReady &&
-        this.moonlightSchemaReceiptReady) {
-      this.schemaStep = 'versionReady';
+      this.rustDeskTunnelStorageReady = false;
+      this.rustDeskTunnelTables = null;
+      this.rustDeskTerminalPinStorageReady = false;
+      this.rustDeskTerminalPins = null;
     } else {
-      this.schemaStep = 'preserveVersion';
-      hilog.warn(0x0001, 'CloudSync',
-        'Moonlight v5 schema incomplete; preserved owner-store version=' +
-        currentVersion.toString());
-    }
-    recordDiagnosticEvent('data.local_store', 'local_store_schema', 'succeeded',
-      0, this.currentScopeToken.generation,
-      this.store === null ? -1 : this.store.version,
-      Math.max(0, Date.now() - schemaStartedAt));
-    } catch (err) {
-      const detail: string = DataCrypto.errDetail(err);
-      hilog.error(0x0001, 'CloudSync',
-        'createTables failed at step[' + this.schemaStep + ']: ' + detail);
-      recordDiagnosticEvent('data.local_store', 'local_store_schema', 'failed',
-        0, this.currentScopeToken.generation, -1,
-        Math.max(0, Date.now() - schemaStartedAt));
-      throw new Error('schema migration failed at step[' + this.schemaStep + ']: ' + detail);
+      this.rustDeskTunnelStorageReady = schema.rustDeskTunnelStorageReady;
+      this.rustDeskTerminalPinStorageReady = schema.rustDeskTerminalPinStorageReady;
     }
   }
 
@@ -7073,39 +9643,44 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
     try {
       legacyRows = this.store.querySync(
         new relationalStore.RdbPredicates(LEGACY_VNC_CLOUD_TABLE));
-      const localRows: VncRecord[] = this.loadVncRecordsFromTable(VNC_LOCAL_TABLE, true);
-      const localByIdentity: Map<string, VncRecord> = new Map<string, VncRecord>();
-      for (let i = 0; i < localRows.length; i++) {
-        localByIdentity.set(vncRecordIdentity(localRows[i].userId, localRows[i].id), localRows[i]);
-      }
       const candidates: VncRecord[] = [];
       const quarantined: LegacyVncQuarantineItem[] = [];
-      const deletedFlagIndex: number = legacyRows.getColumnIndex(relationalStore.Field.DELETED_FLAG_FIELD);
-      const currentResetEpoch: number = this.readVncResetEpoch();
-      while (legacyRows.goToNextRow()) {
-        if (deletedFlagIndex >= 0 && legacyRows.getLong(deletedFlagIndex) === 1) { continue; }
-        const record: VncRecord = this.vncRecordFromResult(legacyRows);
-        const decision: LegacyVncRowMigrationDecision =
-          legacyVncRowMigrationDecision(
-            record.userId,
-            this.currentOwnerScopeId(),
-            record.resetEpoch,
-            currentResetEpoch,
-            vncRecordIsValid(record));
-        if (decision !== 'migrate') {
-          quarantined.push({
-            recordId: record.id,
-            reason: decision,
-            payloadHashSha256: vncPayloadHashSha256(record.payload)
-          });
-          continue;
+      try {
+        const localRows: VncRecord[] = this.loadVncRecordsFromTable(VNC_LOCAL_TABLE, true);
+        const localByIdentity: Map<string, VncRecord> = new Map<string, VncRecord>();
+        for (let i = 0; i < localRows.length; i++) {
+          localByIdentity.set(vncRecordIdentity(localRows[i].userId, localRows[i].id), localRows[i]);
         }
-        const identity: string = vncRecordIdentity(record.userId, record.id);
-        const local: VncRecord | undefined = localByIdentity.get(identity);
-        if (local === undefined || vncRecordWins(record, local)) { candidates.push(record); }
+        const deletedFlagIndex: number = legacyRows.getColumnIndex(relationalStore.Field.DELETED_FLAG_FIELD);
+        const currentResetEpoch: number = this.readVncResetEpoch();
+        while (legacyRows.goToNextRow()) {
+          if (deletedFlagIndex >= 0 && legacyRows.getLong(deletedFlagIndex) === 1) { continue; }
+          const record: VncRecord = this.vncRecordFromResult(legacyRows);
+          const decision: LegacyVncRowMigrationDecision =
+            legacyVncRowMigrationDecision(
+              record.userId,
+              this.currentOwnerScopeId(),
+              record.resetEpoch,
+              currentResetEpoch,
+              vncRecordIsValid(record));
+          if (decision !== 'migrate') {
+            quarantined.push({
+              recordId: record.id,
+              reason: decision,
+              payloadHashSha256: vncPayloadHashSha256(record.payload)
+            });
+            continue;
+          }
+          const identity: string = vncRecordIdentity(record.userId, record.id);
+          const local: VncRecord | undefined = localByIdentity.get(identity);
+          if (local === undefined || vncRecordWins(record, local)) { candidates.push(record); }
+        }
+      } finally {
+        if (legacyRows !== null) {
+          legacyRows.close();
+          legacyRows = null;
+        }
       }
-      legacyRows.close();
-      legacyRows = null;
       this.store.beginTransaction();
       if (candidates.length > 0) {
         for (let i = 0; i < candidates.length; i++) {
@@ -7452,8 +10027,10 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
         uploadQueued: false
       };
     }
+    // P0-8: mergePortableBackup sets Moonlight runtime availability to false until
+    // activation completes, so check persistedSelectedBusinessTables() to avoid deadlock.
     const physicalSelected: boolean =
-      this.syncSelection.selectedBusinessTables()
+      this.syncSelection.persistedSelectedBusinessTables()
         .indexOf(MOONLIGHT_CLOUD_TABLE) >= 0;
     if (!physicalSelected) {
       return {
@@ -7612,72 +10189,40 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
         'Moonlight 可选表已跳过：无法建立独立 cloud-first 屏障，旧八表继续可用');
       return false;
     }
-    try {
-      // Use the full superset so the call is safe whether the platform treats
-      // setDistributedTables as additive or replacement-like. The legacy
-      // eight-table registration has already succeeded before this optional
-      // call, so a missing Moonlight schema cannot revoke that baseline.
-      await candidateStore.setDistributedTables(
-        TABLES,
-        relationalStore.DistributedType.DISTRIBUTED_CLOUD,
-        { autoSync: cloudDistributedTableAutoSync() }
-      );
-      if (this.store !== candidateStore || !this.isLeaseCurrent(lease) ||
-          !this.cloudAvailable ||
-          !cloudTransferAllowed(this.cloudAccountBinding)) {
-        return false;
-      }
-      this.moonlightCloudAvailable = true;
-      this.moonlightCloudRegistrationError = '';
-      this.syncSelection.setRuntimeTableAvailable(
-        MOONLIGHT_CLOUD_TABLE,
-        this.moonlightRestoreRuntimeAdmissionAllowed(lease));
-      hilog.info(0x0001, 'CloudSync',
-        'Moonlight 可选云表注册成功，旧版云表保持有效，恢复隔离=' +
-        this.moonlightRestoreTransferIsBlocked().toString());
-      return true;
-    } catch (error) {
-      const be: BusinessError = error as BusinessError;
-      const code: number = be && typeof be.code === 'number' ? be.code : 0;
-      const message: string = be && typeof be.message === 'string' ?
-        be.message : safeError(error);
-      if (this.store === candidateStore && this.isLeaseCurrent(lease)) {
-        this.moonlightCloudAvailable = false;
-        this.syncSelection.setRuntimeTableAvailable(
-          MOONLIGHT_CLOUD_TABLE, false);
-        this.moonlightCloudRegistrationError =
-          'moonlight table registration: code=' + code.toString() +
-          ' msg=' + message;
-        // Deliberately do not touch cloudAvailable/lastError: all legacy
-        // protocol tables remain registered and usable.
-        hilog.warn(0x0001, 'CloudSync',
-          'Moonlight 可选云表未就绪，已隔离且不影响旧版云同步');
-        // The API contract does not explicitly promise that a failed superset
-        // registration is additive. Re-assert the already-deployed eight-table
-        // baseline before returning, so an optional-schema failure cannot
-        // silently disable an upgraded user's existing protocol sync.
-        try {
-          await candidateStore.setDistributedTables(
-            CORE_CLOUD_TABLES,
-            relationalStore.DistributedType.DISTRIBUTED_CLOUD,
-            { autoSync: cloudDistributedTableAutoSync() }
-          );
-        } catch (baselineError) {
-          if (this.store !== candidateStore ||
-              !this.isLeaseCurrent(lease)) {
-            hilog.warn(0x0001, 'CloudSync',
-              'Moonlight 旧账号注册恢复迟到，忽略状态写回');
-            return false;
-          }
-          this.cloudAvailable = false;
-          this.lastError = 'legacy table registration recovery: ' +
-            safeError(baselineError);
-          hilog.error(0x0001, 'CloudSync',
-            'Moonlight 可选表失败后的旧版云表恢复失败');
+    return this.cloudSyncExecutor.registerOptionalSuperset(candidateStore, {
+      isCurrent: (): boolean => this.store === candidateStore && this.isLeaseCurrent(lease),
+      accept: (): boolean => {
+        if (this.store !== candidateStore || !this.isLeaseCurrent(lease) ||
+            !this.cloudAvailable || !cloudTransferAllowed(this.cloudAccountBinding)) {
+          return false;
         }
+        this.moonlightCloudAvailable = true;
+        this.moonlightCloudRegistrationError = '';
+        this.syncSelection.setRuntimeTableAvailable(
+          MOONLIGHT_CLOUD_TABLE, this.moonlightRestoreRuntimeAdmissionAllowed(lease));
+        hilog.info(0x0001, 'CloudSync',
+          'Moonlight 可选云表注册成功，旧版云表保持有效，恢复隔离=' +
+          this.moonlightRestoreTransferIsBlocked().toString());
+        return true;
+      },
+      optionalFailed: (code: number, message: string): void => {
+        this.moonlightCloudAvailable = false;
+        this.syncSelection.setRuntimeTableAvailable(MOONLIGHT_CLOUD_TABLE, false);
+        this.moonlightCloudRegistrationError =
+          'moonlight table registration: code=' + code.toString() + ' msg=' + message;
+        // The deployed baseline is usable unless its compensating registration also fails.
+        hilog.warn(0x0001, 'CloudSync', 'Moonlight 可选云表未就绪，已隔离且不影响旧版云同步');
+      },
+      baselineRecoveryFailed: (baselineError: Object): void => {
+        if (this.store !== candidateStore || !this.isLeaseCurrent(lease)) {
+          hilog.warn(0x0001, 'CloudSync', 'Moonlight 旧账号注册恢复迟到，忽略状态写回');
+          return;
+        }
+        this.cloudAvailable = false;
+        this.lastError = 'legacy table registration recovery: ' + safeError(baselineError);
+        hilog.error(0x0001, 'CloudSync', 'Moonlight 可选表失败后的旧版云表恢复失败');
       }
-      return false;
-    }
+    });
   }
 
   async retryMoonlightCloudRegistration(): Promise<boolean> {
@@ -7787,6 +10332,9 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
       return false;
     }
     if (this.isCloudAvailable()) {
+      if (!this.cloudNetworkStrategyResetApplied) {
+        await this.resetCloudNetworkStrategy();
+      }
       if (moonlightCloudSchemaProvisioned() &&
           !this.moonlightCloudAvailable &&
           this.syncSelection.persistedSelectedBusinessTables()
@@ -7819,11 +10367,7 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
     this.lastCloudRegistrationRetryAtMs = nowMs;
     const operation: Promise<boolean> = (async (): Promise<boolean> => {
       try {
-        await retryStore.setDistributedTables(
-          CORE_CLOUD_TABLES,
-          relationalStore.DistributedType.DISTRIBUTED_CLOUD,
-          { autoSync: cloudDistributedTableAutoSync() }
-        );
+        await this.cloudSyncExecutor.registerBaseline(retryStore);
         if (this.store !== retryStore ||
           !this.isLeaseCurrent(retryLease) ||
           !cloudTransferAllowed(this.cloudAccountBinding)) {
@@ -7834,6 +10378,7 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
         this.cloudAvailable = true;
         this.cloudServiceGuidanceNeeded = false;
         this.lastError = '';
+        await this.resetCloudNetworkStrategy();
         if (this.cloudChangeObserver === null) {
           this.subscribeCloudChanges();
         }
@@ -7922,7 +10467,7 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
   }
 
   private localExtensionId(table: string, recordId: string): string {
-    return table + ':' + recordId;
+    return ExtensionRepo.recordId(table, recordId);
   }
 
   private setLastMutation(result: DataMutationResult): boolean {
@@ -7951,11 +10496,7 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
 
   private sensitiveWriteAllowed(recordId: string): boolean {
     const crypto: DataCrypto = DataCrypto.getInstance();
-    if (this.cryptoLifecycleState === null ||
-      !cryptoLifecycleSensitiveWriteAllowed(
-        this.cryptoLifecycleState,
-        crypto.isSetupComplete(),
-        crypto.isReady())) {
+    if (!this.cryptoLifecycle.sensitiveWriteAllowed(crypto)) {
       return this.setLastMutation(DataMutationResult.failure(
         recordId, 'crypto_lifecycle_blocked',
         '加密数据生命周期尚未就绪，请先解锁或完成恢复'));
@@ -7965,9 +10506,224 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
       '加密数据已锁定，请先解锁后再保存'));
   }
 
+  readSharedSshStoreCryptoGate(lease: AccountSessionLease): SshStoreCryptoOrigin | null | undefined {
+    if (this.appContext === null || !this.isLeaseCurrent(lease)) { return undefined; }
+    return readSshStoreCryptoSharedGate(this.appContext, lease.ownerScopeId);
+  }
+
+  private sshStoreContractToken(lease: AccountSessionLease, verifyInstalledKey: boolean): string {
+    const status: CloudMetadataReadResult = this.readCryptoParamState('crypto_status', lease);
+    const verifier: CloudMetadataReadResult = this.readCryptoParamState('crypto_verifier', lease);
+    const salt: CloudMetadataReadResult = this.readCryptoParamState('crypto_salt', lease);
+    if (status.state === 'error' || verifier.state === 'error' || salt.state === 'error') { return ''; }
+    const value: string = verifier.value;
+    if ((status.value === 'active' || status.value === '') && value !== '' && salt.value !== '') {
+      const crypto: DataCrypto = DataCrypto.getInstance();
+      if (verifyInstalledKey && crypto.isReady() && !crypto.keyInstalledForVerifier(value)) { return ''; }
+      return sshStoreCryptoSourceHash(value);
+    }
+    return (status.value === '' || status.value === 'disabled') && value === '' && salt.value === ''
+      ? SSH_STORE_PLAIN_CONTRACT : '';
+  }
+
+  /** Resolve the contract for the requested store using the current physical lease and DEK. */
+  sshStoreCryptoAccess(lease: AccountSessionLease, target: SshStoreContractTarget = 'both'): SshStoreCryptoAccess {
+    if (this.appContext === null || this.readSharedSshStoreCryptoGate(lease) !== null ||
+      this.readSshStoreCryptoTransition(lease) !== null) { return 'denied'; }
+    const token: string = this.sshStoreContractToken(lease, true);
+    if (token === '' || (token === SSH_STORE_PLAIN_CONTRACT && DataCrypto.getInstance().isReady())) { return 'denied'; }
+    let effective: SshStoreEffectiveContracts | null | undefined =
+      readSshStoreEffectiveContracts(this.appContext, lease.ownerScopeId);
+    if (effective === undefined) { return 'denied'; }
+    const pending: CloudMetadataReadResult = this.readLocalMetadataState(this.sshStoreContractPublicationKey(lease));
+    if (pending.state === 'error') { return 'denied'; }
+    if (pending.value !== '' && (effective !== null || this.sshLegacyStoreIsAuthoritative(lease))) {
+      const publication: SshStoreContractPublication | undefined =
+        parseSshStoreContractPublication(pending.value, lease.ownerScopeId);
+      if (publication === undefined) { return 'denied'; }
+      if (publication.storeIdentity === lease.storeIdentity && publication.contract === token &&
+        (effective?.id !== publication.id || sshStoreContractWriteUncertain(lease.ownerScopeId)) &&
+        publishSshStoreEffectiveContract(this.appContext, publication, publication.previousId, publication.target ?? 'both')) {
+        effective = readSshStoreEffectiveContracts(this.appContext, lease.ownerScopeId);
+      }
+    }
+    if (effective === undefined || sshStoreContractWriteUncertain(lease.ownerScopeId)) { return 'denied'; }
+    const ownerAccess: SshStoreCryptoAccess = this.sshLegacyStoreIsAuthoritative(lease) ? 'allowed' : 'legacy';
+    const commands: SshStoreCryptoAccess = this.sshEffectiveStoreAccess(effective?.commands ?? null, token, ownerAccess);
+    const logs: SshStoreCryptoAccess = this.sshEffectiveStoreAccess(effective?.logs ?? null, token, ownerAccess);
+    if (target === 'commands') { return commands; }
+    if (target === 'logs') { return logs; }
+    if (commands === 'denied' || logs === 'denied') { return 'denied'; }
+    return commands === 'allowed' && logs === 'allowed' ? 'allowed' : 'legacy';
+  }
+
+  private sshEffectiveStoreAccess(effective: SshStoreEffectiveContract | null, token: string,
+    ownerAccess: SshStoreCryptoAccess): SshStoreCryptoAccess {
+    if (effective === null) { return ownerAccess; }
+    return effective.contract === token ? 'allowed' : 'denied';
+  }
+
+  private sshLegacyStoreIsAuthoritative(lease: AccountSessionLease): boolean {
+    return lease.storeIdentity === ACCOUNT_CLOUD_STORE_IDENTITY || lease.ownerScopeId === DEVICE_LOCAL_OWNER_SCOPE_ID;
+  }
+
+  sshStoreCryptoRecoveryPolicy(lease: AccountSessionLease, operationId: string): SshStoreCryptoRecovery {
+    if (this.appContext === null || !this.isLeaseCurrent(lease)) { return 'blocked'; }
+    const effective: SshStoreEffectiveContracts | null | undefined =
+      readSshStoreEffectiveContracts(this.appContext, lease.ownerScopeId);
+    if (effective === undefined) { return 'blocked'; }
+    if (this.sshLegacyStoreIsAuthoritative(lease) ||
+      (effective !== null && effective.commands !== null && effective.logs !== null)) { return 'normal'; }
+    // An original partial publication can resume, but an unrelated one cannot authorize this stage.
+    return effective === null || effective.id === operationId ? 'historical' : 'blocked';
+  }
+
+  private sshStoreContractPublicationKey(lease: AccountSessionLease): string {
+    return 'ssh_store_crypto_publication_v1:' + lease.ownerScopeId;
+  }
+
+  private localSshStoreContractPublication(lease: AccountSessionLease, contract: string,
+    reset: boolean): SshStoreContractPublication | null {
+    if (this.appContext === null || !this.isLeaseCurrent(lease)) { return null; }
+    const effective: SshStoreEffectiveContracts | null | undefined =
+      readSshStoreEffectiveContracts(this.appContext, lease.ownerScopeId);
+    const token: string = this.sshStoreContractToken(lease, false);
+    if (effective === undefined || token === '') { return null; }
+    const canChange = (prior: SshStoreEffectiveContract | null): boolean => prior === null
+      ? this.sshLegacyStoreIsAuthoritative(lease)
+      : prior.contract === token || (reset && prior.storeIdentity === lease.storeIdentity);
+    const commands: boolean = canChange(effective?.commands ?? null);
+    const logs: boolean = canChange(effective?.logs ?? null);
+    if (!commands && !logs) { return null; }
+    return {
+      id: util.generateRandomUUID(), owner: lease.ownerScopeId, storeIdentity: lease.storeIdentity,
+      contract: contract, previousId: effective?.id ?? '', target: commands && logs ? 'both' : commands ? 'commands' : 'logs'
+    };
+  }
+
+  private saveLocalSshStoreContractPublication(lease: AccountSessionLease,
+    publication: SshStoreContractPublication | null): boolean {
+    // A local-only configure/reset cannot leave an earlier publication eligible under the new parameters.
+    return this.writeLocalMetadata(this.sshStoreContractPublicationKey(lease),
+      publication === null ? '' : JSON.stringify(publication));
+  }
+
+  /** undefined is an uncertain read. null is a settled, empty receipt slot. */
+  readSshStoreCryptoTransition(lease: AccountSessionLease): SshStoreCryptoReceipt | null | undefined {
+    if (!this.isLeaseCurrent(lease)) { return undefined; }
+    const result: CloudMetadataReadResult = this.readLocalMetadataState(sshStoreCryptoReceiptKey(lease.ownerScopeId));
+    if (result.state === 'error') { return undefined; }
+    if (result.value === '') { return null; }
+    const receipt: SshStoreCryptoReceipt | null = parseSshStoreCryptoReceipt(result.value, lease.ownerScopeId);
+    // An archive copied with local metadata can contain the original store's receipt.
+    return receipt === null ? undefined : receipt.storeIdentity === lease.storeIdentity ? receipt : null;
+  }
+
+  saveSshStoreCryptoPreparation(lease: AccountSessionLease, receipt: SshStoreCryptoReceipt): boolean {
+    const current: SshStoreCryptoReceipt | null | undefined = this.readSshStoreCryptoTransition(lease);
+    const raw: string = JSON.stringify(receipt);
+    if (this.appContext === null ||
+      parseSshStoreCryptoReceipt(raw, lease.ownerScopeId, lease.storeIdentity) === null) { return false; }
+    if (receipt.phase === 'staging') {
+      if (current !== null || !acquireSshStoreCryptoSharedGate(this.appContext, receipt)) {
+        this.refreshSshCryptoRecoveryFence(lease);
+        return false;
+      }
+      setSshStoreRecoveryPending(true, lease.ownerScopeId);
+    } else if (receipt.phase !== 'prepared' || current === null || current === undefined ||
+      current.phase !== 'staging' || !sameSshStoreCryptoOrigin(current, receipt) || current.mode !== receipt.mode ||
+      !sameSshStoreCryptoOrigin(this.readSharedSshStoreCryptoGate(lease), receipt)) {
+      return false;
+    }
+    const key: string = sshStoreCryptoReceiptKey(lease.ownerScopeId);
+    return this.writeLocalMetadata(key, raw) && this.localMetadataValueMatches(key, raw);
+  }
+
+  finishSshStoreCryptoTransition(lease: AccountSessionLease, id: string,
+    settlement: SshStoreCryptoSettlement = 'publish'): boolean {
+    const current: SshStoreCryptoReceipt | null | undefined = this.readSshStoreCryptoTransition(lease);
+    if (current === null || current === undefined || current.id !== id || current.phase !== 'committed' ||
+      !sameSshStoreCryptoOrigin(this.readSharedSshStoreCryptoGate(lease), current) || this.appContext === null) {
+      return false;
+    }
+    const effective: SshStoreEffectiveContracts | null | undefined =
+      readSshStoreEffectiveContracts(this.appContext, current.owner);
+    if (effective === undefined) { return false; }
+    const historical: boolean = !this.sshLegacyStoreIsAuthoritative(lease) &&
+      (effective === null || effective.commands === null || effective.logs === null);
+    const skipPublication: boolean = settlement === 'leave_shared_unchanged';
+    if (historical && effective !== null && effective.id !== current.id) { return false; }
+    const commandsOnly: boolean = settlement === 'proved_commands_only' ||
+      (historical && effective?.commands?.id === current.id && effective.logs === null);
+    if (historical && (settlement === 'publish' ||
+      (settlement === 'proved_historical' && current.rows === 0) ||
+      (settlement === 'proved_commands_only' && current.rows !== 1) ||
+      (settlement === 'leave_shared_unchanged' && current.rows !== 0))) { return false; }
+    if (!historical && (skipPublication || settlement === 'proved_commands_only')) { return false; }
+    if (!skipPublication && !publishSshStoreEffectiveContract(this.appContext, {
+      id: current.id, owner: current.owner, storeIdentity: current.storeIdentity,
+      contract: current.mode === 'disable' ? SSH_STORE_PLAIN_CONTRACT : sshStoreCryptoSourceHash(current.targetVerifier)
+    }, effective?.id ?? '', commandsOnly ? 'commands' : 'both')) { return false; }
+    const key: string = sshStoreCryptoReceiptKey(lease.ownerScopeId);
+    const raw: string = JSON.stringify(sshStoreCryptoReceiptPhase(current, 'finalized'));
+    return this.writeLocalMetadata(key, raw) && this.localMetadataValueMatches(key, raw);
+  }
+
+  clearSshStoreCryptoTransition(lease: AccountSessionLease, origin: SshStoreCryptoOrigin): boolean {
+    if (this.appContext === null || origin.owner !== lease.ownerScopeId ||
+      origin.storeIdentity !== lease.storeIdentity) { return false; }
+    const gate: SshStoreCryptoOrigin | null | undefined = this.readSharedSshStoreCryptoGate(lease);
+    const current: SshStoreCryptoReceipt | null | undefined = this.readSshStoreCryptoTransition(lease);
+    if (gate === null && current === null) { return true; }
+    if (!sameSshStoreCryptoOrigin(gate, origin) || current === undefined ||
+      (current !== null && (!sameSshStoreCryptoOrigin(current, origin) || current.phase === 'committed'))) { return false; }
+    const key: string = sshStoreCryptoReceiptKey(lease.ownerScopeId);
+    if (current !== null && (!this.writeLocalMetadata(key, '') || !this.localMetadataValueMatches(key, ''))) {
+      return false;
+    }
+    // The device-wide gate is the last thing removed. Only the original store may clear an orphan.
+    const released: boolean = releaseSshStoreCryptoSharedGate(this.appContext, origin);
+    this.refreshSshCryptoRecoveryFence(lease);
+    return released;
+  }
+
+  private externalCryptoContractWriteAllowed(lease: AccountSessionLease | null): boolean {
+    return lease !== null && this.isLeaseCurrent(lease) &&
+      this.readSharedSshStoreCryptoGate(lease) === null && this.readSshStoreCryptoTransition(lease) === null;
+  }
+
+  private refreshSshCryptoRecoveryFence(lease: AccountSessionLease | null): void {
+    if (lease === null || !this.isLeaseCurrent(lease)) { return; }
+    const gate: SshStoreCryptoOrigin | null | undefined = this.readSharedSshStoreCryptoGate(lease);
+    const current: SshStoreCryptoReceipt | null | undefined = this.readSshStoreCryptoTransition(lease);
+    setSshStoreRecoveryPending(gate !== null || current !== null, lease.ownerScopeId);
+  }
+
+  private preparedSshStoreCryptoTransition(lease: AccountSessionLease | null, id: string,
+    mode: SshStoreCryptoMode): SshStoreCryptoReceipt | null {
+    if (lease === null || id === '') { return null; }
+    const receipt: SshStoreCryptoReceipt | null | undefined = this.readSshStoreCryptoTransition(lease);
+    return receipt?.phase === 'prepared' && receipt.id === id && receipt.mode === mode &&
+      sameSshStoreCryptoOrigin(this.readSharedSshStoreCryptoGate(lease), receipt) ? receipt : null;
+  }
+
+  private commitSshStoreCryptoTransition(receipt: SshStoreCryptoReceipt, targetVerifier: string = ''): boolean {
+    const lease: AccountSessionLease | null = this.currentAccountLease();
+    if (lease === null || receipt.storeIdentity !== lease.storeIdentity ||
+      !sameSshStoreCryptoOrigin(this.readSharedSshStoreCryptoGate(lease), receipt) ||
+      (receipt.mode === 'rekey' && targetVerifier === '')) { return false; }
+    return this.writeLocalMetadata(sshStoreCryptoReceiptKey(receipt.owner),
+      JSON.stringify(sshStoreCryptoReceiptPhase(receipt, 'committed', targetVerifier)));
+  }
+
   readLocalMetadataState(
     key: string
   ): CloudMetadataReadResult {
+    return this.readLocalMetadataStateFromStore(this.store, key);
+  }
+
+  private readLocalMetadataStateFromStore(store: relationalStore.RdbStore | null,
+    key: string): CloudMetadataReadResult {
     if (key === '') {
       return { state: 'error', value: '' };
     }
@@ -7983,11 +10739,9 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
         (): string | null =>
           injected.queryValue(key));
     }
-    if (!this.store) {
+    if (store === null) {
       return { state: 'error', value: '' };
     }
-    const store: relationalStore.RdbStore =
-      this.store;
     return readCloudMetadataState(
       (): string | null => {
         let rows:
@@ -8077,9 +10831,8 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
       platformMetadata.state === 'present'
         ? platformMetadata.value : '';
     // 平台分布式身份仅在“可独立证明”时参与校验 (指纹为 64 位十六进制)。
-    // 若当前设备/系统无法提供可信证明 (validating), 账号本地作用域仍可打开,
-    // 云端传输保持 fail-closed (cloudDistributedRegistrationAllowed=false),
-    // 与 verifyAccountScopeCloudBinding 的 validating 语义一致。
+    // account-kit 绑定没有平台指纹，但仍由 Account Kit 的 owner/store/
+    // generation 钉住并允许云同步；平台指纹为空时跳过该附加校验。
     const platformIdentityCheckable: boolean =
       expectedPlatformIdentity.length === 64;
     if ((storedOwner !== '' && storedOwner !== expectedOwner) ||
@@ -8103,6 +10856,7 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
         !this.writeLocalMetadata(STORE_SCHEMA_REVISION_KEY,
           this.store.version.toString()) ||
         (this.currentScopeToken.kind === 'huawei_account' &&
+          platformIdentityCheckable &&
           !this.writeLocalMetadata(
             STORE_PLATFORM_IDENTITY_KEY,
             expectedPlatformIdentity))) {
@@ -8177,11 +10931,22 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
     const ids: string[] = [];
     const keys: string[] = [];
     const values: string[] = [];
+    const byId: Map<string, number> = new Map<string, number>();
     try {
+      const dfIdx: number = rows.getColumnIndex(relationalStore.Field.DELETED_FLAG_FIELD);
+      const idIdx: number = rows.getColumnIndex('id');
+      const keyIdx: number = rows.getColumnIndex('key');
+      const valIdx: number = rows.getColumnIndex('value');
       while (rows.goToNextRow()) {
-        ids.push(rows.getString(rows.getColumnIndex('id')));
-        keys.push(rows.getString(rows.getColumnIndex('key')));
-        values.push(rows.getString(rows.getColumnIndex('value')));
+        if (this.rowIsCloudDeleted(rows, dfIdx)) { continue; }
+        const id: string = idIdx >= 0 ? rows.getString(idIdx) : '';
+        const key: string = keyIdx >= 0 ? rows.getString(keyIdx) : '';
+        const value: string = valIdx >= 0 ? rows.getString(valIdx) : '';
+        const idx: number = ids.length;
+        ids.push(id);
+        keys.push(key);
+        values.push(value);
+        if (id !== '') { byId.set(id, idx); }
       }
     } finally {
       rows.close();
@@ -8198,30 +10963,30 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
           throw new Error('malformed cryptoparams identity');
         }
         if (ids[i] === expectedId) { continue; }
-        if (ids[i].indexOf('crypto-param|') === 0 &&
-          ids[i] !== previousScopedId) {
+        const isV2HexId: boolean = /^[0-9a-f]{32}$/.test(ids[i]);
+        if ((ids[i].indexOf('crypto-param|') === 0 &&
+          ids[i] !== previousScopedId) ||
+          (isV2HexId && ids[i] !== expectedId)) {
           throw new Error('foreign cryptoparams owner identity');
         }
-        const existingPredicates =
-          new relationalStore.RdbPredicates('cryptoparams');
-        existingPredicates.equalTo('id', expectedId);
-        const existing: relationalStore.ResultSet =
-          this.store.querySync(existingPredicates);
-        const found: boolean = existing.goToFirstRow();
-        const existingValue: string = found
-          ? existing.getString(existing.getColumnIndex('value')) : '';
-        const existingKey: string = found
-          ? existing.getString(existing.getColumnIndex('key')) : '';
-        existing.close();
+        const existingIndex: number | undefined = byId.get(expectedId);
+        const found: boolean = existingIndex !== undefined;
+        const existingValue: string = existingIndex !== undefined
+          ? values[existingIndex] : '';
+        const existingKey: string = existingIndex !== undefined
+          ? keys[existingIndex] : '';
         if (found &&
           (existingKey !== keys[i] || existingValue !== values[i])) {
           throw new Error('conflicting legacy cryptoparams row: ' + keys[i]);
         }
-        if (!found && !rdbInsertSucceeded(this.store.insertSync(
-          'cryptoparams',
-          this.cryptoParamBucket(keys[i], values[i]),
-          relationalStore.ConflictResolution.ON_CONFLICT_ABORT))) {
-          throw new Error('legacy cryptoparams re-key failed: ' + keys[i]);
+        if (!found) {
+          if (!rdbInsertSucceeded(this.store.insertSync(
+            'cryptoparams',
+            this.cryptoParamBucket(keys[i], values[i]),
+            relationalStore.ConflictResolution.ON_CONFLICT_ABORT))) {
+            throw new Error('legacy cryptoparams re-key failed: ' + keys[i]);
+          }
+          byId.set(expectedId, i);
         }
         const oldPredicates =
           new relationalStore.RdbPredicates('cryptoparams');
@@ -8230,6 +10995,7 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
           this.store.deleteSync(oldPredicates))) {
           throw new Error('legacy cryptoparams cleanup failed: ' + ids[i]);
         }
+        byId.delete(ids[i]);
         changed++;
       }
       if (changed > 0 &&
@@ -8264,22 +11030,29 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
 
   private clearRustDeskRelayControlPlaneProfiles(): boolean {
     if (!this.store) { return false; }
+    let rows: relationalStore.ResultSet | null = null;
     try {
-      const rows = this.store.querySync(new relationalStore.RdbPredicates(LOCAL_METADATA_TABLE));
+      rows = this.store.querySync(new relationalStore.RdbPredicates(LOCAL_METADATA_TABLE));
       const keys: string[] = [];
       const keyColumn: number = rows.getColumnIndex('key');
       while (rows.goToNextRow()) {
+        if (keyColumn < 0) { continue; }
         const key: string = rows.getString(keyColumn);
         if (key.indexOf(RUSTDESK_CONTROL_PLANE_PROFILE_METADATA_PREFIX) === 0) { keys.push(key); }
       }
       rows.close();
+      rows = null;
       for (let i = 0; i < keys.length; i++) {
         const predicates = new relationalStore.RdbPredicates(LOCAL_METADATA_TABLE);
         predicates.equalTo('key', keys[i]);
         this.store.deleteSync(predicates);
       }
       return true;
-    } catch (_e) { return false; }
+    } catch (_e) {
+      return false;
+    } finally {
+      if (rows !== null) { rows.close(); }
+    }
   }
 
   private compatibilityMutationPreferenceKey(): string {
@@ -8442,19 +11215,31 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
   }
 
   /** Commit the business rows before publishing any out-of-RDB sync intent. */
-  private commitTrackedTransaction(): void {
-    if (!this.store) { throw new Error('transaction store unavailable'); }
-    const activeStore: relationalStore.RdbStore = this.store;
+  private commitTrackedTransaction(activeStore: relationalStore.RdbStore | null = this.store): void {
+    if (activeStore === null) { throw new Error('transaction store unavailable'); }
     activeStore.commit();
     this.confirmStagedCompatibilityMutations();
   }
 
-  private rollbackTrackedTransaction(): void {
+  private suspendCloudAfterStorageFailure(reason: string): void {
+    this.cloudRuntimeAdmissionReady = false;
+    this.cloudAvailable = false;
+    hilog.error(0x0001, 'CloudSync', reason);
+  }
+
+  private rollbackTrackedTransaction(activeStore: relationalStore.RdbStore | null = this.store,
+    activeLease: AccountSessionLease | null = this.currentLease): void {
     try {
-      const activeStore: relationalStore.RdbStore | null = this.store;
       if (activeStore !== null) { activeStore.rollBack(); }
+    } catch (_rollbackError) {
+      // Callers select the outcome and preserve any operation-specific
+      // receipt. Never propagate the platform error text from a data transaction.
+      hilog.error(0x0001, 'CloudSync', 'E_RDB_ROLLBACK_FAILED');
+      throw new Error('E_RDB_ROLLBACK_FAILED');
     } finally {
-      this.discardStagedCompatibilityMutations();
+      if (activeStore === this.store && accountSessionLeaseEquals(activeLease, this.currentLease)) {
+        this.discardStagedCompatibilityMutations();
+      }
     }
   }
 
@@ -8497,7 +11282,8 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
       this.deleteLocalMetadata(key);
   }
 
-  private recordLocalMutation(table: string, recordId: string, operation: string): boolean {
+  private recordLocalMutation(table: string, recordId: string, operation: string,
+    requireRestoreTransaction: (() => void) | null = null): boolean {
     if (!this.store || table === '' || recordId === '') { return false; }
     const revision: number = this.nextMutationRevision();
     try {
@@ -8522,10 +11308,12 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
         'RDB同步日志不可用，降级为兼容标记 table=' + table +
         ' err=' + safeError(err));
     }
+    requireRestoreTransaction?.();
     const metadataKey: string =
       this.compatibilityMutationMetadataKey(table);
     const metadataRecorded: boolean = metadataKey !== '' &&
       this.writeLocalMetadata(metadataKey, revision.toString());
+    requireRestoreTransaction?.();
     if (localMutationCommitAllowed(false, metadataRecorded)) {
       return true;
     }
@@ -8538,8 +11326,9 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
   }
 
   /** A bulk transition still needs a durable table-level upload intention. */
-  private recordTableMutation(table: string, operation: string): boolean {
-    return this.recordLocalMutation(table, TABLE_MUTATION_RECORD_ID, operation);
+  private recordTableMutation(table: string, operation: string,
+    requireRestoreTransaction: (() => void) | null = null): boolean {
+    return this.recordLocalMutation(table, TABLE_MUTATION_RECORD_ID, operation, requireRestoreTransaction);
   }
 
   /** Durable restart recovery input for CloudSyncCoordinator. */
@@ -8550,11 +11339,14 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
         this.compatibilityMetadataMutationRevisions(),
         this.compatibilityMutationRevisions);
     if (!this.store) { return result; }
+    let rows: relationalStore.ResultSet | null = null;
     try {
-      const rows = this.store.querySync(new relationalStore.RdbPredicates(LOCAL_MUTATION_JOURNAL_TABLE));
+      rows = this.store.querySync(new relationalStore.RdbPredicates(LOCAL_MUTATION_JOURNAL_TABLE));
+      const tableIdx: number = rows.getColumnIndex('tablename');
+      const revIdx: number = rows.getColumnIndex('revision');
       while (rows.goToNextRow()) {
-        const table: string = rows.getString(rows.getColumnIndex('tablename'));
-        const revision: number = rows.getLong(rows.getColumnIndex('revision'));
+        const table: string = tableIdx >= 0 ? rows.getString(tableIdx) : '';
+        const revision: number = revIdx >= 0 ? rows.getLong(revIdx) : 0;
         if (table !== '' && revision > (result[table] || 0)) {
           result[table] = revision;
         }
@@ -8562,27 +11354,37 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
           this.lastMutationRevision = revision;
         }
       }
-      rows.close();
     } catch (err) {
       this.cloudRuntimeAdmissionReady = false;
       this.cloudAvailable = false;
       hilog.warn(0x0001, 'CloudSync',
         'RDB同步日志读取失败；保留兼容标记并暂停云传输 tableCount=' +
         Object.keys(result).length.toString() + ' err=' + safeError(err));
+    } finally {
+      if (rows !== null) { rows.close(); }
     }
     return result;
   }
 
-  private exportDeviceLocalRows(table: string, columns: string[]): Array<Record<string, string>> {
+  private exportDeviceLocalRows(table: string, columns: string[],
+    store: relationalStore.RdbStore | null = this.store,
+    owner: string = this.currentOwnerScopeId()): Array<Record<string, string>> {
     const result: Array<Record<string, string>> = [];
-    if (!this.store) {
+    if (store === null) {
       throw new Error('local state export store unavailable');
     }
     let rows: relationalStore.ResultSet | null = null;
     try {
-      rows = this.store.querySync(
-        new relationalStore.RdbPredicates(table));
+      const predicates = new relationalStore.RdbPredicates(table);
+      // P2-8: Owner-scoped local tables (vnclocalrecords, moonlightlocalrecords)
+      // must filter to the active account and skip soft-deleted rows.
+      if (columns.indexOf('userid') >= 0) {
+        predicates.equalTo('userid', owner);
+      }
+      rows = store.querySync(predicates);
+      const deletedIndex: number = rows.getColumnIndex(relationalStore.Field.DELETED_FLAG_FIELD);
       while (rows.goToNextRow()) {
+        if (this.rowIsCloudDeleted(rows, deletedIndex)) { continue; }
         const row: Record<string, string> = {};
         for (let i = 0; i < columns.length; i++) {
           const index: number = rows.getColumnIndex(columns[i]);
@@ -8625,11 +11427,44 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
     return true;
   }
 
-  private async restoreDeviceLocalRows(table: string, columns: string[],
-    rows: Array<Record<string, string>>): Promise<boolean> {
-    if (!this.store) { return false; }
+  private readLocalExtensionSummaryForRestore(): string[][] | null {
+    if (!this.store) { return null; }
+    let current: relationalStore.ResultSet | null = null;
     try {
-      await this.store.executeSql('DELETE FROM ' + table);
+      current = this.store.querySync(
+        new relationalStore.RdbPredicates('localextensions'), ['id', 'tablename', 'recordid']);
+      const currentRows: string[][] = [];
+      const idIdx: number = current.getColumnIndex('id');
+      const tableIdx: number = current.getColumnIndex('tablename');
+      const recIdx: number = current.getColumnIndex('recordid');
+      while (current.goToNextRow()) {
+        currentRows.push([
+          idIdx >= 0 ? current.getString(idIdx) : '',
+          tableIdx >= 0 ? current.getString(tableIdx) : '',
+          recIdx >= 0 ? current.getString(recIdx) : ''
+        ]);
+      }
+      return currentRows;
+    } catch (_e) {
+      return null;
+    } finally {
+      if (current !== null) { try { current.close(); } catch (_ignored) {} }
+    }
+  }
+
+  /** P1-1 / I-02: Synchronous pure-write restore helper for use inside an open transaction. */
+  private restoreDeviceLocalRowsSync(table: string, columns: string[],
+    rows: Array<Record<string, string>>,
+    preReadExtensionSummary: string[][] | null = null): boolean {
+    if (!this.store) { return false; }
+    if (table === 'localextensions') {
+      return this.restoreLocalExtensionRowsKeepingDeviceHosts(
+        columns, rows, preReadExtensionSummary);
+    }
+    try {
+      if (this.store.deleteSync(new relationalStore.RdbPredicates(table)) < 0) {
+        return false;
+      }
       for (let i = 0; i < rows.length; i++) {
         const bucket: relationalStore.ValuesBucket = {};
         const keys: string[] = Object.keys(rows[i]);
@@ -8638,6 +11473,53 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
           bucket[keys[k]] = rows[i][keys[k]];
         }
         if (!rdbInsertSucceeded(this.store.insertSync(table, bucket,
+          relationalStore.ConflictResolution.ON_CONFLICT_REPLACE))) { return false; }
+      }
+      return true;
+    } catch (_e) { return false; }
+  }
+
+  /**
+   * Like restoreDeviceLocalRowsSync, but the device-only dynamic LAN/SSH hosts (and
+   * their Restricted Admin secrets) stay as they are: rollback and backup
+   * snapshots never contain them, and replaying one used to delete every such host.
+   */
+  private restoreLocalExtensionRowsKeepingDeviceHosts(columns: string[],
+    rows: Array<Record<string, string>>,
+    preReadRows: string[][] | null = null): boolean {
+    if (!this.store) { return false; }
+    try {
+      const currentRows: string[][] | null = preReadRows !== null
+        ? preReadRows : this.readLocalExtensionSummaryForRestore();
+      if (currentRows === null) { return false; }
+      const dynamicHostIds: Set<string> = new Set<string>();
+      for (let i = 0; i < currentRows.length; i++) {
+        if (currentRows[i][1] === DYNAMIC_LAN_HOST_EXTENSION_TABLE) {
+          dynamicHostIds.add(currentRows[i][2]);
+        }
+      }
+      const kept: Set<string> = new Set<string>();
+      for (let i = 0; i < currentRows.length; i++) {
+        if (lanLocalExtensionSurvivesRestore(currentRows[i][1], currentRows[i][2], dynamicHostIds)) {
+          kept.add(currentRows[i][0]);
+          continue;
+        }
+        const predicates = new relationalStore.RdbPredicates('localextensions');
+        predicates.equalTo('id', currentRows[i][0]);
+        if (this.store.deleteSync(predicates) < 0) { return false; }
+      }
+      for (let i = 0; i < rows.length; i++) {
+        if (kept.has(rows[i]['id'] || '') ||
+          lanLocalExtensionSurvivesRestore(rows[i]['tablename'] || '', rows[i]['recordid'] || '', dynamicHostIds)) {
+          continue;
+        }
+        const bucket: relationalStore.ValuesBucket = {};
+        const keys: string[] = Object.keys(rows[i]);
+        for (let k = 0; k < keys.length; k++) {
+          if (columns.indexOf(keys[k]) < 0) { return false; }
+          bucket[keys[k]] = rows[i][keys[k]];
+        }
+        if (!rdbInsertSucceeded(this.store.insertSync('localextensions', bucket,
           relationalStore.ConflictResolution.ON_CONFLICT_REPLACE))) { return false; }
       }
       return true;
@@ -8686,11 +11568,16 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
       const predicates = new relationalStore.RdbPredicates(LOCAL_MUTATION_JOURNAL_TABLE);
       predicates.equalTo('tablename', table);
       const rows = this.store.querySync(predicates);
-      while (rows.goToNextRow()) {
-        const revision: number = rows.getLong(rows.getColumnIndex('revision'));
-        if (revision <= coveredRevision) { candidates.push(rows.getString(rows.getColumnIndex('id'))); }
+      try {
+        const revIdx: number = rows.getColumnIndex('revision');
+        const idIdx: number = rows.getColumnIndex('id');
+        while (rows.goToNextRow()) {
+          const revision: number = revIdx >= 0 ? rows.getLong(revIdx) : 0;
+          if (revision <= coveredRevision && idIdx >= 0) { candidates.push(rows.getString(idIdx)); }
+        }
+      } finally {
+        rows.close();
       }
-      rows.close();
       if (candidates.length === 0) {
         return this.acknowledgeCompatibilityMetadataMutation(
           table, coveredRevision) &&
@@ -8731,14 +11618,20 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
       if (tables[i] !== '' && distinctTables.indexOf(tables[i]) < 0) { distinctTables.push(tables[i]); }
     }
     if (distinctTables.length === 0) { return true; }
+    let transactionStarted: boolean = false;
+    let transactionCommitted: boolean = false;
     try {
       this.store.beginTransaction();
+      transactionStarted = true;
       for (let i = 0; i < distinctTables.length; i++) {
         const predicates = new relationalStore.RdbPredicates(LOCAL_MUTATION_JOURNAL_TABLE);
         predicates.equalTo('tablename', distinctTables[i]);
-        this.store.deleteSync(predicates);
+        if (this.store.deleteSync(predicates) < 0) {
+          throw new Error('journal clear failed');
+        }
       }
       this.commitTrackedTransaction();
+      transactionCommitted = true;
       for (let i = 0; i < distinctTables.length; i++) {
         if (!this.acknowledgeCompatibilityMetadataMutation(
           distinctTables[i], 9007199254740991) ||
@@ -8749,21 +11642,18 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
         }
       }
       return true;
-    } catch (err) {
-      try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
-      hilog.warn(0x0001, 'CloudSync',
-        '权威云下载清理同步日志失败；不阻断已落地云数据 err=' +
-        safeError(err));
-      for (let i = 0; i < distinctTables.length; i++) {
-        if (!this.acknowledgeCompatibilityMetadataMutation(
-          distinctTables[i], 9007199254740991) ||
-            !this.acknowledgeCompatibilityMutation(
-              distinctTables[i], 9007199254740991)) {
-          this.cloudRuntimeAdmissionReady = false;
-          this.cloudAvailable = false;
+    } catch (_error) {
+      if (transactionStarted && !transactionCommitted) {
+        try {
+          this.rollbackTrackedTransaction();
+        } catch (_rollbackError) {
+          this.suspendCloudAfterStorageFailure('E_JOURNAL_DISCARD_ROLLBACK_FAILED');
+          return false;
         }
       }
-      return true;
+      // Failed RDB cleanup does not authorize clearing compatibility intent.
+      this.suspendCloudAfterStorageFailure('E_JOURNAL_DISCARD_FAILED');
+      return false;
     }
   }
 
@@ -8884,7 +11774,8 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
   }
 
   private rdpRestrictedAdminSecretBinding(host: RemoteHost): string {
-    const authIdentityMode: number = AppStorage.get<number>('rdpAuthIdentityMode') ?? 1;
+    const authIdentityMode: number =
+      rdpHostSessionNumber(host.id, RDP_HS_AUTH_IDENTITY, 'rdpAuthIdentityMode', 1);
     return rdpRestrictedAdminSecretBindingForHost(host, authIdentityMode);
   }
 
@@ -8894,8 +11785,18 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
     ownerPredicates.equalTo('id', recordId);
     this.addCurrentOwnerPredicate(ownerPredicates);
     const ownerRows: relationalStore.ResultSet = this.store.querySync(ownerPredicates);
-    const remoteHostOwned: boolean = ownerRows.goToFirstRow();
-    ownerRows.close();
+    let remoteHostOwned: boolean = false;
+    try {
+      const dfIdx: number = ownerRows.getColumnIndex(relationalStore.Field.DELETED_FLAG_FIELD);
+      while (ownerRows.goToNextRow()) {
+        if (!this.rowIsCloudDeleted(ownerRows, dfIdx)) {
+          remoteHostOwned = true;
+          break;
+        }
+      }
+    } finally {
+      ownerRows.close();
+    }
     const dynamicOwner: Record<string, string> = remoteHostOwned ? {} :
       this.loadLocalExtension(DYNAMIC_LAN_HOST_EXTENSION_TABLE, recordId);
     return lanRestrictedAdminSecretOwnedByScope(
@@ -8904,6 +11805,7 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
 
   /** Stores a user-provided NTLM hash on this device only. */
   saveRdpRestrictedAdminHash(host: RemoteHost, rawHash: string): boolean {
+    if (!this.store || !this.localMutationAllowed()) { return false; }
     const mode: RdpAuthMode = normalizeRdpAuthMode(host.rdpAuthMode);
     const source: RdpRestrictedAdminSecretSource = normalizeRdpRestrictedAdminSecretSource(
       host.rdpRestrictedAdminSecretSource);
@@ -8954,15 +11856,11 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
     const encryptedHash: string = values['hash'] || '';
     const encryptedBinding: string = values['binding'] || '';
     if (encryptedHash === '' || encryptedBinding === '') {
-      // A partially written local extension must not remain around and be
-      // retried on every connection attempt.  Treat it as invalid and fail
-      // closed; the next explicit edit can write a complete secret again.
-      this.clearRdpRestrictedAdminHash(host.id);
+      // Fail closed without mutating the database on a read path (P2-10).
       result.status = 'invalid';
       return result;
     }
     if (!crypto.isEncrypted(encryptedHash) || !crypto.isEncrypted(encryptedBinding)) {
-      this.clearRdpRestrictedAdminHash(host.id);
       result.status = 'invalid';
       return result;
     }
@@ -8977,12 +11875,10 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
           host.id, 'hash', encryptedHash,
           this.readVncResetEpoch()));
       if (binding !== this.rdpRestrictedAdminSecretBinding(host)) {
-        this.clearRdpRestrictedAdminHash(host.id);
         result.status = 'binding_mismatch';
         return result;
       }
       if (hash === '') {
-        this.clearRdpRestrictedAdminHash(host.id);
         result.status = 'invalid';
         return result;
       }
@@ -8991,61 +11887,293 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
       return result;
     } catch (err) {
       hilog.warn(0x0001, 'CloudSync', '[CloudStore] load RDP restricted admin secret failed: ' + safeError(err));
-      this.clearRdpRestrictedAdminHash(host.id);
       result.status = 'invalid';
       return result;
     }
   }
 
-  private saveLocalExtension(table: string, recordId: string, values: Record<string, string>): boolean {
-    if (!this.store || recordId === '') { return false; }
-    try {
-      const bucket: relationalStore.ValuesBucket = {
-        id: this.localExtensionId(table, recordId),
-        tablename: table,
-        recordid: recordId,
-        payload: JSON.stringify(values),
-        updatedat: Date.now()
-      };
-      return rdbInsertSucceeded(this.store.insertSync('localextensions', bucket,
-        relationalStore.ConflictResolution.ON_CONFLICT_REPLACE));
-    } catch (err) {
-      hilog.error(0x0001, 'CloudSync', '[CloudStore] save local extension failed: ' + safeError(err));
-      return false;
-    }
+  // ---------------------------------------------------------------------------
+  // SSH over RustDesk local store (T-4)
+  //
+  // Two device-local physical tables in the account's own database; the behaviour (drafts, master-password
+  // states, projection write-whitelist) is RustDeskTunnelTableStore, this block is its SQL and its gate. Nothing
+  // here writes a sync journal entry: the tables are not distributed, not backed up, not exported. Every statement
+  // carries the owner id. The password and passphrase columns are encryptScoped under the master password.
+  // ---------------------------------------------------------------------------
+
+  rustDeskTunnelStorageAvailable(): boolean {
+    return this.store !== null && this.initialized && this.rustDeskTunnelStorageReady &&
+      !this.forwardCompatibleSchemaLocalOnly;
   }
 
-  private loadLocalExtension(table: string, recordId: string): Record<string, string> {
-    const result: Record<string, string> = {};
-    if (!this.store || recordId === '') { return result; }
+  /** The master-password state that decides whether saved tunnel SSH passwords may be read or written. */
+  rustDeskTunnelSecretAccessState(): RustDeskTunnelSecretAccess {
+    return rustDeskTunnelSecretAccess(this.rustDeskTunnelCryptoFacts());
+  }
+
+  private rustDeskTunnelCryptoFacts(): RustDeskTunnelCryptoFacts {
+    const crypto: DataCrypto = DataCrypto.getInstance();
+    return {
+      contractInConflict: this.cryptoContractInConflict(),
+      phase: this.cryptoLifecycle.phase(),
+      configured: crypto.isSetupComplete(),
+      unlocked: crypto.isReady(),
+      exclusiveOperation: this.cryptoLifecycle.hasExclusiveOperation()
+    };
+  }
+
+  private rustDeskTunnelWriteRefusal(): string {
+    if (!this.rustDeskTunnelStorageAvailable() || this.currentLease === null) { return 'RustDesk SSH 数据暂时不可用'; }
+    if (!this.mutationGateOpen || this.localRestoreActive || this.localRestorePending) {
+      return '本机数据正在处理，请稍后再试';
+    }
+    return '';
+  }
+
+  private rustDeskTunnelTableStore(): RustDeskTunnelTableStore {
+    if (this.rustDeskTunnelTables === null) {
+      const crypto: DataCrypto = DataCrypto.getInstance();
+      this.rustDeskTunnelTables = new RustDeskTunnelTableStore(
+        new CloudStoreRustDeskTunnelPort({
+          store: (): relationalStore.RdbStore | null => this.rustDeskTunnelStorageAvailable() ? this.store : null,
+          begin: (): void => {
+            if (!this.store) { throw new Error('RustDesk tunnel store unavailable'); }
+            this.store.beginTransaction();
+          },
+          commit: (): void => { this.commitTrackedTransaction(); },
+          rollback: (): void => { this.rollbackTrackedTransaction(); }
+        }),
+        {
+          encrypt: (ownerId: string, hostId: string, field: RustDeskTunnelSecretField, plaintext: string): string =>
+            crypto.encryptScoped(ownerId, RUSTDESK_TUNNEL_SECRETS_TABLE, hostId, field, plaintext,
+              this.readVncResetEpoch()),
+          decrypt: (ownerId: string, hostId: string, field: RustDeskTunnelSecretField, ciphertext: string): string =>
+            crypto.decryptScopedOrLegacy(ownerId, RUSTDESK_TUNNEL_SECRETS_TABLE, hostId, field, ciphertext,
+              this.readVncResetEpoch()),
+          isEncrypted: (text: string): boolean => crypto.isEncrypted(text)
+        },
+        {
+          ownerId: (): string => this.currentOwnerScopeId(),
+          writeRefusal: (): string => this.rustDeskTunnelWriteRefusal(),
+          facts: (): RustDeskTunnelCryptoFacts => this.rustDeskTunnelCryptoFacts()
+        });
+    }
+    return this.rustDeskTunnelTables;
+  }
+
+  private rustDeskTunnelMutation(recordId: string, result: RustDeskTunnelStoreResult): DataMutationResult {
+    if (result.ok) { return DataMutationResult.success(recordId); }
+    let code: DataMutationCode = 'local_write_failed';
+    if (result.code === 'not_ready') { code = 'not_ready'; }
+    else if (result.code === 'invalid') { code = 'invalid_data'; }
+    else if (result.code === 'not_found') { code = 'not_found'; }
+    else if (result.code === 'unlock_required') { code = 'unlock_required'; }
+    else if (result.code === 'blocked') { code = 'crypto_lifecycle_blocked'; }
+    return DataMutationResult.failure(recordId, code, result.message);
+  }
+
+  loadRustDeskTunnelHosts(includeDrafts: boolean): RustDeskTunnelHostRecord[] {
+    return this.rustDeskTunnelStorageAvailable() ? this.rustDeskTunnelTableStore().hosts(includeDrafts) : [];
+  }
+
+  /** Host record ids that have a saved SSH secret row. Nothing is decrypted to know this. */
+  rustDeskTunnelSavedPasswordHostIds(): string[] {
+    return this.rustDeskTunnelStorageAvailable() ? this.rustDeskTunnelTableStore().savedSecretHostIds() : [];
+  }
+
+  addRustDeskTunnelHost(record: RustDeskTunnelHostRecord): DataMutationResult {
+    return this.rustDeskTunnelMutation(record.id, this.rustDeskTunnelTableStore().add(record));
+  }
+
+  promoteRustDeskTunnelHost(id: string, nowMs: number): DataMutationResult {
+    return this.rustDeskTunnelMutation(id, this.rustDeskTunnelTableStore().promote(id, nowMs));
+  }
+
+  abandonRustDeskTunnelDraft(id: string): DataMutationResult {
+    return this.rustDeskTunnelMutation(id, this.rustDeskTunnelTableStore().abandonDraft(id));
+  }
+
+  purgeRustDeskTunnelDrafts(): number {
+    return this.rustDeskTunnelStorageAvailable() ? this.rustDeskTunnelTableStore().purgeDrafts() : 0;
+  }
+
+  updateRustDeskTunnelHost(record: RustDeskTunnelHostRecord): DataMutationResult {
+    return this.rustDeskTunnelMutation(record.id, this.rustDeskTunnelTableStore().update(record));
+  }
+
+  applyRustDeskTunnelProjection(id: string, edited: RemoteHost, nowMs: number): DataMutationResult {
+    return this.rustDeskTunnelMutation(id, this.rustDeskTunnelTableStore().applyProjection(edited, id, nowMs));
+  }
+
+  setRustDeskTunnelSecurity(id: string, lastSecure: RustDeskTunnelLastSecure, plainAck: boolean,
+    nowMs: number): DataMutationResult {
+    return this.rustDeskTunnelMutation(id,
+      this.rustDeskTunnelTableStore().setSecurityObservation(id, lastSecure, plainAck, nowMs));
+  }
+
+  observeRustDeskTunnelHost(id: string, lastConnected: number, lastLatency: number, lastHealth: number): boolean {
+    return this.rustDeskTunnelStorageAvailable() &&
+      this.rustDeskTunnelTableStore().observe(id, lastConnected, lastLatency, lastHealth);
+  }
+
+  saveRustDeskTunnelSecret(id: string, password: string, passphrase: string): DataMutationResult {
+    return this.rustDeskTunnelMutation(id,
+      this.rustDeskTunnelTableStore().saveSecret(id, password, passphrase, Date.now()));
+  }
+
+  loadRustDeskTunnelSecret(id: string): RustDeskTunnelSecretLoad {
+    return this.rustDeskTunnelStorageAvailable() ? this.rustDeskTunnelTableStore().loadSecret(id) :
+      { status: 'none', password: '', passphrase: '' };
+  }
+
+  deleteRustDeskTunnelSecret(id: string): DataMutationResult {
+    return this.rustDeskTunnelMutation(id, this.rustDeskTunnelTableStore().forgetSecret(id));
+  }
+
+  deleteRustDeskTunnelHosts(ids: string[]): DataMutationResult {
+    return this.rustDeskTunnelMutation('', this.rustDeskTunnelTableStore().remove(ids));
+  }
+
+  /**
+   * Master password turned off, or its key replaced by the cloud's (C2): every saved tunnel SSH password and
+   * passphrase goes, never decrypted to plain text; hosts and pinned host keys stay. Runs in the caller's active
+   * transaction and is not limited to one owner (C3: the forgotten-password reset could not read the key scope
+   * either). The shared whitelist of CryptoResetDataPolicy deliberately does not name these tables.
+   */
+  private clearAllRustDeskTunnelSecretsInActiveTransaction(): void {
+    if (!this.store) { throw new Error('RustDesk tunnel store unavailable'); }
+    if (this.tableColumns(RUSTDESK_TUNNEL_SECRETS_TABLE).length === 0) { return; }
+    this.store.deleteSync(new relationalStore.RdbPredicates(RUSTDESK_TUNNEL_SECRETS_TABLE));
+  }
+
+  /**
+   * UI spec 10g: how many saved RustDesk-tunnel SSH passwords the current account has, i.e. what turning
+   * the master password off, moving to the cloud's one or the forgotten-password reset is about to delete (C2, C3).
+   * Read from the tables only: no Debug flag is consulted, because a Release build can inherit rows a Debug build left
+   * behind. Nothing is decrypted and nothing is changed. A table that cannot be read is reported as unknown, never as
+   * zero, and a failure here never blocks the operation it informs about.
+   */
+  savedLocalPasswordsAtRisk(): LocalSavedPasswordCounts {
+    const otherTunnel: number = this.otherAccountsHaveRows(RUSTDESK_TUNNEL_SECRETS_TABLE, this.rustDeskTunnelStorageAvailable());
+    return {
+      otherAccounts: otherTunnel > 0 ? 1 : (otherTunnel < 0 ? LOCAL_SECRET_COUNT_UNKNOWN : 0),
+      rustDeskTunnel: this.countSavedLocalPasswords(RUSTDESK_TUNNEL_SECRETS_TABLE, this.rustDeskTunnelStorageAvailable(),
+        (): number => this.rustDeskTunnelTableStore().savedSecretHostIds().length)
+    };
+  }
+
+  /**
+   * Whether any row of another account is in `table`: 1, 0, or LOCAL_SECRET_COUNT_UNKNOWN. The clear on a master
+   * password change is not limited to one account, so the confirmation must be able to say so. Only a yes/no leaves
+   * this method: no count, id or value of another account's rows is read into memory.
+   */
+  private otherAccountsHaveRows(table: string, storageAvailable: boolean): number {
+    const store: relationalStore.RdbStore | null = this.store;
+    if (store === null || !this.initialized) { return LOCAL_SECRET_COUNT_UNKNOWN; }
+    let rows: relationalStore.ResultSet | null = null;
     try {
-      const predicates = new relationalStore.RdbPredicates('localextensions');
-      predicates.equalTo('id', this.localExtensionId(table, recordId));
-      const rows = this.store.querySync(predicates);
-      if (rows.goToNextRow()) {
-        const payload: string = rows.getString(rows.getColumnIndex('payload'));
-        const parsed = JSON.parse(payload) as Record<string, string>;
-        const keys: string[] = Object.keys(parsed);
-        for (let i = 0; i < keys.length; i++) { result[keys[i]] = parsed[keys[i]]; }
+      if (!storageAvailable) {
+        const tableExists: boolean = this.tableColumns(table).length > 0;
+        return tableExists ? LOCAL_SECRET_COUNT_UNKNOWN : 0;
       }
-      rows.close();
-    } catch (err) {
-      hilog.warn(0x0001, 'CloudSync', '[CloudStore] load local extension failed: ' + safeError(err));
+      const owner: string = this.currentOwnerScopeId();
+      if (owner === '') { return LOCAL_SECRET_COUNT_UNKNOWN; }
+      const predicates = new relationalStore.RdbPredicates(table);
+      predicates.notEqualTo('ownerid', owner);
+      predicates.limitAs(1);
+      rows = store.querySync(predicates, ['ownerid']);
+      return rows.goToFirstRow() ? 1 : 0;
+    } catch (_error) {
+      return LOCAL_SECRET_COUNT_UNKNOWN;
+    } finally {
+      if (rows !== null) { try { rows.close(); } catch (_ignored) {} }
     }
-    return result;
   }
 
-  private deleteLocalExtension(table: string, recordId: string): boolean {
-    if (!this.store || recordId === '') { return false; }
+  private countSavedLocalPasswords(table: string, storageAvailable: boolean, count: () => number): number {
+    if (!this.store || !this.initialized) { return LOCAL_SECRET_COUNT_UNKNOWN; }
     try {
-      const predicates = new relationalStore.RdbPredicates('localextensions');
-      predicates.equalTo('id', this.localExtensionId(table, recordId));
-      this.store.deleteSync(predicates);
-      return true;
-    } catch (err) {
-      hilog.warn(0x0001, 'CloudSync', '[CloudStore] delete local extension failed: ' + safeError(err));
-      return false;
+      if (!storageAvailable) {
+        // Storage that could not be set up has a table only if an earlier build made one; no table, nothing to delete.
+        return this.tableColumns(table).length === 0 ? 0 : LOCAL_SECRET_COUNT_UNKNOWN;
+      }
+      return count();
+    } catch (_error) {
+      return LOCAL_SECRET_COUNT_UNKNOWN;
     }
+  }
+
+  // ---------------------------------------------------------------------------
+  // RustDesk native terminal: device identity records (N-4)
+  //
+  // `rustdeskterminalpeers` holds the public Ed25519 key of each device a terminal opened on (TOFU, plan D7). It is
+  // not a secret, so it is neither encrypted nor removed when the master password changes (C2, C3); it is device-local
+  // like the tunnel tables; every statement carries the owner id; nothing here writes a sync journal entry.
+  // ---------------------------------------------------------------------------
+
+  rustDeskTerminalPinStorageAvailable(): boolean {
+    return this.store !== null && this.initialized && this.rustDeskTerminalPinStorageReady &&
+      !this.forwardCompatibleSchemaLocalOnly;
+  }
+
+  private rustDeskTerminalPinStore(): RustDeskTerminalPinStore {
+    if (this.rustDeskTerminalPins === null) {
+      this.rustDeskTerminalPins = new RustDeskTerminalPinStore(
+        new CloudStoreRustDeskTerminalPinPort({
+          store: (): relationalStore.RdbStore | null => this.rustDeskTerminalPinStorageAvailable() ? this.store : null
+        }),
+        {
+          ownerId: (): string => this.currentOwnerScopeId(),
+          writeRefusal: (): string => {
+            if (!this.rustDeskTerminalPinStorageAvailable() || this.currentLease === null) {
+              return '设备身份记录暂时不可用';
+            }
+            if (!this.mutationGateOpen || this.localRestoreActive || this.localRestorePending) {
+              return '本机数据正在处理，请稍后再试';
+            }
+            return '';
+          }
+        });
+    }
+    return this.rustDeskTerminalPins;
+  }
+
+  /** Three answers: nothing recorded, a key, or "could not read" (never treated as nothing). */
+  readRustDeskTerminalPin(source: string, peerId: string): RustDeskTerminalPinRead {
+    const unreadable: RustDeskTerminalPinRead = new RustDeskTerminalPinRead();
+    if (!this.rustDeskTerminalPinStorageAvailable()) { return unreadable; }
+    return this.rustDeskTerminalPinStore().read(source, peerId);
+  }
+
+  listRustDeskTerminalPins(): RustDeskTerminalPinRow[] {
+    return this.rustDeskTerminalPinStorageAvailable() ? this.rustDeskTerminalPinStore().list() : [];
+  }
+
+  recordRustDeskTerminalPin(source: string, peerId: string, key: string, nowMs: number): RustDeskTerminalPinWrite {
+    return this.rustDeskTerminalPinStore().record(source, peerId, key, nowMs);
+  }
+
+  resetRustDeskTerminalPin(source: string, peerId: string): RustDeskTerminalPinWrite {
+    return this.rustDeskTerminalPinStore().reset(source, peerId);
+  }
+
+  /** Last line of defence (plan 4.5): no ordinary host writer takes an `rdssh:` host, whatever its caller did. */
+  private refuseRustDeskTunnelHost(hostId: string): boolean {
+    return this.setLastMutation(DataMutationResult.failure(
+      hostId, 'invalid_data', 'RustDesk SSH 主机只保存在本机专用存储中'));
+  }
+
+  private saveLocalExtension(table: string, recordId: string, values: Record<string, string>): boolean {
+    return ExtensionRepo.save(this.store, table, recordId, values);
+  }
+
+  private loadLocalExtension(table: string, recordId: string,
+    store: relationalStore.RdbStore | null = this.store): Record<string, string> {
+    return ExtensionRepo.load(store, table, recordId);
+  }
+
+  private deleteLocalExtension(table: string, recordId: string, requireMatch: boolean = false): boolean {
+    return ExtensionRepo.remove(this.store, table, recordId, requireMatch);
   }
 
   private hostExtensionFromResult(rs: relationalStore.ResultSet): Record<string, string> {
@@ -9079,8 +12207,9 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
     return result;
   }
 
-  private mergeHostExtension(host: RemoteHost): RemoteHost {
-    const values: Record<string, string> = this.loadLocalExtension('remotehosts', host.id);
+  private mergeHostExtension(host: RemoteHost, scope: ScopedRdbRead): RemoteHost {
+    const values: Record<string, string> = this.loadLocalExtension('remotehosts', host.id, scope.store);
+    scope.requireCurrent();
     const legacyExtension: Record<string, string> = {};
     legacyExtension['id'] = 'remotehosts:' + host.id;
     legacyExtension['tablename'] = 'remotehosts';
@@ -9096,27 +12225,32 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
         legacyRows, legacyExtensions, host.userId);
     const get = (key: string, fallback: string): string => values[key] !== undefined ? values[key] : fallback;
     const crypto: DataCrypto = DataCrypto.getInstance();
-    const storedSshKeyPassphrase: string = get(
-      'sshkeypassphrase', host.sshKeyPassphrase);
+    // D1 P1-4: Never let an empty localextension string shadow a valid passphrase from remotehosts,
+    // and accept fallback AAD 'remotehosts' if a pre-1.3.2 migration copied a 3: envelope verbatim.
+    const extSshKeyPassphrase: string = values['sshkeypassphrase'] || '';
+    const storedSshKeyPassphrase: string = extSshKeyPassphrase.length > 0
+      ? extSshKeyPassphrase : host.sshKeyPassphrase;
     host.sshKeyPassphraseConfigured = host.sshKeyPassphraseConfigured ||
       storedSshKeyPassphrase.length > 0;
-    host.sshKeyPassphrase = this.decryptIfReady(
-      crypto, 'localextensions/remotehosts', host.id,
-      'sshkeypassphrase', storedSshKeyPassphrase);
+    if (extSshKeyPassphrase.length > 0) {
+      host.sshKeyPassphrase = this.decryptIfReady(
+        crypto, 'localextensions/remotehosts', host.id,
+        'sshkeypassphrase', storedSshKeyPassphrase, 'remotehosts', scope);
+    }
     const storedSshProxyPassword: string = get(
       'sshproxypassword', host.sshProxyPassword);
     host.sshProxyPasswordConfigured = host.sshProxyPasswordConfigured ||
       storedSshProxyPassword.length > 0;
     host.sshProxyPassword = this.decryptIfReady(
       crypto, 'localextensions/remotehosts', host.id,
-      'sshproxypassword', storedSshProxyPassword);
+      'sshproxypassword', storedSshProxyPassword, '', scope);
     const storedSshProxyKeyPassphrase: string = get(
       'sshproxykeypassphrase', host.sshProxyKeyPassphrase);
     host.sshProxyKeyPassphraseConfigured = host.sshProxyKeyPassphraseConfigured ||
       storedSshProxyKeyPassphrase.length > 0;
     host.sshProxyKeyPassphrase = this.decryptIfReady(
       crypto, 'localextensions/remotehosts', host.id,
-      'sshproxykeypassphrase', storedSshProxyKeyPassphrase);
+      'sshproxykeypassphrase', storedSshProxyKeyPassphrase, '', scope);
     host.sshHostKeyAlgorithm =
       get('sshhostkeyalgorithm', host.sshHostKeyAlgorithm);
     host.sshHostKeyFingerprintSha256 =
@@ -9200,6 +12334,7 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
     host.rdpGatewayCertificateRouteIdentity =
       get('rdpgatewaycertificaterouteidentity',
         host.rdpGatewayCertificateRouteIdentity);
+    host.meshProfileHint = get('meshprofilehint', host.meshProfileHint);
     // Old rows have no envelope and simply keep using their decoded cloud
     // value. The first local save creates the envelope; reads never perform a
     // migration write or become a login/startup gate.
@@ -9239,6 +12374,8 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
     host.rustdeskAdaptiveOrientation = get('rustdeskadaptiveorientation',
       host.rustdeskAdaptiveOrientation ? '1' : '0') === '1';
     host.rdpCredentialId = get('rdpcredentialid', host.rdpCredentialId);
+    const gatewayCredentialId: string = get('rdpgatewaycredentialid', host.rdpGatewayCredentialId).trim();
+    host.rdpGatewayCredentialId = gatewayCredentialId.length <= 128 ? gatewayCredentialId : '';
     host.rdpAuthMode = normalizeRdpAuthMode(get('rdpauthmode', host.rdpAuthMode));
     host.rdpCredentialStorageMode = normalizeRdpCredentialStorageMode(
       get('rdpcredentialstoragemode', host.rdpCredentialStorageMode));
@@ -9268,23 +12405,50 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
       get('lanlastresolvedat', host.lanLastResolvedAt.toString()));
     host.lanLastResolvedAt = Number.isFinite(lanLastResolvedAt) && lanLastResolvedAt >= 0
       ? lanLastResolvedAt : 0;
+    host.meshLinkKind = normalizeMeshLinkKind(get('meshlinkkind', host.meshLinkKind));
+    host.meshPeerId = get('meshpeerid', host.meshPeerId);
+    host.meshAddress = get('meshaddress', host.meshAddress);
+    host.meshPeerName = get('meshpeername', host.meshPeerName);
+    host.meshRoutePreference = normalizeMeshRoutePreference(get('meshroutepreference', host.meshRoutePreference));
+    host.meshTargetMode = get('meshtargetmode', host.meshTargetMode) === 'subnet' ? 'subnet' : 'peer';
+    host.meshSubnetCidr = get('meshsubnetcidr', host.meshSubnetCidr);
+    host.proxyProfileId = get('proxyprofileid', host.proxyProfileId);
+    host.hmlinkPeerId = get('hmlinkpeerid', host.hmlinkPeerId);
+    const hlOpen = get('hmlinkopenlevel', host.hmlinkOpenLevel);
+    host.hmlinkOpenLevel = hlOpen === 'view' ? 'view' : 'control';
+    const hlPic = get('hmlinkpicturemode', host.hmlinkPictureMode);
+    host.hmlinkPictureMode = hlPic === 'sharp' || hlPic === 'smooth' ? hlPic : 'auto';
+    host.hmlinkAddresses = sanitizeHmlinkAddressesJson(get('hmlinkaddresses', host.hmlinkAddresses));
+    const hlRoute = get('hmlinkroutemode', host.hmlinkRouteMode);
+    host.hmlinkRouteMode = hlRoute === 'lan_only' || hlRoute === 'pinned' ? hlRoute : 'auto';
+    host.hmlinkPinnedAddress = get('hmlinkpinnedaddress', host.hmlinkPinnedAddress);
+    const hlWan = Number(get('hmlinkwanlimitkbps', host.hmlinkWanLimitKbps.toString()));
+    host.hmlinkWanLimitKbps = Number.isFinite(hlWan) ? Math.trunc(hlWan) : -1;
+    const wake: string = get('wakeonlan', host.wakeOnLan);
+    host.wakeOnLan = wake.length <= 2048 ? wake : '';
     host.normalizeRdpAuthentication();
     return host;
   }
 
-  private hostExtensionValues(host: RemoteHost): Record<string, string> {
+  private hostExtensionValues(
+    host: RemoteHost,
+    explicitClearFields?: Set<string>
+  ): Record<string, string> {
     const crypto: DataCrypto = DataCrypto.getInstance();
     const values: Record<string, string> = {};
     host.normalizeRdpAuthentication();
     values['sshkeypassphrase'] = this.encryptIfReady(
       crypto, 'localextensions/remotehosts', host.id,
-      'sshkeypassphrase', host.sshKeyPassphrase);
+      'sshkeypassphrase', host.sshKeyPassphrase,
+      explicitClearFields?.has('sshkeypassphrase') === true);
     values['sshproxypassword'] = this.encryptIfReady(
       crypto, 'localextensions/remotehosts', host.id,
-      'sshproxypassword', host.sshProxyPassword);
+      'sshproxypassword', host.sshProxyPassword,
+      explicitClearFields?.has('sshproxypassword') === true);
     values['sshproxykeypassphrase'] = this.encryptIfReady(
       crypto, 'localextensions/remotehosts', host.id,
-      'sshproxykeypassphrase', host.sshProxyKeyPassphrase);
+      'sshproxykeypassphrase', host.sshProxyKeyPassphrase,
+      explicitClearFields?.has('sshproxykeypassphrase') === true);
     values['sshhostkeyalgorithm'] =
       host.sshHostKeyAlgorithm;
     values['sshhostkeyfingerprintsha256'] =
@@ -9352,6 +12516,7 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
     values['rdpgatewaycertificaterouteidentity'] =
       host.rdpGatewayCertificateRouteIdentity;
     values['rdpclienthostname'] = host.rdpClientHostname;
+    values['meshprofilehint'] = host.meshProfileHint;
     const personalization: Record<string, string> = remoteHostLocalPersonalizationValues(host);
     const personalizationKeys: string[] = Object.keys(personalization);
     for (let i = 0; i < personalizationKeys.length; i++) {
@@ -9378,6 +12543,7 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
     values['rustdesktargetdevice'] = host.rustdeskTargetDevice;
     values['rustdeskadaptiveorientation'] = host.rustdeskAdaptiveOrientation ? '1' : '0';
     values['rdpcredentialid'] = host.rdpCredentialId;
+    values['rdpgatewaycredentialid'] = host.rdpGatewayCredentialId;
     values['rdpauthmode'] = host.rdpAuthMode;
     values['rdpcredentialstoragemode'] = host.rdpCredentialStorageMode;
     values['rdprestrictedadminsecretsource'] = host.rdpRestrictedAdminSecretSource;
@@ -9395,20 +12561,43 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
     values['lanaddressmode'] = host.lanAddressMode === 'static' ? 'static' : 'manual';
     values['landiscoveryidentity'] = host.lanDiscoveryIdentity;
     values['lanlastresolvedat'] = host.lanLastResolvedAt.toString();
+    values['meshlinkkind'] = host.meshLinkKind;
+    values['meshpeerid'] = host.meshPeerId;
+    values['meshaddress'] = host.meshAddress;
+    values['meshpeername'] = host.meshPeerName;
+    values['meshroutepreference'] = host.meshRoutePreference;
+    if (host.meshTargetMode === 'subnet') { values['meshtargetmode'] = 'subnet'; }
+    if (host.meshSubnetCidr !== '') { values['meshsubnetcidr'] = host.meshSubnetCidr; }
+    values['proxyprofileid'] = host.proxyProfileId;
+    values['hmlinkpeerid'] = host.hmlinkPeerId;
+    values['hmlinkopenlevel'] = host.hmlinkOpenLevel;
+    values['hmlinkpicturemode'] = host.hmlinkPictureMode;
+    values['hmlinkaddresses'] = host.hmlinkAddresses;
+    values['hmlinkroutemode'] = host.hmlinkRouteMode;
+    values['hmlinkpinnedaddress'] = host.hmlinkPinnedAddress;
+    values['hmlinkwanlimitkbps'] = host.hmlinkWanLimitKbps.toString();
+    values['wakeonlan'] = host.wakeOnLan;
+    values['rdpgatewaycredentialid'] = host.rdpGatewayCredentialId;
     return values;
   }
 
-  private saveHostExtension(host: RemoteHost): boolean {
+  private saveHostExtension(
+    host: RemoteHost,
+    explicitClearFields?: Set<string>
+  ): boolean {
     if (host.protocol !== 'rdp' || normalizeRdpAuthMode(host.rdpAuthMode) !== 'restricted_admin' ||
       normalizeRdpRestrictedAdminSecretSource(host.rdpRestrictedAdminSecretSource) !== 'ntlm_hash') {
       if (!this.clearRdpRestrictedAdminHash(host.id)) { return false; }
     }
-    const values: Record<string, string> = this.hostExtensionValues(host);
+    const values: Record<string, string> = this.hostExtensionValues(host, explicitClearFields);
     const preserveSshKeyPassphrase: boolean =
+      explicitClearFields?.has('sshkeypassphrase') !== true &&
       host.sshKeyPassphraseConfigured && host.sshKeyPassphrase === '';
     const preserveSshProxyPassword: boolean =
+      explicitClearFields?.has('sshproxypassword') !== true &&
       host.sshProxyPasswordConfigured && host.sshProxyPassword === '';
     const preserveSshProxyKeyPassphrase: boolean =
+      explicitClearFields?.has('sshproxykeypassphrase') !== true &&
       host.sshProxyKeyPassphraseConfigured && host.sshProxyKeyPassphrase === '';
     if (preserveSshKeyPassphrase || preserveSshProxyPassword ||
       preserveSshProxyKeyPassphrase) {
@@ -9434,39 +12623,45 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
     return this.saveLocalExtension('sshkeys', key.id, values);
   }
 
-  private mergeSshKeyExtension(key: SshKey): SshKey {
-    const values: Record<string, string> = this.loadLocalExtension('sshkeys', key.id);
-    if (values['formatversion'] !== undefined) { key.formatVersion = Number(values['formatversion']); }
-    if (values['privatekeyencrypted'] !== undefined) { key.privateKeyEncrypted = values['privatekeyencrypted'] === '1'; }
-    key.normalizeFormatMetadata();
-    return key;
-  }
-
   private async migrateLocalExtensions(): Promise<void> {
     if (!this.store) { return; }
     if (this.readLocalMetadataStrict(CANONICAL_SECRET_STORAGE_VERSION_KEY) ===
       CANONICAL_SECRET_STORAGE_VERSION) { return; }
+    // P1-4 / I-01 / I-03: Pre-read host & RDP rows outside the transaction and preserve
+    // all unrelated localextension keys (personalization, trust, meshprofilehint, etc.)
+    // as well as existing/forward displayconfig._remoteDeskExtensionV1 keys.
+    const hostUpdates: Array<Record<string, Object>> = [];
+    let rows: relationalStore.ResultSet | null = null;
     try {
-      this.store.beginTransaction();
-      let remoteHostsChanged: boolean = false;
-      let rdpCredentialsChanged: boolean = false;
       const hostPredicates = new relationalStore.RdbPredicates('remotehosts');
       this.addCurrentOwnerPredicate(hostPredicates);
-      const rows = this.store.querySync(hostPredicates);
+      rows = this.store.querySync(hostPredicates);
       const idIndex: number = rows.getColumnIndex('id');
       const passwardIndex: number = rows.getColumnIndex('passward');
       const passwordIndex: number = rows.getColumnIndex('password');
       const sshKeyPassphraseIndex: number = rows.getColumnIndex('sshkeypassphrase');
       const displayConfigIndex: number = rows.getColumnIndex('displayconfig');
+      const deletedIndex: number = rows.getColumnIndex(relationalStore.Field.DELETED_FLAG_FIELD);
       while (rows.goToNextRow()) {
+        if (deletedIndex >= 0 && rows.getLong(deletedIndex) === 1) { continue; }
         if (idIndex < 0) { continue; }
         const id: string = rows.getString(idIndex);
         if (id === '') { continue; }
         const localValues: Record<string, string> = this.loadLocalExtension('remotehosts', id);
         const legacyValues: Record<string, string> = this.hostExtensionFromResult(rows);
         const legacyKeys: string[] = Object.keys(legacyValues);
+        const legacyRawSshPassphrase: string = sshKeyPassphraseIndex >= 0
+          ? rows.getString(sshKeyPassphraseIndex) : '';
+        const keepLegacyV3PassphraseInHostRow: boolean =
+          legacyRawSshPassphrase !== '' && legacyRawSshPassphrase.startsWith('3:');
         for (let i = 0; i < legacyKeys.length; i++) {
           const key: string = legacyKeys[i];
+          if (key === 'sshkeypassphrase' && keepLegacyV3PassphraseInHostRow) {
+            // D1 P1-4: Never copy a 3: envelope bound to AAD 'remotehosts' verbatim into
+            // localextensions (which decrypts with 'localextensions/remotehosts'). Keep it
+            // in remotehosts.sshkeypassphrase until unlocked re-encryption moves it cleanly.
+            continue;
+          }
           if (localValues[key] === undefined && legacyValues[key] !== '') {
             localValues[key] = legacyValues[key];
           }
@@ -9479,9 +12674,6 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
           if (decision.writeCanonical) { bucket['passward'] = decision.value; }
           if (decision.clearLegacyMain) { bucket['password'] = ''; }
         }
-        // ArkTS deliberately does not support `delete`. Build the migrated
-        // extension explicitly so an old local password shadow can never be
-        // re-persisted (or projected into the cloud extension).
         const migratedValues: Record<string, string> = {};
         const localKeys: string[] = Object.keys(localValues);
         for (let i = 0; i < localKeys.length; i++) {
@@ -9491,14 +12683,79 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
         const cloudExtension: Record<string, string> = projectRemoteHostCloudExtension(migratedValues);
         if (Object.keys(cloudExtension).length > 0) {
           const displayConfig: string = displayConfigIndex >= 0 ? rows.getString(displayConfigIndex) : '{}';
-          bucket['displayconfig'] = encodeRemoteHostDisplayPayload(displayConfig, cloudExtension);
+          const existingPayload: RemoteHostDisplayPayload = decodeRemoteHostDisplayPayload(displayConfig);
+          const mergedCloudExt: Record<string, string> = {};
+          const existingExtKeys: string[] = Object.keys(existingPayload.extension);
+          for (let i = 0; i < existingExtKeys.length; i++) {
+            mergedCloudExt[existingExtKeys[i]] = existingPayload.extension[existingExtKeys[i]];
+          }
+          const newExtKeys: string[] = Object.keys(cloudExtension);
+          for (let i = 0; i < newExtKeys.length; i++) {
+            if (mergedCloudExt[newExtKeys[i]] === undefined || mergedCloudExt[newExtKeys[i]] === '') {
+              mergedCloudExt[newExtKeys[i]] = cloudExtension[newExtKeys[i]];
+            }
+          }
+          bucket['displayconfig'] = remoteHostDisplayConfigWithForwardFields(
+            displayConfig,
+            encodeRemoteHostDisplayPayload(existingPayload.displayConfigJson, mergedCloudExt));
         }
-        // The historical column was never part of the cloud contract. Once
-        // its value has been copied into the transactional local extension,
-        // clear it so it can no longer become a second secret source.
-        if (sshKeyPassphraseIndex >= 0 && rows.getString(sshKeyPassphraseIndex) !== '') {
+        if (legacyRawSshPassphrase !== '' && !keepLegacyV3PassphraseInHostRow) {
           bucket['sshkeypassphrase'] = '';
         }
+        // Preserve ALL existing device-local extension keys except retired `password`
+        // and keys migrated into the cloud extension.
+        const cloudExtKeys: string[] = Object.keys(cloudExtension);
+        const deviceLocal: Record<string, string> = {};
+        for (let i = 0; i < localKeys.length; i++) {
+          const key: string = localKeys[i];
+          if (key === 'password' || cloudExtKeys.indexOf(key) >= 0) { continue; }
+          deviceLocal[key] = localValues[key];
+        }
+        const item: Record<string, Object> = {};
+        item['id'] = id;
+        item['bucket'] = bucket;
+        item['deviceLocal'] = deviceLocal;
+        hostUpdates.push(item);
+      }
+    } finally {
+      if (rows !== null) { rows.close(); }
+    }
+
+    const rdpUpdates: Array<Record<string, string>> = [];
+    let rdpRows: relationalStore.ResultSet | null = null;
+    try {
+      const rdpPredicates = new relationalStore.RdbPredicates('rdpcredentials');
+      this.addCurrentOwnerPredicate(rdpPredicates);
+      rdpRows = this.store.querySync(rdpPredicates);
+      const rdpIdIndex: number = rdpRows.getColumnIndex('id');
+      const rdpUsernameIndex: number = rdpRows.getColumnIndex('username');
+      const rdpDelIndex: number = rdpRows.getColumnIndex(relationalStore.Field.DELETED_FLAG_FIELD);
+      while (rdpRows.goToNextRow()) {
+        if (rdpDelIndex >= 0 && rdpRows.getLong(rdpDelIndex) === 1) { continue; }
+        const id: string = rdpIdIndex >= 0 ? rdpRows.getString(rdpIdIndex) : '';
+        if (id.length === 0) { continue; }
+        const extension: Record<string, string> =
+          this.loadLocalExtension('rdpcredentials', id);
+        const currentUsername: string = rdpUsernameIndex >= 0
+          ? rdpRows.getString(rdpUsernameIndex) : '';
+        const legacyUsername: string = extension['username'] || '';
+        const entry: Record<string, string> = {};
+        entry['id'] = id;
+        entry['writeUsername'] = currentUsername.length === 0 && legacyUsername.length > 0 ? legacyUsername : '';
+        rdpUpdates.push(entry);
+      }
+    } finally {
+      if (rdpRows !== null) { rdpRows.close(); }
+    }
+
+    try {
+      this.store.beginTransaction();
+      let remoteHostsChanged: boolean = false;
+      let rdpCredentialsChanged: boolean = false;
+      for (let i = 0; i < hostUpdates.length; i++) {
+        const id: string = hostUpdates[i]['id'] as string;
+        const bucket: relationalStore.ValuesBucket = hostUpdates[i]['bucket'] as relationalStore.ValuesBucket;
+        const deviceLocal: Record<string, string> = hostUpdates[i]['deviceLocal'] as Record<string, string>;
         if (Object.keys(bucket).length > 0) {
           const predicates = new relationalStore.RdbPredicates('remotehosts');
           predicates.equalTo('id', id);
@@ -9508,14 +12765,6 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
           }
           remoteHostsChanged = true;
         }
-        const deviceLocal: Record<string, string> = {};
-        const localSecretKeys: string[] = [
-          'sshkeypassphrase', 'sshproxypassword', 'sshproxykeypassphrase'
-        ];
-        for (let keyIndex = 0; keyIndex < localSecretKeys.length; keyIndex++) {
-          const key = localSecretKeys[keyIndex];
-          if (migratedValues[key] !== undefined) { deviceLocal[key] = migratedValues[key]; }
-        }
         if (Object.keys(deviceLocal).length > 0) {
           if (!this.saveLocalExtension('remotehosts', id, deviceLocal)) {
             throw new Error('local extension migration failed id=' + id);
@@ -9524,24 +12773,10 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
           throw new Error('local extension cleanup failed id=' + id);
         }
       }
-      rows.close();
-      // RDP username is now part of the authoritative cloud contract. Migrate
-      // the historical local extension exactly once, then remove the shadow so
-      // a stale local value can never override a newer cloud row.
-      const rdpPredicates = new relationalStore.RdbPredicates('rdpcredentials');
-      this.addCurrentOwnerPredicate(rdpPredicates);
-      const rdpRows: relationalStore.ResultSet = this.store.querySync(rdpPredicates);
-      const rdpIdIndex: number = rdpRows.getColumnIndex('id');
-      const rdpUsernameIndex: number = rdpRows.getColumnIndex('username');
-      while (rdpRows.goToNextRow()) {
-        const id: string = rdpIdIndex >= 0 ? rdpRows.getString(rdpIdIndex) : '';
-        if (id.length === 0) { continue; }
-        const extension: Record<string, string> =
-          this.loadLocalExtension('rdpcredentials', id);
-        const currentUsername: string = rdpUsernameIndex >= 0
-          ? rdpRows.getString(rdpUsernameIndex) : '';
-        const legacyUsername: string = extension['username'] || '';
-        if (currentUsername.length === 0 && legacyUsername.length > 0) {
+      for (let i = 0; i < rdpUpdates.length; i++) {
+        const id: string = rdpUpdates[i]['id'];
+        const legacyUsername: string = rdpUpdates[i]['writeUsername'];
+        if (legacyUsername.length > 0) {
           const usernameBucket: relationalStore.ValuesBucket = {
             username: legacyUsername,
             updatedat: Date.now()
@@ -9560,7 +12795,6 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
           throw new Error('RDP username extension cleanup failed id=' + id);
         }
       }
-      rdpRows.close();
       if (remoteHostsChanged && !this.recordTableMutation(
         'remotehosts', 'canonical_secret_storage_migration')) {
         throw new Error('canonical host migration journal failed');
@@ -9583,7 +12817,8 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
    * One-time upgrade bridge. Existing installs previously stored SSH host-key
    * and RDP certificate trust inside the distributed host row. Capture the
    * current device's last local decision, then remove every cloud-visible and
-   * duplicate physical-column copy in one transaction.
+   * duplicate physical-column copy in one pure-write transaction while preserving
+   * all unrelated localextension keys and displayconfig forward fields (P1-4).
    */
   private async migrateDeviceLocalHostTrust(): Promise<void> {
     if (!this.store) { return; }
@@ -9591,19 +12826,18 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
       DEVICE_LOCAL_HOST_TRUST_MIGRATION_KEY) === '1') {
       return;
     }
+    const trustUpdates: Array<Record<string, Object>> = [];
+    let rows: relationalStore.ResultSet | null = null;
     try {
-      this.store.beginTransaction();
       const predicates =
         new relationalStore.RdbPredicates('remotehosts');
       this.addCurrentOwnerPredicate(predicates);
-      const rows: relationalStore.ResultSet =
-        this.store.querySync(predicates);
+      rows = this.store.querySync(predicates);
       const idIndex: number = rows.getColumnIndex('id');
       const displayIndex: number =
         rows.getColumnIndex('displayconfig');
       const deletedIndex: number = rows.getColumnIndex(
         relationalStore.Field.DELETED_FLAG_FIELD);
-      let changedRows: number = 0;
       while (rows.goToNextRow()) {
         if (deletedIndex >= 0 &&
           rows.getLong(deletedIndex) === 1) {
@@ -9624,13 +12858,13 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
         const trust: Record<string, string> =
           mergeRemoteHostDeviceTrust(
             physical, historical, local);
+        // P1-4: Preserve ALL existing local extension keys (personalization, meshprofilehint,
+        // peer TOTP binding, secrets, etc.) and overlay merged trust keys incrementally.
         const nextLocal: Record<string, string> = {};
-        const localSecretKeys: string[] = [
-          'sshkeypassphrase', 'sshproxypassword', 'sshproxykeypassphrase'
-        ];
-        for (let keyIndex = 0; keyIndex < localSecretKeys.length; keyIndex++) {
-          const key = localSecretKeys[keyIndex];
-          if (local[key] !== undefined) { nextLocal[key] = local[key]; }
+        const existingLocalKeys: string[] = Object.keys(local);
+        for (let keyIndex = 0; keyIndex < existingLocalKeys.length; keyIndex++) {
+          const key: string = existingLocalKeys[keyIndex];
+          nextLocal[key] = local[key];
         }
         if (remoteHostDeviceTrustIsMeaningful(trust)) {
           const trustKeys: string[] = Object.keys(trust);
@@ -9639,36 +12873,47 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
               trust[trustKeys[i]];
           }
         }
-        const localSaved: boolean =
-          Object.keys(nextLocal).length > 0
-            ? this.saveLocalExtension(
-              'remotehosts', id, nextLocal)
-            : this.deleteLocalExtension(
-              'remotehosts', id);
-        if (!localSaved) {
-          throw new Error(
-            'device trust overlay migration failed id=' + id);
-        }
-
         const displayPayload: RemoteHostDisplayPayload =
           decodeRemoteHostDisplayPayload(rawDisplay);
-        const sanitizedDisplay: string =
+        const sanitizedDisplay: string = remoteHostDisplayConfigWithForwardFields(
+          rawDisplay,
           encodeRemoteHostDisplayPayload(
             displayPayload.displayConfigJson,
-            displayPayload.extension);
+            displayPayload.extension));
         const needsDisplayCleanup: boolean =
           Object.keys(historical).length > 0 &&
           sanitizedDisplay !== rawDisplay;
         const needsPhysicalCleanup: boolean =
           remoteHostDeviceTrustIsMeaningful(physical);
-        if (!needsDisplayCleanup &&
-          !needsPhysicalCleanup) {
-          continue;
+        const entry: Record<string, Object> = {};
+        entry['id'] = id;
+        entry['nextLocal'] = nextLocal;
+        entry['needsCleanup'] = needsDisplayCleanup || needsPhysicalCleanup;
+        entry['needsDisplayCleanup'] = needsDisplayCleanup;
+        entry['sanitizedDisplay'] = sanitizedDisplay;
+        trustUpdates.push(entry);
+      }
+    } finally {
+      if (rows !== null) { rows.close(); }
+    }
+    try {
+      this.store.beginTransaction();
+      let changedRows: number = 0;
+      for (let i = 0; i < trustUpdates.length; i++) {
+        const id: string = trustUpdates[i]['id'] as string;
+        const nextLocal: Record<string, string> = trustUpdates[i]['nextLocal'] as Record<string, string>;
+        const localSaved: boolean =
+          Object.keys(nextLocal).length > 0
+            ? this.saveLocalExtension('remotehosts', id, nextLocal)
+            : this.deleteLocalExtension('remotehosts', id);
+        if (!localSaved) {
+          throw new Error('device trust overlay migration failed id=' + id);
         }
+        if (!(trustUpdates[i]['needsCleanup'] as boolean)) { continue; }
         const bucket: relationalStore.ValuesBucket =
           this.clearedRemoteHostDeviceTrustBucket();
-        if (needsDisplayCleanup) {
-          bucket['displayconfig'] = sanitizedDisplay;
+        if (trustUpdates[i]['needsDisplayCleanup'] as boolean) {
+          bucket['displayconfig'] = trustUpdates[i]['sanitizedDisplay'] as string;
           bucket['updatedat'] = Date.now();
         }
         const updatePredicates =
@@ -9677,12 +12922,10 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
         this.addCurrentOwnerPredicate(updatePredicates);
         if (!rdbSingleRowAffected(
           this.store.updateSync(bucket, updatePredicates))) {
-          throw new Error(
-            'device trust row cleanup failed id=' + id);
+          throw new Error('device trust row cleanup failed id=' + id);
         }
         changedRows++;
       }
-      rows.close();
       if (changedRows > 0 &&
         !this.recordTableMutation(
           'remotehosts', 'device_trust_migration')) {
@@ -9752,59 +12995,61 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
       this.addCurrentOwnerPredicate(predicates);
       const rows: relationalStore.ResultSet =
         this.store.querySync(predicates);
-      const idIndex: number = rows.getColumnIndex('id');
-      const displayIndex: number =
-        rows.getColumnIndex('displayconfig');
-      const deletedIndex: number = rows.getColumnIndex(
-        relationalStore.Field.DELETED_FLAG_FIELD);
       let changedRows: number = 0;
-      while (rows.goToNextRow()) {
-        if (deletedIndex >= 0 &&
-          rows.getLong(deletedIndex) === 1) {
-          continue;
+      try {
+        const idIndex: number = rows.getColumnIndex('id');
+        const displayIndex: number =
+          rows.getColumnIndex('displayconfig');
+        const deletedIndex: number = rows.getColumnIndex(
+          relationalStore.Field.DELETED_FLAG_FIELD);
+        while (rows.goToNextRow()) {
+          if (this.rowIsCloudDeleted(rows, deletedIndex)) {
+            continue;
+          }
+          const id: string = idIndex >= 0
+            ? rows.getString(idIndex) : '';
+          if (id === '') { continue; }
+          const rawDisplay: string = displayIndex >= 0
+            ? rows.getString(displayIndex) : '{}';
+          const historical: Record<string, string> =
+            extractLegacyRemoteHostDeviceTrust(rawDisplay);
+          const physical: Record<string, string> =
+            projectRemoteHostDeviceTrust(
+              this.hostExtensionFromResult(rows));
+          const displayPayload: RemoteHostDisplayPayload =
+            decodeRemoteHostDisplayPayload(rawDisplay);
+          const sanitizedDisplay: string =
+            encodeRemoteHostDisplayPayload(
+              displayPayload.displayConfigJson,
+              displayPayload.extension);
+          const needsDisplayCleanup: boolean =
+            Object.keys(historical).length > 0 &&
+            sanitizedDisplay !== rawDisplay;
+          const needsPhysicalCleanup: boolean =
+            remoteHostDeviceTrustIsMeaningful(physical);
+          if (!needsDisplayCleanup && !needsPhysicalCleanup) {
+            continue;
+          }
+          const bucket: relationalStore.ValuesBucket =
+            this.clearedRemoteHostDeviceTrustBucket();
+          if (needsDisplayCleanup) {
+            bucket['displayconfig'] = sanitizedDisplay;
+          }
+          bucket['updatedat'] = Date.now();
+          const updatePredicates =
+            new relationalStore.RdbPredicates('remotehosts');
+          updatePredicates.equalTo('id', id);
+          this.addCurrentOwnerPredicate(updatePredicates);
+          if (!rdbSingleRowAffected(
+            this.store.updateSync(bucket, updatePredicates))) {
+            throw new Error(
+              'pulled device trust cleanup failed id=' + id);
+          }
+          changedRows++;
         }
-        const id: string = idIndex >= 0
-          ? rows.getString(idIndex) : '';
-        if (id === '') { continue; }
-        const rawDisplay: string = displayIndex >= 0
-          ? rows.getString(displayIndex) : '{}';
-        const historical: Record<string, string> =
-          extractLegacyRemoteHostDeviceTrust(rawDisplay);
-        const physical: Record<string, string> =
-          projectRemoteHostDeviceTrust(
-            this.hostExtensionFromResult(rows));
-        const displayPayload: RemoteHostDisplayPayload =
-          decodeRemoteHostDisplayPayload(rawDisplay);
-        const sanitizedDisplay: string =
-          encodeRemoteHostDisplayPayload(
-            displayPayload.displayConfigJson,
-            displayPayload.extension);
-        const needsDisplayCleanup: boolean =
-          Object.keys(historical).length > 0 &&
-          sanitizedDisplay !== rawDisplay;
-        const needsPhysicalCleanup: boolean =
-          remoteHostDeviceTrustIsMeaningful(physical);
-        if (!needsDisplayCleanup && !needsPhysicalCleanup) {
-          continue;
-        }
-        const bucket: relationalStore.ValuesBucket =
-          this.clearedRemoteHostDeviceTrustBucket();
-        if (needsDisplayCleanup) {
-          bucket['displayconfig'] = sanitizedDisplay;
-        }
-        bucket['updatedat'] = Date.now();
-        const updatePredicates =
-          new relationalStore.RdbPredicates('remotehosts');
-        updatePredicates.equalTo('id', id);
-        this.addCurrentOwnerPredicate(updatePredicates);
-        if (!rdbSingleRowAffected(
-          this.store.updateSync(bucket, updatePredicates))) {
-          throw new Error(
-            'pulled device trust cleanup failed id=' + id);
-        }
-        changedRows++;
+      } finally {
+        rows.close();
       }
-      rows.close();
       if (changedRows > 0 &&
         !this.recordTableMutation(
           'remotehosts', 'strip_remote_device_trust')) {
@@ -9833,51 +13078,54 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
       const predicates = new relationalStore.RdbPredicates('remotehosts');
       this.addCurrentOwnerPredicate(predicates);
       const rows: relationalStore.ResultSet = this.store.querySync(predicates);
-      const idIndex: number = rows.getColumnIndex('id');
-      const protocolIndex: number = rows.getColumnIndex('protocol');
-      const usernameIndex: number = rows.getColumnIndex('username');
-      const passwordIndex: number = rows.getColumnIndex('password');
-      const passwardIndex: number = rows.getColumnIndex('passward');
-      const credentialIdIndex: number = rows.getColumnIndex('rdpcredentialid');
-      const displayIndex: number = rows.getColumnIndex('displayconfig');
-      const deletedIndex: number = rows.getColumnIndex(
-        relationalStore.Field.DELETED_FLAG_FIELD);
       let changedRows: number = 0;
       const connectTimeHostIds: string[] = [];
-      while (rows.goToNextRow()) {
-        if (deletedIndex >= 0 && rows.getLong(deletedIndex) === 1) { continue; }
-        const id: string = idIndex >= 0 ? rows.getString(idIndex) : '';
-        if (id === '') { continue; }
-        const source: Record<string, string> = {};
-        source['id'] = id;
-        source['protocol'] = protocolIndex >= 0 ? rows.getString(protocolIndex) : '';
-        source['username'] = usernameIndex >= 0 ? rows.getString(usernameIndex) : '';
-        source['password'] = passwordIndex >= 0 ? rows.getString(passwordIndex) : '';
-        source['passward'] = passwardIndex >= 0 ? rows.getString(passwardIndex) : '';
-        source['rdpcredentialid'] = credentialIdIndex >= 0 ?
-          rows.getString(credentialIdIndex) : '';
-        source['displayconfig'] = displayIndex >= 0 ?
-          rows.getString(displayIndex) : '{}';
-        const sanitized: RdpConnectTimeRowSanitization =
-          sanitizeRemoteHostRowForRdpCredentialPolicy(source);
-        if (sanitized.connectTime && connectTimeHostIds.indexOf(id) < 0) {
-          connectTimeHostIds.push(id);
+      try {
+        const idIndex: number = rows.getColumnIndex('id');
+        const protocolIndex: number = rows.getColumnIndex('protocol');
+        const usernameIndex: number = rows.getColumnIndex('username');
+        const passwordIndex: number = rows.getColumnIndex('password');
+        const passwardIndex: number = rows.getColumnIndex('passward');
+        const credentialIdIndex: number = rows.getColumnIndex('rdpcredentialid');
+        const displayIndex: number = rows.getColumnIndex('displayconfig');
+        const deletedIndex: number = rows.getColumnIndex(
+          relationalStore.Field.DELETED_FLAG_FIELD);
+        while (rows.goToNextRow()) {
+          if (this.rowIsCloudDeleted(rows, deletedIndex)) { continue; }
+          const id: string = idIndex >= 0 ? rows.getString(idIndex) : '';
+          if (id === '') { continue; }
+          const source: Record<string, string> = {};
+          source['id'] = id;
+          source['protocol'] = protocolIndex >= 0 ? rows.getString(protocolIndex) : '';
+          source['username'] = usernameIndex >= 0 ? rows.getString(usernameIndex) : '';
+          source['password'] = passwordIndex >= 0 ? rows.getString(passwordIndex) : '';
+          source['passward'] = passwardIndex >= 0 ? rows.getString(passwardIndex) : '';
+          source['rdpcredentialid'] = credentialIdIndex >= 0 ?
+            rows.getString(credentialIdIndex) : '';
+          source['displayconfig'] = displayIndex >= 0 ?
+            rows.getString(displayIndex) : '{}';
+          const sanitized: RdpConnectTimeRowSanitization =
+            sanitizeRemoteHostRowForRdpCredentialPolicy(source);
+          if (sanitized.connectTime && connectTimeHostIds.indexOf(id) < 0) {
+            connectTimeHostIds.push(id);
+          }
+          if (!sanitized.changed) { continue; }
+          const bucket: relationalStore.ValuesBucket = {
+            username: '', password: '', passward: '', rdpcredentialid: '',
+            displayconfig: sanitized.row['displayconfig'] || source['displayconfig'],
+            updatedat: Date.now()
+          };
+          const updatePredicates = new relationalStore.RdbPredicates('remotehosts');
+          updatePredicates.equalTo('id', id);
+          this.addCurrentOwnerPredicate(updatePredicates);
+          if (!rdbSingleRowAffected(this.store.updateSync(bucket, updatePredicates))) {
+            throw new Error('connect_time credential scrub failed id=' + id);
+          }
+          changedRows++;
         }
-        if (!sanitized.changed) { continue; }
-        const bucket: relationalStore.ValuesBucket = {
-          username: '', password: '', passward: '', rdpcredentialid: '',
-          displayconfig: sanitized.row['displayconfig'] || source['displayconfig'],
-          updatedat: Date.now()
-        };
-        const updatePredicates = new relationalStore.RdbPredicates('remotehosts');
-        updatePredicates.equalTo('id', id);
-        this.addCurrentOwnerPredicate(updatePredicates);
-        if (!rdbSingleRowAffected(this.store.updateSync(bucket, updatePredicates))) {
-          throw new Error('connect_time credential scrub failed id=' + id);
-        }
-        changedRows++;
+      } finally {
+        rows.close();
       }
-      rows.close();
       if (connectTimeHostIds.length > 0) {
         const extensionPredicates =
           new relationalStore.RdbPredicates('localextensions');
@@ -9985,67 +13233,144 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
     }
   }
 
+  /**
+   * Atomically writes multiple syncable `usersettings` keys in a single SQLite transaction (P2-12).
+   * Several keys commit together.
+   */
+  upsertUserSettingsBatch(entries: Array<[string, CloudUserSettingValue]>): boolean {
+    if (entries.length === 0) { return true; }
+    const firstKey: string = entries[0][0];
+    if (!this.store) {
+      return this.setLastMutation(DataMutationResult.failure(firstKey, 'not_ready', '本地数据库未就绪'));
+    }
+    if (!this.localMutationAllowed()) {
+      return this.setLastMutation(DataMutationResult.failure(firstKey, 'restore_in_progress', '恢复进行中，暂不能保存'));
+    }
+    for (let i = 0; i < entries.length; i++) {
+      if (!cloudUserSettingIsSyncable(entries[i][0])) {
+        return this.setLastMutation(DataMutationResult.failure(entries[i][0], 'unchanged', '该设置不参与云同步'));
+      }
+    }
+    let code = 'local_write_failed';
+    try {
+      this.store.beginTransaction();
+      const failure = this.writeUserSettingsBatchRows(this.store, this.currentOwnerScopeId(), entries);
+      if (failure !== '') { code = failure; throw new Error('usersettings batch write failed'); }
+      this.commitTrackedTransaction();
+      this.setLastMutation(DataMutationResult.success(firstKey));
+      this.pushTable('usersettings');
+      return true;
+    } catch (err) {
+      try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
+      hilog.error(0x0001, 'CloudSync', '[CloudStore] upsertUserSettingsBatch 失败: ' + safeError(err));
+      return this.setLastMutation(DataMutationResult.failure(firstKey, code as 'local_write_failed' |
+        'journal_write_failed', '设置保存未完成'));
+    }
+  }
+
+  private writeUserSettingsBatchRows(store: relationalStore.RdbStore, owner: string,
+    entries: Array<[string, CloudUserSettingValue]>): '' | 'local_write_failed' | 'journal_write_failed' {
+    const now: number = Date.now();
+    for (let i = 0; i < entries.length; i++) {
+      const key: string = entries[i][0];
+      const value: CloudUserSettingValue = entries[i][1];
+      const serializedValue: string = JSON.stringify(value);
+      const bucket: relationalStore.ValuesBucket = {};
+      bucket['id'] = 'setting:' + key;
+      bucket['userid'] = owner;
+      bucket['key'] = key;
+      bucket['value'] = serializedValue;
+      const settingRow: Record<string, string> = {};
+      settingRow['id'] = 'setting:' + key;
+      settingRow['key'] = key;
+      settingRow['value'] = serializedValue;
+      settingRow['updatedat'] = now.toString();
+      bucket['payload'] = encodeUserSettingsPayload([settingRow]);
+      bucket['schemaversion'] = 1;
+      bucket['updatedat'] = now;
+      if (!rdbInsertSucceeded(store.insertSync('usersettings', this.cloudBucket('usersettings', bucket),
+        relationalStore.ConflictResolution.ON_CONFLICT_REPLACE))) {
+        return 'local_write_failed';
+      }
+      if (!this.recordLocalMutation('usersettings', key, 'upsert')) {
+        return 'journal_write_failed';
+      }
+    }
+    return '';
+  }
+
   /** 获取已由云端同步到本地 RDB 的可信个性化设置。 */
   loadUserSettings(): Record<string, CloudUserSettingValue> {
     const result: Record<string, CloudUserSettingValue> = {};
     if (!this.store) { return result; }
+    let rows: relationalStore.ResultSet | null = null;
     try {
       const predicates = new relationalStore.RdbPredicates('usersettings');
       this.addCurrentOwnerPredicate(predicates);
-      const rows = this.store.querySync(predicates);
+      rows = this.store.querySync(predicates);
+      const deletedIndex: number = rows.getColumnIndex(relationalStore.Field.DELETED_FLAG_FIELD);
+      const payloadIndex: number = rows.getColumnIndex('payload');
+      const idIndex: number = rows.getColumnIndex('id');
+      const userIdIndex: number = rows.getColumnIndex('userid');
+      const updatedAtIndex: number = rows.getColumnIndex('updatedat');
+      const keyIndex: number = rows.getColumnIndex('key');
+      const valueIndex: number = rows.getColumnIndex('value');
       while (rows.goToNextRow()) {
-        const keyIndex: number = rows.getColumnIndex('key');
-        const valueIndex: number = rows.getColumnIndex('value');
+        if (this.rowIsCloudDeleted(rows, deletedIndex)) { continue; }
+        // P1-5: Cloud-synced payload is authoritative over legacy key/value columns
+        // so cloud updates are never shadowed by stale pre-migration column values.
+        const rawPayload: string = payloadIndex >= 0 && !rows.isColumnNull(payloadIndex)
+          ? rows.getString(payloadIndex).trim() : '';
+        let payloadHandled: boolean = false;
+        if (rawPayload !== '') {
+          const cloudSettingRow: Record<string, string> = {};
+          cloudSettingRow['id'] = idIndex >= 0 && !rows.isColumnNull(idIndex) ? rows.getString(idIndex) : '';
+          cloudSettingRow['userid'] = userIdIndex >= 0 && !rows.isColumnNull(userIdIndex) ? rows.getString(userIdIndex) : '';
+          cloudSettingRow['payload'] = rawPayload;
+          cloudSettingRow['updatedat'] = updatedAtIndex >= 0 && !rows.isColumnNull(updatedAtIndex)
+            ? rows.getString(updatedAtIndex) : '0';
+          let cloudRows: Array<Record<string, string>> = [];
+          try {
+            cloudRows = decodeUserSettingsPayload(cloudSettingRow);
+          } catch (_rowError) {
+            hilog.warn(0x0001, 'CloudSync', '[CloudStore] ignored malformed settings payload id=' + cloudSettingRow['id']);
+            continue;
+          }
+          if (cloudRows.length > 0) {
+            payloadHandled = true;
+            for (let i = 0; i < cloudRows.length; i++) {
+              const payloadKey: string = cloudRows[i]['key'] || '';
+              if (!cloudUserSettingIsSyncable(payloadKey)) { continue; }
+              try {
+                const payloadValue: CloudUserSettingValue = JSON.parse(cloudRows[i]['value']) as CloudUserSettingValue;
+                if (typeof payloadValue === 'string' || typeof payloadValue === 'number' || typeof payloadValue === 'boolean') {
+                  result[payloadKey] = payloadValue;
+                }
+              } catch (_rowError) {
+                hilog.warn(0x0001, 'CloudSync', '[CloudStore] ignored malformed settings payload key=' + payloadKey);
+              }
+            }
+          }
+        }
+        if (payloadHandled) { continue; }
         const key: string = keyIndex >= 0 && !rows.isColumnNull(keyIndex) ? rows.getString(keyIndex) : '';
-        let legacyValueAccepted: boolean = false;
         if (key !== '' && cloudUserSettingIsSyncable(key) && valueIndex >= 0) {
           try {
             if (!rows.isColumnNull(valueIndex)) {
               const parsed: CloudUserSettingValue = JSON.parse(rows.getString(valueIndex)) as CloudUserSettingValue;
               if (typeof parsed === 'string' || typeof parsed === 'number' || typeof parsed === 'boolean') {
                 result[key] = parsed;
-                legacyValueAccepted = true;
               }
             }
-          } catch (rowError) {
+          } catch (_rowError) {
             hilog.warn(0x0001, 'CloudSync', '[CloudStore] ignored malformed legacy setting row key=' + key);
           }
         }
-        if (legacyValueAccepted) { continue; }
-        const payloadIndex: number = rows.getColumnIndex('payload');
-        if (payloadIndex < 0) { continue; }
-        const cloudSettingRow: Record<string, string> = {};
-        const idIndex: number = rows.getColumnIndex('id');
-        const userIdIndex: number = rows.getColumnIndex('userid');
-        const updatedAtIndex: number = rows.getColumnIndex('updatedat');
-        cloudSettingRow['id'] = idIndex >= 0 && !rows.isColumnNull(idIndex) ? rows.getString(idIndex) : '';
-        cloudSettingRow['userid'] = userIdIndex >= 0 && !rows.isColumnNull(userIdIndex) ? rows.getString(userIdIndex) : '';
-        cloudSettingRow['payload'] = rows.isColumnNull(payloadIndex) ? '' : rows.getString(payloadIndex);
-        cloudSettingRow['updatedat'] = updatedAtIndex >= 0 && !rows.isColumnNull(updatedAtIndex)
-          ? rows.getString(updatedAtIndex) : '0';
-        let cloudRows: Array<Record<string, string>> = [];
-        try {
-          cloudRows = decodeUserSettingsPayload(cloudSettingRow);
-        } catch (rowError) {
-          hilog.warn(0x0001, 'CloudSync', '[CloudStore] ignored malformed settings payload id=' + cloudSettingRow['id']);
-          continue;
-        }
-        for (let i = 0; i < cloudRows.length; i++) {
-          const payloadKey: string = cloudRows[i]['key'] || '';
-          if (!cloudUserSettingIsSyncable(payloadKey)) { continue; }
-          try {
-            const payloadValue: CloudUserSettingValue = JSON.parse(cloudRows[i]['value']) as CloudUserSettingValue;
-            if (typeof payloadValue === 'string' || typeof payloadValue === 'number' || typeof payloadValue === 'boolean') {
-              result[payloadKey] = payloadValue;
-            }
-          } catch (rowError) {
-            hilog.warn(0x0001, 'CloudSync', '[CloudStore] ignored malformed settings payload key=' + payloadKey);
-          }
-        }
       }
-      rows.close();
     } catch (err) {
       hilog.error(0x0001, 'CloudSync', '[CloudStore] loadUserSettings 失败: ' + safeError(err));
+    } finally {
+      if (rows !== null) { rows.close(); }
     }
     return result;
   }
@@ -10062,21 +13387,47 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
     return DataCrypto.getInstance().getCryptoParams();
   }
 
-  private readCryptoParamForCurrentStore(key: string): string {
-    if (!this.store) { return ''; }
-    const id: string = this.cryptoParamId(key);
-    if (id === '') { return ''; }
+  private readCryptoParamStateForCurrentStore(key: string): CloudMetadataReadResult {
+    return this.readCryptoParamStateFromStore(this.store, this.currentOwnerScopeId(), key);
+  }
+
+  private readCryptoParamStateFromStore(store: relationalStore.RdbStore | null,
+    ownerScopeId: string, key: string): CloudMetadataReadResult {
+    if (store === null) { return { state: 'error', value: '' }; }
+    const id: string = cryptoParamCloudRecordId(ownerScopeId, key);
+    if (id === '') { return { state: 'error', value: '' }; }
+    let rows: relationalStore.ResultSet | null = null;
     try {
       const predicates = new relationalStore.RdbPredicates('cryptoparams');
       predicates.equalTo('id', id);
       predicates.equalTo('key', key);
-      const rows: relationalStore.ResultSet =
-        this.store.querySync(predicates);
-      const value: string = rows.goToFirstRow()
-        ? rows.getString(rows.getColumnIndex('value')) : '';
-      rows.close();
-      return value;
-    } catch (_e) { return ''; }
+      rows = store.querySync(predicates);
+      const deletedIndex: number = rows.getColumnIndex(relationalStore.Field.DELETED_FLAG_FIELD);
+      const valueIndex: number = rows.getColumnIndex('value');
+      while (rows.goToNextRow()) {
+        if (this.rowIsCloudDeleted(rows, deletedIndex)) { continue; }
+        return { state: 'present', value: valueIndex >= 0 ? rows.getString(valueIndex) : '' };
+      }
+      return { state: 'absent', value: '' };
+    } catch (_e) {
+      return { state: 'error', value: '' };
+    } finally {
+      if (rows !== null) { rows.close(); }
+    }
+  }
+
+  private readCryptoParamForCurrentStore(key: string): string {
+    const read: CloudMetadataReadResult = this.readCryptoParamStateForCurrentStore(key);
+    return read.state === 'present' ? read.value : '';
+  }
+
+  readCryptoParamState(
+    key: string, lease: AccountSessionLease | null
+  ): CloudMetadataReadResult {
+    if (lease === null || !this.isLeaseCurrent(lease)) {
+      return { state: 'error', value: '' };
+    }
+    return this.readCryptoParamStateForCurrentStore(key);
   }
 
   readCryptoParam(
@@ -10086,82 +13437,10 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
     return this.readCryptoParamForCurrentStore(key);
   }
 
-  private committedCryptoState(): CryptoCommittedState {
-    const status: string = this.readCryptoParamForCurrentStore(
-      'crypto_status');
-    const salt: string = this.readCryptoParamForCurrentStore('crypto_salt');
-    const verifier: string =
-      this.readCryptoParamForCurrentStore('crypto_verifier');
-    const configured: boolean = salt !== '' && verifier !== '';
-    const readVersion = (key: string): number => {
-      const value: number =
-        Number(this.readCryptoParamForCurrentStore(key));
-      return Number.isFinite(value) && value >= 0
-        ? Math.floor(value) : 0;
-    };
-    return {
-      status: status === '' && configured ? 'active' : status,
-      configured,
-      kdfVersion: readVersion('crypto_kdf_version'),
-      kdfIterations: readVersion('crypto_kdf_iterations'),
-      keyVersion: readVersion('crypto_key_version'),
-      verifierVersion: readVersion('crypto_verifier_version'),
-      envelopeVersion: readVersion('crypto_envelope_version')
-    };
-  }
-
-  private recoverCryptoLifecycleState(
-    lease: AccountSessionLease
-  ): CryptoLifecycleDurableState {
-    const committed: CryptoCommittedState = this.committedCryptoState();
-    const raw: string =
-      this.readLocalMetadataStrict(CRYPTO_LIFECYCLE_DURABLE_STATE_KEY);
-    let candidate: CryptoLifecycleDurableState | null = null;
-    if (raw !== '') {
-      try {
-        candidate = JSON.parse(raw) as CryptoLifecycleDurableState;
-      } catch (err) {
-        // The committed cryptoparams rows are the authoritative crypto state.
-        // Lifecycle JSON is only a restart hint; reconstruct it instead of
-        // permanently blocking every later local save because an older build
-        // wrote metadata this build cannot parse.
-        const reconstructed: CryptoLifecycleDurableState =
-          newCryptoLifecycleDurableState(
-          lease, committed);
-        reconstructed.lastFailure =
-          'crypto_lifecycle_json_corrupted:' + safeError(err);
-        return reconstructed;
-      }
-    }
-    return recoverCryptoLifecycleDurableState(
-      candidate, lease, committed);
-  }
-
-  private persistCryptoLifecycleState(
-    state: CryptoLifecycleDurableState
-  ): boolean {
-    if (!this.store || this.currentLease === null ||
-      state.ownerScopeId !== this.currentLease.ownerScopeId ||
-      state.storeIdentity !== this.currentLease.storeIdentity ||
-      state.generation !== this.currentLease.generation) {
-      return false;
-    }
-    return this.writeLocalMetadata(
-      CRYPTO_LIFECYCLE_DURABLE_STATE_KEY,
-      JSON.stringify(state));
-  }
-
   private cryptoLeaseIsCurrent(
     lease: AccountSessionLease | null
   ): boolean {
     return lease !== null && this.isLeaseCurrent(lease);
-  }
-
-  private nextCryptoTransactionId(label: string): string {
-    if (this.cryptoLifecycleState === null) { return ''; }
-    return label + '|' + this.currentOwnerScopeId() + '|' +
-      (this.cryptoLifecycleState.revision + 1).toString() + '|' +
-      Date.now().toString();
   }
 
   /**
@@ -10171,65 +13450,30 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
    * state before permitting the matching lease to mutate encrypted rows.
    */
   async beginExclusiveCryptoLifecycle(
-    lease: AccountSessionLease | null
+    lease: AccountSessionLease | null,
+    timeoutMs: number = 15000
   ): Promise<boolean> {
-    if (!this.localMutationAllowed() ||
-      !this.cryptoLeaseIsCurrent(lease) ||
-      this.exclusiveCryptoLease !== null) {
-      return false;
-    }
-    this.exclusiveCryptoLease =
-      cloneAccountSessionLease(lease as AccountSessionLease);
-    this.exclusiveCryptoReady = false;
-    if (!(await this.quiesceCurrentScope()) ||
-      !this.cryptoLeaseIsCurrent(lease)) {
-      this.exclusiveCryptoLease = null;
-      this.exclusiveCryptoReady = false;
-      return false;
-    }
-    this.exclusiveCryptoReady = true;
-    return true;
+    return await this.cryptoLifecycle.beginExclusiveCryptoLifecycle(lease, timeoutMs);
   }
 
   endExclusiveCryptoLifecycle(
     lease: AccountSessionLease | null
   ): boolean {
-    if (!accountSessionLeaseEquals(this.exclusiveCryptoLease, lease)) {
-      return false;
-    }
-    this.exclusiveCryptoReady = false;
-    this.exclusiveCryptoLease = null;
-    if (!this.cryptoLeaseIsCurrent(lease) ||
-      lease === null ||
-      !CloudSyncCoordinator.getInstance().reopenMutationGate(lease)) {
-      return false;
-    }
-    this.mutationGateOpen = true;
-    const pending: string[] =
-      Object.keys(this.pendingMutationTableRevisions());
-    for (let i = 0; i < pending.length; i++) {
-      this.pushTable(pending[i]);
-    }
-    return true;
+    return this.cryptoLifecycle.endExclusiveCryptoLifecycle(lease);
+  }
+
+  /** Lets a pending migration start after queued sync work, without refusing any of it. */
+  async waitForCloudSyncIdle(
+    lease: AccountSessionLease | null, timeoutMs: number
+  ): Promise<boolean> {
+    if (lease === null) { return false; }
+    return await CloudSyncCoordinator.getInstance().waitForIdle(lease, timeoutMs);
   }
 
   beginCryptoConfiguration(
     lease: AccountSessionLease | null
   ): string {
-    if (!this.cryptoLifecycleMutationAllowed(lease) ||
-      !this.cryptoLeaseIsCurrent(lease) ||
-      this.cryptoLifecycleState === null ||
-      !cryptoLifecycleCanConfigure(this.cryptoLifecycleState)) {
-      return '';
-    }
-    const transactionId: string =
-      this.nextCryptoTransactionId('configure');
-    const next: CryptoLifecycleDurableState =
-      cryptoLifecycleOperationStarted(
-        this.cryptoLifecycleState, 'configuring', transactionId);
-    if (!this.persistCryptoLifecycleState(next)) { return ''; }
-    this.cryptoLifecycleState = next;
-    return transactionId;
+    return this.cryptoLifecycle.beginCryptoConfiguration(lease);
   }
 
   abortCryptoLifecycle(
@@ -10237,57 +13481,15 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
     lease: AccountSessionLease | null,
     failure: string
   ): void {
-    if (!this.cryptoLeaseIsCurrent(lease) ||
-      this.cryptoLifecycleState === null) {
-      return;
-    }
-    const next: CryptoLifecycleDurableState =
-      cryptoLifecycleOperationFailed(
-        this.cryptoLifecycleState, transactionId, failure);
-    if (next === this.cryptoLifecycleState) { return; }
-    let durable: CryptoLifecycleDurableState = next;
-    const committed: CryptoCommittedState =
-      this.committedCryptoState();
-    if (!committed.configured &&
-      (committed.status === '' ||
-        committed.status === 'disabled')) {
-      durable = recoverCryptoLifecycleDurableState(
-        next, lease as AccountSessionLease, committed);
-    }
-    if (this.persistCryptoLifecycleState(durable)) {
-      this.cryptoLifecycleState = durable;
-    }
+    this.cryptoLifecycle.abortCryptoLifecycle(transactionId, lease, failure);
   }
 
   markCryptoUnlocked(lease: AccountSessionLease | null): boolean {
-    if (!this.cryptoLeaseIsCurrent(lease) ||
-      this.cryptoLifecycleState === null ||
-      this.committedCryptoState().configured === false) {
-      return false;
-    }
-    const next: CryptoLifecycleDurableState =
-      cryptoLifecycleMemoryStateChanged(
-        this.cryptoLifecycleState, true);
-    if (next === this.cryptoLifecycleState) {
-      return this.cryptoLifecycleState.phase === 'active_unlocked';
-    }
-    if (!this.persistCryptoLifecycleState(next)) { return false; }
-    this.cryptoLifecycleState = next;
-    return true;
+    return this.cryptoLifecycle.markCryptoUnlocked(lease);
   }
 
   markCryptoLocked(lease: AccountSessionLease | null): boolean {
-    if (!this.cryptoLeaseIsCurrent(lease) ||
-      this.cryptoLifecycleState === null) {
-      return false;
-    }
-    const next: CryptoLifecycleDurableState =
-      cryptoLifecycleMemoryStateChanged(
-        this.cryptoLifecycleState, false);
-    if (next === this.cryptoLifecycleState) { return true; }
-    if (!this.persistCryptoLifecycleState(next)) { return false; }
-    this.cryptoLifecycleState = next;
-    return true;
+    return this.cryptoLifecycle.markCryptoLocked(lease);
   }
 
   /** Current VNC generation. Missing legacy markers intentionally mean epoch 0. */
@@ -10295,15 +13497,17 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
     return this.readVncResetEpoch();
   }
 
-  private readVncResetEpoch(): number {
-    const epoch: number = Number(
-      this.readCryptoParamForCurrentStore(VNC_RESET_EPOCH_KEY));
-    return Number.isFinite(epoch) && epoch >= 0
-      ? Math.floor(epoch) : 0;
+  private readVncResetEpoch(readScope: ScopedRdbRead | null = null): number {
+    const value: string = readScope === null ? this.readCryptoParamForCurrentStore(VNC_RESET_EPOCH_KEY) :
+      this.readCryptoParamStateFromStore(readScope.store, readScope.ownerScopeId, VNC_RESET_EPOCH_KEY).value;
+    return vncRecordReadResetEpoch(value);
   }
 
   private ensureVncResetEpochAtLeast(minimum: number): boolean {
     if (!this.store) { return false; }
+    const epochRead: CloudMetadataReadResult =
+      this.readCryptoParamStateForCurrentStore(VNC_RESET_EPOCH_KEY);
+    if (epochRead.state === 'error') { return false; }
     const current: number = this.readVncResetEpoch();
     if (current >= minimum) { return true; }
     const bucket: relationalStore.ValuesBucket =
@@ -10317,7 +13521,7 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
 
   /** 读取当前加密状态 */
   getCryptoStatus(): string {
-    return this.committedCryptoState().status;
+    return this.cryptoLifecycle.getCryptoStatus();
   }
 
   /**
@@ -10329,52 +13533,7 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
     crypto: DataCrypto,
     lease: AccountSessionLease | null
   ): number {
-    if (!this.cryptoLifecycleMutationAllowed(lease) || !this.store ||
-      !crypto.isReady() ||
-      !this.cryptoLeaseIsCurrent(lease) ||
-      this.cryptoLifecycleState === null ||
-      !cryptoLifecycleCanMigrate(this.cryptoLifecycleState)) {
-      return -1;
-    }
-    let count: number = 0;
-    const changedTables: string[] = [];
-    const transactionId: string =
-      this.nextCryptoTransactionId('migrate');
-    const migratingState: CryptoLifecycleDurableState =
-      cryptoLifecycleOperationStarted(
-        this.cryptoLifecycleState, 'migrating', transactionId);
-    if (!this.persistCryptoLifecycleState(migratingState)) {
-      return -1;
-    }
-    this.cryptoLifecycleState = migratingState;
-    try {
-      this.store.beginTransaction();
-      count = this.migrateAllDataToScopedV3InTransaction(
-        crypto, changedTables);
-      const committed: CryptoCommittedState =
-        this.committedCryptoState();
-      const activeState: CryptoLifecycleDurableState =
-        cryptoLifecycleOperationCommitted(
-          migratingState, 'active_unlocked', committed);
-      if (!this.persistCryptoLifecycleState(activeState)) {
-        throw new Error('crypto migration lifecycle commit failed');
-      }
-      this.commitTrackedTransaction();
-      this.cryptoLifecycleState = activeState;
-    } catch (err) {
-      try { this.rollbackTrackedTransaction(); } catch (_rollbackError) {}
-      this.abortCryptoLifecycle(
-        transactionId, lease, safeError(err));
-      hilog.error(0x0001, 'CloudSync',
-        '[migrateAllDataToScopedV3] 全量回滚: ' + safeError(err));
-      return -1;
-    }
-    if (remoteCryptoLifecycleMutationAllowed()) {
-      for (let i = 0; i < changedTables.length; i++) {
-        this.pushTable(changedTables[i]);
-      }
-    }
-    return count;
+    return this.cryptoLifecycle.migrateAllDataToScopedV3(crypto, lease);
   }
 
   /**
@@ -10382,6 +13541,36 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
    * candidate DEK exists only in DataCrypto memory and is discarded if this
    * transaction rolls back.
    */
+  /** DataCrypto.changeMasterPassword's single transaction (DAT-08); see CryptoLifecycleExecutor. */
+  changeMasterPasswordCryptoV3(
+    crypto: DataCrypto,
+    lease: AccountSessionLease | null,
+    rotation: CryptoPasswordRotation,
+    newKey: Uint8Array,
+    clearUndecryptable: boolean,
+    installKey: () => void,
+    stageId: string
+  ): number {
+    return this.cryptoLifecycle.changeMasterPasswordV3(
+      crypto, lease, rotation, newKey, clearUndecryptable, installKey, stageId);
+  }
+
+  /** True once when this start found a master password change that never committed. */
+  consumeInterruptedMasterPasswordChange(): boolean {
+    return this.cryptoLifecycle.consumeInterruptedPasswordChange();
+  }
+
+  /** How the held cloud parameters relate to this device's; 'unrelated' when nothing is held. */
+  cryptoContractConflictRelation(): CryptoContractRotationRelation {
+    const remote: Array<Record<string, string>> = this.withheldCryptoContractRows();
+    if (remote.length === 0) { return 'unrelated'; }
+    try {
+      return cryptoContractRotationRelation(this.exportTableRows('cryptoparams', true), remote);
+    } catch (_error) {
+      return 'unrelated';
+    }
+  }
+
   configureCryptoV3(
     salt: string,
     verifier: string,
@@ -10393,117 +13582,258 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
     transactionId: string,
     lease: AccountSessionLease | null
   ): number {
-    if (!this.cryptoLifecycleMutationAllowed(lease) || !this.store ||
-      !crypto.isReady() || salt === '' || verifier === '' ||
-      kdfVersion < 1 || kdfIterations < 100000 ||
-      keyVersion < 1 || verifierVersion < 1 ||
-      !this.cryptoLeaseIsCurrent(lease) ||
-      this.cryptoLifecycleState === null ||
-      this.cryptoLifecycleState.phase !== 'configuring' ||
-      this.cryptoLifecycleState.transactionId !== transactionId) {
-      return -1;
-    }
-    const changedTables: string[] = [];
-    let count: number = 0;
-    try {
-      this.store.beginTransaction();
-      const configuring: relationalStore.ValuesBucket =
-        this.cryptoParamBucket('crypto_status', 'configuring');
-      const saltBucket: relationalStore.ValuesBucket =
-        this.cryptoParamBucket('crypto_salt', salt);
-      const verifierBucket: relationalStore.ValuesBucket =
-        this.cryptoParamBucket('crypto_verifier', verifier);
-      const kdfVersionBucket: relationalStore.ValuesBucket =
-        this.cryptoParamBucket(
-          'crypto_kdf_version', kdfVersion.toString());
-      const iterationsBucket: relationalStore.ValuesBucket =
-        this.cryptoParamBucket(
-          'crypto_kdf_iterations', kdfIterations.toString());
-      const keyVersionBucket: relationalStore.ValuesBucket =
-        this.cryptoParamBucket(
-          'crypto_key_version', keyVersion.toString());
-      const verifierVersionBucket: relationalStore.ValuesBucket =
-        this.cryptoParamBucket(
-          'crypto_verifier_version', verifierVersion.toString());
-      const envelopeVersionBucket: relationalStore.ValuesBucket =
-        this.cryptoParamBucket(
-          'crypto_envelope_version',
-          crypto.SCOPED_ENVELOPE_VERSION.toString());
-      if (!rdbInsertSucceeded(this.store.insertSync(
-        'cryptoparams', configuring,
-        relationalStore.ConflictResolution.ON_CONFLICT_REPLACE)) ||
-        !rdbInsertSucceeded(this.store.insertSync(
-          'cryptoparams', saltBucket,
-          relationalStore.ConflictResolution.ON_CONFLICT_REPLACE)) ||
-        !rdbInsertSucceeded(this.store.insertSync(
-          'cryptoparams', verifierBucket,
-          relationalStore.ConflictResolution.ON_CONFLICT_REPLACE)) ||
-        !rdbInsertSucceeded(this.store.insertSync(
-          'cryptoparams', kdfVersionBucket,
-          relationalStore.ConflictResolution.ON_CONFLICT_REPLACE)) ||
-        !rdbInsertSucceeded(this.store.insertSync(
-          'cryptoparams', iterationsBucket,
-          relationalStore.ConflictResolution.ON_CONFLICT_REPLACE)) ||
-        !rdbInsertSucceeded(this.store.insertSync(
-          'cryptoparams', keyVersionBucket,
-          relationalStore.ConflictResolution.ON_CONFLICT_REPLACE)) ||
-        !rdbInsertSucceeded(this.store.insertSync(
-          'cryptoparams', verifierVersionBucket,
-          relationalStore.ConflictResolution.ON_CONFLICT_REPLACE)) ||
-        !rdbInsertSucceeded(this.store.insertSync(
-          'cryptoparams', envelopeVersionBucket,
-          relationalStore.ConflictResolution.ON_CONFLICT_REPLACE))) {
-        throw new Error('crypto v3 parameter staging failed');
-      }
-      count = this.migrateAllDataToScopedV3InTransaction(
-        crypto, changedTables);
-      const active: relationalStore.ValuesBucket =
-        this.cryptoParamBucket('crypto_status', 'active');
-      if (!rdbInsertSucceeded(this.store.insertSync(
-        'cryptoparams', active,
-        relationalStore.ConflictResolution.ON_CONFLICT_REPLACE))) {
-        throw new Error('crypto v3 activation failed');
-      }
-      if (!this.recordTableMutation('cryptoparams', 'configure_v3')) {
-        throw new Error('crypto v3 parameter journal failed');
-      }
-      const committed: CryptoCommittedState = {
-        status: 'active',
-        configured: true,
-        kdfVersion,
-        kdfIterations,
-        keyVersion,
-        verifierVersion,
-        envelopeVersion: crypto.SCOPED_ENVELOPE_VERSION
-      };
-      const activeState: CryptoLifecycleDurableState =
-        cryptoLifecycleOperationCommitted(
-          this.cryptoLifecycleState, 'active_unlocked', committed);
-      if (!this.persistCryptoLifecycleState(activeState)) {
-        throw new Error('crypto lifecycle activation failed');
-      }
-      this.commitTrackedTransaction();
-      this.cryptoLifecycleState = activeState;
-    } catch (err) {
-      try { this.rollbackTrackedTransaction(); } catch (_rollbackError) {}
-      hilog.error(0x0001, 'CloudSync',
-        '[configureCryptoV3] 全量回滚: ' + safeError(err));
-      return -1;
-    }
-    this.lastKnownCryptoStatus = 'active';
-    if (remoteCryptoLifecycleMutationAllowed()) {
-      this.pushTable('cryptoparams');
-      for (let i = 0; i < changedTables.length; i++) {
-        this.pushTable(changedTables[i]);
-      }
-    }
-    return count;
+    return this.cryptoLifecycle.configureCryptoV3(salt, verifier, kdfVersion, kdfIterations,
+      keyVersion, verifierVersion, crypto, transactionId, lease);
   }
 
-  /** Caller owns the active RDB transaction. */
+  private remoteHostOwnedByCurrentScope(recordId: string): boolean {
+    if (!this.store || recordId === '') { return false; }
+    const predicates = new relationalStore.RdbPredicates('remotehosts');
+    predicates.equalTo('id', recordId);
+    this.addCurrentOwnerPredicate(predicates);
+    const rows: relationalStore.ResultSet = this.store.querySync(predicates);
+    try {
+      return rows.goToFirstRow();
+    } finally {
+      rows.close();
+    }
+  }
+
+  /** Caller owns the active RDB transaction. P2-6: strictly scopes remotehosts extensions to current owner. */
+  private localExtensionInMigrationScope(table: string, recordId: string,
+    source: Record<string, string>): boolean {
+    if (table === DYNAMIC_LAN_HOST_EXTENSION_TABLE) {
+      return source['ownerid'] === this.currentOwnerScopeId();
+    }
+    if (table === RDP_RESTRICTED_ADMIN_SECRET_TABLE) {
+      return this.rdpRestrictedAdminSecretOwnedByCurrentScope(recordId);
+    }
+    if (table === 'remotehosts') {
+      return this.remoteHostOwnedByCurrentScope(recordId);
+    }
+    return false;
+  }
+
+  /**
+   * Read-only: whether migrateAllDataToScopedV3 would rewrite anything, so an
+   * ordinary unlock leaves cloud sync alone. A failed scan answers true because
+   * the migration itself decides safely.
+   */
+  cryptoMigrationPending(lease: AccountSessionLease | null): boolean {
+    this.cryptoMigrationSkippedRecords = 0;
+    if (!this.store || !this.cryptoLeaseIsCurrent(lease)) { return false; }
+    try {
+      return this.legacyHostPasswordsNeedCryptoMigration() ||
+        this.scalarFieldsNeedCryptoMigration('remotehosts',
+          ['passward', 'sshkeydata', 'sshkeypassphrase']) ||
+        this.scalarFieldsNeedCryptoMigration('rdpcredentials', ['password']) ||
+        this.scalarFieldsNeedCryptoMigration('sshkeys', ['privatekey']) ||
+        this.scalarFieldsNeedCryptoMigration('totpentries', ['secret']) ||
+        this.scalarFieldsNeedCryptoMigration('rustdeskrelays', ['apipassword', 'key']) ||
+        this.relayAccountsNeedCryptoMigration() ||
+        this.localExtensionsNeedCryptoMigration() ||
+        this.vncSecretsNeedCryptoMigration();
+    } catch (err) {
+      hilog.warn(0x0001, 'CloudSync',
+        '[cryptoMigrationPending] scan failed: ' + safeError(err));
+      return true;
+    }
+  }
+
+  /** Unreadable values are skipped by the migration, so they are never pending. */
+  private cryptoValueIsMigratable(value: string): boolean {
+    if (!cryptoEnvelopeNeedsMigrationToV3(value)) { return false; }
+    if (!DataCrypto.getInstance().isEncrypted(value)) { return true; }
+    try {
+      DataCrypto.getInstance().decrypt(value);
+      return true;
+    } catch (_e) {
+      return false;
+    }
+  }
+
+  private legacyHostPasswordsNeedCryptoMigration(): boolean {
+    if (!this.store) { return false; }
+    const predicates = new relationalStore.RdbPredicates('remotehosts');
+    this.addCurrentOwnerPredicate(predicates);
+    const rows: relationalStore.ResultSet = this.store.querySync(predicates);
+    try {
+      const dfIdx: number = rows.getColumnIndex(relationalStore.Field.DELETED_FLAG_FIELD);
+      while (rows.goToNextRow()) {
+        if (this.rowIsCloudDeleted(rows, dfIdx)) { continue; }
+        const index: number = rows.getColumnIndex('password');
+        if (index < 0 || rows.isColumnNull(index) || rows.getString(index) === '') {
+          continue;
+        }
+        const canonicalIndex: number = rows.getColumnIndex('passward');
+        try {
+          this.migratedHostPassword(DataCrypto.getInstance(),
+            rows.getString(rows.getColumnIndex('id')),
+            canonicalIndex >= 0 && !rows.isColumnNull(canonicalIndex)
+              ? rows.getString(canonicalIndex) : '',
+            rows.getString(index));
+          return true;
+        } catch (_e) {
+          continue; // The migration skips it too; retrying every unlock changes nothing.
+        }
+      }
+    } finally {
+      rows.close();
+    }
+    return false;
+  }
+
+  private scalarFieldsNeedCryptoMigration(table: string, fields: string[]): boolean {
+    if (!this.store) { return false; }
+    const predicates = new relationalStore.RdbPredicates(table);
+    this.addCurrentOwnerPredicate(predicates);
+    const rows: relationalStore.ResultSet = this.store.querySync(predicates);
+    try {
+      const dfIdx: number = rows.getColumnIndex(relationalStore.Field.DELETED_FLAG_FIELD);
+      while (rows.goToNextRow()) {
+        if (this.rowIsCloudDeleted(rows, dfIdx)) { continue; }
+        for (let i = 0; i < fields.length; i++) {
+          const index: number = rows.getColumnIndex(fields[i]);
+          if (index >= 0 && !rows.isColumnNull(index) &&
+            this.cryptoValueIsMigratable(rows.getString(index))) {
+            return true;
+          }
+        }
+      }
+    } finally {
+      rows.close();
+    }
+    return false;
+  }
+
+  private relayAccountsNeedCryptoMigration(): boolean {
+    if (!this.store) { return false; }
+    const predicates = new relationalStore.RdbPredicates('rustdeskrelays');
+    this.addCurrentOwnerPredicate(predicates);
+    const rows: relationalStore.ResultSet = this.store.querySync(predicates);
+    try {
+      const dfIdx: number = rows.getColumnIndex(relationalStore.Field.DELETED_FLAG_FIELD);
+      while (rows.goToNextRow()) {
+        if (this.rowIsCloudDeleted(rows, dfIdx)) { continue; }
+        const index: number = rows.getColumnIndex('accountsjson');
+        if (index < 0 || rows.isColumnNull(index)) { continue; }
+        const value: string = rows.getString(index);
+        if (value === '') { continue; }
+        let accounts: Array<RustDeskAccountJSON | null> = [];
+        try {
+          accounts = JSON.parse(value) as Array<RustDeskAccountJSON | null>;
+        } catch (_e) {
+          continue; // The migration skips it too; retrying every unlock changes nothing.
+        }
+        if (!Array.isArray(accounts)) { continue; }
+        for (let i = 0; i < accounts.length; i++) {
+          const account: RustDeskAccountJSON | null = accounts[i];
+          const password: string | undefined = account?.password;
+          if (typeof password === 'string' && this.cryptoValueIsMigratable(password)) {
+            return true;
+          }
+        }
+      }
+    } finally {
+      rows.close();
+    }
+    return false;
+  }
+
+  private localExtensionsNeedCryptoMigration(): boolean {
+    if (!this.store) { return false; }
+    const rows: relationalStore.ResultSet = this.store.querySync(
+      new relationalStore.RdbPredicates('localextensions'));
+    try {
+      while (rows.goToNextRow()) {
+        const table: string = rows.getString(rows.getColumnIndex('tablename'));
+        const recordId: string = rows.getString(rows.getColumnIndex('recordid'));
+        const payload: string = rows.getString(rows.getColumnIndex('payload'));
+        if (recordId === '' || payload === '') { continue; }
+        if (table !== 'remotehosts' && table !== DYNAMIC_LAN_HOST_EXTENSION_TABLE &&
+          table !== RDP_RESTRICTED_ADMIN_SECRET_TABLE) {
+          continue;
+        }
+        let source: Record<string, string> = {};
+        try {
+          source = JSON.parse(payload) as Record<string, string>;
+        } catch (_e) {
+          continue; // The migration skips it too; retrying every unlock changes nothing.
+        }
+        if (!this.localExtensionInMigrationScope(table, recordId, source)) {
+          continue;
+        }
+        const keys: string[] = Object.keys(source);
+        for (let i = 0; i < keys.length; i++) {
+          if (table === 'remotehosts' && keys[i] === 'password') { return true; }
+          if (localExtensionKeyIsSensitive(table, keys[i]) &&
+            this.cryptoValueIsMigratable(source[keys[i]])) {
+            return true;
+          }
+        }
+      }
+    } finally {
+      rows.close();
+    }
+    return false;
+  }
+
+  private vncSecretIsMigratable(record: VncRecord): boolean {
+    const crypto: DataCrypto = DataCrypto.getInstance();
+    const storageMode: string = vncSecretStorageModeFromPayload(record.payload);
+    try {
+      let plaintext: string;
+      if (storageMode === 'encrypted_v2') {
+        plaintext = crypto.decryptLegacyVncFieldV2('remotedesktop|vnc',
+          VNC_CLOUD_TABLE, record.id, 'ciphertext', record.ciphertext);
+      } else if (storageMode === 'plain_explicit_v1') {
+        plaintext = decodePlainVncSecret(record.ciphertext) || '';
+      } else {
+        plaintext = crypto.decrypt(record.ciphertext);
+      }
+      return plaintext !== '' && vncPayloadObject(record.payload) !== null;
+    } catch (_e) {
+      return false;
+    }
+  }
+
+  private vncSecretsNeedCryptoMigration(): boolean {
+    if (!this.store) { return false; }
+    const tables: string[] =
+      [VNC_LOCAL_TABLE, VNC_CLOUD_TABLE, LEGACY_VNC_CLOUD_TABLE];
+    for (let t = 0; t < tables.length; t++) {
+      let rows: relationalStore.ResultSet;
+      try {
+        const predicates = new relationalStore.RdbPredicates(tables[t]);
+        this.addCurrentOwnerPredicate(predicates);
+        rows = this.store.querySync(predicates);
+      } catch (err) {
+        if (tables[t] === LEGACY_VNC_CLOUD_TABLE) { continue; }
+        throw new Error('VNC scan table unavailable: ' + safeError(err));
+      }
+      try {
+        const deletedIndex: number =
+          rows.getColumnIndex(relationalStore.Field.DELETED_FLAG_FIELD);
+        while (rows.goToNextRow()) {
+          if (deletedIndex >= 0 && rows.getLong(deletedIndex) === 1) { continue; }
+          const record: VncRecord = this.vncRecordFromResult(rows);
+          if (record.recordType === 'secret' && record.ciphertext !== '' &&
+            vncSecretStorageModeFromPayload(record.payload) !== 'encrypted_v3' &&
+            this.vncSecretIsMigratable(record)) {
+            return true;
+          }
+        }
+      } finally {
+        rows.close();
+      }
+    }
+    return false;
+  }
+
   private migrateAllDataToScopedV3InTransaction(
     crypto: DataCrypto, changedTables: string[]
   ): number {
+    this.cryptoMigrationSkippedRecords = 0;
     let count: number = 0;
     count += this.migrateLegacyHostPasswordToScopedV3(
       crypto, changedTables);
@@ -10525,6 +13855,33 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
     return count;
   }
 
+  /**
+   * The canonical value when the retired shadow may go; throws when the value
+   * that would replace the shadow cannot be read, so the only good copy survives.
+   */
+  private migratedHostPassword(crypto: DataCrypto, id: string,
+    canonical: string, legacy: string): string {
+    return crypto.migrateValueToScopedV3(
+      this.currentOwnerScopeId(), 'remotehosts', id, 'passward',
+      canonical !== '' ? canonical : legacy, this.readVncResetEpoch());
+  }
+
+  /** Records the latest migration left untouched because they cannot be read. */
+  lastCryptoMigrationSkippedRecords(): number {
+    return this.cryptoMigrationSkippedRecords;
+  }
+
+  /**
+   * One unreadable record must not hold back the others or the transaction: its
+   * bytes stay as they are. Only conversion is covered; a failed database write
+   * still rolls everything back.
+   */
+  private skipCryptoMigrationRecord(table: string, err: Object): void {
+    this.cryptoMigrationSkippedRecords++;
+    hilog.warn(0x0001, 'CloudSync', '[cryptoMigration] skipped record table=' + table +
+      ' reason=' + cryptoFailureReason(safeError(err)).toString());
+  }
+
   /** Runs only inside migrateAllDataToScopedV3's active transaction. */
   private migrateLegacyHostPasswordToScopedV3(
     crypto: DataCrypto, changedTables: string[]
@@ -10535,7 +13892,9 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
     const rows: relationalStore.ResultSet = this.store.querySync(predicates);
     let count: number = 0;
     try {
+      const dfIdx: number = rows.getColumnIndex(relationalStore.Field.DELETED_FLAG_FIELD);
       while (rows.goToNextRow()) {
+        if (this.rowIsCloudDeleted(rows, dfIdx)) { continue; }
         const id: string = rows.getString(rows.getColumnIndex('id'));
         const canonicalIndex: number = rows.getColumnIndex('passward');
         const legacyIndex: number = rows.getColumnIndex('password');
@@ -10548,10 +13907,13 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
           !rows.isColumnNull(canonicalIndex)
           ? rows.getString(canonicalIndex) : '';
         const bucket: relationalStore.ValuesBucket = { password: '' };
-        if (canonical === '') {
-          bucket['passward'] = crypto.migrateValueToScopedV3(
-            this.currentOwnerScopeId(), 'remotehosts', id,
-            'passward', legacy, this.readVncResetEpoch());
+        try {
+          const migrated: string =
+            this.migratedHostPassword(crypto, id, canonical, legacy);
+          if (canonical === '') { bucket['passward'] = migrated; }
+        } catch (err) {
+          this.skipCryptoMigrationRecord('remotehosts', err as Object);
+          continue;
         }
         const updatePredicates =
           new relationalStore.RdbPredicates('remotehosts');
@@ -10588,9 +13950,14 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
     const rows: relationalStore.ResultSet = this.store.querySync(predicates);
     let count: number = 0;
     try {
+      const dfIdx: number = rows.getColumnIndex(relationalStore.Field.DELETED_FLAG_FIELD);
       while (rows.goToNextRow()) {
+        if (this.rowIsCloudDeleted(rows, dfIdx)) { continue; }
         const id: string = rows.getString(rows.getColumnIndex('id'));
-        if (id === '') { throw new Error('missing record identity: ' + table); }
+        if (id === '') {
+          this.skipCryptoMigrationRecord(table, new Error('record identity'));
+          continue;
+        }
         const bucket: relationalStore.ValuesBucket = {};
         let changed: boolean = false;
         for (let i = 0; i < fields.length; i++) {
@@ -10599,12 +13966,17 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
           if (index < 0 || rows.isColumnNull(index)) { continue; }
           const value: string = rows.getString(index);
           if (value === '') { continue; }
-          const next: string = crypto.migrateValueToScopedV3(
-            this.currentOwnerScopeId(), table, id, field, value,
-            this.readVncResetEpoch());
-          if (next !== value) {
-            bucket[field] = next;
-            changed = true;
+          // Per field: plaintext beside a damaged value must not stay in the clear.
+          try {
+            const next: string = crypto.migrateValueToScopedV3(
+              this.currentOwnerScopeId(), table, id, field, value,
+              this.readVncResetEpoch());
+            if (next !== value) {
+              bucket[field] = next;
+              changed = true;
+            }
+          } catch (err) {
+            this.skipCryptoMigrationRecord(table, err as Object);
           }
         }
         if (!changed) { continue; }
@@ -10636,27 +14008,52 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
     const rows: relationalStore.ResultSet = this.store.querySync(predicates);
     let count: number = 0;
     try {
+      const dfIdx: number = rows.getColumnIndex(relationalStore.Field.DELETED_FLAG_FIELD);
       while (rows.goToNextRow()) {
+        if (this.rowIsCloudDeleted(rows, dfIdx)) { continue; }
         const id: string = rows.getString(rows.getColumnIndex('id'));
         const index: number = rows.getColumnIndex('accountsjson');
         if (id === '' || index < 0 || rows.isColumnNull(index)) { continue; }
         const value: string = rows.getString(index);
         if (value === '') { continue; }
-        const accounts: RustDeskAccountJSON[] =
-          JSON.parse(value) as RustDeskAccountJSON[];
+        let accounts: Array<RustDeskAccountJSON | null> = [];
         let changed: boolean = false;
+        try {
+          accounts = JSON.parse(value) as Array<RustDeskAccountJSON | null>;
+        } catch (err) {
+          this.skipCryptoMigrationRecord('rustdeskrelays', err as Object);
+          continue;
+        }
+        if (!Array.isArray(accounts)) {
+          this.skipCryptoMigrationRecord('rustdeskrelays', new Error('invalid relay accounts'));
+          continue;
+        }
         for (let i = 0; i < accounts.length; i++) {
-          if (accounts[i].id === '') {
-            throw new Error('relay account identity missing: ' + id);
+          const account: RustDeskAccountJSON | null = accounts[i];
+          if (account === null || typeof account !== 'object' || Array.isArray(account)) {
+            this.skipCryptoMigrationRecord('rustdeskrelays', new Error('invalid relay account'));
+            continue;
           }
-          if (accounts[i].password === '') { continue; }
-          const next: string = crypto.migrateValueToScopedV3(
-            this.currentOwnerScopeId(), 'rustdeskrelays', id,
-            'accounts/' + accounts[i].id + '/password',
-            accounts[i].password, this.readVncResetEpoch());
-          if (next !== accounts[i].password) {
-            accounts[i].password = next;
-            changed = true;
+          const password: string = account.password;
+          if (typeof password !== 'string') {
+            if (password !== undefined) {
+              this.skipCryptoMigrationRecord('rustdeskrelays', new Error('invalid relay account password'));
+            }
+            continue;
+          }
+          if (password === '') { continue; }
+          const accountId: string = account.id || util.generateRandomUUID();
+          try {
+            const next: string = crypto.migrateValueToScopedV3(
+              this.currentOwnerScopeId(), 'rustdeskrelays', id, 'accounts/' + accountId + '/password',
+              password, this.readVncResetEpoch());
+            if (next !== password) {
+              account.id = accountId;
+              account.password = next;
+              changed = true;
+            }
+          } catch (err) {
+            this.skipCryptoMigrationRecord('rustdeskrelays', err as Object);
           }
         }
         if (!changed) { continue; }
@@ -10709,46 +14106,61 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
           table !== RDP_RESTRICTED_ADMIN_SECRET_TABLE) {
           continue;
         }
-        const source: Record<string, string> =
-          JSON.parse(payload) as Record<string, string>;
-        if (table === DYNAMIC_LAN_HOST_EXTENSION_TABLE &&
-          source['ownerid'] !== this.currentOwnerScopeId()) {
-          continue;
-        }
-        if (table === RDP_RESTRICTED_ADMIN_SECRET_TABLE &&
-          !this.rdpRestrictedAdminSecretOwnedByCurrentScope(recordId)) {
-          continue;
-        }
         const next: Record<string, string> = {};
-        const keys: string[] = Object.keys(source);
         let changed: boolean = false;
-        for (let i = 0; i < keys.length; i++) {
-          const key: string = keys[i];
-          const value: string = source[key];
-          if (table === 'remotehosts' && key === 'password') {
-            changed = true;
+        try {
+          const source: Record<string, string> =
+            JSON.parse(payload) as Record<string, string>;
+          if (!this.localExtensionInMigrationScope(table, recordId, source)) {
             continue;
           }
-          const sensitive: boolean =
-            (table === 'remotehosts' && (key === 'sshkeypassphrase' ||
-              key === 'sshproxypassword' || key === 'sshproxykeypassphrase')) ||
-            (table === DYNAMIC_LAN_HOST_EXTENSION_TABLE &&
-              DEVICE_LOCAL_HOST_SECRET_KEYS.indexOf(key) >= 0) ||
-            (table === RDP_RESTRICTED_ADMIN_SECRET_TABLE &&
-              (key === 'hash' || key === 'binding'));
-          if (!sensitive || value === '') {
-            next[key] = value;
-            continue;
+          const keys: string[] = Object.keys(source);
+          for (let i = 0; i < keys.length; i++) {
+            const key: string = keys[i];
+            const value: string = source[key];
+            if (table === 'remotehosts' && key === 'password') {
+              changed = true;
+              continue;
+            }
+            const sensitive: boolean = localExtensionKeyIsSensitive(table, key);
+            if (!sensitive || value === '') {
+              next[key] = value;
+              continue;
+            }
+            let aadTable: string = RDP_RESTRICTED_ADMIN_SECRET_TABLE;
+            if (table === 'remotehosts') { aadTable = 'localextensions/remotehosts'; }
+            if (table === DYNAMIC_LAN_HOST_EXTENSION_TABLE) {
+              aadTable = DYNAMIC_LAN_HOST_AAD_TABLE;
+            }
+            try {
+              next[key] = crypto.migrateValueToScopedV3(
+                this.currentOwnerScopeId(), aadTable, recordId, key, value,
+                this.readVncResetEpoch());
+              changed = changed || next[key] !== value;
+            } catch (err) {
+              if (table === 'remotehosts' && key === 'sshkeypassphrase' && value.startsWith('3:')) {
+                try {
+                  const plainPass: string = crypto.decryptScopedOrLegacy(
+                    this.currentOwnerScopeId(), 'remotehosts', recordId, key, value,
+                    this.readVncResetEpoch());
+                  next[key] = crypto.encryptScoped(
+                    this.currentOwnerScopeId(), aadTable, recordId, key, plainPass,
+                    this.readVncResetEpoch());
+                  changed = true;
+                  continue;
+                } catch (_fallbackError) {
+                  // The canonical failure below controls migration; never
+                  // overwrite the original value when the fallback fails.
+                  hilog.warn(0x0001, 'CloudSync', 'E_LEGACY_EXTENSION_SECRET_CONTEXT_UNREADABLE');
+                }
+              }
+              next[key] = value;
+              this.skipCryptoMigrationRecord('localextensions', err as Object);
+            }
           }
-          let aadTable: string = RDP_RESTRICTED_ADMIN_SECRET_TABLE;
-          if (table === 'remotehosts') { aadTable = 'localextensions/remotehosts'; }
-          if (table === DYNAMIC_LAN_HOST_EXTENSION_TABLE) {
-            aadTable = DYNAMIC_LAN_HOST_AAD_TABLE;
-          }
-          next[key] = crypto.migrateValueToScopedV3(
-            this.currentOwnerScopeId(), aadTable, recordId, key, value,
-            this.readVncResetEpoch());
-          changed = changed || next[key] !== value;
+        } catch (err) {
+          this.skipCryptoMigrationRecord('localextensions', err as Object);
+          continue;
         }
         if (!changed) { continue; }
         const bucket: relationalStore.ValuesBucket = {
@@ -10802,35 +14214,40 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
             record.ciphertext === '') { continue; }
           const storageMode: string =
             vncSecretStorageModeFromPayload(record.payload);
-          if (storageMode === 'encrypted_v3') {
-            crypto.decryptVncFieldV3(
-              record.userId, VNC_CLOUD_TABLE, record.id, 'ciphertext',
-              record.ciphertext, record.resetEpoch);
+          try {
+            if (storageMode === 'encrypted_v3') {
+              crypto.decryptVncFieldV3(
+                record.userId, VNC_CLOUD_TABLE, record.id, 'ciphertext',
+                record.ciphertext, record.resetEpoch);
+              continue;
+            }
+            let plaintext: string = '';
+            if (storageMode === 'encrypted_v2') {
+              plaintext = crypto.decryptLegacyVncFieldV2(
+                'remotedesktop|vnc', VNC_CLOUD_TABLE, record.id,
+                'ciphertext', record.ciphertext);
+            } else if (storageMode === 'plain_explicit_v1') {
+              plaintext = decodePlainVncSecret(record.ciphertext) || '';
+            } else {
+              plaintext = crypto.decrypt(record.ciphertext);
+            }
+            if (plaintext === '') {
+              throw new Error('VNC secret plaintext invalid');
+            }
+            const metadata = vncPayloadObject(record.payload);
+            if (metadata === null) {
+              throw new Error('VNC secret metadata invalid');
+            }
+            metadata['storageMode'] = 'encrypted_v3';
+            record.payload = vncCanonicalJson(metadata);
+            record.ciphertext = crypto.encryptVncFieldV3(
+              record.userId, VNC_CLOUD_TABLE, record.id,
+              'ciphertext', plaintext, record.resetEpoch,
+              record.schemaVersion > 0 ? record.schemaVersion : 1);
+          } catch (err) {
+            this.skipCryptoMigrationRecord(table, err as Object);
             continue;
           }
-          let plaintext: string = '';
-          if (storageMode === 'encrypted_v2') {
-            plaintext = crypto.decryptLegacyVncFieldV2(
-              'remotedesktop|vnc', VNC_CLOUD_TABLE, record.id,
-              'ciphertext', record.ciphertext);
-          } else if (storageMode === 'plain_explicit_v1') {
-            plaintext = decodePlainVncSecret(record.ciphertext) || '';
-          } else {
-            plaintext = crypto.decrypt(record.ciphertext);
-          }
-          if (plaintext === '') {
-            throw new Error('VNC secret plaintext invalid: ' + record.id);
-          }
-          const metadata = vncPayloadObject(record.payload);
-          if (metadata === null) {
-            throw new Error('VNC secret metadata invalid: ' + record.id);
-          }
-          metadata['storageMode'] = 'encrypted_v3';
-          record.payload = vncCanonicalJson(metadata);
-          record.ciphertext = crypto.encryptVncFieldV3(
-            record.userId, VNC_CLOUD_TABLE, record.id,
-            'ciphertext', plaintext, record.resetEpoch,
-            record.schemaVersion > 0 ? record.schemaVersion : 1);
           record.envelopeVersion = VNC_SECRET_ENVELOPE_VERSION;
           record.cryptoVersion = VNC_CRYPTO_VERSION;
           record.keyVersion = VNC_KEY_VERSION;
@@ -10839,8 +14256,9 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
           record.updatedAt = Date.now();
           record.payloadHashSha256 =
             vncPayloadHashSha256(record.payload);
+          // P1-2: Only VNC_LOCAL_TABLE has a `localonly` column; legacy `vncrecords` does not.
           const bucket: relationalStore.ValuesBucket =
-            this.vncRecordToBucket(record, table !== VNC_CLOUD_TABLE);
+            this.vncRecordToBucket(record, table === VNC_LOCAL_TABLE);
           const updatePredicates =
             new relationalStore.RdbPredicates(table);
           updatePredicates.equalTo('id', record.id);
@@ -10897,22 +14315,30 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
       }
     }
     this.clearLocalExtensionSecretsInActiveTransaction(now);
+    this.clearAllRustDeskTunnelSecretsInActiveTransaction();
     if (!this.clearRustDeskRelayControlPlaneProfiles()) {
       throw new Error('relay profile metadata clear failed');
     }
-    const vncTables: string[] = [VNC_CLOUD_TABLE, VNC_LOCAL_TABLE];
+    // P1-2: Clear legacy vncrecords table secrets alongside current VNC_CLOUD_TABLE/VNC_LOCAL_TABLE.
+    const vncTables: string[] = [VNC_CLOUD_TABLE, VNC_LOCAL_TABLE, LEGACY_VNC_CLOUD_TABLE];
     for (let i = 0; i < vncTables.length; i++) {
-      const secrets = new relationalStore.RdbPredicates(vncTables[i]);
-      this.addCurrentOwnerPredicate(secrets);
-      secrets.equalTo('recordtype', 'secret');
-      this.store.deleteSync(secrets);
-      // Only the visible generation moves forward; rows hidden by an earlier
-      // reset must stay hidden.
-      const kept = new relationalStore.RdbPredicates(vncTables[i]);
-      this.addCurrentOwnerPredicate(kept);
-      kept.equalTo('resetepoch', currentEpoch);
-      const epochBucket: relationalStore.ValuesBucket = { resetepoch: nextEpoch };
-      this.store.updateSync(epochBucket, kept);
+      const tableName: string = vncTables[i];
+      try {
+        const secrets = new relationalStore.RdbPredicates(tableName);
+        this.addCurrentOwnerPredicate(secrets);
+        secrets.equalTo('recordtype', 'secret');
+        this.store.deleteSync(secrets);
+        // Only the visible generation moves forward; rows hidden by an earlier
+        // reset must stay hidden.
+        const kept = new relationalStore.RdbPredicates(tableName);
+        this.addCurrentOwnerPredicate(kept);
+        kept.equalTo('resetepoch', currentEpoch);
+        const epochBucket: relationalStore.ValuesBucket = { resetepoch: nextEpoch };
+        this.store.updateSync(epochBucket, kept);
+      } catch (vncClearErr) {
+        if (tableName === LEGACY_VNC_CLOUD_TABLE) { continue; }
+        throw new Error('VNC secret reset failed table=' + tableName + ' err=' + safeError(vncClearErr));
+      }
     }
     // The reset is local: none of its changes becomes a pending upload, so a
     // re-enabled table's cloud-first download wins (see cryptoResetJournalTables).
@@ -10943,9 +14369,11 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
     const rows: relationalStore.ResultSet = this.store.querySync(predicates);
     const updates: Array<Record<string, string>> = [];
     try {
+      const dfIdx: number = rows.getColumnIndex(relationalStore.Field.DELETED_FLAG_FIELD);
       const idIndex: number = rows.getColumnIndex('id');
       const accountsIndex: number = rows.getColumnIndex('accountsjson');
       while (rows.goToNextRow()) {
+        if (this.rowIsCloudDeleted(rows, dfIdx)) { continue; }
         const raw: string = accountsIndex >= 0 && !rows.isColumnNull(accountsIndex) ?
           rows.getString(accountsIndex) : '';
         const cleared: string = cryptoResetRelayAccountsJson(raw);
@@ -10977,10 +14405,12 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
     try {
       const idIndex: number = rows.getColumnIndex('id');
       const tableIndex: number = rows.getColumnIndex('tablename');
+      const recordIdIndex: number = rows.getColumnIndex('recordid');
       const payloadIndex: number = rows.getColumnIndex('payload');
       while (rows.goToNextRow()) {
         const id: string = rows.getString(idIndex);
         const table: string = rows.getString(tableIndex);
+        const recordId: string = recordIdIndex >= 0 ? rows.getString(recordIdIndex) : '';
         let payload: Record<string, string> | null = null;
         try {
           const parsed: Object = JSON.parse(rows.getString(payloadIndex)) as Object;
@@ -10988,6 +14418,13 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
             parsed as Record<string, string> : null;
         } catch (_e) {
           payload = null;
+        }
+        // P2-6: Never wipe another account's extension rows in a shared legacy DB.
+        if (payload !== null &&
+          (table === 'remotehosts' || table === DYNAMIC_LAN_HOST_EXTENSION_TABLE ||
+            table === RDP_RESTRICTED_ADMIN_SECRET_TABLE) &&
+          !this.localExtensionInMigrationScope(table, recordId, payload)) {
+          continue;
         }
         // An unreadable payload cannot be cleared selectively; drop it as
         // the previous whole-table reset did.
@@ -11021,6 +14458,20 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
     }
   }
 
+  /** Decryption accounting belongs to the row conversion running in the caller's transaction. */
+  private decryptSensitiveRowsForDisable(
+    crypto: DataCrypto, lease: AccountSessionLease | null
+  ): CryptoDisableRowsResult {
+    this.undecryptableRecords = 0;
+    this.collectingUndecryptableRecords = true;
+    try {
+      const count: number = this.decryptAllData(crypto, false, false, lease);
+      return { count, undecryptableRecords: this.undecryptableRecords };
+    } finally {
+      this.collectingUndecryptableRecords = false;
+    }
+  }
+
   /**
    * 批量解密敏感业务表；返回 -1 表示任何本地写入失败且本次事务已回滚。
    * 调用方绝不能在 -1 后删除密码学参数或发布 disabled 信令。
@@ -11048,198 +14499,232 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
       const hostPredicates = new relationalStore.RdbPredicates('remotehosts');
       this.addCurrentOwnerPredicate(hostPredicates);
       const hostRs = this.store.querySync(hostPredicates);
-      while (hostRs.goToNextRow()) {
-        const id: string = hostRs.getString(hostRs.getColumnIndex('id'));
-        const passwardIndex: number = hostRs.getColumnIndex('passward');
-        const legacyPasswordIndex: number = hostRs.getColumnIndex('password');
-        const canonicalPassword: string = passwardIndex >= 0 ? hostRs.getString(passwardIndex) : '';
-        const legacyPassword: string = legacyPasswordIndex >= 0 ? hostRs.getString(legacyPasswordIndex) : '';
-        const pwd: string = canonicalPassword !== '' ? canonicalPassword : legacyPassword;
-        const sshData: string = hostRs.getString(hostRs.getColumnIndex('sshkeydata'));
-        let changed: boolean = false;
-        const vb: relationalStore.ValuesBucket = {};
-        if (crypto.isEncrypted(pwd)) {
-          vb['passward'] = crypto.decryptScopedOrLegacy(
-            this.currentOwnerScopeId(), 'remotehosts', id, 'passward',
-            pwd, this.readVncResetEpoch());
-          // Never recreate the retired local password shadow while disabling
-          // encryption. If it was the only recoverable legacy value, it has
-          // now been promoted into the canonical column above.
-          if (legacyPasswordIndex >= 0) { vb['password'] = ''; }
-          changed = true;
-        } else if (legacyPassword !== '') {
-          // A plaintext legacy shadow cannot override canonical passward.
-          vb['password'] = '';
-          changed = true;
-        }
-        if (crypto.isEncrypted(sshData)) {
-          vb['sshkeydata'] = crypto.decryptScopedOrLegacy(
-            this.currentOwnerScopeId(), 'remotehosts', id,
-            'sshkeydata', sshData, this.readVncResetEpoch());
-          changed = true;
-        }
-        if (changed) {
-          const predicates = new relationalStore.RdbPredicates('remotehosts');
-          predicates.equalTo('id', id);
-          this.addCurrentOwnerPredicate(predicates);
-          if (rdbSingleRowAffected(this.store.updateSync(vb, predicates))) {
-            if (!this.recordLocalMutation('remotehosts', id, 'crypto_decrypt')) {
-              throw new Error('decrypt remotehosts journal failed id=' + id);
+      try {
+        const hostDfIdx: number = hostRs.getColumnIndex(relationalStore.Field.DELETED_FLAG_FIELD);
+        while (hostRs.goToNextRow()) {
+          if (this.rowIsCloudDeleted(hostRs, hostDfIdx)) { continue; }
+          const id: string = hostRs.getString(hostRs.getColumnIndex('id'));
+          const passwardIndex: number = hostRs.getColumnIndex('passward');
+          const legacyPasswordIndex: number = hostRs.getColumnIndex('password');
+          const canonicalPassword: string = passwardIndex >= 0 ? hostRs.getString(passwardIndex) : '';
+          const legacyPassword: string = legacyPasswordIndex >= 0 ? hostRs.getString(legacyPasswordIndex) : '';
+          const pwd: string = canonicalPassword !== '' ? canonicalPassword : legacyPassword;
+          const sshData: string = hostRs.getString(hostRs.getColumnIndex('sshkeydata'));
+          const sshPassIdx: number = hostRs.getColumnIndex('sshkeypassphrase');
+          const sshPassphrase: string = sshPassIdx >= 0 && !hostRs.isColumnNull(sshPassIdx)
+            ? hostRs.getString(sshPassIdx) : '';
+          let changed: boolean = false;
+          const vb: relationalStore.ValuesBucket = {};
+          if (crypto.isEncrypted(pwd)) {
+            vb['passward'] = this.decryptFieldForCryptoDisable(
+              crypto, 'remotehosts', id, 'passward',
+              pwd);
+            if (legacyPasswordIndex >= 0) { vb['password'] = ''; }
+            changed = true;
+          } else if (legacyPassword !== '') {
+            if (pwd === '' && !crypto.isEncrypted(legacyPassword)) { vb['passward'] = legacyPassword; }
+            vb['password'] = '';
+            changed = true;
+          }
+          if (crypto.isEncrypted(sshData)) {
+            vb['sshkeydata'] = this.decryptFieldForCryptoDisable(
+              crypto, 'remotehosts', id,
+              'sshkeydata', sshData);
+            changed = true;
+          }
+          // P1-8: Also decrypt physical remotehosts.sshkeypassphrase column.
+          if (crypto.isEncrypted(sshPassphrase)) {
+            vb['sshkeypassphrase'] = this.decryptFieldForCryptoDisable(
+              crypto, 'remotehosts', id,
+              'sshkeypassphrase', sshPassphrase);
+            changed = true;
+          }
+          if (changed) {
+            const predicates = new relationalStore.RdbPredicates('remotehosts');
+            predicates.equalTo('id', id);
+            this.addCurrentOwnerPredicate(predicates);
+            if (rdbSingleRowAffected(this.store.updateSync(vb, predicates))) {
+              if (!this.recordLocalMutation('remotehosts', id, 'crypto_decrypt')) {
+                throw new Error('decrypt remotehosts journal failed id=' + id);
+              }
+              count++;
+              hostsChanged = true;
+            } else {
+              throw new Error('decrypt remotehosts update failed id=' + id);
             }
-            count++;
-            hostsChanged = true;
-          } else {
-            throw new Error('decrypt remotehosts update failed id=' + id);
           }
         }
+      } finally {
+        hostRs.close();
       }
-      hostRs.close();
 
       // 2. rdpcredentials: 解密 password
       const rdpPredicates = new relationalStore.RdbPredicates('rdpcredentials');
       this.addCurrentOwnerPredicate(rdpPredicates);
       const rdpRs = this.store.querySync(rdpPredicates);
-      while (rdpRs.goToNextRow()) {
-        const id: string = rdpRs.getString(rdpRs.getColumnIndex('id'));
-        const pwd: string = rdpRs.getString(rdpRs.getColumnIndex('password'));
-        const vb: relationalStore.ValuesBucket = {};
-        if (crypto.isEncrypted(pwd)) {
-          vb['password'] = crypto.decryptScopedOrLegacy(
-            this.currentOwnerScopeId(), 'rdpcredentials', id,
-            'password', pwd, this.readVncResetEpoch());
-          const predicates = new relationalStore.RdbPredicates('rdpcredentials');
-          predicates.equalTo('id', id);
-          this.addCurrentOwnerPredicate(predicates);
-          if (rdbSingleRowAffected(this.store.updateSync(vb, predicates))) {
-            if (!this.recordLocalMutation('rdpcredentials', id, 'crypto_decrypt')) {
-              throw new Error('decrypt rdpcredentials journal failed id=' + id);
+      try {
+        const rdpDfIdx: number = rdpRs.getColumnIndex(relationalStore.Field.DELETED_FLAG_FIELD);
+        while (rdpRs.goToNextRow()) {
+          if (this.rowIsCloudDeleted(rdpRs, rdpDfIdx)) { continue; }
+          const id: string = rdpRs.getString(rdpRs.getColumnIndex('id'));
+          const pwd: string = rdpRs.getString(rdpRs.getColumnIndex('password'));
+          const vb: relationalStore.ValuesBucket = {};
+          if (crypto.isEncrypted(pwd)) {
+            vb['password'] = this.decryptFieldForCryptoDisable(
+              crypto, 'rdpcredentials', id,
+              'password', pwd);
+            const predicates = new relationalStore.RdbPredicates('rdpcredentials');
+            predicates.equalTo('id', id);
+            this.addCurrentOwnerPredicate(predicates);
+            if (rdbSingleRowAffected(this.store.updateSync(vb, predicates))) {
+              if (!this.recordLocalMutation('rdpcredentials', id, 'crypto_decrypt')) {
+                throw new Error('decrypt rdpcredentials journal failed id=' + id);
+              }
+              count++;
+              rdpCredentialsChanged = true;
+            } else {
+              throw new Error('decrypt rdpcredentials update failed id=' + id);
             }
-            count++;
-            rdpCredentialsChanged = true;
-          } else {
-            throw new Error('decrypt rdpcredentials update failed id=' + id);
           }
         }
+      } finally {
+        rdpRs.close();
       }
-      rdpRs.close();
 
       // 3. sshkeys: 解密 privatekey
       const keyPredicates = new relationalStore.RdbPredicates('sshkeys');
       this.addCurrentOwnerPredicate(keyPredicates);
       const keyRs = this.store.querySync(keyPredicates);
-      while (keyRs.goToNextRow()) {
-        const id: string = keyRs.getString(keyRs.getColumnIndex('id'));
-        const pk: string = keyRs.getString(keyRs.getColumnIndex('privatekey'));
-        if (crypto.isEncrypted(pk)) {
-          const vb: relationalStore.ValuesBucket = {};
-          vb['privatekey'] = crypto.decryptScopedOrLegacy(
-            this.currentOwnerScopeId(), 'sshkeys', id,
-            'privatekey', pk, this.readVncResetEpoch());
-          const predicates = new relationalStore.RdbPredicates('sshkeys');
-          predicates.equalTo('id', id);
-          this.addCurrentOwnerPredicate(predicates);
-          if (rdbSingleRowAffected(this.store.updateSync(vb, predicates))) {
-            if (!this.recordLocalMutation('sshkeys', id, 'crypto_decrypt')) {
-              throw new Error('decrypt sshkeys journal failed id=' + id);
+      try {
+        const keyDfIdx: number = keyRs.getColumnIndex(relationalStore.Field.DELETED_FLAG_FIELD);
+        while (keyRs.goToNextRow()) {
+          if (this.rowIsCloudDeleted(keyRs, keyDfIdx)) { continue; }
+          const id: string = keyRs.getString(keyRs.getColumnIndex('id'));
+          const pk: string = keyRs.getString(keyRs.getColumnIndex('privatekey'));
+          if (crypto.isEncrypted(pk)) {
+            const vb: relationalStore.ValuesBucket = {};
+            vb['privatekey'] = this.decryptFieldForCryptoDisable(
+              crypto, 'sshkeys', id,
+              'privatekey', pk);
+            const predicates = new relationalStore.RdbPredicates('sshkeys');
+            predicates.equalTo('id', id);
+            this.addCurrentOwnerPredicate(predicates);
+            if (rdbSingleRowAffected(this.store.updateSync(vb, predicates))) {
+              if (!this.recordLocalMutation('sshkeys', id, 'crypto_decrypt')) {
+                throw new Error('decrypt sshkeys journal failed id=' + id);
+              }
+              count++;
+              sshKeysChanged = true;
+            } else {
+              throw new Error('decrypt sshkeys update failed id=' + id);
             }
-            count++;
-            sshKeysChanged = true;
-          } else {
-            throw new Error('decrypt sshkeys update failed id=' + id);
           }
         }
+      } finally {
+        keyRs.close();
       }
-      keyRs.close();
 
       // 4. totpentries: 解密 secret
       const totpPredicates = new relationalStore.RdbPredicates('totpentries');
       this.addCurrentOwnerPredicate(totpPredicates);
       const totpRs = this.store.querySync(totpPredicates);
-      while (totpRs.goToNextRow()) {
-        const id: string = totpRs.getString(totpRs.getColumnIndex('id'));
-        const sec: string = totpRs.getString(totpRs.getColumnIndex('secret'));
-        if (crypto.isEncrypted(sec)) {
-          const vb: relationalStore.ValuesBucket = {};
-          vb['secret'] = crypto.decryptScopedOrLegacy(
-            this.currentOwnerScopeId(), 'totpentries', id,
-            'secret', sec, this.readVncResetEpoch());
-          const predicates = new relationalStore.RdbPredicates('totpentries');
-          predicates.equalTo('id', id);
-          this.addCurrentOwnerPredicate(predicates);
-          if (rdbSingleRowAffected(this.store.updateSync(vb, predicates))) {
-            if (!this.recordLocalMutation('totpentries', id, 'crypto_decrypt')) {
-              throw new Error('decrypt totpentries journal failed id=' + id);
+      try {
+        const totpDfIdx: number = totpRs.getColumnIndex(relationalStore.Field.DELETED_FLAG_FIELD);
+        while (totpRs.goToNextRow()) {
+          if (this.rowIsCloudDeleted(totpRs, totpDfIdx)) { continue; }
+          const id: string = totpRs.getString(totpRs.getColumnIndex('id'));
+          const sec: string = totpRs.getString(totpRs.getColumnIndex('secret'));
+          if (crypto.isEncrypted(sec)) {
+            const vb: relationalStore.ValuesBucket = {};
+            vb['secret'] = this.decryptFieldForCryptoDisable(
+              crypto, 'totpentries', id,
+              'secret', sec);
+            const predicates = new relationalStore.RdbPredicates('totpentries');
+            predicates.equalTo('id', id);
+            this.addCurrentOwnerPredicate(predicates);
+            if (rdbSingleRowAffected(this.store.updateSync(vb, predicates))) {
+              if (!this.recordLocalMutation('totpentries', id, 'crypto_decrypt')) {
+                throw new Error('decrypt totpentries journal failed id=' + id);
+              }
+              count++;
+              totpEntriesChanged = true;
+            } else {
+              throw new Error('decrypt totpentries update failed id=' + id);
             }
-            count++;
-            totpEntriesChanged = true;
-          } else {
-            throw new Error('decrypt totpentries update failed id=' + id);
           }
         }
+      } finally {
+        totpRs.close();
       }
-      totpRs.close();
 
       // 5. rustdeskrelays: 解密 API 密码、server key 和 accountsjson 内的账户密码
       const relayPredicates = new relationalStore.RdbPredicates('rustdeskrelays');
       this.addCurrentOwnerPredicate(relayPredicates);
       const relayRs = this.store.querySync(relayPredicates);
-      while (relayRs.goToNextRow()) {
-        const id: string = relayRs.getString(relayRs.getColumnIndex('id'));
-        let changed: boolean = false;
-        const vb: relationalStore.ValuesBucket = {};
-        const apiPassword: string = relayRs.getString(relayRs.getColumnIndex('apipassword'));
-        const key: string = relayRs.getString(relayRs.getColumnIndex('key'));
-        if (crypto.isEncrypted(apiPassword)) {
-          vb['apipassword'] = crypto.decryptScopedOrLegacy(
-            this.currentOwnerScopeId(), 'rustdeskrelays', id,
-            'apipassword', apiPassword, this.readVncResetEpoch());
-          changed = true;
-        }
-        if (crypto.isEncrypted(key)) {
-          vb['key'] = crypto.decryptScopedOrLegacy(
-            this.currentOwnerScopeId(), 'rustdeskrelays', id, 'key',
-            key, this.readVncResetEpoch());
-          changed = true;
-        }
-        const accountsIdx: number = relayRs.getColumnIndex('accountsjson');
-        if (accountsIdx >= 0) {
-          const accountsJson: string = relayRs.getString(accountsIdx);
-          if (accountsJson !== '') {
-            try {
-              const accounts: RustDeskAccountJSON[] = JSON.parse(accountsJson) as RustDeskAccountJSON[];
-              for (let i = 0; i < accounts.length; i++) {
-                if (crypto.isEncrypted(accounts[i].password)) {
-                  accounts[i].password = crypto.decryptScopedOrLegacy(
-                    this.currentOwnerScopeId(), 'rustdeskrelays', id,
-                    'accounts/' + accounts[i].id + '/password',
-                    accounts[i].password, this.readVncResetEpoch());
-                  changed = true;
+      try {
+        const relayDfIdx: number = relayRs.getColumnIndex(relationalStore.Field.DELETED_FLAG_FIELD);
+        while (relayRs.goToNextRow()) {
+          if (this.rowIsCloudDeleted(relayRs, relayDfIdx)) { continue; }
+          const id: string = relayRs.getString(relayRs.getColumnIndex('id'));
+          let changed: boolean = false;
+          const vb: relationalStore.ValuesBucket = {};
+          const apiPassword: string = relayRs.getString(relayRs.getColumnIndex('apipassword'));
+          const key: string = relayRs.getString(relayRs.getColumnIndex('key'));
+          if (crypto.isEncrypted(apiPassword)) {
+            vb['apipassword'] = this.decryptFieldForCryptoDisable(
+              crypto, 'rustdeskrelays', id,
+              'apipassword', apiPassword);
+            changed = true;
+          }
+          if (crypto.isEncrypted(key)) {
+            vb['key'] = this.decryptFieldForCryptoDisable(
+              crypto, 'rustdeskrelays', id, 'key',
+              key);
+            changed = true;
+          }
+          const accountsIdx: number = relayRs.getColumnIndex('accountsjson');
+          if (accountsIdx >= 0) {
+            const accountsJson: string = relayRs.getString(accountsIdx);
+            if (accountsJson !== '') {
+              try {
+                const accounts: RustDeskAccountJSON[] = JSON.parse(accountsJson) as RustDeskAccountJSON[];
+                for (let i = 0; i < accounts.length; i++) {
+                  if (accounts[i].password && crypto.isEncrypted(accounts[i].password)) {
+                    accounts[i].password = this.decryptFieldForCryptoDisable(
+                      crypto, 'rustdeskrelays', id,
+                      'accounts/' + accounts[i].id + '/password',
+                      accounts[i].password);
+                    changed = true;
+                  }
                 }
+                if (changed) {
+                  vb['accountsjson'] = JSON.stringify(accounts);
+                }
+              } catch (err) {
+                this.noteUndecryptableRecord(err as Object);
+                vb['accountsjson'] = '[]';
+                changed = true;
               }
-              if (changed) {
-                vb['accountsjson'] = JSON.stringify(accounts);
+            }
+          }
+          if (changed) {
+            const predicates = new relationalStore.RdbPredicates('rustdeskrelays');
+            predicates.equalTo('id', id);
+            this.addCurrentOwnerPredicate(predicates);
+            if (rdbSingleRowAffected(this.store.updateSync(vb, predicates))) {
+              if (!this.recordLocalMutation('rustdeskrelays', id, 'crypto_decrypt')) {
+                throw new Error('decrypt rustdeskrelays journal failed id=' + id);
               }
-            } catch (err) {
-              throw new Error('[decryptAllData] rustdesk accounts 解密失败: ' + DataCrypto.errDetail(err));
+              count++;
+              relaysChanged = true;
+            } else {
+              throw new Error('decrypt rustdeskrelays update failed id=' + id);
             }
           }
         }
-        if (changed) {
-          const predicates = new relationalStore.RdbPredicates('rustdeskrelays');
-          predicates.equalTo('id', id);
-          this.addCurrentOwnerPredicate(predicates);
-          if (rdbSingleRowAffected(this.store.updateSync(vb, predicates))) {
-            if (!this.recordLocalMutation('rustdeskrelays', id, 'crypto_decrypt')) {
-              throw new Error('decrypt rustdeskrelays journal failed id=' + id);
-            }
-            count++;
-            relaysChanged = true;
-          } else {
-            throw new Error('decrypt rustdeskrelays update failed id=' + id);
-          }
-        }
+      } finally {
+        relayRs.close();
       }
-      relayRs.close();
 
       // 6. VNC secret owner: convert encrypted_v2/v3 to the explicitly
       // confirmed plain-v1 envelope before the global DEK is removed. This is a
@@ -11254,6 +14739,9 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
       // wipe restricted-admin material instead of leaving inaccessible cipher
       // text (or a plaintext NTLM hash) behind.
       count += this.decryptSensitiveLocalExtensions(crypto);
+      // SSH-over-RustDesk passwords (C2): removed, never decrypted to plain text, never carried
+      // to the cloud's key; the hosts and their pinned host keys stay.
+      this.clearAllRustDeskTunnelSecretsInActiveTransaction();
 
       if (manageTransaction) { this.commitTrackedTransaction(); }
       if (pushChanges && manageTransaction) {
@@ -11280,92 +14768,310 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
   }
 
   /**
-   * Convert active VNC encrypted_v2/v3 rows only in device-local mirrors.
-   * The distributed cloud mirror must remain encrypted: disabling local
-   * encryption is not consent to publish plain-v1 or rewrite another device.
+   * Convert active VNC encrypted_v2/v3 rows into device-local plain_explicit_v1 mirrors.
+   * The distributed cloud mirror (vncrecordv2) never receives plain-v1, so for each secret id
+   * we select the winning record across VNC_LOCAL_TABLE and VNC_CLOUD_TABLE via vncRecordWins()
+   * (P1-3), decrypt the winning ciphertext, and materialize it into VNC_LOCAL_TABLE with
+   * syncVersion = max(local, cloud) + 1 so disabling encryption never leaves VNC passwords
+   * permanently stuck in 'locked' or reverts newer cloud passwords to stale local ones.
    */
   private decryptVncSecretsForDisable(crypto: DataCrypto): number {
     if (!this.store) { throw new Error('VNC store unavailable'); }
-    const tables: string[] = [
-      VNC_LOCAL_TABLE, LEGACY_VNC_CLOUD_TABLE
-    ];
-    let changedCount: number = 0;
-    for (let tableIndex = 0; tableIndex < tables.length; tableIndex++) {
-      const table: string = tables[tableIndex];
-      let rows: relationalStore.ResultSet | null = null;
+    const loadSecretsById = (table: string): Map<string, VncRecord> => {
+      const map: Map<string, VncRecord> = new Map<string, VncRecord>();
+      if (!this.store) { return map; }
+      const pred = new relationalStore.RdbPredicates(table);
+      this.addCurrentOwnerPredicate(pred);
+      const rs: relationalStore.ResultSet = this.store.querySync(pred);
       try {
-        const predicates = new relationalStore.RdbPredicates(table);
-        this.addCurrentOwnerPredicate(predicates);
-        rows = this.store.querySync(predicates);
-      } catch (_e) {
-        if (table === LEGACY_VNC_CLOUD_TABLE) { continue; }
-        throw new Error('VNC table read failed: ' + table);
+        const delIdx: number = rs.getColumnIndex(relationalStore.Field.DELETED_FLAG_FIELD);
+        while (rs.goToNextRow()) {
+          if (delIdx >= 0 && rs.getLong(delIdx) === 1) { continue; }
+          const rec: VncRecord = this.vncRecordFromResult(rs);
+          if (rec.recordType !== 'secret') { continue; }
+          const existing: VncRecord | undefined = map.get(rec.id);
+          if (existing === undefined || vncRecordWins(rec, existing)) {
+            map.set(rec.id, rec);
+          }
+        }
+      } finally {
+        rs.close();
       }
-      try {
-        while (rows.goToNextRow()) {
-          const deletedFlagIndex: number = rows.getColumnIndex(relationalStore.Field.DELETED_FLAG_FIELD);
-          if (deletedFlagIndex >= 0 && rows.getLong(deletedFlagIndex) === 1) { continue; }
-          const record: VncRecord = this.vncRecordFromResult(rows);
-          if (!vncRecordHasActiveEncryptedCiphertext(record)) { continue; }
-          if (!vncRecordIsValid(record)) { throw new Error('invalid VNC secret row: ' + record.id); }
-          const metadata = vncPayloadObject(record.payload);
-          if (metadata === null) { throw new Error('invalid VNC secret metadata: ' + record.id); }
-          const storageMode: string =
-            vncSecretStorageModeFromPayload(record.payload);
-          let plaintext: string = '';
-          if (storageMode === 'encrypted_v3') {
-            plaintext = crypto.decryptVncFieldV3(
-              record.userId, VNC_CLOUD_TABLE, record.id, 'ciphertext',
-              record.ciphertext, record.resetEpoch);
-          } else if (storageMode === 'encrypted_v2') {
-            plaintext = crypto.decryptLegacyVncFieldV2(
-              'remotedesktop|vnc', VNC_CLOUD_TABLE, record.id,
-              'ciphertext', record.ciphertext);
-          } else {
-            throw new Error(
-              'unsupported encrypted VNC storage mode: ' + record.id);
+      return map;
+    };
+
+    const decryptEncryptedVncSecret = (record: VncRecord): string => {
+      if (!vncRecordIsValid(record)) { throw new Error('invalid VNC secret row'); }
+      const storageMode: string = vncSecretStorageModeFromPayload(record.payload);
+      if (storageMode === 'encrypted_v3') {
+        return crypto.decryptVncFieldV3(
+          record.userId, VNC_CLOUD_TABLE, record.id, 'ciphertext',
+          record.ciphertext, record.resetEpoch);
+      }
+      if (storageMode === 'encrypted_v2') {
+        return crypto.decryptLegacyVncFieldV2(
+          'remotedesktop|vnc', VNC_CLOUD_TABLE, record.id,
+          'ciphertext', record.ciphertext);
+      }
+      throw new Error('unsupported encrypted VNC storage mode');
+    };
+
+    let cloudSecrets: Map<string, VncRecord>;
+    let localSecrets: Map<string, VncRecord>;
+    try {
+      cloudSecrets = loadSecretsById(VNC_CLOUD_TABLE);
+      localSecrets = loadSecretsById(VNC_LOCAL_TABLE);
+    } catch (err) {
+      throw new Error('VNC secret tables read failed: ' + safeError(err));
+    }
+
+    const allSecretIds: Set<string> = new Set<string>();
+    localSecrets.forEach((_rec: VncRecord, id: string): void => { allSecretIds.add(id); });
+    cloudSecrets.forEach((_rec: VncRecord, id: string): void => { allSecretIds.add(id); });
+
+    let changedCount: number = 0;
+    const secretIdList: string[] = Array.from(allSecretIds);
+    for (let idx = 0; idx < secretIdList.length; idx++) {
+      const id: string = secretIdList[idx];
+      const localRec: VncRecord | undefined = localSecrets.get(id);
+      const cloudRec: VncRecord | undefined = cloudSecrets.get(id);
+      const winner: VncRecord | undefined = localRec !== undefined && cloudRec !== undefined
+        ? (vncRecordWins(cloudRec, localRec) ? cloudRec : localRec)
+        : (localRec ?? cloudRec);
+      if (winner === undefined) { continue; }
+      const maxSyncVersion: number = Math.max(
+        0,
+        localRec !== undefined ? localRec.syncVersion : 0,
+        cloudRec !== undefined ? cloudRec.syncVersion : 0);
+      const maxResetEpoch: number = Math.max(
+        0,
+        localRec !== undefined ? localRec.resetEpoch : 0,
+        cloudRec !== undefined ? cloudRec.resetEpoch : 0);
+
+      if (!vncRecordHasActiveEncryptedCiphertext(winner)) {
+        // If a newer cloud plain/tombstone row beat a stale encrypted local row,
+        // replace the local row so no obsolete ciphertext remains in VNC_LOCAL_TABLE.
+        if (localRec !== undefined && vncRecordHasActiveEncryptedCiphertext(localRec)) {
+          const replacement: VncRecord = VncRecord.fromJSON(winner.toJSON());
+          replacement.syncVersion = maxSyncVersion + 1;
+          replacement.resetEpoch = maxResetEpoch;
+          replacement.updatedAt = Date.now();
+          const replaceBucket: relationalStore.ValuesBucket = this.vncRecordToBucket(replacement, true);
+          if (!rdbInsertSucceeded(this.store.insertSync(VNC_LOCAL_TABLE, replaceBucket,
+            relationalStore.ConflictResolution.ON_CONFLICT_REPLACE))) {
+            throw new Error('VNC stale local secret replace failed: ' + id);
           }
-          const encoded: string = encodePlainVncSecret(plaintext);
-          if (encoded === '') { throw new Error('VNC secret cannot be represented as plain-v1: ' + record.id); }
-          metadata['storageMode'] = 'plain_explicit_v1';
-          record.payload = vncCanonicalJson(metadata);
-          record.ciphertext = encoded;
-          record.envelopeVersion = VNC_PLAIN_SECRET_ENVELOPE_VERSION;
-          record.cryptoVersion = 0;
-          record.keyVersion = 0;
-          record.aadVersion = 0;
-          record.syncVersion = Math.max(0, record.syncVersion) + 1;
-          record.updatedAt = Date.now();
-          record.payloadHashSha256 = vncPayloadHashSha256(record.payload);
-          const source: Record<string, string> = vncRecordToCloudRow(record);
-          const bucket: relationalStore.ValuesBucket = {};
-          for (let i = 0; i < VNC_RECORD_COLUMNS.length; i++) {
-            const column: string = VNC_RECORD_COLUMNS[i];
-            const value: string = source[column];
-            if (['envelopeversion', 'cryptoversion', 'keyversion', 'aadversion', 'syncversion',
-              'schemaversion', 'resetepoch', 'createdat', 'updatedat', 'deletedat'].indexOf(column) >= 0) {
-              bucket[column] = Number(value);
-            } else {
-              bucket[column] = value;
-            }
-          }
-          bucket['localonly'] = 1;
-          const predicates = new relationalStore.RdbPredicates(table);
-          predicates.equalTo('id', record.id);
-          predicates.equalTo('userid', record.userId);
-          if (!rdbSingleRowAffected(this.store.updateSync(bucket, predicates))) {
-            throw new Error('VNC secret update failed: ' + table + '/' + record.id);
-          }
-          if (!this.recordLocalMutation(table, record.id, 'crypto_decrypt')) {
-            throw new Error('VNC secret journal failed: ' + table + '/' + record.id);
+          if (!this.recordLocalMutation(VNC_LOCAL_TABLE, id, 'crypto_decrypt')) {
+            throw new Error('VNC secret journal failed: ' + VNC_LOCAL_TABLE + '/' + id);
           }
           changedCount++;
         }
-      } finally {
-        rows.close();
+        // D2 P0-2: Also remove any superseded active encrypted row left in VNC_CLOUD_TABLE
+        // without journaling a destructive remote wipe (cloud sensitive sync is paused on disable).
+        if (cloudRec !== undefined && vncRecordHasActiveEncryptedCiphertext(cloudRec)) {
+          const staleCloudPred = new relationalStore.RdbPredicates(VNC_CLOUD_TABLE);
+          staleCloudPred.equalTo('id', cloudRec.id);
+          staleCloudPred.equalTo('userid', cloudRec.userId);
+          if (this.store.deleteSync(staleCloudPred) < 0) {
+            throw new Error('VNC superseded cloud secret clear failed: ' + cloudRec.id);
+          }
+          changedCount++;
+        }
+        continue;
       }
+
+      let metadata: Record<string, Object> | null = null;
+      let plaintext: string = '';
+      try {
+        metadata = vncPayloadObject(winner.payload);
+        if (metadata === null) { throw new Error('invalid VNC secret metadata'); }
+        plaintext = decryptEncryptedVncSecret(winner);
+      } catch (err) {
+        this.noteUndecryptableRecord(err as Object);
+        if (cloudRec !== undefined && vncRecordHasActiveEncryptedCiphertext(cloudRec)) {
+          // Track A P2-1: When the user explicitly consents to clearing undecryptable records
+          // (`clearUndecryptable = true`), write a higher-version tombstone into BOTH
+          // VNC_LOCAL_TABLE and VNC_CLOUD_TABLE so neither mergeVncRecords() nor
+          // hasEncryptedVncSecrets() retains an active undecryptable ciphertext.
+          const now: number = Date.now();
+          const tombstone: VncRecord = VncRecord.fromJSON(winner.toJSON());
+          tombstone.deletedAt = now;
+          tombstone.updatedAt = now;
+          tombstone.syncVersion = maxSyncVersion + 1;
+          tombstone.resetEpoch = maxResetEpoch;
+          tombstone.ciphertext = '';
+          tombstone.envelopeVersion = VNC_LEGACY_SECRET_ENVELOPE_VERSION;
+          tombstone.cryptoVersion = VNC_LEGACY_CRYPTO_VERSION;
+          tombstone.keyVersion = VNC_LEGACY_KEY_VERSION;
+          tombstone.aadVersion = VNC_LEGACY_AAD_VERSION;
+          tombstone.payload = '{}';
+          tombstone.payloadHashSha256 = vncPayloadHashSha256(tombstone.payload);
+          const localTombBucket: relationalStore.ValuesBucket = this.vncRecordToBucket(tombstone, true);
+          if (!rdbInsertSucceeded(this.store.insertSync(VNC_LOCAL_TABLE, localTombBucket,
+            relationalStore.ConflictResolution.ON_CONFLICT_REPLACE))) {
+            throw new Error('VNC unreadable local tombstone write failed: ' + tombstone.id);
+          }
+          const cloudTombBucket: relationalStore.ValuesBucket = this.vncRecordToBucket(tombstone, false);
+          if (!rdbInsertSucceeded(this.store.insertSync(VNC_CLOUD_TABLE, cloudTombBucket,
+            relationalStore.ConflictResolution.ON_CONFLICT_REPLACE))) {
+            throw new Error('VNC unreadable cloud tombstone write failed: ' + tombstone.id);
+          }
+          if (!this.recordLocalMutation(VNC_LOCAL_TABLE, tombstone.id, 'crypto_decrypt') ||
+            !this.recordLocalMutation(VNC_CLOUD_TABLE, tombstone.id, 'crypto_decrypt')) {
+            throw new Error('VNC unreadable tombstone journal failed: ' + tombstone.id);
+          }
+        } else if (localRec !== undefined) {
+          const unreadable = new relationalStore.RdbPredicates(VNC_LOCAL_TABLE);
+          unreadable.equalTo('id', localRec.id);
+          unreadable.equalTo('userid', localRec.userId);
+          if (!rdbSingleRowAffected(this.store.deleteSync(unreadable))) {
+            throw new Error('VNC secret clear failed: ' + VNC_LOCAL_TABLE);
+          }
+          if (!this.recordLocalMutation(VNC_LOCAL_TABLE, localRec.id, 'crypto_decrypt')) {
+            throw new Error('VNC secret clear journal failed: ' + localRec.id);
+          }
+        }
+        changedCount++;
+        continue;
+      }
+      const encoded: string = encodePlainVncSecret(plaintext);
+      if (encoded === '') { throw new Error('VNC secret cannot be represented as plain-v1: ' + winner.id); }
+      const plainRecord: VncRecord = VncRecord.fromJSON(winner.toJSON());
+      metadata['storageMode'] = 'plain_explicit_v1';
+      plainRecord.payload = vncCanonicalJson(metadata);
+      plainRecord.ciphertext = encoded;
+      plainRecord.envelopeVersion = VNC_PLAIN_SECRET_ENVELOPE_VERSION;
+      plainRecord.cryptoVersion = 0;
+      plainRecord.keyVersion = 0;
+      plainRecord.aadVersion = 0;
+      plainRecord.syncVersion = maxSyncVersion + 1;
+      plainRecord.resetEpoch = maxResetEpoch;
+      plainRecord.updatedAt = Date.now();
+      plainRecord.payloadHashSha256 = vncPayloadHashSha256(plainRecord.payload);
+      const bucket: relationalStore.ValuesBucket = this.vncRecordToBucket(plainRecord, true);
+      if (!rdbInsertSucceeded(this.store.insertSync(VNC_LOCAL_TABLE, bucket,
+        relationalStore.ConflictResolution.ON_CONFLICT_REPLACE))) {
+        throw new Error('VNC local secret plain mirror write failed: ' + plainRecord.id);
+      }
+      if (!this.recordLocalMutation(VNC_LOCAL_TABLE, plainRecord.id, 'crypto_decrypt')) {
+        throw new Error('VNC secret journal failed: ' + VNC_LOCAL_TABLE + '/' + plainRecord.id);
+      }
+      // D2 P0-2: Remove the superseded active encrypted row from VNC_CLOUD_TABLE locally so
+      // hasEncryptedVncSecrets(), full local backups, and offline-to-account import never see
+      // an orphaned encrypted_v3 row after E2EE is disabled. Do NOT record a cloud mutation
+      // journal entry so other cloud devices are not wiped while sensitive sync is paused.
+      if (cloudRec !== undefined && vncRecordHasActiveEncryptedCiphertext(cloudRec)) {
+        const cloudPred = new relationalStore.RdbPredicates(VNC_CLOUD_TABLE);
+        cloudPred.equalTo('id', cloudRec.id);
+        cloudPred.equalTo('userid', cloudRec.userId);
+        if (this.store.deleteSync(cloudPred) < 0) {
+          throw new Error('VNC superseded cloud secret clear failed: ' + cloudRec.id);
+        }
+      }
+      changedCount++;
+    }
+
+    // Legacy compatibility table (vncrecords): decrypt in place without adding `localonly`.
+    let legacyRows: relationalStore.ResultSet | null = null;
+    try {
+      const legacyPred = new relationalStore.RdbPredicates(LEGACY_VNC_CLOUD_TABLE);
+      this.addCurrentOwnerPredicate(legacyPred);
+      legacyRows = this.store.querySync(legacyPred);
+    } catch (_e) {
+      return changedCount;
+    }
+    try {
+      const deletedFlagIndex: number = legacyRows.getColumnIndex(relationalStore.Field.DELETED_FLAG_FIELD);
+      while (legacyRows.goToNextRow()) {
+        if (deletedFlagIndex >= 0 && legacyRows.getLong(deletedFlagIndex) === 1) { continue; }
+        const record: VncRecord = this.vncRecordFromResult(legacyRows);
+        if (!vncRecordHasActiveEncryptedCiphertext(record)) { continue; }
+        let metadata: Record<string, Object> | null = null;
+        let plaintext: string = '';
+        try {
+          metadata = vncPayloadObject(record.payload);
+          if (metadata === null) { throw new Error('invalid VNC legacy secret metadata'); }
+          plaintext = decryptEncryptedVncSecret(record);
+        } catch (err) {
+          this.noteUndecryptableRecord(err as Object);
+          const unreadable = new relationalStore.RdbPredicates(LEGACY_VNC_CLOUD_TABLE);
+          unreadable.equalTo('id', record.id);
+          unreadable.equalTo('userid', record.userId);
+          if (!rdbSingleRowAffected(this.store.deleteSync(unreadable))) {
+            throw new Error('VNC secret clear failed: ' + LEGACY_VNC_CLOUD_TABLE);
+          }
+          changedCount++;
+          continue;
+        }
+        const encoded: string = encodePlainVncSecret(plaintext);
+        if (encoded === '') { throw new Error('VNC legacy secret cannot be represented as plain-v1: ' + record.id); }
+        metadata['storageMode'] = 'plain_explicit_v1';
+        record.payload = vncCanonicalJson(metadata);
+        record.ciphertext = encoded;
+        record.envelopeVersion = VNC_PLAIN_SECRET_ENVELOPE_VERSION;
+        record.cryptoVersion = 0;
+        record.keyVersion = 0;
+        record.aadVersion = 0;
+        const cloudRec: VncRecord | undefined = cloudSecrets.get(record.id);
+        record.syncVersion = Math.max(0, record.syncVersion, cloudRec !== undefined ? cloudRec.syncVersion : 0) + 1;
+        record.updatedAt = Date.now();
+        record.payloadHashSha256 = vncPayloadHashSha256(record.payload);
+        const bucket: relationalStore.ValuesBucket = this.vncRecordToBucket(record, false);
+        const predicates = new relationalStore.RdbPredicates(LEGACY_VNC_CLOUD_TABLE);
+        predicates.equalTo('id', record.id);
+        predicates.equalTo('userid', record.userId);
+        if (!rdbSingleRowAffected(this.store.updateSync(bucket, predicates))) {
+          throw new Error('VNC legacy secret update failed: ' + record.id);
+        }
+        if (!this.recordLocalMutation(LEGACY_VNC_CLOUD_TABLE, record.id, 'crypto_decrypt')) {
+          throw new Error('VNC legacy secret journal failed: ' + record.id);
+        }
+        changedCount++;
+      }
+    } finally {
+      legacyRows.close();
     }
     return changedCount;
+  }
+
+  /**
+   * While disabling, an unreadable value is counted and clears to empty. Without
+   * the user's consent the transaction then rolls back, so nothing is lost.
+   */
+  private noteUndecryptableRecord(err: Object): void {
+    if (!this.collectingUndecryptableRecords ||
+      !DataCrypto.getInstance().isReady() ||
+      // A failing cipher or store would otherwise make every healthy record look damaged.
+      (this.undecryptableRecords === 0 && !DataCrypto.getInstance().cipherIsHealthy()) ||
+      !this.cryptoLifecycle.committedCryptoState().configured) {
+      throw new Error(safeError(err));
+    }
+    this.undecryptableRecords++;
+  }
+
+  private decryptFieldForCryptoDisable(crypto: DataCrypto, table: string,
+    recordId: string, fieldName: string, value: string, fallbackTable: string = ''): string {
+    try {
+      return crypto.decryptScopedOrLegacy(this.currentOwnerScopeId(), table,
+        recordId, fieldName, value, this.readVncResetEpoch());
+    } catch (err) {
+      if (fallbackTable !== '' && value.startsWith('3:')) {
+        try {
+          return crypto.decryptScopedOrLegacy(this.currentOwnerScopeId(), fallbackTable,
+            recordId, fieldName, value, this.readVncResetEpoch());
+        } catch (_fallbackError) {
+          this.noteUndecryptableRecord(err as Object);
+          return '';
+        }
+      }
+      this.noteUndecryptableRecord(err as Object);
+      return '';
+    }
+  }
+
+  /** How many records the last refused disable would have cleared. */
+  lastUndecryptableRecords(): number {
+    return this.undecryptableRecords;
   }
 
   /** Runs inside decryptAllData's active RDB transaction. */
@@ -11378,7 +15084,7 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
         const id: string = rows.getString(rows.getColumnIndex('id'));
         const table: string = rows.getString(rows.getColumnIndex('tablename'));
         const recordId: string = rows.getString(rows.getColumnIndex('recordid'));
-        if (id === '' || recordId === '') { throw new Error('invalid local extension identity'); }
+        if (id === '' || recordId === '') { continue; }
         if (table === RDP_RESTRICTED_ADMIN_SECRET_TABLE) {
           if (!this.rdpRestrictedAdminSecretOwnedByCurrentScope(recordId)) { continue; }
         } else if (table === 'remotehosts') {
@@ -11386,8 +15092,18 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
           ownerPredicates.equalTo('id', recordId);
           this.addCurrentOwnerPredicate(ownerPredicates);
           const ownerRows: relationalStore.ResultSet = this.store.querySync(ownerPredicates);
-          const owned: boolean = ownerRows.goToFirstRow();
-          ownerRows.close();
+          let owned: boolean = false;
+          try {
+            const dfIdx: number = ownerRows.getColumnIndex(relationalStore.Field.DELETED_FLAG_FIELD);
+            while (ownerRows.goToNextRow()) {
+              if (!this.rowIsCloudDeleted(ownerRows, dfIdx)) {
+                owned = true;
+                break;
+              }
+            }
+          } finally {
+            ownerRows.close();
+          }
           if (!owned) { continue; }
         }
         const predicates = new relationalStore.RdbPredicates('localextensions');
@@ -11401,11 +15117,21 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
         }
         if (table !== 'remotehosts' && table !== DYNAMIC_LAN_HOST_EXTENSION_TABLE) { continue; }
         const payload: string = rows.getString(rows.getColumnIndex('payload'));
-        const parsed: Object = JSON.parse(payload) as Object;
-        if (!parsed || Array.isArray(parsed)) {
-          throw new Error('invalid local extension payload id=' + id);
+        let source: Record<string, string> = {};
+        try {
+          const parsed: Object = JSON.parse(payload) as Object;
+          if (!parsed || Array.isArray(parsed)) {
+            throw new Error('invalid local extension payload JSON');
+          }
+          source = parsed as Record<string, string>;
+        } catch (err) {
+          this.noteUndecryptableRecord(err as Object);
+          if (!rdbSingleRowAffected(this.store.deleteSync(predicates))) {
+            throw new Error('unreadable host extension clear failed id=' + id);
+          }
+          changedCount++;
+          continue;
         }
-        const source: Record<string, string> = parsed as Record<string, string>;
         if (table === DYNAMIC_LAN_HOST_EXTENSION_TABLE &&
           source['ownerid'] !== this.currentOwnerScopeId()) {
           continue;
@@ -11426,10 +15152,10 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
           if ((remoteHostSecret || dynamicHostSecret) && crypto.isEncrypted(value)) {
             const aadTable: string = dynamicHostSecret
               ? DYNAMIC_LAN_HOST_AAD_TABLE : 'localextensions/remotehosts';
-            next[key] = crypto.decryptScopedOrLegacy(
-              this.currentOwnerScopeId(), aadTable,
-              recordId, key, value,
-              this.readVncResetEpoch());
+            const fallbackTable: string = (table === 'remotehosts' && key === 'sshkeypassphrase')
+              ? 'remotehosts' : '';
+            next[key] = this.decryptFieldForCryptoDisable(
+              crypto, aadTable, recordId, key, value, fallbackTable);
             changed = true;
           } else {
             next[key] = value;
@@ -11457,11 +15183,12 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
   }
 
   /** Caller owns the active transaction. The reset epoch and status survive. */
-  private clearCryptoSecretsInActiveTransaction(): void {
+  private clearCryptoSecretsInActiveTransaction(requireRestoreTransaction: (() => void) | null = null): void {
     if (!this.store) {
       throw new Error('crypto parameter store unavailable');
     }
     for (let i = 0; i < CRYPTO_SECRET_PARAM_KEYS.length; i++) {
+      requireRestoreTransaction?.();
       const predicates =
         new relationalStore.RdbPredicates('cryptoparams');
       predicates.equalTo(
@@ -11529,231 +15256,33 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
     else { this.pushTable(VNC_CLOUD_TABLE); }
   }
 
-  /**
-   * Decrypts every sensitive row, clears KDF material and commits the disabled
-   * status in one transaction. A caller may clear the in-memory DEK only after
-   * this method returns a non-negative count.
-   */
+  /** Decrypt and disable in one store-scoped transaction. */
   async disableCryptoV3(
     crypto: DataCrypto,
-    lease: AccountSessionLease | null
+    lease: AccountSessionLease | null,
+    clearUndecryptable: boolean = false, stageId: string = '',
+    interactionGeneration: number = crypto.stateGeneration()
   ): Promise<number> {
-    if (!(await this.beginExclusiveCryptoLifecycle(lease))) {
-      return -1;
-    }
-    try {
-      return this.disableCryptoV3Exclusive(crypto, lease);
-    } finally {
-      if (!this.endExclusiveCryptoLifecycle(lease)) {
-        hilog.error(0x0001, 'CloudSync',
-          '[disableCryptoV3] 同步门闩恢复失败并保持关闭');
-      }
-    }
+    return await this.cryptoLifecycle.disableCryptoV3(crypto, lease, clearUndecryptable, stageId, interactionGeneration);
   }
 
-  private disableCryptoV3Exclusive(
-    crypto: DataCrypto,
-    lease: AccountSessionLease | null
-  ): number {
-    if (!this.cryptoLifecycleMutationAllowed(lease) || !this.store ||
-      !crypto.isReady() ||
-      !this.cryptoLeaseIsCurrent(lease) ||
-      this.cryptoLifecycleState === null ||
-      !cryptoLifecycleCanDisable(this.cryptoLifecycleState)) {
-      return -1;
-    }
-    const selectionSnapshot: CryptoCloudSelectionSnapshot | null =
-      this.pauseCloudSelectionForLocalCryptoTransition(false);
-    if (selectionSnapshot === null) { return -1; }
-    const transactionId: string =
-      this.nextCryptoTransactionId('disable');
-    const disablingState: CryptoLifecycleDurableState =
-      cryptoLifecycleOperationStarted(
-        this.cryptoLifecycleState, 'disabling', transactionId);
-    if (!this.persistCryptoLifecycleState(disablingState)) {
-      this.restoreCloudSelectionAfterFailedCryptoTransition(
-        selectionSnapshot);
-      return -1;
-    }
-    this.cryptoLifecycleState = disablingState;
-    let count: number = -1;
-    try {
-      this.store.beginTransaction();
-      count = this.decryptAllData(crypto, false, false, lease);
-      this.clearCryptoSecretsInActiveTransaction();
-      if (!rdbInsertSucceeded(this.store.insertSync(
-        'cryptoparams',
-        this.cryptoParamBucket('crypto_status', 'disabled'),
-        relationalStore.ConflictResolution.ON_CONFLICT_REPLACE))) {
-        throw new Error('crypto disabled status write failed');
-      }
-      if (!this.recordTableMutation(
-        'cryptoparams', 'disable_v3')) {
-        throw new Error('crypto disable journal failed');
-      }
-      const committed: CryptoCommittedState = {
-        status: 'disabled',
-        configured: false,
-        kdfVersion: 0,
-        kdfIterations: 0,
-        keyVersion: 0,
-        verifierVersion: 0,
-        envelopeVersion: 0
-      };
-      const disabledState: CryptoLifecycleDurableState =
-        cryptoLifecycleOperationCommitted(
-          disablingState, 'disabled', committed);
-      if (!this.persistCryptoLifecycleState(disabledState)) {
-        throw new Error('crypto disable lifecycle commit failed');
-      }
-      this.commitTrackedTransaction();
-      this.cryptoLifecycleState = disabledState;
-      this.lastKnownCryptoStatus = 'disabled';
-    } catch (err) {
-      try { this.rollbackTrackedTransaction(); } catch (_rollbackError) {}
-      this.abortCryptoLifecycle(
-        transactionId, lease, safeError(err));
-      hilog.error(0x0001, 'CloudSync',
-        '[disableCryptoV3] 全量回滚: ' + safeError(err));
-      this.restoreCloudSelectionAfterFailedCryptoTransition(
-        selectionSnapshot);
-      return -1;
-    }
-    this.pushCryptoTransitionTables(false);
-    return count;
-  }
-
-  /**
-   * Local forgotten-password reset. Cleared secrets, the VNC generation move,
-   * the reset epoch and KDF material commit together (only encrypted secrets
-   * are cleared since 2026-10-04). It is deliberately not a remote wipe
-   * protocol: the tables stay deselected and re-enabling them crosses the
-   * cloud-first barrier.
-   */
+  /** Local forgotten-password reset of encrypted secrets and KDF material. */
   async resetCryptoV3(
-    lease: AccountSessionLease | null
+    lease: AccountSessionLease | null,
+    interactionGeneration: number = DataCrypto.getInstance().stateGeneration()
   ): Promise<boolean> {
-    if (!(await this.beginExclusiveCryptoLifecycle(lease))) {
-      return false;
-    }
-    try {
-      return this.resetCryptoV3Exclusive(lease);
-    } finally {
-      if (!this.endExclusiveCryptoLifecycle(lease)) {
-        hilog.error(0x0001, 'CloudSync',
-          '[resetCryptoV3] 同步门闩恢复失败并保持关闭');
-      }
-    }
+    return await this.cryptoLifecycle.resetCryptoV3(lease, interactionGeneration);
   }
 
-  private resetCryptoV3Exclusive(
-    lease: AccountSessionLease | null
-  ): boolean {
-    if (!this.cryptoLifecycleMutationAllowed(lease) || !this.store ||
-      !this.cryptoLeaseIsCurrent(lease) ||
-      this.cryptoLifecycleState === null ||
-      !cryptoLifecycleCanReset(this.cryptoLifecycleState)) {
-      return false;
-    }
-    const selectionSnapshot: CryptoCloudSelectionSnapshot | null =
-      this.pauseCloudSelectionForLocalCryptoTransition(true);
-    if (selectionSnapshot === null) { return false; }
-    const transactionId: string =
-      this.nextCryptoTransactionId('reset');
-    const resetPending: CryptoLifecycleDurableState =
-      cryptoLifecycleOperationStarted(
-        this.cryptoLifecycleState, 'reset_pending', transactionId);
-    if (!this.persistCryptoLifecycleState(resetPending)) {
-      this.restoreCloudSelectionAfterFailedCryptoTransition(
-        selectionSnapshot);
-      return false;
-    }
-    this.cryptoLifecycleState = resetPending;
-    try {
-      const currentEpoch: number = this.readVncResetEpoch();
-      const nextEpoch: number = currentEpoch + 1;
-      this.store.beginTransaction();
-      this.clearEncryptedSecretsInActiveTransaction(currentEpoch, nextEpoch);
-      this.clearCryptoSecretsInActiveTransaction();
-      if (!rdbInsertSucceeded(this.store.insertSync(
-        'cryptoparams',
-        this.cryptoParamBucket(
-          VNC_RESET_EPOCH_KEY, nextEpoch.toString()),
-        relationalStore.ConflictResolution.ON_CONFLICT_REPLACE)) ||
-        !rdbInsertSucceeded(this.store.insertSync(
-          'cryptoparams',
-          this.cryptoParamBucket('crypto_status', 'disabled'),
-          relationalStore.ConflictResolution.ON_CONFLICT_REPLACE))) {
-        throw new Error('crypto reset marker write failed');
-      }
-      const committed: CryptoCommittedState = {
-        status: 'disabled',
-        configured: false,
-        kdfVersion: 0,
-        kdfIterations: 0,
-        keyVersion: 0,
-        verifierVersion: 0,
-        envelopeVersion: 0
-      };
-      const resetState: CryptoLifecycleDurableState =
-        cryptoLifecycleOperationCommitted(
-          resetPending, 'reset_committed', committed);
-      if (!this.persistCryptoLifecycleState(resetState)) {
-        throw new Error('crypto reset lifecycle commit failed');
-      }
-      this.commitTrackedTransaction();
-      this.cryptoLifecycleState = resetState;
-      this.lastKnownCryptoStatus = 'disabled';
-    } catch (err) {
-      try { this.rollbackTrackedTransaction(); } catch (_rollbackError) {}
-      this.abortCryptoLifecycle(
-        transactionId, lease, safeError(err));
-      hilog.error(0x0001, 'CloudSync',
-        '[resetCryptoV3] 全量回滚: ' + safeError(err));
-      this.restoreCloudSelectionAfterFailedCryptoTransition(
-        selectionSnapshot);
-      return false;
-    }
-    DataCrypto.getInstance().lock();
-    // Also acknowledge any legacy compatibility markers of these tables
-    // (best effort; the journal rows were already removed in the transaction).
-    this.discardMutationJournalForTables(
-      cryptoResetJournalTables(VNC_CLOUD_TABLE, VNC_LOCAL_TABLE));
-    this.notifyCryptoReset();
-    this.notifyDataSnapshotChanged();
-    this.pushCryptoTransitionTables(true);
-    return true;
+  /** Called wherever cryptoparams change outside a crypto operation: restore, cloud download. */
+  private reconcileCryptoLifecycleWithCommittedParams(): void {
+    this.cryptoLifecycle.reconcileCryptoLifecycleWithCommittedParams();
   }
 
+  /** A key verified against other parameters would seal new data unreadably. */
   /** 检测加密状态变更并执行对应的本地联动操作 (跨设备同步) */
   checkCryptoStatusChange(_allowRemoteReset: boolean = false): boolean {
-    const newStatus: string = this.getCryptoStatus();
-    if (newStatus === '' || newStatus === this.lastKnownCryptoStatus) {
-      return false;
-    }
-    hilog.info(0x0001, 'CloudSync',
-      "[checkCryptoStatusChange] " + this.lastKnownCryptoStatus + " → " + newStatus);
-    this.lastKnownCryptoStatus = newStatus;
-    if (this.currentLease !== null &&
-      this.cryptoLifecycleState !== null) {
-      const recovered: CryptoLifecycleDurableState =
-        recoverCryptoLifecycleDurableState(
-          this.cryptoLifecycleState,
-          this.currentLease,
-          this.committedCryptoState());
-      if (this.persistCryptoLifecycleState(recovered)) {
-        this.cryptoLifecycleState = recovered;
-      }
-    }
-    if (newStatus === 'reset' ||
-      newStatus === 'disabled' ||
-      newStatus === 'configuring') {
-      DataCrypto.getInstance().lock();
-      hilog.warn(0x0001, 'CloudSync',
-        '[checkCryptoStatusChange] 未验证的远端加密生命周期信令已隔离；本地数据保持不变');
-      return false;
-    }
-    return false;
+    return this.cryptoLifecycle.checkCryptoStatusChange();
   }
 
   // ==================== Raw CRUD (不解密, 供迁移使用) ====================
@@ -11783,7 +15312,7 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
   }
 
   loadAllHostsRaw(): RemoteHost[] {
-    return this.loadAllHostsInternal(false);
+    return this.remoteHostRepo.loadSnapshot(false).hosts;
   }
 
   loadAllRdpCredentialsRaw(): RdpCredential[] {
@@ -11795,11 +15324,11 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
   }
 
   loadAllSshKeysRaw(): SshKey[] {
-    return this.loadAllSshKeysInternal(false);
+    return this.keyVaultRepo.loadKeys(false).keys;
   }
 
   loadAllTotpEntriesRaw(): TotpEntry[] {
-    return this.loadAllTotpEntriesInternal(false);
+    return this.keyVaultRepo.loadTotpEntries(false).entries;
   }
 
   updateHostRaw(host: RemoteHost): boolean {
@@ -11839,8 +15368,54 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
 
   // ==================== RemoteHost CRUD ====================
 
+  /** Prove the primary SSH host is gone before replaying its local log cleanup. */
+  committedSshLogDeletions(lease: AccountSessionLease): SshLogDeletionReceipt[] {
+    return this.store !== null && this.isLeaseCurrent(lease) ? readSshLogDeletions(this.store, lease) : [];
+  }
+
+  acknowledgeSshLogDeletion(lease: AccountSessionLease, receipt: SshLogDeletionReceipt): boolean {
+    return this.store !== null && this.isLeaseCurrent(lease) && acknowledgeSshLogDeletion(this.store, lease, receipt);
+  }
+
+  remoteHostAbsentForDeletionCleanup(lease: AccountSessionLease, hostId: string): boolean {
+    const store: relationalStore.RdbStore | null = this.store;
+    if (store === null || !this.isLeaseCurrent(lease) || hostId.trim() === '') { return false; }
+    let rows: relationalStore.ResultSet | null = null;
+    try {
+      const cloud = new relationalStore.RdbPredicates('remotehosts');
+      cloud.equalTo('id', hostId);
+      this.addCurrentOwnerPredicate(cloud);
+      rows = store.querySync(cloud);
+      const rowCount: number = rows.rowCount;
+      if (rowCount < 0) { return false; }
+      if (rowCount > 0) {
+        const deletedIndex: number = rows.getColumnIndex(relationalStore.Field.DELETED_FLAG_FIELD);
+        let visited: number = 0;
+        while (rows.goToNextRow()) {
+          visited++;
+          if (!this.rowIsCloudDeleted(rows, deletedIndex)) { return false; }
+        }
+        if (visited !== rowCount) { return false; }
+      }
+      rows.close();
+      rows = null;
+      const local = new relationalStore.RdbPredicates('localextensions');
+      local.equalTo('id', this.localExtensionId(DYNAMIC_LAN_HOST_EXTENSION_TABLE, hostId));
+      rows = store.querySync(local, ['id']);
+      return rows.rowCount === 0 && this.isLeaseCurrent(lease);
+    } catch (_error) {
+      return false;
+    } finally {
+      if (rows !== null) { rows.close(); }
+    }
+  }
+
   loadAllHosts(): RemoteHost[] {
-    return this.loadAllHostsInternal(true);
+    return this.remoteHostRepo.loadSnapshot(true).hosts;
+  }
+
+  loadHostsSnapshot(): HostsSnapshotLoadResult {
+    return this.remoteHostRepo.loadSnapshot(true);
   }
 
   /**
@@ -11849,12 +15424,17 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
    * or any CloudDB push path.
    */
   loadAllDynamicLanHosts(): RemoteHost[] {
+    return this.loadDynamicLanHostsSnapshot().hosts;
+  }
+
+  loadDynamicLanHostsSnapshot(): HostsSnapshotLoadResult {
     const result: RemoteHost[] = [];
-    if (!this.store) { return result; }
+    if (!this.store) { return { ok: false, hosts: result }; }
+    let rows: relationalStore.ResultSet | null = null;
     try {
       const predicates = new relationalStore.RdbPredicates('localextensions');
       predicates.equalTo('tablename', DYNAMIC_LAN_HOST_EXTENSION_TABLE);
-      const rows: relationalStore.ResultSet = this.store.querySync(predicates);
+      rows = this.store.querySync(predicates);
       while (rows.goToNextRow()) {
         const recordId: string = rows.getString(rows.getColumnIndex('recordid'));
         const payload: string = rows.getString(rows.getColumnIndex('payload'));
@@ -11908,15 +15488,18 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
             '[CloudStore] invalid dynamic LAN host skipped: ' + safeError(rowError));
         }
       }
-      rows.close();
+      return { ok: true, hosts: result };
     } catch (err) {
       hilog.warn(0x0001, 'CloudSync',
         '[CloudStore] load dynamic LAN hosts failed: ' + safeError(err));
+      return { ok: false, hosts: [] };
+    } finally {
+      if (rows !== null) { rows.close(); }
     }
-    return result;
   }
 
   insertDynamicLanHost(host: RemoteHost): boolean {
+    if (isRustDeskTunnelHostId(host.id)) { return this.refuseRustDeskTunnelHost(host.id); }
     if (Object.keys(this.loadLocalExtension(DYNAMIC_LAN_HOST_EXTENSION_TABLE, host.id)).length > 0) {
       return this.setLastMutation(DataMutationResult.failure(
         host.id, 'invalid_data', '本机动态主机已存在'));
@@ -11924,12 +15507,12 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
     return this.saveDynamicLanHost(host, false);
   }
 
-  updateDynamicLanHost(host: RemoteHost): boolean {
+  updateDynamicLanHost(host: RemoteHost, explicitClearFields?: Set<string>): boolean {
     if (Object.keys(this.loadLocalExtension(DYNAMIC_LAN_HOST_EXTENSION_TABLE, host.id)).length === 0) {
       return this.setLastMutation(DataMutationResult.failure(
         host.id, 'not_found', '未找到本机动态主机'));
     }
-    return this.saveDynamicLanHost(host, true);
+    return this.saveDynamicLanHost(host, true, explicitClearFields);
   }
 
   /**
@@ -11996,7 +15579,7 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
     }
   }
 
-  deleteDynamicLanHost(id: string): boolean {
+  deleteDynamicLanHost(id: string, sshDeletedAt: number = 0): boolean {
     if (!this.store) {
       return this.setLastMutation(DataMutationResult.failure(
         id, 'not_ready', '本地数据库未就绪'));
@@ -12008,9 +15591,12 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
     if (!this.sensitiveWriteAllowed(id)) { return false; }
     try {
       this.store.beginTransaction();
-      if (!this.deleteLocalExtension(DYNAMIC_LAN_HOST_EXTENSION_TABLE, id) ||
+      if (!this.deleteLocalExtension(DYNAMIC_LAN_HOST_EXTENSION_TABLE, id, sshDeletedAt !== 0) ||
         !this.clearRdpRestrictedAdminHash(id)) {
         throw new Error('dynamic LAN host extension delete failed');
+      }
+      if (sshDeletedAt !== 0 && !writeSshLogDeletion(this.store, this.currentLease, id, sshDeletedAt)) {
+        throw new Error('SSH log deletion receipt failed');
       }
       this.commitTrackedTransaction();
       return this.setLastMutation(DataMutationResult.success(id));
@@ -12024,7 +15610,8 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
   }
 
   /** Atomically retract a portable SSH row and replace it with one local-only row. */
-  moveSshHostToDeviceLocal(host: RemoteHost): boolean {
+  moveSshHostToDeviceLocal(host: RemoteHost, explicitClearFields?: Set<string>): boolean {
+    if (isRustDeskTunnelHostId(host.id)) { return this.refuseRustDeskTunnelHost(host.id); }
     if (!this.store) {
       return this.setLastMutation(DataMutationResult.failure(
         host.id, 'not_ready', '本地数据库未就绪'));
@@ -12045,7 +15632,7 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
     let code: 'local_write_failed' | 'not_found' |
       'extension_write_failed' | 'journal_write_failed' = 'local_write_failed';
     try {
-      const values: Record<string, string> = this.deviceLocalHostValues(host);
+      const values: Record<string, string> = this.deviceLocalHostValues(host, explicitClearFields);
       this.store.beginTransaction();
       if (!this.saveLocalExtension(
         DYNAMIC_LAN_HOST_EXTENSION_TABLE, host.id, values)) {
@@ -12079,7 +15666,8 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
   }
 
   /** Atomically replace one scoped device-local SSH row with a portable row. */
-  moveSshHostToCloud(host: RemoteHost): boolean {
+  moveSshHostToCloud(host: RemoteHost, explicitClearFields?: Set<string>): boolean {
+    if (isRustDeskTunnelHostId(host.id)) { return this.refuseRustDeskTunnelHost(host.id); }
     if (!this.store) {
       return this.setLastMutation(DataMutationResult.failure(
         host.id, 'not_ready', '本地数据库未就绪'));
@@ -12109,12 +15697,12 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
       'journal_write_failed' = 'local_write_failed';
     try {
       this.store.beginTransaction();
-      const bucket: relationalStore.ValuesBucket = this.hostToBucket(host);
+      const bucket: relationalStore.ValuesBucket = this.hostToBucket(host, null, explicitClearFields);
       bucket['updatedat'] = Date.now();
       if (!rdbInsertSucceeded(this.store.insertSync('remotehosts', bucket))) {
         throw new Error('portable SSH destination insert failed');
       }
-      if (!this.saveHostExtension(host) || !this.deleteLocalExtension(
+      if (!this.saveHostExtension(host, explicitClearFields) || !this.deleteLocalExtension(
         DYNAMIC_LAN_HOST_EXTENSION_TABLE, host.id)) {
         code = 'extension_write_failed';
         throw new Error('device-local SSH extension transition failed');
@@ -12146,7 +15734,10 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
     return json;
   }
 
-  private deviceLocalHostValues(host: RemoteHost): Record<string, string> {
+  private deviceLocalHostValues(
+    host: RemoteHost,
+    explicitClearFields?: Set<string>
+  ): Record<string, string> {
     const crypto: DataCrypto = DataCrypto.getInstance();
     const values: Record<string, string> = {};
     values['schemaversion'] = '1';
@@ -12155,24 +15746,37 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
     if (hasExplicitRustDeskPhoneChoice(host)) {
       values['localrustdeskphonechoice'] = '1';
     }
+    const allowClearPassword: boolean =
+      explicitClearFields?.has('password') === true ||
+      explicitClearFields?.has('passward') === true ||
+      !remoteHostPersistentPasswordAllowed(host);
     values['password'] = this.encryptIfReady(
       crypto, DYNAMIC_LAN_HOST_AAD_TABLE, host.id, 'password',
-      remoteHostPersistentPasswordAllowed(host) ? host.password : '');
+      remoteHostPersistentPasswordAllowed(host) ? host.password : '',
+      allowClearPassword);
     values['sshkeydata'] = this.encryptIfReady(
-      crypto, DYNAMIC_LAN_HOST_AAD_TABLE, host.id, 'sshkeydata', host.sshKeyData);
+      crypto, DYNAMIC_LAN_HOST_AAD_TABLE, host.id, 'sshkeydata', host.sshKeyData,
+      explicitClearFields?.has('sshkeydata') === true);
     values['sshkeypassphrase'] = this.encryptIfReady(
       crypto, DYNAMIC_LAN_HOST_AAD_TABLE, host.id,
-      'sshkeypassphrase', host.sshKeyPassphrase);
+      'sshkeypassphrase', host.sshKeyPassphrase,
+      explicitClearFields?.has('sshkeypassphrase') === true);
     values['sshproxypassword'] = this.encryptIfReady(
       crypto, DYNAMIC_LAN_HOST_AAD_TABLE, host.id,
-      'sshproxypassword', host.sshProxyPassword);
+      'sshproxypassword', host.sshProxyPassword,
+      explicitClearFields?.has('sshproxypassword') === true);
     values['sshproxykeypassphrase'] = this.encryptIfReady(
       crypto, DYNAMIC_LAN_HOST_AAD_TABLE, host.id,
-      'sshproxykeypassphrase', host.sshProxyKeyPassphrase);
+      'sshproxykeypassphrase', host.sshProxyKeyPassphrase,
+      explicitClearFields?.has('sshproxykeypassphrase') === true);
     return values;
   }
 
-  private saveDynamicLanHost(host: RemoteHost, _updating: boolean): boolean {
+  private saveDynamicLanHost(
+    host: RemoteHost,
+    _updating: boolean,
+    explicitClearFields?: Set<string>
+  ): boolean {
     if (!this.store) {
       return this.setLastMutation(DataMutationResult.failure(
         host.id, 'not_ready', '本地数据库未就绪'));
@@ -12191,7 +15795,7 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
     host.userId = this.currentOwnerScopeId();
     if (!this.sensitiveWriteAllowed(host.id)) { return false; }
     try {
-      const values: Record<string, string> = this.deviceLocalHostValues(host);
+      const values: Record<string, string> = this.deviceLocalHostValues(host, explicitClearFields);
       this.store.beginTransaction();
       if (!this.saveLocalExtension(DYNAMIC_LAN_HOST_EXTENSION_TABLE, host.id, values) ||
         ((host.protocol !== 'rdp' || normalizeRdpAuthMode(host.rdpAuthMode) !== 'restricted_admin' ||
@@ -12211,6 +15815,7 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
   }
 
   insertHost(host: RemoteHost): boolean {
+    if (isRustDeskTunnelHostId(host.id)) { return this.refuseRustDeskTunnelHost(host.id); }
     if (!this.store) { return this.setLastMutation(DataMutationResult.failure(host.id, 'not_ready', '本地数据库未就绪')); }
     if (!this.localMutationAllowed()) {
       return this.setLastMutation(DataMutationResult.failure(host.id, 'restore_in_progress', '恢复进行中，暂不能保存'));
@@ -12230,24 +15835,32 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
     let code = 'local_write_failed';
     try {
       this.store.beginTransaction();
-      const vb = this.hostToBucket(host);
-      vb['createdat'] = Date.now();
-      vb['updatedat'] = Date.now();
-      if (!rdbInsertSucceeded(this.store.insertSync('remotehosts', vb))) { code = 'local_write_failed'; throw new Error('host insert failed'); }
-      if (!this.saveHostExtension(host)) { code = 'extension_write_failed'; throw new Error('host extension insert failed'); }
-      if (!this.recordLocalMutation('remotehosts', host.id, 'add')) { code = 'journal_write_failed'; throw new Error('host journal insert failed'); }
+      const failure = this.writeNewHostRows(this.store, host);
+      if (failure !== '') { code = failure; throw new Error('host insert failed'); }
       this.commitTrackedTransaction();
       hilog.info(0x0001, 'CloudSync', "insertHost: " + host.label + " (" + host.id + ")");
       return this.setLastMutation(DataMutationResult.success(host.id));
     } catch (err) {
       try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
-      hilog.error(0x0001, 'CloudSync', '[CloudStore] insertHost 失败: ' + JSON.stringify(err));
+      hilog.error(0x0001, 'CloudSync', '[CloudStore] insertHost 未完成 code=' + code);
       return this.setLastMutation(DataMutationResult.failure(host.id, code as 'local_write_failed' |
         'extension_write_failed' | 'journal_write_failed', '主机保存未完成'));
     }
   }
 
-  updateHost(host: RemoteHost): boolean {
+  private writeNewHostRows(store: relationalStore.RdbStore, host: RemoteHost):
+    '' | 'local_write_failed' | 'extension_write_failed' | 'journal_write_failed' {
+    const bucket = this.hostToBucket(host);
+    bucket['createdat'] = Date.now();
+    bucket['updatedat'] = Date.now();
+    if (!rdbInsertSucceeded(store.insertSync('remotehosts', bucket))) { return 'local_write_failed'; }
+    if (!this.saveHostExtension(host)) { return 'extension_write_failed'; }
+    if (!this.recordLocalMutation('remotehosts', host.id, 'add')) { return 'journal_write_failed'; }
+    return '';
+  }
+
+  updateHost(host: RemoteHost, explicitClearFields?: Set<string>): boolean {
+    if (isRustDeskTunnelHostId(host.id)) { return this.refuseRustDeskTunnelHost(host.id); }
     if (!this.store) { return this.setLastMutation(DataMutationResult.failure(host.id, 'not_ready', '本地数据库未就绪')); }
     if (!this.localMutationAllowed()) {
       return this.setLastMutation(DataMutationResult.failure(host.id, 'restore_in_progress', '恢复进行中，暂不能保存'));
@@ -12269,20 +15882,25 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
       this.store.beginTransaction();
       const legacyPersonalization: RemoteHostLegacyPersonalization | null =
         this.loadRemoteHostLegacyPersonalization(host.id);
-      const vb = this.hostToBucket(host, legacyPersonalization);
+      const vb = this.hostToBucket(host, legacyPersonalization, explicitClearFields);
+      // D1 P2-A: Always clear legacy physical remotehosts.sshkeypassphrase when saving or
+      // explicitly clearing passphrase so an older 3: column value cannot resurrect on reload.
+      if (explicitClearFields?.has('sshkeypassphrase') === true || host.sshKeyPassphrase !== '') {
+        vb['sshkeypassphrase'] = '';
+      }
       vb['updatedat'] = Date.now();
       const predicates = new relationalStore.RdbPredicates('remotehosts');
       predicates.equalTo('id', host.id);
       this.addCurrentOwnerPredicate(predicates);
       if (!rdbSingleRowAffected(this.store.updateSync(vb, predicates))) { code = 'not_found'; throw new Error('host update failed'); }
-      if (!this.saveHostExtension(host)) { code = 'extension_write_failed'; throw new Error('host extension update failed'); }
+      if (!this.saveHostExtension(host, explicitClearFields)) { code = 'extension_write_failed'; throw new Error('host extension update failed'); }
       if (!this.recordLocalMutation('remotehosts', host.id, 'update')) { code = 'journal_write_failed'; throw new Error('host journal update failed'); }
       this.commitTrackedTransaction();
       hilog.info(0x0001, 'CloudSync', "updateHost: " + host.label + " (" + host.id + ")");
       return this.setLastMutation(DataMutationResult.success(host.id));
     } catch (err) {
       try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
-      hilog.error(0x0001, 'CloudSync', '[CloudStore] updateHost 失败: ' + JSON.stringify(err));
+      hilog.error(0x0001, 'CloudSync', '[CloudStore] updateHost 未完成 code=' + code);
       return this.setLastMutation(DataMutationResult.failure(host.id, code as 'local_write_failed' |
         'not_found' | 'extension_write_failed' | 'journal_write_failed', '主机更新未完成'));
     }
@@ -12290,6 +15908,7 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
 
   /** Persist only per-device host state; never journal or push a cloud row. */
   updateHostLocalPersonalization(host: RemoteHost): boolean {
+    if (isRustDeskTunnelHostId(host.id)) { return this.refuseRustDeskTunnelHost(host.id); }
     if (!this.store) {
       return this.setLastMutation(DataMutationResult.failure(
         host.id, 'not_ready', '本地数据库未就绪'));
@@ -12318,7 +15937,7 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
     }
   }
 
-  deleteHost(id: string): boolean {
+  deleteHost(id: string, sshDeletedAt: number = 0): boolean {
     if (!this.store) { return this.setLastMutation(DataMutationResult.failure(id, 'not_ready', '本地数据库未就绪')); }
     if (!this.localMutationAllowed()) {
       return this.setLastMutation(DataMutationResult.failure(id, 'restore_in_progress', '恢复进行中，暂不能删除'));
@@ -12335,12 +15954,15 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
         code = 'extension_write_failed'; throw new Error('host extension delete failed');
       }
       if (!this.recordLocalMutation('remotehosts', id, 'delete')) { code = 'journal_write_failed'; throw new Error('host journal delete failed'); }
+      if (sshDeletedAt !== 0 && !writeSshLogDeletion(this.store, this.currentLease, id, sshDeletedAt)) {
+        throw new Error('SSH log deletion receipt failed');
+      }
       this.commitTrackedTransaction();
       hilog.info(0x0001, 'CloudSync', "deleteHost: " + id);
       return this.setLastMutation(DataMutationResult.success(id));
     } catch (err) {
       try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
-      hilog.error(0x0001, 'CloudSync', '[CloudStore] deleteHost 失败: ' + JSON.stringify(err));
+      hilog.error(0x0001, 'CloudSync', '[CloudStore] deleteHost 未完成 code=' + code);
       return this.setLastMutation(DataMutationResult.failure(id, code as 'local_write_failed' |
         'not_found' | 'extension_write_failed' | 'journal_write_failed', '主机删除未完成'));
     }
@@ -12349,25 +15971,38 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
   // ==================== RDP Credential CRUD ====================
 
   loadAllRdpCredentials(): RdpCredential[] {
-    return this.loadAllRdpCredentialsInternal(true);
+    return this.loadAllRdpCredentialsSnapshotInternal(true).credentials;
+  }
+
+  loadRdpCredentialsSnapshot(): RdpCredentialsSnapshotLoadResult {
+    return this.loadAllRdpCredentialsSnapshotInternal(true);
   }
 
   private loadAllRdpCredentialsInternal(decrypt: boolean): RdpCredential[] {
+    return this.loadAllRdpCredentialsSnapshotInternal(decrypt).credentials;
+  }
+
+  private loadAllRdpCredentialsSnapshotInternal(decrypt: boolean): RdpCredentialsSnapshotLoadResult {
     const result: RdpCredential[] = [];
-    if (!this.store) { return result; }
+    if (!this.store) { return { ok: false, credentials: result }; }
+    let rs: relationalStore.ResultSet | null = null;
     try {
       const predicates = new relationalStore.RdbPredicates('rdpcredentials');
       predicates.equalTo('userid', this.currentScopeToken.ownerScopeId);
-      const rs = this.store.querySync(predicates);
+      rs = this.store.querySync(predicates);
+      const dfIdx: number = rs.getColumnIndex(relationalStore.Field.DELETED_FLAG_FIELD);
       while (rs.goToNextRow()) {
+        if (this.rowIsCloudDeleted(rs, dfIdx)) { continue; }
         const credential: RdpCredential = decrypt ? this.rowToRdpCredential(rs) : this.rowToRdpCredentialRaw(rs);
         result.push(credential);
       }
-      rs.close();
+      return { ok: true, credentials: result };
     } catch (err) {
       hilog.error(0x0001, 'CloudSync', '[CloudStore] loadAllRdpCredentials 失败: ' + JSON.stringify(err));
+      return { ok: false, credentials: [] };
+    } finally {
+      if (rs !== null) { rs.close(); }
     }
-    return result;
   }
 
   insertRdpCredential(credential: RdpCredential): boolean {
@@ -12406,7 +16041,7 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
     }
   }
 
-  updateRdpCredential(credential: RdpCredential): boolean {
+  updateRdpCredential(credential: RdpCredential, allowExplicitClearPassword: boolean = false): boolean {
     if (!this.store) { return this.setLastMutation(DataMutationResult.failure(credential.id, 'not_ready', '本地数据库未就绪')); }
     if (!this.localMutationAllowed()) {
       return this.setLastMutation(DataMutationResult.failure(credential.id, 'restore_in_progress', '恢复进行中，暂不能保存'));
@@ -12420,7 +16055,7 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
     let code = 'local_write_failed';
     try {
       this.store.beginTransaction();
-      const vb = this.rdpCredentialToBucket(credential);
+      const vb = this.rdpCredentialToBucket(credential, allowExplicitClearPassword);
       vb['updatedat'] = Date.now();
       const predicates = new relationalStore.RdbPredicates('rdpcredentials');
       predicates.equalTo('id', credential.id);
@@ -12550,12 +16185,22 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
     predicates.equalTo(
       'id', this.cryptoParamId('rustdesk_relays'));
     predicates.equalTo('key', 'rustdesk_relays');
+    let found: boolean = false;
+    let raw: string = '';
     const rows: relationalStore.ResultSet =
       this.store.querySync(predicates);
-    const found: boolean = rows.goToFirstRow();
-    const raw: string = found
-      ? rows.getString(rows.getColumnIndex('value')) : '';
-    rows.close();
+    try {
+      const dfIdx: number = rows.getColumnIndex(relationalStore.Field.DELETED_FLAG_FIELD);
+      const valIdx: number = rows.getColumnIndex('value');
+      while (rows.goToNextRow()) {
+        if (this.rowIsCloudDeleted(rows, dfIdx)) { continue; }
+        found = true;
+        raw = valIdx >= 0 ? rows.getString(valIdx) : '';
+        break;
+      }
+    } finally {
+      rows.close();
+    }
     // Do not mark an absent source as complete. A new device can receive the
     // legacy row only after its first cloud-first cryptoparams transfer.
     if (!found) { return 0; }
@@ -12565,22 +16210,33 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
       this.quarantineLegacyRelayJson(raw);
       return -1;
     }
+    const existingIds: Set<string> = new Set<string>();
+    const existingPredicates =
+      new relationalStore.RdbPredicates('rustdeskrelays');
+    this.addCurrentOwnerPredicate(existingPredicates);
+    const existing: relationalStore.ResultSet =
+      this.store.querySync(existingPredicates);
+    try {
+      const dfIdx: number = existing.getColumnIndex(relationalStore.Field.DELETED_FLAG_FIELD);
+      const idIdx: number = existing.getColumnIndex('id');
+      while (existing.goToNextRow()) {
+        if (this.rowIsCloudDeleted(existing, dfIdx)) { continue; }
+        const id: string = idIdx >= 0 ? existing.getString(idIdx) : '';
+        if (id !== '') { existingIds.add(id); }
+      }
+    } finally {
+      existing.close();
+    }
     let migrated: number = 0;
+    let transactionStarted: boolean = false;
     try {
       this.store.beginTransaction();
+      transactionStarted = true;
       for (let i = 0; i < legacyRows.length; i++) {
         const legacy: RustDeskRelayConfig =
           RustDeskRelayConfig.fromJSON(legacyRows[i]);
         legacy.userId = this.currentOwnerScopeId();
-        const existingPredicates =
-          new relationalStore.RdbPredicates('rustdeskrelays');
-        existingPredicates.equalTo('id', legacy.id);
-        this.addCurrentOwnerPredicate(existingPredicates);
-        const existing: relationalStore.ResultSet =
-          this.store.querySync(existingPredicates);
-        const exists: boolean = existing.goToFirstRow();
-        existing.close();
-        if (exists) { continue; }
+        if (existingIds.has(legacy.id)) { continue; }
         const bucket: relationalStore.ValuesBucket =
           this.relayToBucketRaw(legacy);
         bucket['createdat'] =
@@ -12591,6 +16247,7 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
           this.store.insertSync('rustdeskrelays', bucket))) {
           throw new Error('legacy relay insert failed');
         }
+        existingIds.add(legacy.id);
         migrated++;
       }
       if (migrated > 0 &&
@@ -12604,11 +16261,18 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
       }
       this.commitTrackedTransaction();
       return migrated;
-    } catch (err) {
-      try { this.rollbackTrackedTransaction(); } catch (_rollbackError) {}
-      this.quarantineLegacyRelayJson(raw);
-      hilog.error(0x0001, 'CloudSync',
-        '[migrateLegacyRelayJson] 已回滚并隔离: ' + safeError(err));
+    } catch (_error) {
+      if (transactionStarted) {
+        try {
+          this.rollbackTrackedTransaction();
+        } catch (_rollbackError) {
+          this.suspendCloudAfterStorageFailure('E_LEGACY_RELAY_MIGRATION_ROLLBACK_FAILED');
+          return -1;
+        }
+      }
+      // The parsed source is valid. A transient storage failure should leave
+      // it eligible for the same migration, with no malformed-data marker.
+      hilog.warn(0x0001, 'CloudSync', 'E_LEGACY_RELAY_MIGRATION_DEFERRED');
       return -1;
     }
   }
@@ -12658,9 +16322,13 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
     if (json === '') { return accounts; }
     try {
       const crypto = DataCrypto.getInstance();
-      const parsed: RustDeskAccountJSON[] = JSON.parse(json) as RustDeskAccountJSON[];
+      const parsed: Array<RustDeskAccountJSON | null> = JSON.parse(json) as Array<RustDeskAccountJSON | null>;
+      if (!Array.isArray(parsed)) { return accounts; }
       for (let i = 0; i < parsed.length; i++) {
-        const account: RustDeskAccount = RustDeskAccount.fromJSON(parsed[i]);
+        const item: RustDeskAccountJSON | null = parsed[i];
+        if (item === null || typeof item !== 'object' || Array.isArray(item)) { continue; }
+        const account: RustDeskAccount = RustDeskAccount.fromJSON(item);
+        if (typeof account.password !== 'string') { account.password = ''; }
         if (account.password !== '') {
           account.password = this.decryptIfReady(
             crypto, 'rustdeskrelays', relayId,
@@ -12688,7 +16356,10 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
     return accounts;
   }
 
-  private relayToBucket(relay: RustDeskRelayConfig): relationalStore.ValuesBucket {
+  private relayToBucket(
+    relay: RustDeskRelayConfig,
+    explicitClearFields?: Set<string>
+  ): relationalStore.ValuesBucket {
     const crypto = DataCrypto.getInstance();
     const vb: relationalStore.ValuesBucket = {} as relationalStore.ValuesBucket;
     vb['id'] = relay.id;
@@ -12700,10 +16371,12 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
     vb['apiserver'] = relay.apiServer;
     vb['apiusername'] = relay.apiUsername;
     vb['apipassword'] = this.encryptIfReady(
-      crypto, 'rustdeskrelays', relay.id, 'apipassword', relay.apiPassword);
+      crypto, 'rustdeskrelays', relay.id, 'apipassword', relay.apiPassword,
+      explicitClearFields?.has('apipassword') === true);
     vb['key'] = this.encryptIfReady(
       crypto, 'rustdeskrelays', relay.id, 'key',
-      rustDeskRelayKeyForStorage(relay.key, relay.keyMode));
+      rustDeskRelayKeyForStorage(relay.key, relay.keyMode),
+      explicitClearFields?.has('key') === true);
     vb['healthstatus'] = relay.healthStatus;
     vb['healthlatency'] = relay.healthLatency;
     vb['healthcheckedat'] = relay.healthCheckedAt;
@@ -12913,6 +16586,10 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
     return this.loadAllRelaysLocal();
   }
 
+  loadRelaysSnapshot(): RelaysSnapshotLoadResult {
+    return this.loadAllRelaysLocalSnapshotInternal(true);
+  }
+
   private relayFromCurrentRow(
     rows: relationalStore.ResultSet,
     decrypt: boolean
@@ -12990,8 +16667,12 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
       predicates.equalTo('id', normalized);
       this.addCurrentOwnerPredicate(predicates);
       rows = this.store.querySync(predicates);
-      if (!rows.goToFirstRow()) { return null; }
-      return this.relayFromCurrentRow(rows, true);
+      const dfIdx: number = rows.getColumnIndex(relationalStore.Field.DELETED_FLAG_FIELD);
+      while (rows.goToNextRow()) {
+        if (this.rowIsCloudDeleted(rows, dfIdx)) { continue; }
+        return this.relayFromCurrentRow(rows, true);
+      }
+      return null;
     } catch (err) {
       hilog.error(0x0001, 'RustDeskSave',
         'stable-id readback failed relay=' +
@@ -13024,9 +16705,13 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
       const predicates = new relationalStore.RdbPredicates('rustdeskrelays');
       predicates.equalTo('id', relay.id);
       this.addCurrentOwnerPredicate(predicates);
+      let exists: boolean = false;
       const rs = this.store.querySync(predicates);
-      const exists: boolean = rs.rowCount > 0;
-      rs.close();
+      try {
+        exists = rs.rowCount > 0;
+      } finally {
+        rs.close();
+      }
       if (exists) {
         return rdbSingleRowAffected(this.store.updateSync(vb, predicates));
       } else {
@@ -13053,27 +16738,34 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
   }
 
   loadAllRelaysLocal(): RustDeskRelayConfig[] {
-    return this.loadAllRelaysLocalInternal(true);
+    return this.loadAllRelaysLocalSnapshotInternal(true).relays;
   }
 
   private loadAllRelaysLocalInternal(decrypt: boolean): RustDeskRelayConfig[] {
+    return this.loadAllRelaysLocalSnapshotInternal(decrypt).relays;
+  }
+
+  private loadAllRelaysLocalSnapshotInternal(decrypt: boolean): RelaysSnapshotLoadResult {
     const result: RustDeskRelayConfig[] = [];
-    if (!this.store) { return result; }
+    if (!this.store) { return { ok: false, relays: result }; }
     let rows: relationalStore.ResultSet | null = null;
     try {
       const predicates = new relationalStore.RdbPredicates('rustdeskrelays');
       this.addCurrentOwnerPredicate(predicates);
       rows = this.store.querySync(predicates);
+      const dfIdx: number = rows.getColumnIndex(relationalStore.Field.DELETED_FLAG_FIELD);
       while (rows.goToNextRow()) {
+        if (this.rowIsCloudDeleted(rows, dfIdx)) { continue; }
         result.push(
           this.relayFromCurrentRow(rows, decrypt));
       }
+      return { ok: true, relays: result };
     } catch (err) {
       hilog.error(0x0001, 'CloudSync', '[CloudStore] loadAllRelays 失败: ' + JSON.stringify(err));
+      return { ok: false, relays: [] };
     } finally {
       if (rows !== null) { rows.close(); }
     }
-    return result;
   }
 
   /** @deprecated Compatibility entry point; still uses the sole coordinator. */
@@ -13092,7 +16784,14 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
       predicates.equalTo('id', id);
       this.addCurrentOwnerPredicate(predicates);
       rows = this.store.querySync(predicates);
-      if (!rows.goToNextRow()) { rows.close(); return null; }
+      const dfIdx: number = rows.getColumnIndex(relationalStore.Field.DELETED_FLAG_FIELD);
+      let foundRow: boolean = false;
+      while (rows.goToNextRow()) {
+        if (this.rowIsCloudDeleted(rows, dfIdx)) { continue; }
+        foundRow = true;
+        break;
+      }
+      if (!foundRow) { return null; }
       const displayIndex: number = rows.getColumnIndex('displayconfig');
       const rawDisplay: string = displayIndex >= 0 ? rows.getString(displayIndex) : '{}';
       const displayPayload: RemoteHostDisplayPayload = decodeRemoteHostDisplayPayload(rawDisplay);
@@ -13116,13 +16815,13 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
         rustdeskProLastSeenAt: proLastSeenIndex >= 0 ? rows.getLong(proLastSeenIndex) : 0,
         rustdeskProSyncError: proSyncErrorIndex >= 0 ? rows.getString(proSyncErrorIndex) : ''
       };
-      rows.close();
       return result;
     } catch (err) {
-      if (rows !== null) { try { rows.close(); } catch (_ignored) {} }
       hilog.warn(0x0001, 'CloudSync',
         '[CloudStore] read legacy host personalization failed: ' + safeError(err));
       return null;
+    } finally {
+      if (rows !== null) { try { rows.close(); } catch (_ignored) {} }
     }
   }
 
@@ -13150,7 +16849,8 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
 
   private hostToBucket(
     h: RemoteHost,
-    legacyPersonalization: RemoteHostLegacyPersonalization | null = null
+    legacyPersonalization: RemoteHostLegacyPersonalization | null = null,
+    explicitClearFields?: Set<string>
   ): relationalStore.ValuesBucket {
     h.normalizeRdpAuthentication();
     const crypto = DataCrypto.getInstance();
@@ -13164,15 +16864,21 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
     vb['username'] = h.username;
     // `passward` is the immutable existing cloud contract. `password` is a
     // retired local shadow and must never be populated again.
+    const allowClearPassward: boolean =
+      explicitClearFields?.has('passward') === true ||
+      explicitClearFields?.has('password') === true ||
+      !remoteHostPersistentPasswordAllowed(h);
     vb['passward'] = this.encryptIfReady(
-      crypto, 'remotehosts', h.id, 'passward', h.password);
+      crypto, 'remotehosts', h.id, 'passward', h.password, allowClearPassward);
     vb['customhostname'] = h.customHostname;
     vb['sshusekey'] = h.sshUseKey ? 1 : 0;
     vb['sshkeypath'] = h.sshKeyPath;
     vb['sshkeydata'] = this.encryptIfReady(
-      crypto, 'remotehosts', h.id, 'sshkeydata', h.sshKeyData);
+      crypto, 'remotehosts', h.id, 'sshkeydata', h.sshKeyData,
+      explicitClearFields?.has('sshkeydata') === true);
     vb['sshkeypassphrase'] = this.encryptIfReady(
-      crypto, 'remotehosts', h.id, 'sshkeypassphrase', h.sshKeyPassphrase);
+      crypto, 'remotehosts', h.id, 'sshkeypassphrase', h.sshKeyPassphrase,
+      explicitClearFields?.has('sshkeypassphrase') === true);
     vb['sshkeyid'] = h.sshKeyId;
     const clearedTrust: relationalStore.ValuesBucket =
       this.clearedRemoteHostDeviceTrustBucket();
@@ -13221,20 +16927,12 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
     vb['rustdeskdirectport'] = h.rustdeskDirectPort;
     vb['rdpcredentialid'] = h.rdpCredentialId;
     vb['sourcetype'] = h.sourceType;
-    vb['rustdeskproaccountid'] = h.rustdeskProAccountId;
-    vb['rustdeskpropeerid'] = h.rustdeskProPeerId;
-    vb['rustdeskproplatform'] = h.rustdeskProPlatform;
-    vb['rustdeskpromanaged'] = h.rustdeskProManaged ? 1 : 0;
-    vb['rustdeskprolastseenat'] = legacyPersonalization === null ? h.rustdeskProLastSeenAt :
-      legacyPersonalization.rustdeskProLastSeenAt;
-    vb['rustdeskprosyncerror'] = legacyPersonalization === null ? h.rustdeskProSyncError :
-      legacyPersonalization.rustdeskProSyncError;
     vb['syncversion'] = h.syncVersion;
     vb['createdat'] = h.createdAt;
     return this.cloudBucket('remotehosts', vb);
   }
 
-  private rowToHost(rs: relationalStore.ResultSet): RemoteHost {
+  private rowToHost(rs: relationalStore.ResultSet, scope: ScopedRdbRead): RemoteHost {
     const crypto = DataCrypto.getInstance();
     // 安全读取: 列不存在时返回空字符串, 不抛异常
     const getStr = (col: string): string => {
@@ -13259,18 +16957,18 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
     const storedPassword: string = getStr('passward') || getStr('password');
     h.passwordConfigured = !connectTimeRdp && storedPassword.length > 0;
     h.password = connectTimeRdp ? '' : this.decryptIfReady(
-      crypto, 'remotehosts', h.id, 'passward', storedPassword);
+      crypto, 'remotehosts', h.id, 'passward', storedPassword, '', scope);
     h.customHostname = getStr('customhostname');
     h.sshUseKey = rs.getLong(rs.getColumnIndex('sshusekey')) !== 0;
     h.sshKeyPath = getStr('sshkeypath');
     const storedSshKeyData: string = getStr('sshkeydata');
     h.sshKeyDataConfigured = storedSshKeyData.length > 0;
     h.sshKeyData = this.decryptIfReady(
-      crypto, 'remotehosts', h.id, 'sshkeydata', storedSshKeyData);
+      crypto, 'remotehosts', h.id, 'sshkeydata', storedSshKeyData, '', scope);
     const storedSshKeyPassphrase: string = getStr('sshkeypassphrase');
     h.sshKeyPassphraseConfigured = storedSshKeyPassphrase.length > 0;
     h.sshKeyPassphrase = this.decryptIfReady(
-      crypto, 'remotehosts', h.id, 'sshkeypassphrase', storedSshKeyPassphrase);
+      crypto, 'remotehosts', h.id, 'sshkeypassphrase', storedSshKeyPassphrase, '', scope);
     h.sshKeyId = getStr('sshkeyid');
     h.sshHostKeyAlgorithm = getStr('sshhostkeyalgorithm');
     h.sshHostKeyFingerprintSha256 = getStr('sshhostkeyfingerprintsha256');
@@ -13327,7 +17025,10 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
         h.displayConfig = DisplayConfig.fromJSON(
           JSON.parse(displayPayload.displayConfigJson) as DisplayConfigJSON);
       }
-      catch (_err) { /* keep default */ }
+      catch (_displayError) {
+        // Display metadata may recover from defaults independently of secrets.
+        hilog.warn(0x0001, 'CloudSync', 'E_HOST_DISPLAY_METADATA_INVALID');
+      }
     }
     h.locked = rs.getLong(rs.getColumnIndex('locked')) !== 0;
     h.lockType = rs.getLong(rs.getColumnIndex('locktype'));
@@ -13373,7 +17074,10 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
     return h;
   }
 
-  private rdpCredentialToBucket(credential: RdpCredential): relationalStore.ValuesBucket {
+  private rdpCredentialToBucket(
+    credential: RdpCredential,
+    allowExplicitClearPassword: boolean = false
+  ): relationalStore.ValuesBucket {
     const crypto = DataCrypto.getInstance();
     const vb: relationalStore.ValuesBucket = {};
     vb['id'] = credential.id;
@@ -13382,19 +17086,24 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
     vb['username'] = credential.username;
     vb['password'] = this.encryptIfReady(
       crypto, 'rdpcredentials', credential.id, 'password',
-      credential.password);
+      credential.password, allowExplicitClearPassword);
     vb['createdat'] = credential.createdAt;
     return this.cloudBucket('rdpcredentials', vb);
   }
 
-  private relayToCloudJson(relay: RustDeskRelayConfig): RustDeskRelayCloudJSON {
+  private relayToCloudJson(
+    relay: RustDeskRelayConfig,
+    explicitClearFields?: Set<string>
+  ): RustDeskRelayCloudJSON {
     const crypto = DataCrypto.getInstance();
     const json: RustDeskRelayCloudJSON = relay.toCloudJSON();
     json.apiPassword = this.encryptIfReady(
-      crypto, 'rustdeskrelays', json.id, 'apipassword', json.apiPassword);
+      crypto, 'rustdeskrelays', json.id, 'apipassword', json.apiPassword,
+      explicitClearFields?.has('apipassword') === true);
     json.key = this.encryptIfReady(
       crypto, 'rustdeskrelays', json.id, 'key',
-      rustDeskRelayKeyForStorage(json.key, relay.keyMode));
+      rustDeskRelayKeyForStorage(json.key, relay.keyMode),
+      explicitClearFields?.has('key') === true);
     for (let i = 0; i < json.accounts.length; i++) {
       json.accounts[i].password = this.encryptIfReady(
         crypto, 'rustdeskrelays', json.id,
@@ -13451,8 +17160,17 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
   }
 
   private encryptIfReady(crypto: DataCrypto, table: string,
-    recordId: string, fieldName: string, value: string): string {
-    if (value === '') { return value; }
+    recordId: string, fieldName: string, value: string, allowExplicitClear: boolean = false): string {
+    if (value === '') {
+      const key: string = this.secretFieldKey(table, recordId, fieldName);
+      if (allowExplicitClear) {
+        this.unreadableSecretFields.delete(key);
+        return '';
+      }
+      const unreadable: UnreadableSecretField | undefined =
+        this.unreadableSecretFields.get(key);
+      return unreadable !== undefined ? unreadable.stored : value;
+    }
     if (sensitiveWriteRequiresUnlock(crypto.isSetupComplete(), crypto.isReady())) {
       throw new Error('unlock_required');
     }
@@ -13463,9 +17181,20 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
       : value;
   }
 
+  /** P2-6: Allows an explicit user edit to clear an unreadable/damaged secret field. */
+  clearUnreadableSecretField(table: string, recordId: string, fieldName: string): void {
+    this.unreadableSecretFields.delete(this.secretFieldKey(table, recordId, fieldName));
+  }
+
   private decryptIfReady(crypto: DataCrypto, table: string,
-    recordId: string, fieldName: string, value: string): string {
-    if (value === '') { return value; }
+    recordId: string, fieldName: string, value: string, fallbackTable: string = '',
+    readScope: ScopedRdbRead | null = null): string {
+    readScope?.requireCurrent();
+    const key: string = this.secretFieldKey(table, recordId, fieldName);
+    if (value === '') {
+      this.unreadableSecretFields.delete(key);
+      return value;
+    }
     // A locked configured store must never expose ciphertext as though it were
     // usable plaintext. Redact both envelopes and legacy clear values until
     // the user supplies the master password.
@@ -13473,11 +17202,67 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
       (crypto.isSetupComplete() && !crypto.isReady())) {
       return '';
     }
-    return crypto.isReady()
-      ? crypto.decryptScopedOrLegacy(
-        this.currentOwnerScopeId(), table, recordId, fieldName, value,
-        this.readVncResetEpoch())
-      : value;
+    if (!crypto.isReady()) {
+      // Ciphertext arriving before this device knows the password is not a password.
+      const encrypted: boolean = crypto.isEncrypted(value);
+      readScope?.requireCurrent();
+      if (encrypted) {
+        this.rememberUnreadableSecret(key, table, 'awaiting_contract', value);
+        return '';
+      }
+      this.unreadableSecretFields.delete(key);
+      return value;
+    }
+    try {
+      const ownerScopeId: string = readScope?.ownerScopeId ?? this.currentOwnerScopeId();
+      const epoch: number = this.readVncResetEpoch(readScope);
+      readScope?.requireCurrent();
+      const plaintext: string = crypto.decryptScopedOrLegacy(ownerScopeId, table, recordId, fieldName, value, epoch);
+      readScope?.requireCurrent();
+      this.unreadableSecretFields.delete(key);
+      return plaintext;
+    } catch (err) {
+      readScope?.requireCurrent();
+      if (fallbackTable !== '' && value.startsWith('3:')) {
+        try {
+          const ownerScopeId: string = readScope?.ownerScopeId ?? this.currentOwnerScopeId();
+          const epoch: number = this.readVncResetEpoch(readScope);
+          readScope?.requireCurrent();
+          const fallbackPlain: string =
+            crypto.decryptScopedOrLegacy(ownerScopeId, fallbackTable, recordId, fieldName, value, epoch);
+          readScope?.requireCurrent();
+          this.unreadableSecretFields.delete(key);
+          return fallbackPlain;
+        } catch (_fallbackError) {
+          readScope?.requireCurrent();
+          this.rememberUnreadableSecret(key, table, 'damaged', value);
+          return '';
+        }
+      }
+      this.rememberUnreadableSecret(key, table, 'damaged', value);
+      return '';
+    }
+  }
+
+  private secretFieldKey(table: string, recordId: string, fieldName: string): string {
+    return JSON.stringify([this.currentOwnerScopeId(), table, recordId, fieldName]);
+  }
+
+  private rememberUnreadableSecret(key: string, table: string,
+    state: SecretFieldState, stored: string): void {
+    if (!this.unreadableSecretFields.has(key)) {
+      hilog.warn(0x0001, 'CloudSync', '[CloudStore] unreadable secret table=' + table + ' state=' + state);
+    }
+    this.unreadableSecretFields.set(key, new UnreadableSecretField(state, stored));
+  }
+
+  /** Why a secret loaded from this store reads as empty. */
+  secretFieldState(table: string, recordId: string, fieldName: string): SecretFieldState {
+    const crypto: DataCrypto = DataCrypto.getInstance();
+    if (crypto.isSetupComplete() && !crypto.isReady()) { return 'locked'; }
+    const unreadable: UnreadableSecretField | undefined =
+      this.unreadableSecretFields.get(this.secretFieldKey(table, recordId, fieldName));
+    return unreadable !== undefined ? unreadable.state : 'ok';
   }
 
   private rdpCredentialToBucketRaw(credential: RdpCredential): relationalStore.ValuesBucket {
@@ -13536,24 +17321,11 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
   // ==================== SshKey CRUD ====================
 
   loadAllSshKeys(): SshKey[] {
-    if (!this.store) { return []; }
-    try {
-      const predicates = new relationalStore.RdbPredicates('sshkeys');
-      this.addCurrentOwnerPredicate(predicates);
-      predicates.orderByDesc('createdat');
-      const rs = this.store.querySync(predicates);
-      const result: SshKey[] = [];
-      while (rs.goToNextRow()) {
-        const dfIdx: number = rs.getColumnIndex(relationalStore.Field.DELETED_FLAG_FIELD);
-        if (dfIdx >= 0 && rs.getLong(dfIdx) === 1) { continue; }
-        result.push(this.mergeSshKeyExtension(this.rowToSshKey(rs)));
-      }
-      rs.close();
-      return result;
-    } catch (err) {
-      hilog.error(0x0001, 'CloudSync', '[CloudStore] loadAllSshKeys 失败: ' + JSON.stringify(err));
-      return [];
-    }
+    return this.loadSshKeysSnapshot().keys;
+  }
+
+  loadSshKeysSnapshot(): SshKeysSnapshotLoadResult {
+    return this.keyVaultRepo.loadKeys(true);
   }
 
   insertSshKey(key: SshKey): boolean {
@@ -13583,14 +17355,14 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
       return this.setLastSshKeyMutation(DataMutationResult.success(key.id), 'ssh_key_store');
     } catch (err) {
       try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
-      hilog.error(0x0001, 'CloudSync', '[CloudStore] insertSshKey 失败: ' + JSON.stringify(err));
+      hilog.error(0x0001, 'CloudSync', '[CloudStore] insertSshKey 未完成 code=' + code);
       return this.setLastSshKeyMutation(DataMutationResult.failure(key.id,
         code as 'local_write_failed' | 'extension_write_failed' | 'journal_write_failed',
         'SSH 密钥保存未完成'), 'ssh_key_store');
     }
   }
 
-  updateSshKey(key: SshKey): boolean {
+  updateSshKey(key: SshKey, allowExplicitClearPrivateKey: boolean = false): boolean {
     if (!this.store) { return this.setLastSshKeyMutation(
       DataMutationResult.failure(key.id, 'not_ready', '本地数据库未就绪'), 'ssh_key_store'); }
     if (!this.localMutationAllowed()) {
@@ -13606,7 +17378,7 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
     let code = 'local_write_failed';
     try {
       this.store.beginTransaction();
-      const vb = this.sshKeyToBucket(key);
+      const vb = this.sshKeyToBucket(key, allowExplicitClearPrivateKey);
       vb['updatedat'] = Date.now();
       const predicates = new relationalStore.RdbPredicates('sshkeys');
       predicates.equalTo('id', key.id);
@@ -13619,7 +17391,7 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
       return this.setLastSshKeyMutation(DataMutationResult.success(key.id), 'ssh_key_store');
     } catch (err) {
       try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
-      hilog.error(0x0001, 'CloudSync', '[CloudStore] updateSshKey 失败: ' + JSON.stringify(err));
+      hilog.error(0x0001, 'CloudSync', '[CloudStore] updateSshKey 未完成 code=' + code);
       return this.setLastSshKeyMutation(DataMutationResult.failure(key.id,
         code as 'local_write_failed' | 'not_found' | 'extension_write_failed' |
           'journal_write_failed', 'SSH 密钥更新未完成'), 'ssh_key_store');
@@ -13648,7 +17420,7 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
       return this.setLastSshKeyMutation(DataMutationResult.success(id), 'ssh_key_delete');
     } catch (err) {
       try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
-      hilog.error(0x0001, 'CloudSync', '[CloudStore] deleteSshKey 失败: ' + JSON.stringify(err));
+      hilog.error(0x0001, 'CloudSync', '[CloudStore] deleteSshKey 未完成 code=' + code);
       return this.setLastSshKeyMutation(DataMutationResult.failure(id,
         code as 'local_write_failed' | 'not_found' | 'extension_write_failed' |
           'journal_write_failed', 'SSH 密钥删除未完成'), 'ssh_key_delete');
@@ -13660,7 +17432,10 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
     CloudSyncCoordinator.getInstance().requestAutomaticPush('sshkeys');
   }
 
-  private sshKeyToBucket(k: SshKey): relationalStore.ValuesBucket {
+  private sshKeyToBucket(
+    k: SshKey,
+    allowExplicitClearPrivateKey: boolean = false
+  ): relationalStore.ValuesBucket {
     const crypto = DataCrypto.getInstance();
     const vb: relationalStore.ValuesBucket = {};
     vb['id'] = k.id;
@@ -13669,7 +17444,7 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
     vb['keytype'] = k.keyType;
     vb['publickey'] = k.publicKey;
     vb['privatekey'] = this.encryptIfReady(
-      crypto, 'sshkeys', k.id, 'privatekey', k.privateKey);
+      crypto, 'sshkeys', k.id, 'privatekey', k.privateKey, allowExplicitClearPrivateKey);
     vb['fingerprint'] = k.fingerprint;
     vb['comment'] = k.comment;
     vb['locked'] = k.locked ? 1 : 0;
@@ -13681,83 +17456,7 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
     return this.cloudBucket('sshkeys', vb);
   }
 
-  private rowToSshKey(rs: relationalStore.ResultSet): SshKey {
-    const crypto = DataCrypto.getInstance();
-    const getStr = (col: string): string => rs.getString(rs.getColumnIndex(col));
-    const k = new SshKey();
-    k.id = getStr('id');
-    k.userId = getStr('userid');
-    k.label = getStr('label');
-    k.keyType = rs.getLong(rs.getColumnIndex('keytype'));
-    k.publicKey = getStr('publickey');
-    k.privateKey = this.decryptIfReady(
-      crypto, 'sshkeys', k.id, 'privatekey', getStr('privatekey'));
-    k.fingerprint = getStr('fingerprint');
-    k.comment = getStr('comment');
-    k.locked = rs.getLong(rs.getColumnIndex('locked')) !== 0;
-    k.lockType = rs.getLong(rs.getColumnIndex('locktype'));
-    k.syncVersion = rs.getLong(rs.getColumnIndex('syncversion'));
-    k.createdAt = rs.getLong(rs.getColumnIndex('createdat'));
-    const formatIndex: number = rs.getColumnIndex('formatversion');
-    const encryptedIndex: number = rs.getColumnIndex('privatekeyencrypted');
-    k.formatVersion = formatIndex >= 0 ? rs.getLong(formatIndex) : 0;
-    k.privateKeyEncrypted = encryptedIndex >= 0 && rs.getLong(encryptedIndex) !== 0;
-    k.normalizeFormatMetadata();
-    return k;
-  }
-
   // ==================== Internal CRUD (for raw access) ====================
-
-  private loadAllHostsInternal(decrypt: boolean): RemoteHost[] {
-    if (!this.store) { return []; }
-    try {
-      const predicates = new relationalStore.RdbPredicates('remotehosts');
-      this.addCurrentOwnerPredicate(predicates);
-      predicates.orderByDesc('sortorder');
-      const rs: relationalStore.ResultSet = this.store.querySync(predicates);
-      const rowCount: number = rs.rowCount;
-      const result: RemoteHost[] = [];
-      const dfIdx: number = rs.getColumnIndex(relationalStore.Field.DELETED_FLAG_FIELD);
-      hilog.info(0x0001, 'CloudSync',
-        "loadAllHostsInternal: rowCount=" + rowCount.toString() + " dfIdx=" + dfIdx.toString());
-      let skipped: number = 0;
-      let loaded: number = 0;
-      while (rs.goToNextRow()) {
-        if (dfIdx >= 0) {
-          const deleted: number = rs.getLong(dfIdx);
-          if (deleted === 1) {
-            skipped++;
-            continue;
-          }
-        }
-        try {
-          const host: RemoteHost = decrypt ? this.rowToHost(rs) : this.rowToHostRaw(rs);
-          if (decrypt && (lanHostUsesLocalOnlyStorage(host) ||
-            remoteHostEndpointIsDevicePrivateForTransfer(
-              host.protocol, host.host, host.proxyHost))) {
-            skipped++;
-            hilog.warn(0x0001, 'CloudSync',
-              'device-private host quarantined from remotehosts hostId=' +
-              rustDeskRelayIdFingerprint(host.id));
-            continue;
-          }
-          result.push(this.mergeHostExtension(host));
-          loaded++;
-        } catch (rowErr) {
-          const id: string = rs.getString(rs.getColumnIndex('id'));
-          hilog.error(0x0001, 'CloudSync',
-            "loadAllHostsInternal: rowToHost 失败 id=" + id + " err=" + DataCrypto.errDetail(rowErr));
-        }
-      }
-      rs.close();
-      hilog.info(0x0001, 'CloudSync',
-        "loadAllHostsInternal: result=" + result.length.toString() + " loaded=" + loaded.toString() + " skipped=" + skipped.toString());
-      return result;
-    } catch (err) {
-      hilog.error(0x0001, 'CloudSync', "loadAllHosts 失败: " + DataCrypto.errDetail(err));
-      return [];
-    }
-  }
 
   /**
    * Read one cloud-table host back by id without decrypting secrets, so a
@@ -13771,7 +17470,12 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
       this.addCurrentOwnerPredicate(predicates);
       predicates.equalTo('id', id);
       rs = this.store.querySync(predicates);
-      return rs.goToFirstRow() ? this.rowToHostRaw(rs) : undefined;
+      const dfIdx: number = rs.getColumnIndex(relationalStore.Field.DELETED_FLAG_FIELD);
+      while (rs.goToNextRow()) {
+        if (this.rowIsCloudDeleted(rs, dfIdx)) { continue; }
+        return this.rowToHostRaw(rs);
+      }
+      return undefined;
     } catch (err) {
       hilog.error(0x0001, 'CloudSync', 'readBackHostRaw 失败: ' + DataCrypto.errDetail(err));
       return undefined;
@@ -13832,7 +17536,10 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
         h.displayConfig = DisplayConfig.fromJSON(
           JSON.parse(displayPayload.displayConfigJson) as DisplayConfigJSON);
       }
-      catch (_err) { /* keep default */ }
+      catch (_displayError) {
+        // Display metadata may recover from defaults independently of secrets.
+        hilog.warn(0x0001, 'CloudSync', 'E_HOST_DISPLAY_METADATA_INVALID');
+      }
     }
     h.locked = rs.getLong(rs.getColumnIndex('locked')) !== 0;
     h.lockType = rs.getLong(rs.getColumnIndex('locktype'));
@@ -13886,90 +17593,6 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
       h.rustdeskTotpLegacySource = legacyPeerTwoFactor.source;
     }
     return h;
-  }
-
-  private loadAllSshKeysInternal(decrypt: boolean): SshKey[] {
-    if (!this.store) { return []; }
-    try {
-      const predicates = new relationalStore.RdbPredicates('sshkeys');
-      this.addCurrentOwnerPredicate(predicates);
-      predicates.orderByDesc('createdat');
-      const rs = this.store.querySync(predicates);
-      const result: SshKey[] = [];
-      const dfIdx: number = rs.getColumnIndex(relationalStore.Field.DELETED_FLAG_FIELD);
-      while (rs.goToNextRow()) {
-        if (dfIdx >= 0 && rs.getLong(dfIdx) === 1) { continue; }
-        const key: SshKey = decrypt ? this.rowToSshKey(rs) : this.rowToSshKeyRaw(rs);
-        result.push(this.mergeSshKeyExtension(key));
-      }
-      rs.close();
-      return result;
-    } catch (err) {
-      hilog.error(0x0006, 'CloudStore', "loadAllSshKeys 失败: " + JSON.stringify(err));
-      return [];
-    }
-  }
-
-  private rowToSshKeyRaw(rs: relationalStore.ResultSet): SshKey {
-    const k = new SshKey();
-    k.id = rs.getString(rs.getColumnIndex('id'));
-    k.userId = rs.getString(rs.getColumnIndex('userid'));
-    k.label = rs.getString(rs.getColumnIndex('label'));
-    k.keyType = rs.getLong(rs.getColumnIndex('keytype'));
-    k.publicKey = rs.getString(rs.getColumnIndex('publickey'));
-    k.privateKey = rs.getString(rs.getColumnIndex('privatekey')); // raw
-    k.fingerprint = rs.getString(rs.getColumnIndex('fingerprint'));
-    k.comment = rs.getString(rs.getColumnIndex('comment'));
-    k.locked = rs.getLong(rs.getColumnIndex('locked')) !== 0;
-    k.lockType = rs.getLong(rs.getColumnIndex('locktype'));
-    k.syncVersion = rs.getLong(rs.getColumnIndex('syncversion'));
-    k.createdAt = rs.getLong(rs.getColumnIndex('createdat'));
-    const formatIndex: number = rs.getColumnIndex('formatversion');
-    const encryptedIndex: number = rs.getColumnIndex('privatekeyencrypted');
-    k.formatVersion = formatIndex >= 0 ? rs.getLong(formatIndex) : 0;
-    k.privateKeyEncrypted = encryptedIndex >= 0 && rs.getLong(encryptedIndex) !== 0;
-    k.normalizeFormatMetadata();
-    return k;
-  }
-
-  private loadAllTotpEntriesInternal(decrypt: boolean): TotpEntry[] {
-    if (!this.store) { return []; }
-    try {
-      const predicates = new relationalStore.RdbPredicates('totpentries');
-      this.addCurrentOwnerPredicate(predicates);
-      predicates.orderByDesc('createdat');
-      const rs = this.store.querySync(predicates);
-      const result: TotpEntry[] = [];
-      const dfIdx: number = rs.getColumnIndex(relationalStore.Field.DELETED_FLAG_FIELD);
-      while (rs.goToNextRow()) {
-        if (dfIdx >= 0 && rs.getLong(dfIdx) === 1) { continue; }
-        result.push(decrypt ? this.rowToTotpEntry(rs) : this.rowToTotpEntryRaw(rs));
-      }
-      rs.close();
-      return result;
-    } catch (err) {
-      hilog.error(0x0006, 'CloudStore', "loadAllTotpEntries 失败: " + JSON.stringify(err));
-      return [];
-    }
-  }
-
-  private rowToTotpEntryRaw(rs: relationalStore.ResultSet): TotpEntry {
-    const e = new TotpEntry();
-    e.id = rs.getString(rs.getColumnIndex('id'));
-    e.userId = rs.getString(rs.getColumnIndex('userid'));
-    e.issuer = rs.getString(rs.getColumnIndex('issuer'));
-    e.account = rs.getString(rs.getColumnIndex('account'));
-    e.displayName = rs.getString(rs.getColumnIndex('displayname'));
-    e.secret = rs.getString(rs.getColumnIndex('secret')); // raw
-    e.algorithm = rs.getLong(rs.getColumnIndex('algorithm'));
-    e.digits = rs.getLong(rs.getColumnIndex('digits'));
-    e.period = rs.getLong(rs.getColumnIndex('period'));
-    e.iconUrl = rs.getString(rs.getColumnIndex('iconurl'));
-    e.locked = rs.getLong(rs.getColumnIndex('locked')) !== 0;
-    e.lockType = rs.getLong(rs.getColumnIndex('locktype'));
-    e.syncVersion = rs.getLong(rs.getColumnIndex('syncversion'));
-    e.createdAt = rs.getLong(rs.getColumnIndex('createdat'));
-    return e;
   }
 
   private updateHostInternal(host: RemoteHost, encrypt: boolean): boolean {
@@ -14039,12 +17662,6 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
     vb['rustdeskdirectport'] = h.rustdeskDirectPort;
     vb['rdpcredentialid'] = h.rdpCredentialId;
     vb['sourcetype'] = h.sourceType;
-    vb['rustdeskproaccountid'] = h.rustdeskProAccountId;
-    vb['rustdeskpropeerid'] = h.rustdeskProPeerId;
-    vb['rustdeskproplatform'] = h.rustdeskProPlatform;
-    vb['rustdeskpromanaged'] = h.rustdeskProManaged ? 1 : 0;
-    vb['rustdeskprolastseenat'] = h.rustdeskProLastSeenAt;
-    vb['rustdeskprosyncerror'] = h.rustdeskProSyncError;
     vb['syncversion'] = h.syncVersion;
     vb['createdat'] = h.createdAt;
     return this.cloudBucket('remotehosts', vb);
@@ -14117,24 +17734,7 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
   }
 
   loadTotpEntriesSnapshot(): TotpSnapshotLoadResult {
-    if (!this.store) { return { ok: false, entries: [] }; }
-    try {
-      const predicates = new relationalStore.RdbPredicates('totpentries');
-      this.addCurrentOwnerPredicate(predicates);
-      predicates.orderByDesc('createdat');
-      const rs = this.store.querySync(predicates);
-      const result: TotpEntry[] = [];
-      while (rs.goToNextRow()) {
-        const dfIdx: number = rs.getColumnIndex(relationalStore.Field.DELETED_FLAG_FIELD);
-        if (dfIdx >= 0 && rs.getLong(dfIdx) === 1) { continue; }
-        result.push(this.rowToTotpEntry(rs));
-      }
-      rs.close();
-      return { ok: true, entries: result };
-    } catch (err) {
-      hilog.error(0x0001, 'CloudSync', '[CloudStore] loadAllTotpEntries 失败: ' + JSON.stringify(err));
-      return { ok: false, entries: [] };
-    }
+    return this.keyVaultRepo.loadTotpEntries(true);
   }
 
   insertTotpEntry(entry: TotpEntry): boolean {
@@ -14161,13 +17761,66 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
       return this.setLastMutation(DataMutationResult.success(entry.id));
     } catch (err) {
       try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
-      hilog.error(0x0001, 'CloudSync', '[CloudStore] insertTotpEntry 失败: ' + JSON.stringify(err));
+      hilog.error(0x0001, 'CloudSync', '[CloudStore] insertTotpEntry 未完成 code=' + code);
       return this.setLastMutation(DataMutationResult.failure(entry.id, code as 'local_write_failed' |
         'journal_write_failed', '动态口令保存未完成'));
     }
   }
 
-  updateTotpEntry(entry: TotpEntry): boolean {
+  /** WP-7 (P2-16): Single-transaction batch insert for bulk TOTP imports. */
+  insertTotpEntriesBatch(entries: TotpEntry[]): string[] {
+    if (entries.length === 0) { return []; }
+    if (!this.store) {
+      this.setLastMutation(DataMutationResult.failure(entries[0].id, 'not_ready', '本地数据库未就绪'));
+      return [];
+    }
+    if (!this.localMutationAllowed()) {
+      this.setLastMutation(DataMutationResult.failure(entries[0].id, 'restore_in_progress', '恢复进行中，暂不能保存'));
+      return [];
+    }
+    if (!this.sensitiveWriteAllowed(entries[0].id)) { return []; }
+    const owner: string = this.currentOwnerScopeId();
+    const validEntries: TotpEntry[] = [];
+    for (let i = 0; i < entries.length; i++) {
+      const entry: TotpEntry = entries[i];
+      if (!entry || entry.id === '' || !this.recordOwnerWriteAllowed(entry.userId)) { continue; }
+      entry.userId = owner;
+      validEntries.push(entry);
+    }
+    if (validEntries.length === 0) { return []; }
+    const savedIds: string[] = [];
+    let code: 'local_write_failed' | 'journal_write_failed' = 'local_write_failed';
+    try {
+      this.store.beginTransaction();
+      const now: number = Date.now();
+      for (let i = 0; i < validEntries.length; i++) {
+        const entry: TotpEntry = validEntries[i];
+        const vb = this.totpToBucket(entry);
+        vb['createdat'] = entry.createdAt > 0 ? entry.createdAt : now;
+        vb['updatedat'] = now;
+        if (!rdbInsertSucceeded(this.store.insertSync('totpentries', vb))) {
+          code = 'local_write_failed';
+          throw new Error('totp batch insert failed id=' + entry.id);
+        }
+        savedIds.push(entry.id);
+      }
+      if (!this.recordTableMutation('totpentries', 'batch_add')) {
+        code = 'journal_write_failed';
+        throw new Error('totp batch journal failed');
+      }
+      this.commitTrackedTransaction();
+      this.setLastMutation(DataMutationResult.success(savedIds[0]));
+      hilog.info(0x0001, 'CloudSync', 'insertTotpEntriesBatch count=' + savedIds.length.toString());
+      return savedIds;
+    } catch (err) {
+      try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
+      hilog.error(0x0001, 'CloudSync', '[CloudStore] insertTotpEntriesBatch 失败: ' + safeError(err));
+      this.setLastMutation(DataMutationResult.failure(validEntries[0].id, code, '批量动态口令保存未完成'));
+      return [];
+    }
+  }
+
+  updateTotpEntry(entry: TotpEntry, allowExplicitClearSecret: boolean = false): boolean {
     if (!this.store) { return this.setLastMutation(DataMutationResult.failure(entry.id, 'not_ready', '本地数据库未就绪')); }
     if (!this.localMutationAllowed()) {
       return this.setLastMutation(DataMutationResult.failure(entry.id, 'restore_in_progress', '恢复进行中，暂不能保存'));
@@ -14181,7 +17834,7 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
     let code = 'local_write_failed';
     try {
       this.store.beginTransaction();
-      const vb = this.totpToBucket(entry);
+      const vb = this.totpToBucket(entry, allowExplicitClearSecret);
       vb['updatedat'] = Date.now();
       const predicates = new relationalStore.RdbPredicates('totpentries');
       predicates.equalTo('id', entry.id);
@@ -14193,7 +17846,7 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
       return this.setLastMutation(DataMutationResult.success(entry.id));
     } catch (err) {
       try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
-      hilog.error(0x0001, 'CloudSync', '[CloudStore] updateTotpEntry 失败: ' + JSON.stringify(err));
+      hilog.error(0x0001, 'CloudSync', '[CloudStore] updateTotpEntry 未完成 code=' + code);
       return this.setLastMutation(DataMutationResult.failure(entry.id, code as 'local_write_failed' |
         'not_found' | 'journal_write_failed', '动态口令更新未完成'));
     }
@@ -14218,7 +17871,7 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
       return this.setLastMutation(DataMutationResult.success(id));
     } catch (err) {
       try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
-      hilog.error(0x0001, 'CloudSync', '[CloudStore] deleteTotpEntry 失败: ' + JSON.stringify(err));
+      hilog.error(0x0001, 'CloudSync', '[CloudStore] deleteTotpEntry 未完成 code=' + code);
       return this.setLastMutation(DataMutationResult.failure(id, code as 'local_write_failed' |
         'not_found' | 'journal_write_failed', '动态口令删除未完成'));
     }
@@ -14229,7 +17882,10 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
     CloudSyncCoordinator.getInstance().requestAutomaticPush('totpentries');
   }
 
-  private totpToBucket(e: TotpEntry): relationalStore.ValuesBucket {
+  private totpToBucket(
+    e: TotpEntry,
+    allowExplicitClearSecret: boolean = false
+  ): relationalStore.ValuesBucket {
     const crypto = DataCrypto.getInstance();
     const vb: relationalStore.ValuesBucket = {};
     vb['id'] = e.id;
@@ -14238,7 +17894,7 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
     vb['account'] = e.account;
     vb['displayname'] = e.displayName;
     vb['secret'] = this.encryptIfReady(
-      crypto, 'totpentries', e.id, 'secret', e.secret);
+      crypto, 'totpentries', e.id, 'secret', e.secret, allowExplicitClearSecret);
     vb['algorithm'] = e.algorithm;
     vb['digits'] = e.digits;
     vb['period'] = e.period;
@@ -14250,31 +17906,6 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
     return vb;
   }
 
-  private rowToTotpEntry(rs: relationalStore.ResultSet): TotpEntry {
-    const crypto = DataCrypto.getInstance();
-    const getStr = (col: string): string => {
-      const index: number = rs.getColumnIndex(col);
-      return index >= 0 ? rs.getString(index) : '';
-    };
-    const e = new TotpEntry();
-    e.id = getStr('id');
-    e.userId = getStr('userid');
-    e.issuer = getStr('issuer');
-    e.account = getStr('account');
-    e.displayName = getStr('displayname');
-    e.secret = this.decryptIfReady(
-      crypto, 'totpentries', e.id, 'secret', getStr('secret'));
-    e.algorithm = rs.getLong(rs.getColumnIndex('algorithm'));
-    e.digits = rs.getLong(rs.getColumnIndex('digits'));
-    e.period = rs.getLong(rs.getColumnIndex('period'));
-    e.iconUrl = getStr('iconurl');
-    e.locked = rs.getLong(rs.getColumnIndex('locked')) !== 0;
-    e.lockType = rs.getLong(rs.getColumnIndex('locktype'));
-    e.syncVersion = rs.getLong(rs.getColumnIndex('syncversion'));
-    e.createdAt = rs.getLong(rs.getColumnIndex('createdat'));
-    return e;
-  }
-
   // ==================== Isolated VNC record domain ====================
 
   /** Local-only VNC host override; this namespace is never a distributed table. */
@@ -14284,11 +17915,13 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
   }
 
   saveVncHostLocalPersonalization(id: string, payload: string): boolean {
+    if (!this.store || !this.localMutationAllowed()) { return false; }
     return id !== '' && this.writeLocalMetadata(
       VNC_HOST_LOCAL_PERSONALIZATION_PREFIX + id, payload);
   }
 
   deleteVncHostLocalPersonalization(id: string): boolean {
+    if (!this.store || !this.localMutationAllowed()) { return false; }
     return id === '' || this.deleteLocalMetadata(
       VNC_HOST_LOCAL_PERSONALIZATION_PREFIX + id);
   }
@@ -14308,6 +17941,15 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
     const normalizedUserId: string = userId.trim();
     if (normalizedUserId !== this.currentOwnerScopeId()) { return []; }
     return this.mergeVncRecords(includeDeleted, normalizedUserId);
+  }
+
+  /** Point lookup of an active host or gateway using the same scoped merge as the VNC directory. */
+  findVncRouteRecord(userId: string, id: string): VncRecord | null {
+    const owner: string = userId.trim();
+    if (id === '' || owner !== this.currentOwnerScopeId()) { return null; }
+    const rows: VncRecord[] = this.mergeVncRecords(false, owner, true, id);
+    if (rows.length !== 1 || (rows[0].recordType !== 'host' && rows[0].recordType !== 'gateway')) { return null; }
+    return rows[0];
   }
 
   loadVncLocalRecords(userId: string, includeDeleted: boolean = false): VncRecord[] {
@@ -14538,7 +18180,11 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
         const selected: boolean = this.vncSyncSelection.isRecordTypeSelected(record.recordType);
         const secretAllowed: boolean = record.recordType !== 'secret' ||
           this.vncSyncSelection.secretsAllowed();
-        const portable: boolean = !vncRecordContainsDevicePrivateEndpoint(record) &&
+        // A secret without encrypted ciphertext (explicit plaintext consent) is device-local and never promoted:
+        // the cloud table rejects it, and a promoted copy failed every later cloud recovery.
+        const plainSecret: boolean = record.recordType === 'secret' && record.deletedAt <= 0 &&
+          !vncRecordHasActiveEncryptedCiphertext(record);
+        const portable: boolean = !plainSecret && !vncRecordContainsDevicePrivateEndpoint(record) &&
           !vncRecordIsBoundToPrivateOwner(record, privateOwners);
         if (physicalTableSelected && selected && portable &&
           secretAllowed &&
@@ -14570,188 +18216,89 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
   }
 
   private loadVncRecordsFromTable(table: string, includeDeleted: boolean,
-    userId: string = '', applySelection: boolean = true): VncRecord[] {
-    const result: VncRecord[] = [];
-    if (!this.store) { return result; }
-    const currentResetEpoch: number = this.readVncResetEpoch();
-    try {
-      const predicates = new relationalStore.RdbPredicates(table);
-      const normalizedUserId: string =
-        userId.trim().length > 0 ? userId.trim() : this.currentOwnerScopeId();
-      if (normalizedUserId !== this.currentOwnerScopeId()) { return result; }
-      predicates.equalTo('userid', normalizedUserId);
-      predicates.orderByDesc('updatedat');
-      const rows = this.store.querySync(predicates);
-      const deletedFlagIndex: number = rows.getColumnIndex(relationalStore.Field.DELETED_FLAG_FIELD);
-      while (rows.goToNextRow()) {
-        if (deletedFlagIndex >= 0 && rows.getLong(deletedFlagIndex) === 1) { continue; }
-        const record: VncRecord = this.vncRecordFromResult(rows);
-        // Do not expose rows from before the latest crypto reset. This is the
-        // read-side half of the fail-closed VNC generation boundary.
-        if (record.resetEpoch !== currentResetEpoch) { continue; }
-        // Validate every cloud row before applying selection projection. This
-        // prevents malformed type/owner/scope rows from becoming runtime VNC
-        // records even when they happen to use a valid physical-table shape.
-        if (!vncRecordIsValid(record)) { continue; }
-        if (record.id === '' || (!includeDeleted && record.deletedAt > 0)) { continue; }
-        if (table === VNC_CLOUD_TABLE && vncRecordContainsDevicePrivateEndpoint(record)) {
-          // A scoped endpoint copied in by an older or malformed client is
-          // quarantined in place: never expose it to runtime or mirror it
-          // back out from this device.
-          continue;
-        }
-        if (table === VNC_CLOUD_TABLE && applySelection) {
-          const physicalTableSelected: boolean =
-            this.syncSelection.selectedBusinessTables().indexOf(VNC_CLOUD_TABLE) >= 0;
-          if (!physicalTableSelected) { continue; }
-          const selected: boolean = this.vncSyncSelection.isRecordTypeSelected(record.recordType);
-          const secretAllowed: boolean = record.recordType !== 'secret' ||
-            this.vncSyncSelection.secretsAllowed();
-          if (!selected || !secretAllowed) { continue; }
-        }
-        result.push(record);
-      }
-      rows.close();
-    } catch (err) {
-      hilog.error(0x0001, 'CloudSync', '[CloudStore] load VNC records failed: ' + safeError(err));
-    }
-    return result;
+    userId: string = '', applySelection: boolean = true, id: string = ''): VncRecord[] {
+    return this.vncRepo.loadTable(table, includeDeleted, userId, applySelection, id);
   }
 
-  /** Merge cloud mirrors with the device-local VNC overlay without exposing
-   * a second distributed table. Local-only scopes intentionally win over a
-   * stale cloud mirror; selected scopes use the durable version ordering. */
-  private mergeVncRecords(includeDeleted: boolean, userId: string = '', applySelection: boolean = true): VncRecord[] {
-    const cloudRows: VncRecord[] = this.loadVncRecordsFromTable(VNC_CLOUD_TABLE, true, userId, applySelection);
-    const localRows: VncRecord[] = this.loadVncRecordsFromTable(VNC_LOCAL_TABLE, true, userId, applySelection);
-    const privateOwners: Set<string> = vncPrivateOwnerKeys(localRows);
-    const merged: Map<string, VncRecord> = new Map<string, VncRecord>();
-    for (let i = 0; i < cloudRows.length; i++) {
-      if (vncRecordIsBoundToPrivateOwner(cloudRows[i], privateOwners)) { continue; }
-      merged.set(vncRecordIdentity(cloudRows[i].userId, cloudRows[i].id), cloudRows[i]);
-    }
-    for (let i = 0; i < localRows.length; i++) {
-      const local: VncRecord = localRows[i];
-      const identity: string = vncRecordIdentity(local.userId, local.id);
-      const cloud: VncRecord | undefined = merged.get(identity);
-      if (cloud === undefined) {
-        merged.set(identity, local);
-        continue;
-      }
-      // A row with the same physical id but a different VNC owner contract
-      // is not a merge candidate. Keep the local owner and never let a cloud
-      // row rewrite its logical type/owner relationship.
-      if (cloud.recordType !== local.recordType || cloud.ownerId !== local.ownerId ||
-        cloud.ownerType !== local.ownerType || cloud.secretKind !== local.secretKind) {
-        merged.set(identity, local);
-        continue;
-      }
-      // Legacy scope tombstones are distinguished from user deletion. If the
-      // local owner is still active, reopening that scope restores the local
-      // record instead of treating the legacy marker as a user deletion from
-      // another device. New selection transitions leave the cloud row alone.
-      if (vncRecordIsScopeTombstone(cloud) && local.deletedAt <= 0) {
-        merged.set(identity, local);
-        continue;
-      }
-      const localOnlyScope: boolean = applySelection &&
-        !this.vncSyncSelection.isRecordTypeSelected(local.recordType);
-      if (localOnlyScope || vncRecordWins(local, cloud)) { merged.set(identity, local); }
-    }
-    const result: VncRecord[] = [];
-    merged.forEach((record: VncRecord): void => {
-      if (record.id !== '' && (includeDeleted || record.deletedAt <= 0)) { result.push(record); }
-    });
-    result.sort((left: VncRecord, right: VncRecord): number => right.updatedAt - left.updatedAt);
-    return result;
+  private mergeVncRecords(includeDeleted: boolean, userId: string = '', applySelection: boolean = true,
+    id: string = ''): VncRecord[] {
+    return this.vncRepo.mergeRecords(includeDeleted, userId, applySelection, id);
   }
 
   private findVncRecord(table: string, userId: string, id: string): VncRecord | null {
-    if (!this.store || userId.trim() !== this.currentOwnerScopeId() ||
-      id === '') { return null; }
-    try {
-      const predicates = new relationalStore.RdbPredicates(table);
-      predicates.equalTo('id', id);
-      predicates.equalTo('userid', userId);
-      const rows = this.store.querySync(predicates);
-      const candidate: VncRecord | null = rows.goToFirstRow() ? this.vncRecordFromResult(rows) : null;
-      rows.close();
-      return candidate !== null && candidate.resetEpoch === this.readVncResetEpoch() &&
-        vncRecordIsValid(candidate) ? candidate : null;
-    } catch (_e) { return null; }
+    return this.vncRepo.findRecord(table, userId, id);
   }
 
   /** Bind new rows to the current generation and reject stale row rewrites. */
   private prepareVncRecordEpoch(record: VncRecord): boolean {
-    const current: number = this.readVncResetEpoch();
+    const stored: CloudMetadataReadResult = this.readCryptoParamStateForCurrentStore(VNC_RESET_EPOCH_KEY);
+    const decoded: VncTrustResetEpochRead = decodeVncTrustResetEpoch(stored.state === 'present', stored.value);
+    if (stored.state === 'error' || !decoded.ok) {
+      hilog.warn(0x0001, 'CloudSync', 'E_VNC_CURRENT_EPOCH_UNREADABLE');
+      return false;
+    }
+    const current: number = decoded.epoch;
     if (record.resetEpoch === current) { return true; }
     if (record.resetEpoch < 0 || record.resetEpoch > current) { return false; }
     // New VNC model instances default to epoch 0. Bind those only when their
     // identity does not already exist as an old local/cloud row; otherwise a
     // stale record could be resurrected under the new generation.
     if (record.resetEpoch === 0 && current > 0 &&
-      !this.hasVncRecordAnyEpoch(record.userId, record.id)) {
+      this.vncRecordIdentityKnownAbsent(record.userId, record.id)) {
       record.resetEpoch = current;
       return true;
     }
     return false;
   }
 
-  private hasVncRecordAnyEpoch(userId: string, id: string): boolean {
+  private vncRecordIdentityKnownAbsent(userId: string, id: string): boolean {
     if (!this.store || userId.trim() !== this.currentOwnerScopeId() ||
       id.trim() === '') { return false; }
     const tables: string[] = [VNC_LOCAL_TABLE, VNC_CLOUD_TABLE];
     for (let i = 0; i < tables.length; i++) {
+      let rows: relationalStore.ResultSet | null = null;
       try {
         const predicates = new relationalStore.RdbPredicates(tables[i]);
         predicates.equalTo('id', id);
         predicates.equalTo('userid', userId);
-        const rows = this.store.querySync(predicates);
-        const found: boolean = rows.goToFirstRow();
-        rows.close();
-        if (found) { return true; }
-      } catch (_e) {
-        // A missing/temporarily unavailable mirror must not prevent checking
-        // the other VNC owner table; the actual write will report its error.
+        rows = this.store.querySync(predicates);
+        const dfIdx: number = rows.getColumnIndex(relationalStore.Field.DELETED_FLAG_FIELD);
+        while (rows.goToNextRow()) {
+          if (!this.rowIsCloudDeleted(rows, dfIdx)) { return false; }
+        }
+      } catch (_queryError) {
+        // An unreadable mirror may still own a pre-reset identity.
+        hilog.warn(0x0001, 'CloudSync', 'E_VNC_EXISTING_EPOCH_UNREADABLE');
+        return false;
+      } finally {
+        if (rows !== null) { rows.close(); }
       }
     }
-    return false;
+    return true;
   }
 
   private upsertVncRecordInternal(record: VncRecord, localOnly: boolean): boolean {
-    if (!this.store) { return false; }
-    const table: string = localOnly ? VNC_LOCAL_TABLE : VNC_CLOUD_TABLE;
-    const bucket: relationalStore.ValuesBucket = this.vncRecordToBucket(record, localOnly);
-    return rdbInsertSucceeded(this.store.insertSync(table, bucket,
-      relationalStore.ConflictResolution.ON_CONFLICT_REPLACE));
+    const store: relationalStore.RdbStore | null = this.store;
+    if (store === null) { return false; }
+    return VncRepo.writeRecordBucket(store, localOnly, this.vncRecordToBucket(record, localOnly));
   }
 
   private vncRecordToBucket(record: VncRecord, localOnly: boolean): relationalStore.ValuesBucket {
-    const source: Record<string, string> = vncRecordToCloudRow(record);
-    const bucket: relationalStore.ValuesBucket = {};
-    for (let i = 0; i < VNC_RECORD_COLUMNS.length; i++) {
-      const column: string = VNC_RECORD_COLUMNS[i];
-      const value: string = source[column];
-      if (['envelopeversion', 'cryptoversion', 'keyversion', 'aadversion', 'syncversion',
-        'schemaversion', 'resetepoch', 'createdat', 'updatedat', 'deletedat'].indexOf(column) >= 0) {
-        bucket[column] = Number(value);
-      } else {
-        bucket[column] = value;
-      }
-    }
-    if (localOnly) { bucket['localonly'] = 1; }
+    const bucket: relationalStore.ValuesBucket = VncRepo.recordBucket(record, localOnly);
     return localOnly ? bucket : this.cloudBucket(VNC_CLOUD_TABLE, bucket);
   }
 
   private vncRecordFromResult(rows: relationalStore.ResultSet): VncRecord {
-    const source: Record<string, string> = {};
-    for (let i = 0; i < VNC_RECORD_COLUMNS.length; i++) {
-      const column: string = VNC_RECORD_COLUMNS[i];
-      const index: number = rows.getColumnIndex(column);
-      if (index >= 0 && !rows.isColumnNull(index)) { source[column] = rows.getString(index); }
+    // Column positions are fixed for one result set: look them up on its first row only.
+    if (this.vncColumnIndexRows !== rows) {
+      this.vncColumnIndexRows = rows;
+      this.vncColumnIndexes = vncResultColumnIndexes(rows);
     }
-    return vncRecordFromCloudRow(source);
+    return vncRecordFromIndexedResult(rows, this.vncColumnIndexes);
   }
+
+  private vncColumnIndexRows: relationalStore.ResultSet | null = null;
+  private vncColumnIndexes: number[] = [];
 
   // ==================== Moonlight local-first domain ====================
 
@@ -14982,91 +18529,21 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
   readMoonlightLocalRecord(
     lease: AccountSessionLease, id: string
   ): MoonlightRepositoryReadResult {
-    if (!this.store || !this.isLeaseCurrent(lease) || id.trim() === '') {
-      return { ok: false, record: null, localOnly: 1 };
-    }
-    try {
-      const record: MoonlightRecord | null =
-        this.findMoonlightLocalRecordRaw(lease, id);
-      if (record !== null && !moonlightValidateRecord(record).valid) {
-        return { ok: false, record: null, localOnly: 1 };
-      }
-      const localOnly: number = record === null ? 1 :
-        this.findMoonlightLocalOnlyFlag(lease, id);
-      if (!moonlightLocalOnlyFlagIsValid(localOnly)) {
-        return { ok: false, record: null, localOnly: 1 };
-      }
-      return {
-        ok: true,
-        record: record,
-        localOnly: localOnly
-      };
-    } catch (_error) {
-      return { ok: false, record: null, localOnly: 1 };
-    }
+    return this.moonlightRepo.readLocalRecord(lease, id);
   }
 
   loadMoonlightLocalRecords(
     lease: AccountSessionLease,
     includeDeleted: boolean = false
   ): MoonlightRecord[] | null {
-    if (!this.store || !this.isLeaseCurrent(lease)) { return null; }
-    const result: MoonlightRecord[] = [];
-    const quarantinedIds: string[] = [];
-    const quarantineReasons: string[] = [];
-    const quarantineHashes: string[] = [];
-    let rows: relationalStore.ResultSet | null = null;
-    try {
-      const predicates = new relationalStore.RdbPredicates(
-        MOONLIGHT_LOCAL_TABLE);
-      predicates.equalTo('userid', lease.ownerScopeId);
-      predicates.orderByDesc('updatedat');
-      rows = this.store.querySync(predicates);
-      while (rows.goToNextRow()) {
-        try {
-          const record: MoonlightRecord =
-            this.moonlightRecordFromResult(rows);
-          const localOnlyIndex: number = rows.getColumnIndex('localonly');
-          const localOnly: number = localOnlyIndex < 0 ||
-            rows.isColumnNull(localOnlyIndex) ? -1 : rows.getLong(localOnlyIndex);
-          const validation = moonlightValidateRecord(record);
-          if (!validation.valid || record.userId !== lease.ownerScopeId ||
-              !moonlightLocalOnlyFlagIsValid(localOnly)) {
-            quarantinedIds.push(record.id.trim() === '' ?
-              'invalid-local-row-' + quarantinedIds.length.toString() : record.id);
-            quarantineReasons.push(!validation.valid ? validation.reason :
-              record.userId !== lease.ownerScopeId ?
-                'owner_mismatch' : 'invalid_localonly');
-            quarantineHashes.push(/^[0-9a-f]{64}$/.test(
-              record.payloadHashSha256) ? record.payloadHashSha256 : '');
-            continue;
-          }
-          if (includeDeleted || record.deletedAt === 0) { result.push(record); }
-        } catch (error) {
-          quarantinedIds.push(
-            'unreadable-local-row-' + quarantinedIds.length.toString());
-          quarantineReasons.push('row_decode_failed');
-          quarantineHashes.push('');
-          hilog.warn(0x0001, 'CloudSync',
-            '[CloudStore] isolated unreadable Moonlight local row: ' +
-            safeError(error));
-        }
-      }
-    } catch (error) {
-      hilog.warn(0x0001, 'CloudSync',
-        '[CloudStore] load Moonlight local records failed: ' + safeError(error));
-      return null;
-    } finally {
-      if (rows !== null) {
-        try { rows.close(); } catch (_ignored) {}
-      }
+    const snapshot: MoonlightLocalReadSnapshot | null = this.moonlightRepo.loadLocalRecords(lease, includeDeleted);
+    if (snapshot === null) { return null; }
+    for (let i = 0; i < snapshot.quarantines.length; i++) {
+      if (!snapshot.isCurrent()) { return null; }
+      const quarantine = snapshot.quarantines[i];
+      this.recordMoonlightQuarantine(snapshot.lease, quarantine.recordId, quarantine.reason, quarantine.payloadHashSha256);
     }
-    if (!this.isLeaseCurrent(lease)) { return null; }
-    for (let i = 0; i < quarantinedIds.length; i++) {
-      this.recordMoonlightQuarantine(lease, quarantinedIds[i],
-        quarantineReasons[i], quarantineHashes[i]);
-    }
-    return result;
+    return snapshot.isCurrent() ? snapshot.records : null;
   }
 
   commitMoonlightCloudMaterialization(
@@ -15247,7 +18724,8 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
 
   commitMoonlightLocalRecords(
     lease: AccountSessionLease,
-    commits: MoonlightRepositoryCommit[]
+    commits: MoonlightRepositoryCommit[],
+    cleanupHostId: string = ''
   ): boolean {
     const activeStore: relationalStore.RdbStore | null = this.store;
     const storeReady: boolean = activeStore !== null;
@@ -15292,9 +18770,20 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
         ' operationValid=' + operationValid.toString());
       return false;
     }
+    const deletedHost: MoonlightRepositoryCommit | undefined = cleanupHostId === '' ? undefined :
+      commits.find((commit: MoonlightRepositoryCommit): boolean =>
+        commit.record.id === cleanupHostId && commit.record.recordType === 'host' && commit.record.deletedAt > 0);
+    if (cleanupHostId !== '' && deletedHost === undefined) { return false; }
+    const deletedHostCache: MoonlightAppCacheEntry[] | null = deletedHost === undefined ? [] :
+      this.loadMoonlightAppCacheEntries(lease, cleanupHostId);
+    if (deletedHostCache === null || !this.isLeaseCurrent(lease)) { return false; }
+    const cleanup: MoonlightAuxDeletionReceipt | null = deletedHost === undefined ? null :
+      this.prepareMoonlightAuxDeletion(lease, [cleanupHostId], deletedHostCache, deletedHost.record.deletedAt);
+    let transactionStarted: boolean = false;
     let transactionCommitted: boolean = false;
     try {
       activeStore.beginTransaction();
+      transactionStarted = true;
       for (let i = 0; i < commits.length; i++) {
         const commit: MoonlightRepositoryCommit = commits[i];
         const inserted: boolean = rdbInsertSucceeded(activeStore.insertSync(
@@ -15306,22 +18795,49 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
           throw new Error('Moonlight local row or journal write failed');
         }
       }
-      activeStore.commit();
-      this.confirmStagedCompatibilityMutations();
-      transactionCommitted = true;
-    } catch (error) {
-      if (!transactionCommitted) {
-        try { activeStore.rollBack(); } catch (_ignored) {}
-        this.discardStagedCompatibilityMutations();
+      for (const entry of deletedHostCache) {
+        const cache = new relationalStore.RdbPredicates(MOONLIGHT_APP_CACHE_TABLE);
+        cache.equalTo('id', entry.id);
+        cache.equalTo('userid', lease.ownerScopeId);
+        cache.equalTo('hostid', cleanupHostId);
+        if (!rdbSingleRowAffected(activeStore.deleteSync(cache))) {
+          throw new Error('Moonlight local cache changed');
+        }
       }
-      hilog.warn(0x0001, 'CloudSync',
-        '[CloudStore] Moonlight local commit failed: ' + safeError(error));
-      return false;
+      if (cleanup !== null) {
+        const link = new relationalStore.RdbPredicates(LOCAL_METADATA_TABLE);
+        link.equalTo('key', MOONLIGHT_HOST_MESH_LINK_PREFIX + cleanupHostId);
+        if (activeStore.deleteSync(link) < 0 || !this.storeMoonlightAuxDeletion(lease, cleanup)) {
+          throw new Error('Moonlight local cleanup receipt failed');
+        }
+      }
+      if (!this.isLeaseCurrent(lease)) { throw new Error('Moonlight local lease changed'); }
+      activeStore.commit();
+      transactionCommitted = true;
+      this.confirmStagedCompatibilityMutations();
+    } catch (_error) {
+      if (transactionCommitted) {
+        this.suspendCloudAfterStorageFailure('E_MOONLIGHT_LOCAL_COMMIT_REFRESH_DEFERRED');
+      } else {
+        if (transactionStarted) {
+          try { activeStore.rollBack(); } catch (_rollbackError) {
+            if (this.isLeaseCurrent(lease)) {
+              this.suspendCloudAfterStorageFailure('E_MOONLIGHT_LOCAL_COMMIT_ROLLBACK_FAILED');
+            } else {
+              hilog.warn(0x0001, 'CloudSync', 'E_MOONLIGHT_LOCAL_COMMIT_ROLLBACK_FAILED');
+            }
+          }
+          this.discardStagedCompatibilityMutations();
+        }
+        hilog.warn(0x0001, 'CloudSync', 'E_MOONLIGHT_LOCAL_COMMIT_FAILED');
+        return false;
+      }
     }
     // From this point transaction truth is immutable. Optional notification,
     // selection reads and cloud scheduling must never turn a durable local
     // commit into a false failure result.
     try {
+      if (cleanup !== null) { notifyMoonlightHostDeleted(); }
       const notificationLease: AccountSessionLease =
         cloneAccountSessionLease(lease);
       setTimeout((): void => {
@@ -16016,6 +19532,88 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
     return this.isLeaseCurrent(lease);
   }
 
+  private prepareMoonlightAuxDeletion(lease: AccountSessionLease, hostIds: string[],
+    rows: MoonlightAppCacheEntry[], deletedAt: number): MoonlightAuxDeletionReceipt | null {
+    const artwork: MoonlightAuxArtwork[] = [];
+    const context: common.Context | null = this.appContext;
+    if (context !== null) {
+      const seen: Set<string> = new Set<string>();
+      for (const row of rows) {
+        const path: string = row.artworkLocalPath;
+        if (path === '' || seen.has(path)) { continue; }
+        seen.add(path);
+        try {
+          const stamp: string | null = moonlightAuxArtworkStamp(context, path);
+          if (stamp !== null) { artwork.push({ path, stamp }); }
+        } catch (_error) {
+          // A file with no identity at deletion time is unsafe to unlink later.
+          hilog.warn(0x0001, 'CloudSync', 'Moonlight artwork identity unavailable during delete');
+        }
+      }
+    }
+    if (hostIds.length === 0 && artwork.length === 0) { return null; }
+    return { version: 1, operationId: util.generateRandomUUID(), ownerScopeId: lease.ownerScopeId,
+      storeIdentity: lease.storeIdentity, deletedAt, hostIds, artwork };
+  }
+
+  /** Called only in the transaction that removes the host or cache records. */
+  private storeMoonlightAuxDeletion(lease: AccountSessionLease, receipt: MoonlightAuxDeletionReceipt): boolean {
+    return this.isLeaseCurrent(lease) && this.writeLocalMetadata(MOONLIGHT_AUX_DELETION_PREFIX + receipt.operationId,
+      JSON.stringify(receipt));
+  }
+
+  pendingMoonlightAuxDeletions(lease: AccountSessionLease): MoonlightAuxDeletionEntry[] {
+    const pending: MoonlightAuxDeletionEntry[] = [];
+    if (!this.store || !this.isLeaseCurrent(lease)) { return pending; }
+    const match = new relationalStore.RdbPredicates(LOCAL_METADATA_TABLE);
+    match.beginsWith('key', MOONLIGHT_AUX_DELETION_PREFIX);
+    try {
+      const rows: relationalStore.ResultSet = this.store.querySync(match, ['key', 'value']);
+      try {
+        while (rows.goToNextRow()) {
+          const key: string = rows.getString(0);
+          const value: string = rows.getString(1);
+          const receipt: MoonlightAuxDeletionReceipt | null =
+            parseMoonlightAuxDeletionReceipt(value, key.slice(MOONLIGHT_AUX_DELETION_PREFIX.length), lease);
+          if (receipt !== null) { pending.push({ receipt, value }); }
+        }
+      } finally { rows.close(); }
+    } catch (_error) {
+      hilog.warn(0x0001, 'CloudSync', 'E_MOONLIGHT_AUX_DELETION_READ_FAILED');
+    }
+    return this.isLeaseCurrent(lease) ? pending : [];
+  }
+
+  finishMoonlightAuxDeletion(lease: AccountSessionLease, entry: MoonlightAuxDeletionEntry): boolean {
+    if (!this.store || !this.isLeaseCurrent(lease) ||
+      parseMoonlightAuxDeletionReceipt(entry.value, entry.receipt.operationId, lease) === null) { return false; }
+    try {
+      const match = new relationalStore.RdbPredicates(LOCAL_METADATA_TABLE);
+      match.equalTo('key', MOONLIGHT_AUX_DELETION_PREFIX + entry.receipt.operationId);
+      match.equalTo('value', entry.value);
+      return rdbSingleRowAffected(this.store.deleteSync(match));
+    } catch (_error) { return false; }
+  }
+
+  moonlightAuxCleanupEligibility(lease: AccountSessionLease, hostId: string): 'clear' | 'preserve' | 'retry' {
+    const host: MoonlightRepositoryReadResult = this.readMoonlightLocalRecord(lease, hostId);
+    if (!host.ok || !this.isLeaseCurrent(lease)) { return 'retry'; }
+    return host.record !== null && host.record.deletedAt === 0 ? 'preserve' : 'clear';
+  }
+
+  moonlightArtworkIsReferenced(lease: AccountSessionLease, path: string): boolean | null {
+    if (!this.store || !this.isLeaseCurrent(lease)) { return null; }
+    try {
+      const reference = new relationalStore.RdbPredicates(MOONLIGHT_APP_CACHE_TABLE);
+      reference.equalTo('artworklocalpath', path);
+      const rows: relationalStore.ResultSet = this.store.querySync(reference, ['id']);
+      try {
+        const count: number = rows.rowCount;
+        return Number.isSafeInteger(count) && count >= 0 ? count > 0 : null;
+      } finally { rows.close(); }
+    } catch (_error) { return null; }
+  }
+
   commitMoonlightDeletion(
     lease: AccountSessionLease,
     request: MoonlightDeletionMutationRequest
@@ -16106,6 +19704,17 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
     if (localRecordsToPreserve === null) {
       return failure('write_failed');
     }
+    const cleanupHostIds: string[] = request.command === 'forget_host' || request.command === 'delete_local_data' ?
+      requestRecords.filter((record: MoonlightRecord): boolean => record.recordType === 'host')
+        .map((record: MoonlightRecord): string => record.id) : [];
+    const allCache: MoonlightAppCacheEntry[] | null = cacheIds.length === 0 ? [] : this.loadMoonlightAppCacheEntries(lease);
+    if (allCache === null) { return failure('write_failed'); }
+    const selectedIds: Set<string> = new Set<string>(cacheIds);
+    const cleanupCache: MoonlightAppCacheEntry[] = allCache.filter((entry: MoonlightAppCacheEntry): boolean =>
+      selectedIds.has(entry.id) && entry.userId === lease.ownerScopeId);
+    if (cleanupCache.length !== cacheIds.length) { return failure('invalid_request'); }
+    const cleanup: MoonlightAuxDeletionReceipt | null =
+      this.prepareMoonlightAuxDeletion(lease, cleanupHostIds, cleanupCache, request.nowMs);
     let checkpoint: MoonlightCloudDeletionCheckpoint | null = null;
     let cloudProjection: MoonlightCloudDeletionProjection | null = null;
     let preservedLocalRows: MoonlightRecord[] = [];
@@ -16263,7 +19872,30 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
           '[CloudStore] Moonlight quarantine cleanup deferred: ' +
           safeError(error));
       }
+      if (!cloudDeleteCommand && request.command === 'forget_host') {
+        // D1 P2-4: Remove orphaned Moonlight mesh-link metadata in the same deletion transaction.
+        const deletedHostIds: Set<string> = new Set<string>();
+        for (let i = 0; i < requestRecords.length; i++) {
+          if (requestRecords[i].recordType === 'host' && requestRecords[i].id !== '') {
+            deletedHostIds.add(requestRecords[i].id);
+          } else if (requestRecords[i].ownerId !== '') {
+            deletedHostIds.add(requestRecords[i].ownerId);
+          }
+        }
+        deletedHostIds.forEach((hostId: string): void => {
+          const linkPred = new relationalStore.RdbPredicates(LOCAL_METADATA_TABLE);
+          linkPred.equalTo('key', MOONLIGHT_HOST_MESH_LINK_PREFIX + hostId);
+          this.store?.deleteSync(linkPred);
+        });
+      }
       if (!cloudDeleteCommand && request.clearOwnerRuntimeState) {
+        // D1 P2-4: Clear all Moonlight host mesh-link metadata on delete_local_data.
+        const allMeshLinks = new relationalStore.RdbPredicates(LOCAL_METADATA_TABLE);
+        allMeshLinks.beginsWith('key', MOONLIGHT_HOST_MESH_LINK_PREFIX);
+        this.store.deleteSync(allMeshLinks);
+        const portableReceipts = new relationalStore.RdbPredicates(LOCAL_METADATA_TABLE);
+        portableReceipts.beginsWith('key', localBackupRestoreReceiptPrefix(lease.ownerScopeId));
+        this.store.deleteSync(portableReceipts);
         // Owner-wide local deletion is also the recovery path for malformed
         // legacy rows that normal typed loaders deliberately isolate. Delete
         // by owner after the validated targets so hidden/corrupt leftovers
@@ -16295,11 +19927,12 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
           'key', MOONLIGHT_CLOUD_DELETION_CHECKPOINT_KEY + ':invalid');
         this.store.deleteSync(invalidDeletionCheckpoint);
       }
-      if (!this.isLeaseCurrent(lease)) {
-        throw new Error('Moonlight deletion lease changed');
+      if (!this.isLeaseCurrent(lease) || (cleanup !== null && !this.storeMoonlightAuxDeletion(lease, cleanup))) {
+        throw new Error('Moonlight deletion lease or cleanup receipt failed');
       }
       this.commitTrackedTransaction();
       transactionCommitted = true;
+      if (cleanup !== null) { notifyMoonlightHostDeleted(); }
       if (!this.isLeaseCurrent(lease)) {
         return failure('stale_lease', true);
       }
@@ -16382,7 +20015,9 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
         // a negative verification result: the durable local delete stands,
         // and the already scheduled fenced reconciliation owns recovery.
         if (checkpoint !== null) {
-          try { this.resumeMoonlightCloudDeletion(lease); } catch (_ignored) {}
+          try { this.resumeMoonlightCloudDeletion(lease); } catch (_resumeError) {
+            hilog.warn(0x0001, 'CloudSync', 'E_MOONLIGHT_DELETION_RESUME_DEFERRED');
+          }
         }
         return pendingVerification(checkpoint !== null);
       }
@@ -16436,18 +20071,7 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
   private findMoonlightLocalRecordRaw(
     lease: AccountSessionLease, id: string
   ): MoonlightRecord | null {
-    if (!this.store || !this.isLeaseCurrent(lease)) { return null; }
-    const predicates = new relationalStore.RdbPredicates(
-      MOONLIGHT_LOCAL_TABLE);
-    predicates.equalTo('id', id);
-    const rows: relationalStore.ResultSet = this.store.querySync(predicates);
-    try {
-      if (!rows.goToFirstRow()) { return null; }
-      const record: MoonlightRecord = this.moonlightRecordFromResult(rows);
-      return record.userId === lease.ownerScopeId ? record : null;
-    } finally {
-      rows.close();
-    }
+    return this.moonlightRepo.findLocalRecordRaw(lease, id);
   }
 
   private findMoonlightCloudRecordRaw(
@@ -16491,21 +20115,7 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
   private findMoonlightLocalOnlyFlag(
     lease: AccountSessionLease, id: string
   ): number {
-    if (!this.store || !this.isLeaseCurrent(lease)) { return -1; }
-    const predicates = new relationalStore.RdbPredicates(
-      MOONLIGHT_LOCAL_TABLE);
-    predicates.equalTo('id', id);
-    const rows: relationalStore.ResultSet = this.store.querySync(predicates);
-    try {
-      if (!rows.goToFirstRow()) { return -1; }
-      const userIdIndex: number = rows.getColumnIndex('userid');
-      if (userIdIndex < 0 || rows.isColumnNull(userIdIndex) ||
-          rows.getString(userIdIndex) !== lease.ownerScopeId) { return -1; }
-      const index: number = rows.getColumnIndex('localonly');
-      return index < 0 || rows.isColumnNull(index) ? -1 : rows.getLong(index);
-    } finally {
-      rows.close();
-    }
+    return this.moonlightRepo.findLocalOnlyFlag(lease, id);
   }
 
   private moonlightRecordToBucket(
@@ -16526,15 +20136,7 @@ try { this.rollbackTrackedTransaction(); } catch (_ignored) {}
   private moonlightRecordFromResult(
     rows: relationalStore.ResultSet
   ): MoonlightRecord {
-    const source: Record<string, string> = {};
-    for (let i = 0; i < MOONLIGHT_RECORD_COLUMNS.length; i++) {
-      const key: string = MOONLIGHT_RECORD_COLUMNS[i];
-      const index: number = rows.getColumnIndex(key);
-      if (index >= 0 && !rows.isColumnNull(index)) {
-        source[key] = rows.getString(index);
-      }
-    }
-    return moonlightRecordFromCloudRow(source);
+    return moonlightRecordFromStoredRow(rows);
   }
 
   private moonlightAppCacheEntryToBucket(

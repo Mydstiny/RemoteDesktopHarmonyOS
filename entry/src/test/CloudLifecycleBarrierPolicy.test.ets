@@ -1,6 +1,7 @@
 import { describe, expect, it } from '@ohos/hypium';
 import {
   VncSelectionFinalizeResult,
+  cloudSelectionActionableBarrierTables,
   cloudSelectionAfterAuthoritativePull,
   cloudSelectionBarriersAfterAuthoritativePull,
   cloudSelectionAfterLocalPromotion,
@@ -65,6 +66,36 @@ export default function cloudLifecycleBarrierPolicyTest():
           .assertEqual('pending_pull');
         expect(original['usersettings'])
           .assertEqual('pending_pull');
+      });
+
+    it('quarantined_optional_barrier_does_not_hold_admitted_promotion',
+      0, (): void => {
+        // Moonlight under restore quarantine is excluded from the runtime
+        // selection, so no startup pull can include it.
+        const admitted: string[] = ['usersettings', 'remotehosts',
+          'vncrecordv2'];
+        const barriers: Record<string, string> =
+          cloudSelectionBarriersAfterAuthoritativePull({
+            'moonlightrecordv1': 'pending_pull'
+          }, ['cryptoparams', 'usersettings', 'vncrecordv2']);
+        expect(barriers['moonlightrecordv1'])
+          .assertEqual('pending_pull');
+        expect(cloudSelectionActionableBarrierTables(
+          barriers, admitted).length).assertEqual(0);
+        // The deferred barrier still keeps that table native-first blocked.
+        expect(cloudSelectionNativeFirstAllowed(
+          normalizeCloudSelectionReenablePhase(
+            barriers['moonlightrecordv1']))).assertFalse();
+        // Once activation admits the table its barrier is pending again.
+        expect(cloudSelectionActionableBarrierTables(barriers,
+          admitted.concat(['moonlightrecordv1'])).join(','))
+          .assertEqual('moonlightrecordv1');
+        const mixed: Record<string, string> = {
+          'vncrecordv2': 'pull_complete',
+          'moonlightrecordv1': 'pending_pull'
+        };
+        expect(cloudSelectionActionableBarrierTables(
+          mixed, admitted).join(',')).assertEqual('vncrecordv2');
       });
 
     it('reconciles_only_records_proven_by_the_pre_bootstrap_journal',

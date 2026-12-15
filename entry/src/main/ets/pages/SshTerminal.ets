@@ -1,14 +1,40 @@
+import { savedSshJumpPassword } from '../services/SshJumpHostOptionPolicy';
+import { hostWakeReady } from '../services/wol/HostWakeTarget';
+import { PENDING_HOST_WAKE_KEY } from '../services/wol/WakeOnLanPolicy';
 import { HarmonySystemKeyCapture } from '../services/HarmonySystemKeyCapture';
-import { keyCodeForLog } from '../services/HarmonySystemKeyPolicy';
-import { HARMONY_SHORTCUT_BLOCKING_STORAGE_KEY, HARMONY_SYSTEM_KEY_CAPTURE_STORAGE_KEY, decodeHarmonyShortcutBlockingPreferences, harmonyNativeKeyCaptureConfigured, harmonyShortcutBlockingEnabled, harmonyShortcutDeviceClass } from '../services/HarmonyShortcutBlockingPolicy';
+import { isHarmonySystemKeyEvent, keyCodeForLog } from '../services/HarmonySystemKeyPolicy';
+import { filterTouchpadAxes, TouchpadAxes } from '../services/RemoteScrollPolicy';
+import { LocalVolumeKeyBridge, requestLocalVolumeKey } from '../components/LocalVolumeKeyBridge';
+import { HARMONY_SHORTCUT_BLOCKING_STORAGE_KEY, harmonyVolumeOrMediaKeyCode, decodeHarmonyShortcutBlockingPreferences, harmonyNativeKeyCaptureConfigured, harmonyShortcutBlockingEnabled, harmonyShortcutDeviceClass } from '../services/HarmonyShortcutBlockingPolicy';
 import { RemoteSessionInputOwner, withRemoteInputDialog } from '../services/RemoteSessionInputOwner';
 import { RemoteKeyboardAvoidModeLease, RemoteKeyboardAvoidModeCallbacks } from '../services/RemoteKeyboardAvoidModeLease';
 import { inputMethod } from '@kit.IMEKit';
 import { recordSshFailure } from '../services/SshDiagnosticEvents';
 import { SshTerminalCaretSnapshot, validSshTerminalCaret } from '../services/SshTerminalCaretPolicy';
-import { appUiOnAccentText, appUiTint } from '../common/AppUiColorPolicy';
-import { SshSkinStore } from '../services/ssh/skin/SshSkinStore';
-import { SshSkin, sshSkinFont } from '../services/ssh/skin/SshSkinPolicy';
+import {
+  appUiAccentInk,
+  appUiAccentTextOnDark,
+  appUiButtonFill,
+  appUiAccentTextOnSurface,
+  appUiOnAccentText,
+  appUiLayer,
+  appUiSwitchOnColor,
+  appUiTint
+} from '../common/AppUiColorPolicy';
+import {
+  AppElevationLevel, AppRadius, AppSize, AppSpace, AppStroke, AppType, AppWeight, appElevation
+} from '../common/AppTokens';
+import { AppToastKind, appConfirm, appToast } from '../components/ui/AppFeedback';
+import { AppButton, AppButtonKind, AppButtonSize } from '../components/ui/AppButton';
+import { AppIconButton } from '../components/ui/AppIconButton';
+import { AppFormField } from '../components/ui/AppFormField';
+import { AppGroup, AppGroupDivider } from '../components/ui/AppGroup';
+import { SSH_TIP_TIMING, SshSheetEmpty, SshSheetHeader, SshSheetSearch } from '../components/ssh/SshSheetParts';
+import { DEBUG } from 'BuildProfile';
+import { SshPipPublicStatus } from '../services/ssh/observability/SshPipPrivacyPolicy';
+import {
+  resolveSshChrome, SshChromeTokens, sshSkinAlpha, sshSkinAutoChrome, SshSkinTerminalColors
+} from '../services/ssh/workspace/SshChromePolicy';
 import { SshAuthenticatedHandoff } from '../services/ssh/auth/SshAuthenticatedHandoff';
 import { persistSshHostKeyTrust } from '../services/ssh/auth/SshHostKeyTrustWriter';
 /**
@@ -24,33 +50,35 @@ import { persistSshHostKeyTrust } from '../services/ssh/auth/SshHostKeyTrustWrit
  *
  *   通用 (fallback):
  *     onChange 更新本地影子/预编辑状态；非系统 IME 的稳定差异作为 fallback
- *     提交一次；PC 粘贴 → handlePaste
+ *     提交一次；PC 粘贴 → handlePaste；剪贴板快捷键、右键与菜单 → pasteFromSystemClipboard
  *
  * ## 防重复设计
  *   - onWill* 不发送，onDid* 消费一次 pending mutation 后发送
  *   - 系统 IME 的 onDid* 已提交时 onChange 不重复发送；非系统 IME 只发送稳定 shadow diff
  *   - PreviewText 始终留在本地，不把候选态当成终端输入
  *   - 移动端 onPaste 返回后直接忽略, 避免和软键盘输入路径重复
- *   - PC 端 Ctrl+V 是唯一粘贴路径 (onPaste 保留)
+ *   - 移动端的粘贴入口是长按菜单与「更多」菜单
  *
  * ## 数据流
  *   输入 → SSH bounded writer → 远端 shell → echo → readerLoop → renderer buffer → 终端渲染
  *   终端显示完全来自 SSH echo, 本地输入不参与显示
  */
-import { KeyboardAvoidMode, promptAction, router, window } from '@kit.ArkUI';
+import { ColorMetrics, curves, KeyboardAvoidMode, LengthMetrics, promptAction, window } from '@kit.ArkUI';
 import { common } from '@kit.AbilityKit';
 import { util } from '@kit.ArkTS';
 import { preferences, unifiedDataChannel, uniformTypeDescriptor } from '@kit.ArkData';
 import { pasteboard, BusinessError } from '@kit.BasicServicesKit';
+import { ensureSystemPasteboardReadAccess } from '../services/ClipboardBridgeService';
+import { ClipboardReadAccessDecision } from '../services/ClipboardSyncPolicy';
 import { fileIo, picker } from '@kit.CoreFileKit';
-import { inputDevice, KeyCode } from '@kit.InputKit';
+import { inputDevice, KeyCode, pointer } from '@kit.InputKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { sshDiagnosticErrorCode } from
   '../services/ssh/observability/SshDiagnosticPolicy';
 import { recordDiagnosticWindowObservation } from '../services/DiagnosticCaptureRuntime';
 import { DiagnosticWindowOrientation } from '../services/DiagnosticCapturePolicy';
 import { HostSyncService } from '../services/HostSyncService';
-import { BoundedDocumentIo } from '../services/BoundedDocumentIo';
+import { saveSshDocument } from '../services/ssh/SshDocumentExport';
 import {
   ExtensionLoader,
   NativeDisconnectIdentity,
@@ -88,7 +116,13 @@ import {
   remoteSessionLocalHandoffFailureOwnsSession
 } from '../services/RemoteSessionTerminationPolicy';
 import { AccountSessionCoordinator } from '../services/AccountSessionCoordinator';
+import { AccountScopeToken } from '../services/AccountScopePolicy';
 import { DataCrypto } from '../services/DataCrypto';
+import { requestCryptoUnlock } from '../services/CryptoUnlockCoordinator';
+import {
+  SshStoreUnavailableReason,
+  sshStoreUnavailableMessage
+} from '../services/ssh/SshStoreCryptoFence';
 import {
   formatEndpointFieldsHostPort,
   formatListenerHostPort,
@@ -97,7 +131,21 @@ import {
 import { RemoteProtocol } from '../services/RemoteSessionState';
 import { KeyVaultService } from '../services/KeyVaultService';
 import { RemoteHost } from '../model/RemoteHost';
-import { Palette, buildDark, buildLight } from '../common/Theme';
+import { RustDeskTunnelHostService } from '../services/rustdesktunnel/RustDeskTunnelHostService';
+import {
+  isRustDeskTunnelHostId,
+  isRustDeskTunnelRouteType,
+  rustDeskTunnelDisplayTarget,
+  rustDeskTunnelInteractiveRoute
+} from '../services/rustdesktunnel/RustDeskTunnelRoutePolicy';
+import { RustDeskTunnelSecrets, rustDeskTunnelSecretSource } from '../services/rustdesktunnel/RustDeskTunnelSecretSource';
+import {
+  RustDeskTunnelPromptView,
+  isRustDeskPromptKind,
+  rustDeskTunnelPromptResponses,
+  rustDeskTunnelPromptView
+} from '../services/rustdesktunnel/RustDeskTunnelPresentationPolicy';
+import { AppMotion, Palette, buildDark, buildLight, themePalette } from '../common/Theme';
 import { guideDeviceFor, GuideDevice } from '../services/GuideContentRegistry';
 import {
   SessionContextualGuide,
@@ -105,7 +153,6 @@ import {
   shouldRetrySessionContextualGuide,
   shouldShowSessionContextualGuide
 } from '../services/SessionContextualGuidePolicy';
-import { GUIDE_ALWAYS_VISIBLE_STORAGE_KEY } from '../services/GuideVisibilityPolicy';
 import { GuideVisibilityService } from '../services/GuideVisibilityService';
 import { SSH_REVERSE_WHEEL_KEY, SSH_WHEEL_SPEED_KEY, normalizeRemoteWheelSpeed } from '../services/RemoteWheelPreferencePolicy';
 import { SSH_PINCH_ZOOM_ENABLED_KEY } from '../services/RemotePinchZoomPreferencePolicy';
@@ -117,12 +164,29 @@ import {
   shouldConsumeRemoteSessionBack
 } from '../services/RemoteSessionTopBarPolicy';
 import { showLockGate, lockGateErrorMessage } from '../components/LockGate';
-import { SshXtermSurface, XtermOutputBuffer } from '../components/SshXtermSurface';
+import { SSH_KEYBOARD_GLIDE_MS, SshXtermSurface, XtermOutputBuffer } from '../components/SshXtermSurface';
 import { SshTerminalSearchBar } from '../components/ssh/search/SshTerminalSearchBar';
 import { SshTerminalProfileSheet } from
   '../components/ssh/profile/SshTerminalProfileSheet';
 import { SshCommandPalette } from '../components/ssh/command/SshCommandPalette';
-import { SftpActionButton, SftpColors, SftpEmptyState, SftpFileRow, SftpIconButton } from '../components/ssh/sftp/SftpUi';
+import { SftpActionButton, SftpChannelNotice, SftpColors, SftpEmptyState, SftpFileRow, SftpIconButton } from '../components/ssh/sftp/SftpUi';
+import {
+  normalizeSshFileChannelPreference,
+  SSH_FILE_CHANNEL_SFTP,
+  SSH_FILE_CHANNEL_UNKNOWN,
+  SshFileChannelNotice,
+  sshFileChannelNotice,
+  SshFileChannelPreference,
+  sshFileChannelLabel,
+  sshFileChannelPreferenceLabel,
+  sshFileChannelPreferenceNative,
+  sshFileChannelUsesStream,
+  SSH_FILE_CHANNEL_PREFERENCE_OPTIONS,
+  SshFileChannelPreferenceOption,
+  sshFileChannelRetryHint,
+  sshFileChannelTaskBadge,
+  sshFileTransferErrorText
+} from '../services/ssh/sftp/SshFileChannelPolicy';
 import { SshProductivitySheet } from '../components/ssh/productivity/SshProductivitySheet';
 import { SshSessionLogSheet } from '../components/ssh/log/SshSessionLogSheet';
 import { SshBroadcastSheet } from '../components/ssh/broadcast/SshBroadcastSheet';
@@ -136,14 +200,14 @@ import { SshSessionInspector } from
   '../components/ssh/workspace/SshSessionInspector';
 import { SshWorkspaceStatusBar } from
   '../components/ssh/workspace/SshWorkspaceStatusBar';
-import { GpuTerminalRenderer } from '../components/GpuTerminalRenderer';
-import { TerminalInputBuffer } from '../components/SshTerminalSurface';
 import { TerminalCoreBridge } from '../napi/TerminalCoreBridge';
-import { SshTerminalRendererBridge } from '../napi/SshTerminalRendererBridge';
+import { observeSshLifecycle } from '../services/SshLifecycleEvents';
+import { SshLifecycleNotice } from '../types/rdpnapi';
 import { SshTerminalTranscriptStore } from '../services/SshTerminalTranscriptStore';
 import {
   SessionConfig,
   SftpFileEntry,
+  SftpMutationAsyncResult,
   SftpListAsyncResult,
   SshJumpHop,
   SshJumpHopHandoff,
@@ -151,8 +215,7 @@ import {
   SshAuthPrompt,
   SshAuthPromptRequest,
   SshAuthPromptResponse,
-  SshTerminalInputEnqueueResult,
-  TerminalCoreMode
+  SshTerminalInputEnqueueResult
 } from '../types/rdpnapi';
 import { SshPreflightService } from '../services/SshPreflightService';
 import {
@@ -162,9 +225,9 @@ import {
   SshOperationRouteSecretService
 } from '../services/SshOperationRouteSecretService';
 import {
-  decideSshBackgroundSignalAction,
+  planSshBackgroundTaskSync,
   SshBackgroundSignalTaskRegistry,
-  SshBackgroundSignalAction,
+  SshBackgroundTaskSyncPlan,
   SshTerminalBackgroundInfo,
   SshTerminalBackgroundTaskService
 } from '../services/SshTerminalBackgroundTaskService';
@@ -185,6 +248,7 @@ import {
   terminalVisualBottomOffset,
   terminalXtermBottomSafeRows,
 } from '../services/SshTerminalScrollPolicy';
+import { I18N_STORAGE_DIRECTION_KEY, I18N_STORAGE_REVISION_KEY } from '../services/i18n/I18nManifest.generated';
 import {
   SshEncodedKey,
   TerminalModifierState,
@@ -193,12 +257,18 @@ import {
   recordSshImeWillInsert,
   consumeSshImeDidInsert,
   sshImeShouldCommitDirectAscii,
+  sshImeInsertIsLineBreak,
+  sshTerminalEnterIsDuplicate,
   sshImeShouldResetEditorAfterDelete,
   recordSshImeWillDelete,
   consumeSshImeDidDelete,
   inspectSshImeChange,
   resetSshImeShadow,
   encodePhysicalKey,
+  sshNextTerminalInputLane,
+  sshKeyBarRequested,
+  sshVirtualKeyBarSequence,
+  TerminalKeyBarModifierMode,
   normalizeSshKeyCode,
   encodeSoftDelete,
   encodeTextInput,
@@ -215,7 +285,8 @@ import {
   SshTerminalKeyInputOwner,
   sshTerminalShouldProgrammaticallyFocusInput,
   sshTerminalShouldRetryInputFocus,
-  sshTerminalInputFocusAllowed
+  sshTerminalInputFocusAllowed,
+  sshBracketedPasteBody
 } from '../services/SshTerminalInputPolicy';
 import {
   defaultSshTerminalOrientation,
@@ -223,7 +294,6 @@ import {
   toggleSshTerminalOrientation
 } from '../services/SshTerminalOrientationPolicy';
 import {
-  sshTerminalTabChromeRenderKey,
   sshTerminalTabsHaveLiveSession,
   SshTerminalTabStore,
   SshTerminalTabCloseResult,
@@ -231,10 +301,7 @@ import {
   SshTerminalTabState
 } from '../services/SshTerminalTabStore';
 import { TerminalCoreRegistry } from '../services/TerminalCoreRegistry';
-import { SshTerminalRendererRegistry } from '../services/SshTerminalRendererRegistry';
 import {
-  makeSshTerminalSurfaceBindingKey,
-  makeSshTerminalSurfaceRenderKey,
   SSH_TERMINAL_PTY_RESIZE_COALESCE_MS
 } from '../services/SshTerminalSurfaceBindingPolicy';
 import {
@@ -245,6 +312,9 @@ import {
 } from '../services/SshXtermTabSurfacePolicy';
 import { VirtualKeyBar } from '../components/VirtualKeyBar';
 import {
+  SSH_DEFAULT_TERMINAL_BACKGROUND_COLOR,
+  SSH_PROMPT_AT_BOTTOM_KEY,
+  SSH_DEFAULT_TERMINAL_FOREGROUND_COLOR,
   SSH_DEFAULT_TERMINAL_FONT_SIZE,
   SSH_SESSION_LOCALE_KEY,
   SSH_TERMINAL_FONT_SIZE_MAX,
@@ -285,6 +355,10 @@ import {
   SshForwardingSnapshotResult
 } from '../services/SshForwardingController';
 import { SshForwardingRuntimeRecord } from '../services/SshForwardingRuntimeStore';
+import { t, tr } from '../services/i18n/I18nService';
+import {
+  sshAgentForwardingFor, sshAlgorithmMismatchMessage, sshCompressionFor, sshIsAlgorithmMismatch, sshLegacyAlgorithmsFor
+} from '../services/ssh/SshConnectionOptionsPolicy';
 import {
   sshForwardingModeLabel,
   sshForwardingProfileNeedsPublicConfirmation
@@ -313,15 +387,30 @@ import {
 import { sshTerminalDecodeStateNeedsReset } from
   '../services/ssh/terminal/SshTerminalDecodePolicy';
 import {
-  routeSshShortcut,
-  SshShortcutChord,
-  SshShortcutContext,
-  SshShortcutDecision,
-  SshShortcutKey
+  isSshModifierKeyCode,
+  routeSshKey,
+  SSH_SHORTCUT_TAB_SELECT,
+  SSH_KEY_STAGE_EDITOR,
+  SSH_KEY_STAGE_INNER,
+  SSH_KEY_STAGE_OUTER,
+  SSH_KEY_STAGE_PRE_IME,
+  SshKeyContext,
+  SshKeyDecision,
+  SshKeyEventTracker,
+  SshKeyInput,
+  sshKeyBelongsToTextInput,
+  SshKeySource,
+  sshShortcutBlockedReason,
+  SshShortcutDefinition,
+  sshShortcutGroupTitle,
+  sshShortcutPaletteActions,
+  sshShortcutPrimaryLabel,
+  sshShortcutTitle
 } from '../services/ssh/shortcut/SshShortcutPolicy';
+import { SSH_IME_INPUT_MODE_KEY, SSH_SHORTCUT_REVISION_KEY, SshShortcutStore } from
+  '../services/ssh/shortcut/SshShortcutStore';
+import { SshShortcutSheet } from '../components/ssh/shortcut/SshShortcutSheet';
 import {
-  SSH_WORKBENCH_V2_DEFAULT_ENABLED,
-  SSH_WORKBENCH_V2_FLAG_KEY,
   resolveSshWorkspaceCapabilities,
   sshPersistentPaneWorkspaceEnabled,
   SshWorkspaceLayoutEngine
@@ -341,8 +430,6 @@ import {
   SshBroadcastMode,
   SshBroadcastTargetV1
 } from '../services/ssh/broadcast/SshBroadcastPolicy';
-import { SshWorkspaceCapabilityStore, sshWorkbenchHostIsPc } from
-  '../services/ssh/workspace/SshWorkspaceCapabilityStore';
 import {
   SSH_TAB_STRIP_HEIGHT_VP,
   SSH_SESSION_HEADER_BASE_HEIGHT_VP,
@@ -351,12 +438,12 @@ import {
   resolveSshTopChromeLayout,
   sshCompactChromeEnabled,
   sshHeaderUsesSingleActionMenu,
-  sshTabStripShowsStandaloneNewSessionAction,
   SshHostPickerSheetLayout,
   SshTopChromeLayout
 } from
   '../services/ssh/workspace/SshTabChromePolicy';
 import {
+  cloneSshWorkspaceSnapshot,
   createEmptySshWorkspace,
   reduceSshWorkspace,
   SshPaneDirection,
@@ -373,7 +460,11 @@ import {
   SshWorkspaceRuntimeTabProjection
 } from '../services/ssh/workspace/SshWorkspaceProjectionPolicy';
 import {
+  resolveSshWorkspacePaneDividers,
   resolveSshWorkspacePaneLayout,
+  sshPaneRatioAt,
+  SshPaneRatioOverride,
+  SshWorkspacePaneDivider,
   sshWorkspaceHiddenTabIds,
   sshWorkspaceParentSplit,
   SshWorkspacePaneFrame,
@@ -462,7 +553,6 @@ import {
   sshSessionLogStreamSanitizeStateIsDefault,
   sshSessionLogRuntimeKey,
   shouldClearSshSessionLogRuntimeKey,
-  shouldScrubFailedSshSessionLogExport,
   SSH_SESSION_LOGS_DEFAULT_ENABLED,
   SSH_SESSION_LOGS_FLAG_KEY,
   SshSessionLogDocumentV1,
@@ -483,6 +573,7 @@ import {
   SshCommandExecutionFence,
   SshCommandHostRef,
   SshCommandSessionRef,
+  SshCommandShortcutRef,
   SSH_COMMAND_PALETTE_MOTION_MS
 } from '../services/ssh/command/SshCommandPolicy';
 import {
@@ -509,6 +600,8 @@ import {
   sshSftpSkipRemovalDecision,
   writeSshSftpPayloadFully
 } from '../services/SshSftpIntegrityPolicy';
+import { SshSftpUploadResumeResult, readSftpUploadChunk,
+  recoverSshSftpUploadPrefix } from '../services/SshSftpUploadResume';
 import {
   SshSftpTaskDirection,
   SshSftpTaskRecord,
@@ -550,10 +643,14 @@ import {
   sftpExpandedWorkspaceMinHeight,
   shouldDriveSftpNativeDismissAction
 } from '../services/SheetTransitionPolicy';
+import { KeyboardStableBox } from '../components/ui/KeyboardStableBox';
 // Passphrase uses bindSheet (SshTerminal is @Entry, no bindSheet limit)
 
 const SFTP_MAX_TRANSFER_BYTES: number = 512 * 1024 * 1024;
 const SFTP_UPLOAD_CHUNK_BYTES: number = 64 * 1024;
+const SFTP_PERSISTENT_CHUNK_BYTES: number = 256 * 1024;
+const SFTP_REMOTE_CHECKPOINT_BYTES: number = 1024 * 1024;
+const SFTP_REMOTE_CHECKPOINT_MS: number = 2000;
 const SFTP_DOWNLOAD_CHUNK_BYTES: number = 64 * 1024;
 const SFTP_LIST_TIMEOUT_MS: number = 10000;
 const SFTP_BATCH_LIMITS: SshSftpBatchLimits = {
@@ -577,24 +674,19 @@ const SFTP_CONFLICT: number = -409;
 const SSH_STATE_CONNECTING: number = 1;
 const SSH_STATE_CONNECTED: number = 2;
 const SSH_STATE_RECONNECTING: number = 3;
+/** How long after an intercepted app shortcut the same key still counts as that chord held on. */
+const SSH_CAPTURED_CHORD_MS: number = 1000;
 const SSH_INPUT_PASTE_CHUNK_CHARS: number = 4096;
 const SSH_INPUT_PASTE_MAX_BYTES: number = 256 * 1024;
 const SSH_INPUT_PENDING_DATA_MAX_BYTES: number = 512 * 1024;
 const SSH_INPUT_PENDING_CONTROL_MAX_BYTES: number = 32 * 1024;
+const SSH_OUTPUT_HOLD_BYTES: number = 1536 * 1024;
+const SSH_OUTPUT_RESUME_BYTES: number = 384 * 1024;
 const SSH_OUTPUT_QUEUE_MAX_CHUNKS: number = 512;
 const SSH_OUTPUT_QUEUE_MAX_BYTES: number = 8 * 1024 * 1024;
-const SSH_NATIVE_RENDERER_READY_TIMEOUT_MS: number = 1500;
 const SSH_TERMINAL_INPUT_FOCUS_RETRY_DELAYS_MS: number[] = [24, 80, 180];
 /** Fence delayed blur/edit callbacks emitted while a mobile IME client is replaced. */
 const SSH_TERMINAL_SOFTWARE_FOCUS_LEASE_MS: number = 600;
-/**
- * A surface can be created after several ArkUI turns during an in-page tab
- * switch. Keep the page-owned refresh fence alive for a bounded window so a
- * refresh watch delivered before XComponent attach cannot strand the target
- * host with a connected socket and a stale frame.
- */
-const SSH_TERMINAL_SURFACE_WAKE_INTERVAL_MS: number = 64;
-const SSH_TERMINAL_SURFACE_WAKE_RETRIES: number = 12;
 /**
  * A phone ArkWeb cold start can finish after the SSH session generation has
  * already changed. Re-arm the idempotent ready callback for several seconds
@@ -630,6 +722,12 @@ interface SftpConflictDecision {
   applyToBatch: boolean;
 }
 
+interface SftpPageStream {
+  sessionId: number;
+  generation: number;
+  streamId: number;
+}
+
 interface SftpRemoteConflictPlan {
   action: 'failed' | 'skip' | 'keepBoth' | 'overwrite';
   policy: SshSftpConflictPolicy;
@@ -653,26 +751,50 @@ interface SshTerminalSafetyModeSnapshot {
   generation: number;
   rawMode: boolean;
   alternateBuffer: boolean;
+  mouseTracking: boolean;
+  applicationCursorKeys: boolean;
+  bracketedPaste: boolean;
 }
 
 type SshProductivityShellPhase = 'idle' | 'prompt' | 'command' | 'executed';
 
-type SshHeaderAction = 'new-session' | 'tabs' | 'palette' | 'transfers' | 'restore' |
+type SshHeaderAction = 'select-text' | 'paste' | 'new-session' | 'tabs' | 'palette' | 'transfers' | 'restore' | 'join-workspace' |
   'sidebar' | 'inspector' | 'profile' | 'reset-font' | 'search' | 'locale' | 'sftp' | 'forwarding' |
-  'orientation' | 'quick-commands';
+  'orientation' | 'quick-commands' | 'shortcuts';
 
 const SSH_PTY_STARTUP_SETTLE_WINDOW_MS: number = 2500;
 const SSH_PTY_STARTUP_SETTLE_MS: number = 900;
 
+/** How long a host switch waits for the IME to end its session before ending the editor itself. */
+const SSH_IME_SWITCH_STOP_TIMEOUT_MS: number = 600;
+/** Time for the IME's last commit to reach the old editor after stopEditing. */
+const SSH_IME_SWITCH_SETTLE_MS: number = 60;
+
 @Entry
 @Component
 struct SshTerminal {
+  @StorageProp(I18N_STORAGE_REVISION_KEY) i18nRevision: number = 0;
+  @StorageProp(I18N_STORAGE_DIRECTION_KEY) appLayoutDirection: string = 'ltr';
   @StorageProp(HARMONY_SHORTCUT_BLOCKING_STORAGE_KEY) @Watch('onSshSystemKeyPreferenceChange')
   harmonyShortcutBlockingEncoded: string = '';
-  @StorageProp(HARMONY_SYSTEM_KEY_CAPTURE_STORAGE_KEY) @Watch('onSshSystemKeyPreferenceChange')
-  harmonySystemKeyCaptureOptIn: boolean = false;
   private sshSystemKeys: Array<number> = [];
+  private sshSystemKeyIdentity: string = '';
+  /** The last app shortcut the interceptor delivered: its key, the modifiers held with it, and when. */
+  private sshCapturedChordCode: number = 0;
+  private sshCapturedChordModifiers: Array<number> = [];
+  private sshCapturedChordAt: number = 0;
   private sshSystemCapsLock: boolean = false;
+  private sshKeyTracker: SshKeyEventTracker = new SshKeyEventTracker();
+  private sshShortcutHintAt: number = 0;
+  private sshChromeCache: SshChromeTokens | null = null;
+  private sshChromeCacheKey: string = '';
+  /** A key no software keyboard sends has arrived: focus may return to the terminal without a touch, like on a PC. */
+  private sshHardwareKeySeen: boolean = false;
+  private sshOutputPausedSessions: Set<number> = new Set<number>();
+  @StorageProp(SSH_SHORTCUT_REVISION_KEY) @Watch('rebuildSshCommandRegistry') sshShortcutRevision: number = 0;
+  @StorageProp(SSH_IME_INPUT_MODE_KEY) @Watch('onSshImeModeChange') sshImeMode: boolean = false;
+  @State @Watch('onSessionLocalInputOwnerChange') showSshShortcutSheet: boolean = false;
+  @State terminalClearRequest: number = 0;
   private readonly sshSystemKeyOwner: string = 'ssh-native-' + Date.now().toString(36) + '-' + Math.random().toString(36);
   private readonly sshSystemWindowEvent = (_event: window.WindowEventType): void => {
     this.sessionInputOwner.invalidate(); this.syncSshSystemKeyCapture();
@@ -681,10 +803,10 @@ struct SshTerminal {
   private sshNativeKeyEligible(): boolean {
     if (this.win === null || !this.connected || this.terminalClosing || this.sessionId <= 0 ||
       this.sshContextualGuideInBackground() || this.sshModalOwnsKeyboard() || !this.terminalFocusMode ||
-      this.softKeyboardRequested || this.terminalSoftwareKeyboardIsVisible() ||
+      this.softKeyboardRequested || this.terminalSoftwareKeyboardIsVisible() || this.sshImeMode ||
       !(this.physicalKeyboardConnected || this.isDesktopDevice) || this.remoteKeyboardInputIntent === 'virtual') { return false; }
     try { if (!this.win.isFocused()) { return false; } } catch (_error) { return false; }
-    return harmonyNativeKeyCaptureConfigured(this.harmonySystemKeyCaptureOptIn,
+    return harmonyNativeKeyCaptureConfigured(
       harmonyShortcutBlockingEnabled(decodeHarmonyShortcutBlockingPreferences(this.harmonyShortcutBlockingEncoded),
         harmonyShortcutDeviceClass(this.isDesktopDevice, this.isPadDevice), 'ssh'));
   }
@@ -696,45 +818,95 @@ struct SshTerminal {
   private syncSshSystemKeyCapture(): void {
     const capture: HarmonySystemKeyCapture = HarmonySystemKeyCapture.getInstance();
     if (!this.sshNativeKeyEligible()) { capture.deactivate(this.sshSystemKeyOwner); this.sshSystemKeys = []; return; }
+    if (!capture.activeFor(this.sshSystemKeyOwner)) { this.refreshSshSystemCapsLock(); }
     const windowId: number | undefined = this.getUIContext().getWindowId();
     if (windowId === undefined) { return; }
     const identity: string = this.terminalInputNativeBindingKey();
+    if (identity !== this.sshSystemKeyIdentity) {
+      // Another session: its releases are not delivered to the old one, so nothing may stay pressed.
+      this.sshSystemKeyIdentity = identity;
+      this.sshSystemKeys = [];
+    }
     capture.activate(this.sshSystemKeyOwner, identity, windowId,
       (): boolean => this.sshNativeKeyEligible() && identity === this.terminalInputNativeBindingKey(),
       (code: number, down: boolean): boolean => {
         if (identity !== this.terminalInputNativeBindingKey()) { return false; }
+        // A terminal has no volume: the interceptor's volume buttons stay this device's volume.
+        if (harmonyVolumeOrMediaKeyCode(code)) {
+          if (down) { requestLocalVolumeKey(this.sshSystemKeyOwner, code); }
+          return true;
+        }
         const index: number = this.sshSystemKeys.indexOf(code);
         if (down && index < 0) { this.sshSystemKeys.push(code); }
         else if (!down && index >= 0) { this.sshSystemKeys.splice(index, 1); }
         if (!down) { return true; }
-        if (code === 2074 && index < 0) { this.sshSystemCapsLock = !this.sshSystemCapsLock; }
-        const modifiers: Array<number> = [2045, 2046, 2047, 2048, 2072, 2073, 2074, 2076, 2077];
-        if (modifiers.indexOf(code) >= 0) { return true; }
-        const encoded: SshEncodedKey = encodePhysicalKey({ keyCode: code, canonicalHarmony: true, unicode: undefined,
-          ctrl: this.sshSystemKeys.indexOf(2072) >= 0 || this.sshSystemKeys.indexOf(2073) >= 0,
-          alt: this.sshSystemKeys.indexOf(2045) >= 0 || this.sshSystemKeys.indexOf(2046) >= 0,
-          shift: this.sshSystemKeys.indexOf(2047) >= 0 || this.sshSystemKeys.indexOf(2048) >= 0,
-          capsLock: this.sshSystemCapsLock, altGraph: false, allowKeyCodeFallback: true,
-          applicationCursorKeys: this.terminalApplicationCursorKeys, applicationKeypad: this.terminalApplicationKeypad });
-        // PTYs have no Meta/media wire event. Do not invent one or turn a Meta chord into plain text.
-        if (this.sshSystemKeys.indexOf(2076) >= 0 || this.sshSystemKeys.indexOf(2077) >= 0) { return true; }
-        if (!encoded.consume || encoded.sequence.length === 0) { return true; }
-        return this.queueTerminalInput(encoded.sequence, this.isTerminalControlSequence(encoded.sequence));
+        if (code === 2074) { if (index < 0) { this.refreshSshSystemCapsLock(); } return true; }
+        return this.handleSshCapturedKey(code, index >= 0);
+      },
+      (code: number): void => {
+        // Pressed before this capture began (Ctrl still down after Ctrl+Tab switched the tab), released now.
+        if (this.sshCapturedChordModifiers.indexOf(code) >= 0) { this.sshCapturedChordModifiers = []; }
+        const index: number = this.sshSystemKeys.indexOf(code);
+        if (index >= 0) { this.sshSystemKeys.splice(index, 1); }
       });
+  }
+
+  /** The interceptor reports no lock state; ask the keyboard, after it has had time to change. */
+  private refreshSshSystemCapsLock(): void {
+    setTimeout((): void => {
+      try {
+        inputDevice.isFunctionKeyEnabled(inputDevice.FunctionKey.CAPS_LOCK).then((enabled: boolean): void => {
+          this.sshSystemCapsLock = enabled;
+        }).catch((_err: Error): void => {});
+      } catch (_err) { /* no keyboard */ }
+    }, 30);
+  }
+
+  /** A key from the native interceptor: the same policy as ArkUI keys, so blocking system shortcuts keeps the app's own. */
+  private handleSshCapturedKey(code: number, repeat: boolean): boolean {
+    if (isSshModifierKeyCode(code)) { return true; }
+    const held: Array<number> = this.sshSystemKeys.filter((key: number): boolean => isSshModifierKeyCode(key));
+    // A switched tab starts a new capture that never saw the modifiers go down. The same key again right after is the
+    // same chord held on (Ctrl+Tab, Tab, Tab), not a Tab for the remote shell.
+    if (held.length === 0 && code === this.sshCapturedChordCode && this.sshCapturedChordModifiers.length > 0 &&
+      Date.now() - this.sshCapturedChordAt < SSH_CAPTURED_CHORD_MS) {
+      held.push(...this.sshCapturedChordModifiers);
+    }
+    const down = (left: number, right: number): boolean => held.indexOf(left) >= 0 || held.indexOf(right) >= 0;
+    const input: SshKeyInput = {
+      code, ctrl: down(2072, 2073), alt: down(2045, 2046), shift: down(2047, 2048), meta: down(2076, 2077),
+      repeat, source: 'capture', imeStage: false
+    };
+    const decision: SshKeyDecision = routeSshKey(input, this.sshKeyContext(), SshShortcutStore.getInstance().bindings());
+    if (decision.kind !== 'terminal') {
+      this.sshCapturedChordCode = code;
+      this.sshCapturedChordModifiers = held;
+      this.sshCapturedChordAt = Date.now();
+      // Out of the interceptor's callback first: an action may open a sheet, which releases the interceptor.
+      setTimeout((): void => { this.performSshKeyDecision(decision); }, 0);
+      return true;
+    }
+    const encoded: SshEncodedKey = encodePhysicalKey({ keyCode: code, canonicalHarmony: true, unicode: undefined,
+      ctrl: input.ctrl || this.ctrlActive, alt: input.alt || this.altActive, shift: input.shift || this.shiftActive,
+      capsLock: this.sshSystemCapsLock, altGraph: false, allowKeyCodeFallback: true,
+      applicationCursorKeys: this.terminalApplicationCursorKeys(), applicationKeypad: this.terminalApplicationKeypad });
+    if (encoded.consume && encoded.sequence.length > 0) {
+      this.sendTerminalBytes(encoded.sequence, this.isTerminalControlSequence(encoded.sequence));
+      this.consumeOneShotModifiers();
+    }
+    return true;
   }
 
   @Provide('sessionInputOwner') sessionInputOwner: RemoteSessionInputOwner = new RemoteSessionInputOwner();
   @StorageLink('currentTheme') theme: string = 'light';
-  // SSH skin: re-render on skin edits.
-  @StorageProp('sshSkinRevision') sshSkinRevision: number = 0;
-  @State sshSkinProTick: number = 0;
-  private sshSkinStopPro: (() => void) | null = null;
   @StorageProp('accentColor') accentColor: string = '#007DFF';
   @StorageLink(REMOTE_SESSION_QUICK_EXIT_DISABLED_KEY)
   remoteSessionQuickExitDisabled: boolean = false;
-  @State @Watch('onSshContinuationConnectionChange') connected: boolean = false;
+  @State @Watch('onSshConnectionChange') connected: boolean = false;
   @State connecting: boolean = true;
   @State connectionError: string = '';
+  /** The last connect failed with -25 (no common algorithm) for this host id; offers 「兼容老旧设备」 on the error screen. */
+  @State sshAlgorithmMismatchHostId: string = '';
   @State hostLabel: string = '';
   @State userAtHost: string = '';
   /** 顶栏低频 SSH 操作统一收进官方 bindPopup 文字菜单。 */
@@ -743,6 +915,7 @@ struct SshTerminal {
   @State visibleSshHostId: string = '';
   @State sshTabViews: SshTerminalTabView[] = [];
   @State @Watch('onSessionLocalInputOwnerChange') showSshTabPicker: boolean = false;
+  @State sshTabPickerQuery: string = '';
   @State @Watch('onSshCommandPaletteVisibilityChange') showSshCommandPalette: boolean = false;
   /** The authentication sheet's measured content height (0 until measured). */
   @State sshAuthPromptContentH: number = 0;
@@ -756,6 +929,7 @@ struct SshTerminal {
     emptySshProductivityDocument();
   @State @Watch('onSessionLocalInputOwnerChange') showSshSessionLogSheet: boolean = false;
   @State sshSessionLogReady: boolean = false;
+  private sshSessionLogExportPending: boolean = false;
   @State sshSessionLogQuery: string = '';
   @State sshSessionLogDocument: SshSessionLogDocumentV1 = emptySshSessionLogDocument();
   @State sshSessionLogResults: Array<SshSessionLogSearchHitV1> = [];
@@ -772,6 +946,14 @@ struct SshTerminal {
   @State sshCommandRegistry: Array<SshCommandDescriptor> = [];
   @State @Watch('onSessionLocalInputOwnerChange') showSshTabRenameSheet: boolean = false;
   @State sshTabRenameDraft: string = '';
+  /** The pointer-hovered row of the tab picker / 「更多」 menu (a key per row); hover only, never an input path. */
+  @State private sshChromeHoverKey: string = '';
+  /**
+   * Hover inside 「更多」 has its own state: the anchor button's attribute chain reads
+   * sshChromeHoverKey, and any change to it re-applies bindPopup, which rebuilds the
+   * popup under the pointer and makes the hovered row flicker.
+   */
+  @State private sshMorePopupHoverKey: string = '';
   private sshTabRenameHostId: string = '';
   private pendingSshCommandId: string = '';
   private pendingSshCommandFence: SshCommandExecutionFence | null = null;
@@ -832,16 +1014,14 @@ struct SshTerminal {
   /** Revision restore target; only the matching retained xterm document resets. */
   @State xtermTranscriptResetIdentity: string = '';
   @State xtermTranscriptResetRequest: number = 0;
-  /** 由成熟终端前端/VT 状态驱动的输入模式；保留给虚拟功能栏策略。 */
-  @State bracketedPasteEnabled: boolean = false;
+  /** 由成熟终端前端/VT 状态驱动的输入模式；光标键与括号粘贴按当前主机读 sshTerminalSafetyModes。 */
   @State terminalMouseTracking: number = 0;
   @State terminalSgrMouse: boolean = false;
-  @State terminalApplicationCursorKeys: boolean = false;
+  /** Stays off: xterm.js leaves the keypad alone too, and shell setups that enable DECKPAM still want digits. */
   @State terminalApplicationKeypad: boolean = false;
   @StorageLink('currentBreakpoint') @Watch('onFontSizeChange') breakpoint: string = 'sm';
   @StorageProp('isDesktopDevice') isDesktopDevice: boolean = false;
   @StorageProp('isPadDevice') isPadDevice: boolean = false;
-  @StorageProp(GUIDE_ALWAYS_VISIBLE_STORAGE_KEY) guideAlwaysVisible: boolean = false;
   @StorageProp('remoteDesktopBgFlag') @Watch('onSshAbilityBackgroundChange')
   appBackgroundSignal: boolean = false;
   @StorageLink(SSH_REVERSE_WHEEL_KEY) sshReverseWheel: boolean = false;
@@ -858,7 +1038,6 @@ struct SshTerminal {
   @StorageLink('sshInputMode') @Watch('onSshInputModeChange') sshInputMode: number = 0;
   @StorageProp('remoteKeyboardInputIntent') @Watch('onSshInputModeChange')
   remoteKeyboardInputIntent: string = 'automatic';
-  @StorageProp('remoteKeyboardAvoidanceEnabled') remoteKeyboardAvoidanceEnabled: boolean = true;
   @StorageProp('remoteKeyboardPlacement') remoteKeyboardPlacement: string = 'nearKeyboard';
   @StorageProp('remoteKeyboardGapVp') remoteKeyboardGapVp: number = 16;
   @State private terminalCaret: SshTerminalCaretSnapshot | null = null;
@@ -867,9 +1046,11 @@ struct SshTerminal {
   @State termRows: number = 24;
   @State termCols: number = 80;
   @State kbInput: string = '';
-  @State backHover: boolean = false;
   /** 软键盘高度 (vp) — 手动驱动移动端虚拟键栏悬浮到键盘上边缘 */
   @State @Watch('onKeyboardInsetChange') kbHeight: number = 0;
+  @StorageProp(SSH_PROMPT_AT_BOTTOM_KEY) sshPromptAtBottom: boolean = false;
+  @State keyBarShift: number = 0;
+  private keyBarOffset: number = 0;
   /** Avoid-area visibility is authoritative for floating/split IMEs; kbHeight is layout-only. */
   private terminalSoftwareKeyboardAreaKnown: boolean = false;
   private terminalSoftwareKeyboardAreaVisible: boolean = false;
@@ -889,14 +1070,13 @@ struct SshTerminal {
   @State ctrlActive: boolean = false;
   @State altActive: boolean = false;
   @State shiftActive: boolean = false;
+  @State lockedModifiers: string = '';
   /** 外接键盘存在时，实体按键不应再触发系统软键盘。 */
   @State @Watch('syncSshSystemKeyCapture') physicalKeyboardConnected: boolean = false;
   /** 与 RDP/RustDesk 保持一致：记录外接键盘或鼠标设备是否存在。 */
   @State externalKeyboardMouseConnected: boolean = false;
   /** 终端焦点模式：Tab 发送给远端；Shift+Tab 退出并交回应用焦点链。 */
   @State terminalFocusMode: boolean = true;
-  @StorageProp(SSH_WORKBENCH_V2_FLAG_KEY) @Watch('onSshWorkbenchFlagChange')
-  sshWorkbenchEnabled: boolean = SSH_WORKBENCH_V2_DEFAULT_ENABLED;
   @StorageProp(SSH_SESSION_LOGS_FLAG_KEY) @Watch('onSshSessionLogsFlagChange')
   sshSessionLogsFlagEnabled: boolean = SSH_SESSION_LOGS_DEFAULT_ENABLED;
   @StorageProp(SSH_BROADCAST_INPUT_FLAG_KEY) @Watch('onSshBroadcastInputFlagChange')
@@ -906,10 +1086,15 @@ struct SshTerminal {
   /** Durable M4 shell state. Runtime/native ownership remains in SshTerminalTabStore. */
   @State sshWorkspaceReady: boolean = false;
   @State sshWorkspaceSnapshot: SshWorkspaceSnapshotV1 =
-    createEmptySshWorkspace('ssh-default', 'SSH 工作区', 0);
+    createEmptySshWorkspace('ssh-default', t('ssh.sshworkspacesidebar.84d0bd', undefined, 'SSH 工作区'), 0);
   @State sshWorkspaceFocusedPaneId: string = '';
+  /** A split divider being dragged: its ratio follows the pointer and is saved when the drag ends. */
+  @State sshPaneDrag: SshPaneRatioOverride | null = null;
+  @State sshPaneDividerHover: string = '';
+  private sshPaneDragStartVp: number = 0;
   @State sshWorkspaceFocusRegion: string = '';
   @State sshWorkspacePersistenceError: string = '';
+  private sshWorkspaceSaveErrorActive: boolean = false;
   @State sshWorkspaceManualReconnectRunning: boolean = false;
   @State @Watch('onSessionLocalInputOwnerChange') terminalSearchVisible: boolean = false;
   @State terminalSearchQuery: string = '';
@@ -923,6 +1108,10 @@ struct SshTerminal {
   @State terminalSearchFocusRequest: number = 0;
   @State @Watch('onSessionLocalInputOwnerChange') showTerminalProfileSheet: boolean = false;
   @State terminalProfiles: SshTerminalProfileV1[] = [];
+  /** Bumped whenever profiles, their assignments or the session's choice change. */
+  @State terminalProfileRevision: number = 0;
+  private sshSurfaceProfileCache: Map<string, SshTerminalResolvedProfile> = new Map<string, SshTerminalResolvedProfile>();
+  private sshSurfaceProfileCacheRevision: number = -1;
   @State resolvedTerminalProfile: SshTerminalResolvedProfile =
     defaultSshTerminalResolvedProfile();
   @State terminalGlobalProfileId: string = '';
@@ -955,11 +1144,21 @@ struct SshTerminal {
   /** Explicit repaint fence for a committed visible host binding. */
   @State terminalSurfaceRefreshRequest: number = 0;
   /** Pad/PC native renderer failure is scoped to this visible binding only. */
-  @State nativeRendererUnavailable: boolean = false;
   /** 选区模式 — 长按菜单"选择"开启, 传给 TerminalEmulator 改变 touch 行为 */
   @State selectMode: boolean = false;
+  /** Whether the active terminal has selected text; updated by the page, read by Ctrl+C and the right click. */
+  private terminalHasSelection: boolean = false;
+  /** The terminal's right-click menu: which tab's surface, and where in it. */
+  @State termPointerMenuTabId: string = '';
+  @State termPointerMenuX: number = 0;
+  @State termPointerMenuY: number = 0;
+  /** The item picked in that menu runs once the menu has gone: while it is up, it holds the keyboard. */
+  private termPointerMenuAction: string = '';
+  /** A copy the user asked for is on its way back from the page. */
+  private terminalCopyPending: boolean = false;
   /** 复制请求计数器 — ++ 触发 TerminalEmulator 把文本写入 copiedText */
   @State copyRequest: number = 0;
+  @State copyAllRequest: number = 0;
   /** TerminalEmulator 回传的待复制文本 — @Watch 触发写系统剪贴板 */
   @State @Watch('onCopiedTextChange') copiedText: string = '';
   /** 移动端键盘/视口变化时递增, 通知终端渲染器回到底部 */
@@ -972,8 +1171,6 @@ struct SshTerminal {
   private terminalSearchPendingRequestId: number = 0;
   private terminalSearchDebounceTimer: number = -1;
   private terminalProfileStore: SshTerminalProfileStore = new SshTerminalProfileStore();
-  private sshWorkspaceCapabilityStore: SshWorkspaceCapabilityStore =
-    new SshWorkspaceCapabilityStore();
   private sshWorkspaceStore: SshWorkspaceStore = SshWorkspaceStore.getInstance();
   private sshWorkspaceSaveTimer: number = -1;
   private sshWorkspaceNodeSequence: number = 0;
@@ -1001,7 +1198,7 @@ struct SshTerminal {
   @State @Watch('onSessionLocalInputOwnerChange') showForwardingConfirmSheet: boolean = false;
   @State forwardingConfirmTitle: string = '';
   @State forwardingConfirmMessage: string = '';
-  @State forwardingConfirmAction: string = '确认';
+  @State forwardingConfirmAction: string = t('ssh.sshterminal.b56d9a', undefined, '确认');
   @State forwardingConfirmDanger: boolean = false;
   private forwardingConfirmResolve: ((confirmed: boolean) => void) | null = null;
   /** SFTP 文件传输面板 */
@@ -1021,12 +1218,16 @@ struct SshTerminal {
   /** The inline name editor of the current host: '' closed, 'mkdir' or 'rename'. */
   @State sftpNameMode: string = '';
   @State sftpBusy: boolean = false;
-  @State sftpStatus: string = '打开后会加载远端当前目录。';
+  /** File channel the current host's panel resolved to (SFTP / SCP / shell / none); see SshFileChannelPolicy. */
+  @State sftpFileChannel: number = 0;
+  @State sftpFileChannelErrorCode: number = 0;
+  @State sftpStatus: string = t('ssh.sshterminal.2f4f3f', undefined, '打开后会加载远端当前目录');
   @State sftpProgress: number = -1;
-  @State sftpProgressLabel: string = '处理中';
+  @State sftpProgressLabel: string = t('ssh.sshterminal.fcb979', undefined, '处理中');
   @State sftpTransferSession: TransferSession | null = null;
   @State sftpPickerBusy: boolean = false;
-  @State sftpLocalProviderStatus: string = '本机传输箱';
+  @State sftpLocalProviderStatus: string = t('ssh.sshterminal.6abf59', undefined, '本机传输箱');
+  @State sftpLocalProviderUnavailable: boolean = false;
   @State sftpLocalPath: string = '';
   @State sftpLocalEntries: SshLocalFileEntry[] = [];
   @State sftpLocalSelectedUri: string = '';
@@ -1049,7 +1250,7 @@ struct SshTerminal {
   @State sftpPeerSelectedIsDir: boolean = false;
   @State sftpPeerSelectedSize: number = 0;
   @State sftpPeerBusy: boolean = false;
-  @State sftpPeerStatus: string = '选择 SSH 主机后浏览远端目录';
+  @State sftpPeerStatus: string = t('ssh.sshterminal.b11a47', undefined, '选择 SSH 主机后浏览远端目录');
   @State sftpRecoveredTasks: SshSftpTaskRecord[] = [];
   @State sftpDropHoverActive: boolean = false;
   @State isLandscape: boolean = false;
@@ -1073,6 +1274,7 @@ struct SshTerminal {
   /** Release picker/path references after teardown persistence and any in-flight direct I/O. */
   private sftpTransferRuntimeReleaseRequested: boolean = false;
   private sftpCancelRequested: boolean = false;
+  private sftpPageStream: SftpPageStream | null = null;
   private sftpPauseRequested: boolean = false;
   private sftpTransferTaskSequence: number = 0;
   private sftpTaskSequence: number = 0;
@@ -1127,11 +1329,6 @@ struct SshTerminal {
   private sshTranscriptStore: SshTerminalTranscriptStore =
     SshTerminalTranscriptStore.getInstance();
   private terminalCoreRegistry: TerminalCoreRegistry = TerminalCoreRegistry.getInstance();
-  private sshTerminalRendererRegistry: SshTerminalRendererRegistry =
-    SshTerminalRendererRegistry.getInstance();
-  /** Native VT input queues are retained per host while its surface is hidden. */
-  private nativeTerminalInputBuffers: Map<string, TerminalInputBuffer> =
-    new Map<string, TerminalInputBuffer>();
   /** Transcript decoding is independent from the xterm fallback decoder. */
   private terminalTranscriptDecodeRemainders: Map<string, Uint8Array> =
     new Map<string, Uint8Array>();
@@ -1144,16 +1341,11 @@ struct SshTerminal {
   /** Separates old-surface teardown from the next surface mount by one frame. */
   private terminalSurfaceMountTimer: number = -1;
   private terminalSurfaceMountToken: number = 0;
-  /** Wakes a newly committed renderer after ArkUI has created its surface. */
-  private terminalSurfaceCommitWakeTimer: number = -1;
   /** Re-arms a slow visible xterm document until the current revision reports ready. */
   private xtermReadyRecoveryTimer: number = -1;
   /** Retries a mount that observes the live session during a state transition. */
-  private terminalSurfaceMountRetryCount: number = 0;
   /** Prevents repeated connected-state probes from starving one mount turn. */
-  private terminalSurfacePendingBindingKey: string = '';
   /** Bounds a native surface that never reports ready; xterm is the fallback. */
-  private terminalRendererReadyTimer: number = -1;
   /** Bounded focus recovery for WebView/IME handoff turns. */
   private terminalInputFocusRetryTimer: number = -1;
   private terminalInputFocusRetryToken: number = 0;
@@ -1162,7 +1354,6 @@ struct SshTerminal {
   private terminalSoftwareKeyboardRefocusInFlight: boolean = false;
   private terminalSoftwareKeyboardEditingObserved: boolean = false;
   private terminalSoftwareKeyboardExitPending: boolean = false;
-  /** 功能开关: true=使用 Rust terminal_core 渲染 (NativeTerminalRenderer), false=旧 TerminalEmulator */
 
   // cellH/cellW 由字号推算, 与 Canvas 字体单位保持一致
   @State cellHvp: number = 20;
@@ -1217,6 +1408,8 @@ struct SshTerminal {
   private avoidCb: ((data: window.AvoidAreaOptions) => void) | null = null;
   private resizePtyTimer: number = -1;
   private latencyTimer: number = -1;
+  private sshLifecycleStop: (() => void) | null = null;
+  private sshLifecycleEpoch: number = 0;
   private sftpRefreshTimer: number = -1;
   private sftpRefreshTimeoutTimer: number = -1;
   private sftpRefreshRequestToken: number = 0;
@@ -1330,8 +1523,11 @@ struct SshTerminal {
   private imeCallbackState: SshImeCallbackState = createSshImeCallbackState();
   /** Guards a defensive onDid callback after a rejected direct ASCII insert. */
   private imeDirectInsertRejected: boolean = false;
+  private lastTerminalImeEnterAt: number = 0;
+  private lastTerminalImeEnterSource: string = '';
   @State private terminalInputEditorEpoch: number = 1;
   private sshImeSwitchPending: boolean = false;
+  private sshImeSwitchPromise: Promise<boolean> | null = null;
   private sshImeSwitchPreparedOwner: string = '';
   private sshImeStopRequiredOwner: string = '';
   private terminalInputAdmissionFault: boolean = false;
@@ -1684,14 +1880,19 @@ struct SshTerminal {
   }
 
   private isSshBindingGenerationActive(pageGeneration: number, bindingGeneration: number): boolean {
-    return this.isPageGenerationActive(pageGeneration) &&
-      this.sshBindingGeneration === bindingGeneration;
+    return this.isPageGenerationActive(pageGeneration) && this.sshBindingGeneration === bindingGeneration;
   }
 
   private isSshBindingActive(pageGeneration: number, bindingGeneration: number,
     hostId: string): boolean {
     return this.isSshBindingGenerationActive(pageGeneration, bindingGeneration) &&
       this.hostId.trim() === hostId.trim();
+  }
+
+  private sshAccountScopeCurrent(scope: AccountScopeToken): boolean {
+    const now = AccountSessionCoordinator.getInstance().currentScope();
+    return now.generation === scope.generation && now.ownerScopeId === scope.ownerScopeId &&
+      now.storeIdentity === scope.storeIdentity;
   }
 
   private sshAuthPromptSessionId(): number {
@@ -1844,7 +2045,8 @@ struct SshTerminal {
       }
       return;
     }
-    const hostKeyPrompt: boolean = prompt.kind === 'host_key';
+    // A host-key confirmation and a RustDesk device question (approval, notice) carry no libssh2 prompt list.
+    const hostKeyPrompt: boolean = prompt.kind === 'host_key' || isRustDeskPromptKind(prompt.kind);
     if (prompt.sessionId !== sessionId || prompt.generation !== generation ||
       (!hostKeyPrompt && prompt.prompts.length === 0)) { return; }
     if (prompt.expiresAtMs > 0 && prompt.expiresAtMs <= Date.now()) {
@@ -1926,6 +2128,47 @@ struct SshTerminal {
     this.sshAuthPromptValues = values;
   }
 
+  /** The device question on screen (SSH over RustDesk: password, code, approval, unencrypted notice), or null. */
+  private sshDevicePromptView(): RustDeskTunnelPromptView | null {
+    const prompt: SshAuthPromptRequest | null = this.sshAuthPrompt;
+    if (prompt === null || !isRustDeskPromptKind(prompt.kind)) { return null; }
+    const owner = this.srv.getHost(this.hostId);
+    const record = owner === undefined ? null : RustDeskTunnelHostService.getInstance().record(owner.id, true);
+    return rustDeskTunnelPromptView(prompt, record === null ? '' : record.lastSecure, Date.now());
+  }
+
+  /** A host-key prompt names the real target, never the placeholder address of a tunnel (RT31). */
+  private sshHostKeyPromptTarget(prompt: SshAuthPromptRequest): string {
+    if (isRustDeskTunnelHostId(prompt.trustHostId)) {
+      const host: RemoteHost | undefined = this.srv.getHost(prompt.trustHostId);
+      if (host !== undefined) { return this.sshHostLabelOf(host); }
+      return t('ssh.sshaddflow.87cf69', undefined, '经 RustDesk 设备');
+    }
+    return formatEndpointFieldsHostPort(prompt.endpointHost, prompt.endpointPort, 'runtime');
+  }
+
+  /**
+   * "user@host:port", and for an SSH-over-RustDesk host the real target and the device it goes through
+   * ("root @ 127.0.0.1:22 · 经 RustDesk · 设备名"): the placeholder address never reaches the screen.
+   */
+  private sshHostLabelOf(host: RemoteHost): string {
+    if (!isRustDeskTunnelHostId(host.id)) { return formatUserAtHost(host.username, host.host, host.port); }
+    const service: RustDeskTunnelHostService = RustDeskTunnelHostService.getInstance();
+    const profile = service.profile(host.id);
+    const device = service.linkedDevice(host.id);
+    if (profile === null || device === null) { return host.username + t('ssh.sshterminal.ad2ada', undefined, ' · 经 RustDesk'); }
+    return host.username + ' @ ' + rustDeskTunnelDisplayTarget(profile.route) + t('ssh.sshterminal.ab2a66', undefined, ' · 经 RustDesk · ') + device.deviceName;
+  }
+
+  /** The device secrets of a tunnel host for a connect that is built here (the SFTP peer, a resumed terminal). */
+  private tunnelDeviceSecrets(plan: SshProxyRuntimePlan, hostId: string): RustDeskTunnelSecrets {
+    if (!isRustDeskTunnelRouteType(plan.route.type)) { return { password: '', serverKey: '', token: '' }; }
+    const source = rustDeskTunnelSecretSource();
+    const secrets: RustDeskTunnelSecrets | null = source === null ? null : source.secretsFor(hostId);
+    if (secrets === null) { throw new Error(t('ssh.sshterminal.447b8d', undefined, '关联的 RustDesk 设备信息暂不可用，没有发起连接')); }
+    return secrets;
+  }
+
   private persistSshHostKeyTrust(prompt: SshAuthPromptRequest): boolean {
     return this.sshProxyProfilesReady &&
       persistSshHostKeyTrust(prompt, this.srv, this.sshProxyProfiles);
@@ -1939,11 +2182,17 @@ struct SshTerminal {
       this.sshHostKeyReplaceArmed = true;
       return;
     }
-    const responseValues: string[] = this.sshAuthPromptValues.slice();
+    let responseValues: string[] = this.sshAuthPromptValues.slice();
+    if (isRustDeskPromptKind(prompt.kind)) {
+      const answer: string[] | null = rustDeskTunnelPromptResponses(
+        prompt.kind, responseValues.length > 0 ? responseValues[0] : '');
+      if (answer === null) { return; }
+      responseValues = answer;
+    }
     this.sshAuthPromptSubmitting = true;
     if (prompt.kind === 'host_key' && !this.persistSshHostKeyTrust(prompt)) {
       this.sshAuthPromptSubmitting = false;
-      promptAction.showToast({ message: 'Host Key 信任记录保存失败，连接已停止', duration: 2200 });
+      appToast(t('ssh.sshterminal.887b93', undefined, '主机密钥信任记录保存失败，连接已停止'), AppToastKind.ERROR);
       this.cancelSshAuthPrompt();
       return;
     }
@@ -1960,7 +2209,7 @@ struct SshTerminal {
     } as SshAuthPromptResponse);
     if (!accepted) {
       this.sshAuthPromptSubmitting = false;
-      promptAction.showToast({ message: '认证请求已失效，请重新连接', duration: 1800 });
+      appToast(t('ssh.sshterminal.aaed0a', undefined, '认证请求已失效，请重新连接'), AppToastKind.ERROR);
       this.clearSshAuthPromptState();
       return;
     }
@@ -1978,95 +2227,113 @@ struct SshTerminal {
         Row() {
           Column() {
             Text(this.sshAuthPrompt!.kind === 'host_key'
-              ? (this.sshAuthPrompt!.hostKeyChanged ? 'SSH Host Key 已变更' : '确认 SSH Host Key')
-              : 'SSH 需要额外认证')
-              .fontSize(18).fontWeight(FontWeight.Medium).fontColor(this.pal().text)
+              ? (this.sshAuthPrompt!.hostKeyChanged ? t('ssh.sshterminal.a01e18', undefined, 'SSH 主机密钥已变更') : t('ssh.sshterminal.769e8a', undefined, '确认 SSH 主机密钥'))
+              : (this.sshDevicePromptView() !== null ? this.sshDevicePromptView()!.title : t('ssh.sshterminal.8c483a', undefined, 'SSH 需要额外认证')))
+              .fontSize(AppType.headline.size).fontWeight(AppWeight.medium).fontColor(this.pal().text)
+              .accessibilityLevel('yes')
             Text(this.sshAuthPrompt!.kind === 'host_key'
-              ? formatEndpointFieldsHostPort(this.sshAuthPrompt!.endpointHost,
-                this.sshAuthPrompt!.endpointPort, 'runtime')
-              : this.sshAuthPrompt!.targetHost)
-              .fontSize(12).fontColor(this.pal().text2).margin({ top: 4 })
+              ? this.sshHostKeyPromptTarget(this.sshAuthPrompt!)
+              : (this.sshDevicePromptView() !== null ? this.sshDevicePromptView()!.subtitle : this.sshAuthPrompt!.targetHost))
+              .fontSize(AppType.caption.size).fontColor(this.pal().text2).margin({ top: AppSpace.xs })
               .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
           }.alignItems(HorizontalAlign.Start).layoutWeight(1)
-          if (this.sshAuthPrompt!.kind !== 'host_key') {
-            Text('第 ' + this.sshAuthPrompt!.round.toString() + ' 轮')
-              .fontSize(11).fontColor(this.pal().text3)
+          if (this.sshAuthPrompt!.kind !== 'host_key' && this.sshDevicePromptView() === null) {
+            Text(t('ssh.sshterminal.f49534', undefined, '第 ') + this.sshAuthPrompt!.round.toString() + t('ssh.sshterminal.cdf19f', undefined, ' 轮'))
+              .fontSize(AppType.caption.size).fontColor(this.pal().text3)
           }
         }.width('100%').alignItems(VerticalAlign.Center)
 
         if (this.sshAuthPrompt!.kind === 'host_key') {
-          Text(this.sshAuthPrompt!.hostKeyHopIndex < 0 ? '最终目标主机' :
-            'ProxyJump 第 ' + (this.sshAuthPrompt!.hostKeyHopIndex + 1).toString() + ' 跳')
-            .fontSize(12).fontWeight(FontWeight.Medium).fontColor(this.pal().text)
-            .margin({ top: 12 })
+          Text(this.sshAuthPrompt!.hostKeyHopIndex < 0 ? t('ssh.sshterminal.4ee747', undefined, '最终目标主机') :
+            t('ssh.sshterminal.2c0da5', undefined, 'ProxyJump 第 ') + (this.sshAuthPrompt!.hostKeyHopIndex + 1).toString() + t('ssh.sshconnectionpreflightsheet.d21981', undefined, ' 跳'))
+            .fontSize(AppType.caption.size).fontWeight(AppWeight.medium).fontColor(this.pal().text)
+            .margin({ top: AppSpace.lg })
           if (this.sshAuthPrompt!.hostKeyChanged) {
-            Text('警告：服务器返回的 Host Key 与已保存记录不一致。请先通过可信渠道核对；误信可能遭遇中间人攻击。')
-              .fontSize(12).fontColor('#E5484D').margin({ top: 10 })
-              .maxLines(5)
+            Row({ space: AppSpace.sm }) {
+              SymbolGlyph($r('sys.symbol.exclamationmark_triangle'))
+                .fontSize(AppSize.iconSm).fontColor([this.pal().danger]).accessibilityLevel('no')
+              Text(t('ssh.sshterminal.6701db', undefined, '警告：服务器返回的主机密钥与已保存的记录不一致。请先通过可信渠道核对；误信可能遭遇中间人攻击。'))
+                .fontSize(AppType.caption.size).fontColor(this.pal().danger).layoutWeight(1)
+                .maxLines(5)
+            }
+              .width('100%').alignItems(VerticalAlign.Top)
+              .padding(AppSpace.md).margin({ top: AppSpace.md })
+              .borderRadius(AppRadius.sm).backgroundColor(this.pal().dangerSoft)
           } else {
-            Text('这是该端点首次建立信任。确认后才会继续发送用户名、密码或密钥认证信息。')
-              .fontSize(12).fontColor(this.pal().text2).margin({ top: 10 })
+            Text(t('ssh.sshterminal.1c5bb0', undefined, '这是首次信任这台主机。确认后才会继续发送用户名、密码或密钥认证信息。'))
+              .fontSize(AppType.caption.size).fontColor(this.pal().text2).margin({ top: AppSpace.md })
               .maxLines(4)
           }
-          Column({ space: 8 }) {
-            Text('算法  ' + (this.sshAuthPrompt!.hostKeyAlgorithm || 'unknown'))
-              .fontSize(12).fontColor(this.pal().text2).width('100%')
-            Text('当前指纹')
-              .fontSize(11).fontColor(this.pal().text3).width('100%')
+          Column({ space: AppSpace.md }) {
+            Text(t('ssh.sshterminal.caae7f', undefined, '算法  ') + (this.sshAuthPrompt!.hostKeyAlgorithm || 'unknown'))
+              .fontSize(AppType.caption.size).fontColor(this.pal().text2).width('100%')
+            Text(t('ssh.sshterminal.6dfa82', undefined, '当前指纹'))
+              .fontSize(AppType.caption.size).fontColor(this.pal().text3).width('100%')
             Text(this.sshAuthPrompt!.hostKeyFingerprintSha256)
-              .fontSize(12).fontColor(this.pal().text).width('100%')
+              .fontSize(AppType.caption.size).fontColor(this.pal().text).width('100%')
+              .fontFamily('monospace').copyOption(CopyOptions.LocalDevice)
               .maxLines(3).textOverflow({ overflow: TextOverflow.Ellipsis })
             if (this.sshAuthPrompt!.hostKeyChanged) {
-              Text('已保存指纹')
-                .fontSize(11).fontColor(this.pal().text3).width('100%').margin({ top: 4 })
-              Text(this.sshAuthPrompt!.expectedHostKeyFingerprintSha256 || '仅保存了原始 Host Key')
-                .fontSize(12).fontColor(this.pal().text2).width('100%')
+              Text(t('ssh.sshterminal.d1140a', undefined, '已保存指纹'))
+                .fontSize(AppType.caption.size).fontColor(this.pal().text3).width('100%')
+                .margin({ top: AppSpace.xs })
+              Text(this.sshAuthPrompt!.expectedHostKeyFingerprintSha256 || t('ssh.sshconnectionpreflightsheet.563df6', undefined, '仅保存了原始主机密钥'))
+                .fontSize(AppType.caption.size).fontColor(this.pal().text2).width('100%')
+                .fontFamily('monospace')
+                .copyOption(CopyOptions.LocalDevice)
                 .maxLines(3).textOverflow({ overflow: TextOverflow.Ellipsis })
             }
           }
             .width('100%').alignItems(HorizontalAlign.Start)
-            .padding(12).margin({ top: 12 })
-            .backgroundColor(this.pal().surface).borderRadius(10)
+            .padding(AppSpace.lg).margin({ top: AppSpace.lg })
+            .backgroundColor(this.pal().surface).borderRadius(AppRadius.md)
           if (this.sshAuthPrompt!.hostKeyChanged && this.sshHostKeyReplaceArmed) {
-            Text('请再次点击下方按钮，确认用当前指纹替换旧记录。')
-              .fontSize(12).fontWeight(FontWeight.Medium).fontColor('#E5484D')
-              .margin({ top: 12 })
+            Text(t('ssh.sshterminal.db1200', undefined, '请再次点击下方按钮，确认用当前指纹替换旧记录。'))
+              .fontSize(AppType.caption.size).fontWeight(AppWeight.medium).fontColor(this.pal().danger)
+              .margin({ top: AppSpace.lg })
           }
         } else if (this.sshAuthPrompt!.hop.trim().length > 0) {
-          Text('跳板: ' + this.sshAuthPrompt!.hop)
-            .fontSize(11).fontColor(this.pal().text2).margin({ top: 8 })
+          Text(t('ssh.sshterminal.f53a88', undefined, '跳板：') + this.sshAuthPrompt!.hop)
+            .fontSize(AppType.caption.size).fontColor(this.pal().text2).margin({ top: AppSpace.md })
             .maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis })
         }
         if (this.sshAuthPrompt!.name.trim().length > 0) {
           Text(this.sshAuthPrompt!.name)
-            .fontSize(12).fontColor(this.pal().text).margin({ top: 10 })
+            .fontSize(AppType.caption.size).fontColor(this.pal().text).margin({ top: AppSpace.md })
             .maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis })
         }
         if (this.sshAuthPrompt!.instruction.trim().length > 0) {
           Text(this.sshAuthPrompt!.instruction)
-            .fontSize(12).fontColor(this.pal().text2).margin({ top: 6 })
+            .fontSize(AppType.caption.size).fontColor(this.pal().text2).margin({ top: AppSpace.sm })
             .maxLines(6).textOverflow({ overflow: TextOverflow.Ellipsis })
         }
 
-        if (this.sshAuthPrompt!.kind !== 'host_key') {
+        if (this.sshAuthPrompt!.kind !== 'host_key' &&
+          (this.sshDevicePromptView() === null || this.sshDevicePromptView()!.field === 'secret' ||
+            this.sshDevicePromptView()!.field === 'code')) {
           Scroll() {
-            Column({ space: 10 }) {
+            Column({ space: AppSpace.md }) {
               ForEach(this.sshAuthPrompt!.prompts, (item: SshAuthPrompt, index: number): void => {
-                Column() {
-                  Text(item.text.length > 0 ? item.text : '请输入认证响应')
-                    .fontSize(12).fontColor(this.pal().text)
+                Column({ space: AppSpace.xs }) {
+                  Text(item.text.length > 0 ? item.text : (this.sshDevicePromptView() !== null ?
+                    (this.sshDevicePromptView()!.field === 'code' ? t('ssh.sshterminal.f33ef3', undefined, 'RustDesk 验证码') : t('ssh.sshconnectionpreflightsheet.0fc9bc', undefined, 'RustDesk 访问密码')) : t('ssh.sshconnectionpreflightsheet.7c2a6f', undefined, '请输入认证信息')))
+                    .fontSize(AppType.caption.size).fontColor(this.pal().text)
                     .width('100%').maxLines(3)
                     .textOverflow({ overflow: TextOverflow.Ellipsis })
                   TextInput({
-                    placeholder: item.echo ? '输入响应' : '输入密码或验证码',
+                    placeholder: item.echo ? t('ssh.sshconnectionpreflightsheet.6796d9', undefined, '输入对方要求的内容') : t('ssh.sshterminal.9e899a', undefined, '输入密码或验证码'),
                     text: this.sshAuthPromptValues[index]
                   })
                     .type(item.echo ? InputType.Normal : InputType.Password)
                     .enableAutoFill(false)
-                    .height(42).width('100%')
+                    .height(AppSize.minTouchTarget).width('100%')
+                    .fontSize(AppType.body.size)
                     .backgroundColor(this.pal().surface)
                     .fontColor(this.pal().text).placeholderColor(this.pal().text3)
-                    .borderRadius(8).padding({ left: 12, right: 12 })
+                    .caretColor(appUiAccentInk(this.accentColor, this.pal().text))
+                    .borderRadius(AppRadius.md).padding({ left: AppSpace.lg, right: AppSpace.lg })
+                    .accessibilityDescription(item.text.length > 0 ? item.text :
+                      (item.echo ? t('ssh.sshconnectionpreflightsheet.6796d9', undefined, '输入对方要求的内容') : t('ssh.sshterminal.9e899a', undefined, '输入密码或验证码')))
                     .onChange((value: string): void => {
                       this.updateSshAuthPromptValue(index, value);
                     })
@@ -2077,39 +2344,49 @@ struct SshTerminal {
           }
             .width('100%')
             .constraintSize({ maxHeight: this.isDesktopDevice ? 560 : 480 })
-            .margin({ top: 16 })
+            .margin({ top: AppSpace.xl })
             .scrollBar(BarState.Auto)
         }
 
-        Row() {
-          Button('取消')
-            .height(40).layoutWeight(1)
-            .backgroundColor(this.pal().surface).fontColor(this.pal().text2)
-            .borderRadius(8)
-            .enabled(!this.sshAuthPromptSubmitting)
-            .onClick((): void => { this.cancelSshAuthPrompt(); })
-          Button(this.sshAuthPromptSubmitting ? '提交中...' :
-            (this.sshAuthPrompt!.kind === 'host_key'
-              ? (this.sshAuthPrompt!.hostKeyChanged
-                ? (this.sshHostKeyReplaceArmed ? '确认更换并连接' : '我已核对，继续')
-                : '信任并连接')
-              : '提交'))
-            .height(40).layoutWeight(1).margin({ left: 10 })
-            .backgroundColor(this.accentColor).fontColor(appUiOnAccentText(this.accentColor))
-            .borderRadius(8)
-            .enabled(!this.sshAuthPromptSubmitting)
-            .onClick((): void => { this.submitSshAuthPrompt(); })
-        }.width('100%').margin({ top: 16 })
+        Row({ space: AppSpace.md }) {
+          AppButton({
+            label: t('ssh.sshconnectionpreflightsheet.4d0b46', undefined, '取消'),
+            kind: AppButtonKind.SECONDARY,
+            stretch: true,
+            isEnabled: !this.sshAuthPromptSubmitting,
+            onTap: (): void => { this.cancelSshAuthPrompt(); }
+          }).layoutWeight(1)
+          AppButton({
+            label: this.sshAuthPromptSubmitting ? t('ssh.sshterminal.3a1624', undefined, '提交中…') :
+              (this.sshAuthPrompt!.kind === 'host_key'
+                ? (this.sshAuthPrompt!.hostKeyChanged
+                  ? (this.sshHostKeyReplaceArmed ? t('ssh.sshconnectionpreflightsheet.c71db5', undefined, '确认更换并连接') : t('ssh.sshconnectionpreflightsheet.880c12', undefined, '我已核对，继续'))
+                  : t('ssh.sshconnectionpreflightsheet.fd2759', undefined, '信任并连接'))
+                : (this.sshDevicePromptView() !== null ? t('ssh.sshconnectionpreflightsheet.1fc1af', undefined, '继续') : t('ssh.sshterminal.09cbc9', undefined, '提交'))),
+            kind: this.sshAuthPrompt!.kind === 'host_key' && this.sshAuthPrompt!.hostKeyChanged &&
+              this.sshHostKeyReplaceArmed ? AppButtonKind.DANGER : AppButtonKind.PRIMARY,
+            stretch: true,
+            loading: this.sshAuthPromptSubmitting,
+            isEnabled: !this.sshAuthPromptSubmitting,
+            onTap: (): void => { this.submitSshAuthPrompt(); }
+          })
+            .layoutWeight(1)
+            .visibility(this.sshDevicePromptView() !== null && this.sshDevicePromptView()!.field === 'wait' ?
+              Visibility.None : Visibility.Visible)
+
+        }.width('100%').margin({ top: AppSpace.xl })
       } else {
         // API 23 may construct the bindSheet builder one frame before the
         // prompt snapshot reaches ArkUI. Keep a non-empty, measurable sheet
         // alive during that handoff; an empty FIT_CONTENT builder is treated
         // as an immediately dismissible surface and cancels the broker.
-        Column() {
-          Text('正在准备认证…')
-            .fontSize(16).fontColor(this.pal().text)
-          Text('请稍候')
-            .fontSize(12).fontColor(this.pal().text2).margin({ top: 8 })
+        Column({ space: AppSpace.md }) {
+          LoadingProgress().width(AppSize.spinnerSm).height(AppSize.spinnerSm).color(this.pal().text2)
+            .accessibilityLevel('no')
+          Text(t('ssh.sshterminal.08dfc1', undefined, '正在准备认证…'))
+            .fontSize(AppType.callout.size).fontColor(this.pal().text)
+          Text(t('ssh.sshterminal.cc4403', undefined, '请稍候'))
+            .fontSize(AppType.caption.size).fontColor(this.pal().text2)
         }
           .width('100%')
           .height(96)
@@ -2117,7 +2394,7 @@ struct SshTerminal {
       }
     }
       .width('100%')
-      .padding({ left: 20, right: 20, top: 20, bottom: 20 })
+      .padding(AppSpace.sheetPadding)
       .onAreaChange((_oldArea: Area, newArea: Area): void => {
         const height: number = newArea.height as number;
         if (Number.isFinite(height) && height > 0 && Math.abs(height - this.sshAuthPromptContentH) >= 1) {
@@ -2141,21 +2418,6 @@ struct SshTerminal {
     if (this.sshAuthPromptContentH <= 0) { return Math.max(200, Math.min(320, cap)); }
     const content: number = this.sshAuthPromptContentH + (this.isDesktopDevice ? 0 : 24);
     return Math.max(160, Math.min(cap, Math.ceil(content)));
-  }
-
-  /**
-   * Keep the visible SSH surface on the mature xterm.js path for now. On API
-   * 23, OH_Drawing_SurfaceFlush can abort the whole process after a stale
-   * XComponent BufferQueue is reported as 41207000; ArkTS cannot catch that
-   * native GPU abort. The native VT core remains available for later work,
-   * but it must not own a user-visible surface until that backend is safe.
-   */
-  private nativeTerminalFormFactor(): boolean {
-    return false;
-  }
-
-  private shouldUseNativeTerminal(): boolean {
-    return this.nativeTerminalFormFactor() && !this.nativeRendererUnavailable;
   }
 
   /**
@@ -2243,12 +2505,61 @@ struct SshTerminal {
     const key: string = hostId.trim();
     let buffer: XtermOutputBuffer | undefined = this.xtermOutputBuffers.get(key);
     if (buffer === undefined) {
-      buffer = new XtermOutputBuffer((): void => {
-        this.failSshTerminalOutputOverflow(key);
-      });
+      buffer = new XtermOutputBuffer((): void => { this.collapseSshOutputBacklog(key); });
+      buffer.onDrained = (): void => { this.syncSshOutputPressure(key); };
       this.xtermOutputBuffers.set(key, buffer);
     }
     return buffer;
+  }
+
+  /**
+   * A tab nobody is looking at (or a document that never came up) has no renderer taking output, and the shell is not
+   * held for it. Past the queue's limit its document is rebuilt from the bounded transcript, like a reopened tab.
+   */
+  private collapseSshOutputBacklog(hostId: string): void {
+    const buffer: XtermOutputBuffer | undefined = this.xtermOutputBuffers.get(hostId);
+    if (buffer === undefined) { return; }
+    const transcript: string = this.sshTranscriptStore.snapshot(hostId);
+    hilog.warn(0x0000, 'SshTerminal', '[output] backlog collapsed chars=' + transcript.length.toString());
+    buffer.clear();
+    // RIS first: the document may hold rows from before the dropped part.
+    if (!buffer.enqueue('\u001bc' + transcript)) { buffer.clear(); }
+  }
+
+  /** Hold the shell while the visible document is behind, so a fast command slows down instead of ending the session. */
+  private syncSshOutputPressure(hostId: string): void {
+    const sessionId: number = this.sshTabStore.sessionId(hostId);
+    if (sessionId <= 0) { return; }
+    const visible: boolean = hostId === this.hostId.trim() || this.sshWorkspaceHostVisible(hostId);
+    const buffer: XtermOutputBuffer | undefined = this.xtermOutputBuffers.get(hostId);
+    const backlog: number = (buffer === undefined ? 0 : buffer.byteLength()) +
+      (hostId === this.terminalOutputQueueHostId ? this.terminalOutputQueueBytes : 0);
+    const paused: boolean = this.sshOutputPausedSessions.has(sessionId);
+    if (!paused && visible && this.xtermReady && backlog > SSH_OUTPUT_HOLD_BYTES) {
+      this.sshOutputPausedSessions.add(sessionId);
+      this.loader.setSshOutputPaused(sessionId, true);
+      this.watchSshOutputPressure(hostId, sessionId);
+    } else if (paused && (!visible || !this.xtermReady || backlog < SSH_OUTPUT_RESUME_BYTES)) {
+      this.sshOutputPausedSessions.delete(sessionId);
+      this.loader.setSshOutputPaused(sessionId, false);
+    }
+  }
+
+  /** A document that stops draining (hidden, reloading, crashed) sends no more events: look again while held. */
+  private watchSshOutputPressure(hostId: string, sessionId: number): void {
+    setTimeout((): void => {
+      if (!this.sshOutputPausedSessions.has(sessionId)) { return; }
+      this.syncSshOutputPressure(hostId);
+      this.watchSshOutputPressure(hostId, sessionId);
+    }, 500);
+  }
+
+  /** A hidden or reloading document drains nothing, so it must never keep its shell held. */
+  private releaseSshOutputPressure(): void {
+    this.sshOutputPausedSessions.forEach((sessionId: number): void => {
+      this.loader.setSshOutputPaused(sessionId, false);
+    });
+    this.sshOutputPausedSessions.clear();
   }
 
   /** Fail closed instead of dropping output or allowing a renderer backlog to grow forever. */
@@ -2261,7 +2572,7 @@ struct SshTerminal {
     }
     const currentBinding: boolean = normalizedHostId === this.hostId.trim() &&
       overflowSessionId === this.sessionId && overflowGeneration === this.sshSessionGeneration;
-    const message: string = 'SSH 输出超过终端缓冲上限，已断开以避免内存持续增长';
+    const message: string = t('ssh.sshterminal.807fde', undefined, 'SSH 输出超过终端缓冲上限，已断开连接');
     hilog.error(0x0001, 'SshTerminal', '[output] renderer backlog overflow');
     try { this.loader.setOnDataCallback(overflowSessionId, null); } catch (_err) { /* best effort */ }
     this.detachSftpSessionOwner(normalizedHostId, overflowSessionId);
@@ -2270,9 +2581,6 @@ struct SshTerminal {
     const outputBuffer: XtermOutputBuffer | undefined =
       this.xtermOutputBuffers.get(normalizedHostId);
     if (outputBuffer !== undefined) { outputBuffer.clear(); }
-    const nativeBuffer: TerminalInputBuffer | undefined =
-      this.nativeTerminalInputBuffers.get(normalizedHostId);
-    if (nativeBuffer !== undefined) { nativeBuffer.clear(); }
     this.resetTerminalDecodeState(normalizedHostId);
     this.markXtermSurfaceNotReady(normalizedHostId);
     this.sshTerminalSafetyModes.delete(normalizedHostId);
@@ -2289,9 +2597,7 @@ struct SshTerminal {
       this.resetTerminalSurfaceBinding();
       this.connected = false;
       this.connecting = false;
-      promptAction.showToast({
-        message: 'SSH 输出过快，已安全断开；可降低输出速率后重试', duration: 2400
-      });
+      appToast(t('ssh.sshterminal.916c92', undefined, '服务器输出过快，连接已断开；降低输出速率后可重试'), AppToastKind.ERROR);
     }
     this.refreshSshTabViews();
   }
@@ -2378,21 +2684,7 @@ struct SshTerminal {
     if (normalizedHostId === this.hostId.trim()) { this.xtermReady = false; }
   }
 
-  private nativeTerminalInputBuffer(hostId: string): TerminalInputBuffer {
-    const normalizedHostId: string = hostId.trim();
-    let buffer: TerminalInputBuffer | undefined = this.nativeTerminalInputBuffers.get(normalizedHostId);
-    if (buffer === undefined) {
-      buffer = new TerminalInputBuffer();
-      this.nativeTerminalInputBuffers.set(normalizedHostId, buffer);
-    }
-    return buffer;
-  }
-
-  private clearNativeTerminalBuffers(): void {
-    this.nativeTerminalInputBuffers.forEach((buffer: TerminalInputBuffer): void => {
-      buffer.clear();
-    });
-    this.nativeTerminalInputBuffers.clear();
+  private clearTerminalDecodeRemainders(): void {
     this.terminalTranscriptDecodeRemainders.clear();
     this.terminalFallbackDecodeRemainders.clear();
   }
@@ -2409,8 +2701,7 @@ struct SshTerminal {
   }
 
   private sshWorkspaceModeEnabled(): boolean {
-    return sshPersistentPaneWorkspaceEnabled(
-      this.sshWorkbenchEnabled, this.sshWorkspaceReady, this.isDesktopDevice);
+    return sshPersistentPaneWorkspaceEnabled(true, this.sshWorkspaceReady, this.isDesktopDevice);
   }
 
   private sshBroadcastInputEnabled(): boolean {
@@ -2419,8 +2710,7 @@ struct SshTerminal {
   }
 
   private sshSessionLogsEnabled(): boolean {
-    return resolveSshSessionLogsEnabled(
-      this.sshWorkbenchEnabled, this.sshSessionLogsFlagEnabled);
+    return resolveSshSessionLogsEnabled(true, this.sshSessionLogsFlagEnabled);
   }
 
   private sshWorkspaceRuntimeTabs(): Array<SshWorkspaceRuntimeTabProjection> {
@@ -2436,21 +2726,20 @@ struct SshTerminal {
 
   private async initializeSshWorkspace(context: common.Context,
     pageGeneration: number): Promise<void> {
-    if (!this.sshWorkbenchEnabled) { return; }
     const initSequence: number = ++this.sshWorkspaceInitSequence;
     const ready: boolean = await this.sshWorkspaceStore.init(context);
-    if (!this.isPageGenerationActive(pageGeneration) || !this.sshWorkbenchEnabled ||
+    if (!this.isPageGenerationActive(pageGeneration) ||
       initSequence !== this.sshWorkspaceInitSequence) { return; }
     if (!ready) {
       this.sshWorkspaceReady = false;
-      this.sshWorkspacePersistenceError = '工作区数据库不可用，已保留原有单页模式';
+      this.sshWorkspacePersistenceError = t('ssh.sshterminal.863e94', undefined, '工作区数据库不可用，已保留原有单页模式');
       hilog.error(0x0017, 'SshTerminal', '[workspace] local RDB unavailable; legacy shell retained');
       return;
     }
     const restored: SshWorkspaceRestoreResult = this.sshWorkspaceStore.restore();
     if (!restored.readable) {
       this.sshWorkspaceReady = false;
-      this.sshWorkspacePersistenceError = '工作区读取失败，已保留原有单页模式';
+      this.sshWorkspacePersistenceError = t('ssh.sshterminal.a9638f', undefined, '工作区读取失败，已保留原有单页模式');
       hilog.error(0x0017, 'SshTerminal', '[workspace] local RDB read failed; legacy shell retained');
       return;
     }
@@ -2467,12 +2756,12 @@ struct SshTerminal {
       active, this.sshWorkspaceRuntimeTabs(), this.hostId, restoreNowMs);
     const reconciled: SshWorkspaceSnapshotV1 = collapseRestoredSshWorkspacePanes(
       projected, restoreNowMs + 1);
-    if (!this.isPageGenerationActive(pageGeneration) || !this.sshWorkbenchEnabled ||
+    if (!this.isPageGenerationActive(pageGeneration) ||
       initSequence !== this.sshWorkspaceInitSequence) { return; }
     this.sshWorkspaceSnapshot = reconciled;
     this.sshWorkspaceFocusedPaneId = '';
     this.sshWorkspacePersistenceError = restored.rejected > 0 || restored.unsupported > 0 ?
-      '已隔离 ' + (restored.rejected + restored.unsupported).toString() + ' 个异常工作区记录' : '';
+      t('ssh.sshterminal.639ece', undefined, '已隔离 ') + (restored.rejected + restored.unsupported).toString() + t('ssh.sshterminal.a39292', undefined, ' 个异常工作区记录') : '';
     this.sshWorkspaceReady = true;
     if (active === null || reconciled.revision !== restoredRevision) {
       this.scheduleSshWorkspaceSave();
@@ -2499,8 +2788,13 @@ struct SshTerminal {
     this.sshWorkspaceSaveTimer = -1;
   }
 
+  /** The main window's page that only carries a PC sign-in over to its own window: that window owns the workspace. */
+  private sshWorkspaceCarrierOnly(): boolean {
+    return this.pcWindowAfterAuthentication && this.sessionWindowId.length === 0;
+  }
+
   private scheduleSshWorkspaceSave(): void {
-    if (!this.sshWorkspaceModeEnabled()) { return; }
+    if (!this.sshWorkspaceModeEnabled() || this.sshWorkspaceCarrierOnly()) { return; }
     this.clearSshWorkspaceSaveTimer();
     this.sshWorkspaceSaveTimer = setTimeout((): void => {
       this.sshWorkspaceSaveTimer = -1;
@@ -2511,26 +2805,36 @@ struct SshTerminal {
   private flushSshWorkspaceSave(): void {
     this.clearSshWorkspaceSaveTimer();
     if (!this.sshWorkspaceModeEnabled()) { return; }
-    const result: SshWorkspaceSaveResult = this.sshWorkspaceStore.save(
+    let result: SshWorkspaceSaveResult = this.sshWorkspaceStore.save(
       this.sshWorkspaceSnapshot, true);
+    if (!result.ok && result.code === 'stale_revision' && result.durableRevision >= this.sshWorkspaceSnapshot.revision) {
+      // Another page of this app saved the workspace first (a PC session window and its sign-in carrier share the
+      // store): what this window shows is the latest intent, so it is saved on top of that revision.
+      const rebased: SshWorkspaceSnapshotV1 = cloneSshWorkspaceSnapshot(this.sshWorkspaceSnapshot);
+      rebased.revision = result.durableRevision + 1;
+      result = this.sshWorkspaceStore.save(rebased, true);
+      if (result.ok) { this.sshWorkspaceSnapshot = rebased; }
+    }
     if (result.ok) {
-      if (this.sshWorkspacePersistenceError.startsWith('工作区保存失败')) {
+      if (this.sshWorkspaceSaveErrorActive) {
+        this.sshWorkspaceSaveErrorActive = false;
         this.sshWorkspacePersistenceError = '';
       }
       return;
     }
-    this.sshWorkspacePersistenceError = '工作区保存失败：' + result.code;
+    this.sshWorkspaceSaveErrorActive = true;
+    this.sshWorkspacePersistenceError = t('ssh.sshterminal.d64346', undefined, '工作区保存失败：') + result.code;
     hilog.error(0x0017, 'SshTerminal', '[workspace] save failed code=' + result.code +
       ' revision=' + this.sshWorkspaceSnapshot.revision.toString());
   }
 
   private applySshWorkspaceAction(action: SshWorkspaceAction,
-    failureMessage: string = '工作区操作失败'): boolean {
+    failureMessage: string = t('ssh.sshterminal.13f3e6', undefined, '工作区操作失败')): boolean {
     if (!this.sshWorkspaceModeEnabled()) { return false; }
     const result: SshWorkspaceReduceResult = reduceSshWorkspace(this.sshWorkspaceSnapshot, action);
     if (!result.changed) {
       if (result.error !== null) {
-        promptAction.showToast({ message: failureMessage + '：' + result.error.message, duration: 1800 });
+        appToast(failureMessage + t('common.punct.colon_sep', undefined, '：', this.i18nRevision) + result.error.message, AppToastKind.ERROR);
       }
       return result.error === null;
     }
@@ -2565,7 +2869,7 @@ struct SshTerminal {
     if (host !== undefined && host.label.trim().length > 0) { return host.label; }
     const runtime: SshTerminalTabView | null = this.sshWorkspaceRuntimeView(tab.hostId);
     if (runtime !== null && runtime.label.trim().length > 0) { return runtime.label; }
-    return '已移除的 SSH 主机';
+    return t('ssh.sshterminal.5cb5b1', undefined, '已移除的 SSH 主机');
   }
 
   private sshWorkspaceTabView(tab: SshWorkspaceTabV1): SshTerminalTabView {
@@ -2589,7 +2893,7 @@ struct SshTerminal {
       tabId: tab.tabId,
       hostId: tab.hostId,
       label: this.sshWorkspaceTabTitle(tab),
-      address: host === undefined ? '' : formatUserAtHost(host.username, host.host, host.port),
+      address: host === undefined ? '' : this.sshHostLabelOf(host),
       state: 'disconnected',
       sessionId: -1,
       generation: 0,
@@ -2737,20 +3041,23 @@ struct SshTerminal {
 
   private setSshWorkspaceSidebarVisible(visible: boolean): void {
     if (!this.sshWorkspaceModeEnabled()) { return; }
-    this.applySshWorkspaceAction({
-      kind: 'set_sidebar_visible', visible, nowMs: Date.now()
-    }, visible ? '无法显示工作区侧栏' : '无法收起工作区侧栏');
+    this.withSshPaneMotion((): void => {
+      this.applySshWorkspaceAction({
+        kind: 'set_sidebar_visible', visible, nowMs: Date.now()
+      }, visible ? t('ssh.sshterminal.70d587', undefined, '无法显示工作区侧栏') : t('ssh.sshterminal.aa60e4', undefined, '无法收起工作区侧栏'));
+    });
   }
 
   private setSshWorkspaceInspectorVisible(visible: boolean): void {
     if (!this.sshWorkspaceModeEnabled()) { return; }
-    const changed: boolean = this.applySshWorkspaceAction({
-      kind: 'set_inspector_visible', visible, nowMs: Date.now()
-    }, visible ? '无法显示会话详情' : '无法关闭会话详情');
+    let changed: boolean = false;
+    this.withSshPaneMotion((): void => {
+      changed = this.applySshWorkspaceAction({
+        kind: 'set_inspector_visible', visible, nowMs: Date.now()
+      }, visible ? t('ssh.sshterminal.102e51', undefined, '无法显示会话详情') : t('ssh.sshterminal.307d8f', undefined, '无法关闭会话详情'));
+    });
     if (changed && visible && !this.sshWorkspaceLayoutResult().inspectorVisible) {
-      promptAction.showToast({
-        message: '已保留显示偏好；请增大窗口或先收起工作区侧栏', duration: 2200
-      });
+      appToast(t('ssh.sshterminal.c25120', undefined, '已打开会话详情，但窗口空间不足；请增大窗口或先收起工作区侧栏'), AppToastKind.INFO);
     }
   }
 
@@ -2760,12 +3067,147 @@ struct SshTerminal {
     const height: number = this.termAreaH > 0 ? this.termAreaH :
       (this.shellAreaH > 0 ? this.shellAreaH : 640);
     return resolveSshWorkspacePaneLayout(this.sshWorkspaceSnapshot,
-      this.sshWorkspaceFocusedPaneId, layout.maxPaneCount, width, height, 360);
+      this.sshWorkspaceFocusedPaneId, layout.maxPaneCount, width, height, 360, this.sshPaneDrag);
+  }
+
+  private sshWorkspacePaneDividers(): Array<SshWorkspacePaneDivider> {
+    const layout: SshLayoutResult = this.sshWorkspaceLayoutResult();
+    const width: number = this.termAreaW > 0 ? this.termAreaW : layout.mainWidthVp;
+    const height: number = this.termAreaH > 0 ? this.termAreaH : (this.shellAreaH > 0 ? this.shellAreaH : 640);
+    return resolveSshWorkspacePaneDividers(this.sshWorkspaceSnapshot, this.sshWorkspacePaneLayout(), width, height,
+      this.sshPaneDrag);
+  }
+
+  private sshPaneDivider(splitNodeId: string): SshWorkspacePaneDivider | null {
+    const dividers: Array<SshWorkspacePaneDivider> = this.sshWorkspacePaneDividers();
+    for (let index: number = 0; index < dividers.length; index++) {
+      if (dividers[index].splitNodeId === splitNodeId) { return dividers[index]; }
+    }
+    return null;
+  }
+
+  /** Split, merge, zoom and the side panels move instead of jumping; a dragged divider follows the pointer as is. */
+  private withSshPaneMotion(change: () => void): void {
+    this.getUIContext().animateTo(AppMotion.ease(AppMotion.quick), change);
+  }
+
+  /** The bar over each pane: lower on a PC, where the pointer needs no finger-sized targets. */
+  private sshPaneBarHeight(): number { return this.isDesktopDevice ? 36 : 48; }
+
+  private sshPaneDividerUpright(splitNodeId: string): boolean {
+    return this.sshPaneDivider(splitNodeId)?.direction !== 'vertical';
+  }
+
+  private sshPaneDividerHit(): number {
+    return this.sshWorkspaceLayoutResult().paneDividerHitWidthVp;
+  }
+
+  private sshPaneDividerBox(splitNodeId: string): Position {
+    const divider: SshWorkspacePaneDivider | null = this.sshPaneDivider(splitNodeId);
+    if (divider === null) { return { x: -100, y: -100 }; }
+    const half: number = this.sshPaneDividerHit() / 2;
+    return divider.direction === 'horizontal' ? { x: divider.xVp - half, y: divider.yVp } :
+      { x: divider.xVp, y: divider.yVp - half };
+  }
+
+  private sshPaneDividerLength(splitNodeId: string): number {
+    return this.sshPaneDivider(splitNodeId)?.lengthVp ?? 0;
+  }
+
+  private sshPaneDividerLit(splitNodeId: string): boolean {
+    return this.sshPaneDividerHover === splitNodeId ||
+      (this.sshPaneDrag !== null && this.sshPaneDrag.splitNodeId === splitNodeId);
+  }
+
+  private setSshPanePointer(splitNodeId: string, on: boolean): void {
+    try {
+      const cursor = this.getUIContext().getCursorController();
+      if (on) {
+        cursor.setCursor(this.sshPaneDividerUpright(splitNodeId) ? pointer.PointerStyle.WEST_EAST :
+          pointer.PointerStyle.NORTH_SOUTH);
+      } else {
+        cursor.restoreDefault();
+      }
+    } catch (_err) { /* no pointer on this device */ }
+  }
+
+  private onSshPaneDividerHover(splitNodeId: string, hover: boolean): void {
+    if (hover) { this.sshPaneDividerHover = splitNodeId; }
+    else if (this.sshPaneDividerHover === splitNodeId) { this.sshPaneDividerHover = ''; }
+    // A drag keeps its arrows when the pointer runs ahead of the line.
+    if (this.sshPaneDrag === null) { this.setSshPanePointer(splitNodeId, hover); }
+  }
+
+  private startSshPaneDrag(splitNodeId: string): void {
+    const divider: SshWorkspacePaneDivider | null = this.sshPaneDivider(splitNodeId);
+    if (divider === null) { return; }
+    this.sshPaneDragStartVp = divider.direction === 'horizontal' ? divider.xVp : divider.yVp;
+    this.sshPaneDrag = { splitNodeId, ratio: sshPaneRatioAt(divider, this.sshPaneDragStartVp) };
+    this.setSshPanePointer(splitNodeId, true);
+  }
+
+  private moveSshPaneDrag(splitNodeId: string, offsetVp: number): void {
+    if (this.sshPaneDrag === null || this.sshPaneDrag.splitNodeId !== splitNodeId) { return; }
+    const divider: SshWorkspacePaneDivider | null = this.sshPaneDivider(splitNodeId);
+    if (divider === null) { return; }
+    const ratio: number = sshPaneRatioAt(divider, this.sshPaneDragStartVp + offsetVp);
+    if (Math.abs(ratio - this.sshPaneDrag.ratio) * divider.spanVp >= 1) {
+      this.sshPaneDrag = { splitNodeId, ratio };
+    }
+  }
+
+  private endSshPaneDrag(splitNodeId: string, commit: boolean): void {
+    const drag: SshPaneRatioOverride | null = this.sshPaneDrag;
+    if (drag === null || drag.splitNodeId !== splitNodeId) { return; }
+    if (commit) {
+      this.applySshWorkspaceAction({ kind: 'set_split_ratio', paneId: splitNodeId, ratio: drag.ratio,
+        nowMs: Date.now() }, t('ssh.sshterminal.226ccb', undefined, '无法调整分屏比例'));
+    }
+    this.sshPaneDrag = null;
+    if (this.sshPaneDividerHover !== splitNodeId) { this.setSshPanePointer(splitNodeId, false); }
+  }
+
+  /** A double click on a divider puts it back in the middle. */
+  private resetSshPaneSplit(splitNodeId: string): void {
+    this.withSshPaneMotion((): void => {
+      this.applySshWorkspaceAction({ kind: 'set_split_ratio', paneId: splitNodeId, ratio: 0.5, nowMs: Date.now() },
+        t('ssh.sshterminal.226ccb', undefined, '无法调整分屏比例'));
+    });
+  }
+
+  @Builder
+  private sshPaneDividerHandle(splitNodeId: string) {
+    Stack() {
+      Column()
+        .width(this.sshPaneDividerUpright(splitNodeId) ? 2 : '100%')
+        .height(this.sshPaneDividerUpright(splitNodeId) ? '100%' : 2)
+        .borderRadius(1)
+        .backgroundColor(this.sshChrome().text2)
+        .opacity(this.sshPaneDividerLit(splitNodeId) ? 1 : 0)
+        .animation(AppMotion.ease(AppMotion.instant))
+    }
+    .position(this.sshPaneDividerBox(splitNodeId))
+    .width(this.sshPaneDividerUpright(splitNodeId) ? this.sshPaneDividerHit() : this.sshPaneDividerLength(splitNodeId))
+    .height(this.sshPaneDividerUpright(splitNodeId) ? this.sshPaneDividerLength(splitNodeId) : this.sshPaneDividerHit())
+    .zIndex(45)
+    .onHover((hover: boolean): void => { this.onSshPaneDividerHover(splitNodeId, hover); })
+    .gesture(GestureGroup(GestureMode.Exclusive,
+      TapGesture({ count: 2 }).onAction((): void => { this.resetSshPaneSplit(splitNodeId); }),
+      PanGesture({ direction: this.sshPaneDividerUpright(splitNodeId) ? PanDirection.Horizontal : PanDirection.Vertical,
+        distance: 1 })
+        .onActionStart((): void => { this.startSshPaneDrag(splitNodeId); })
+        .onActionUpdate((event: GestureEvent): void => {
+          this.moveSshPaneDrag(splitNodeId, this.sshPaneDividerUpright(splitNodeId) ? event.offsetX : event.offsetY);
+        })
+        .onActionEnd((): void => { this.endSshPaneDrag(splitNodeId, true); })
+        .onActionCancel((): void => { this.endSshPaneDrag(splitNodeId, false); })))
+    .accessibilityText(t('ssh.ui.pane_divider', undefined, '分屏分隔线：拖动调整大小，双击恢复对半'))
   }
 
   @Builder
   private sshWorkspaceSideBarSurface() {
     SshWorkspaceSideBar({
+      chrome: this.sshChrome(),
       workspaceName: this.sshWorkspaceSnapshot.name,
       tabs: this.sshWorkspaceTabViews(),
       compact: this.sshWorkspaceLayoutResult().mode === 'md',
@@ -2778,6 +3220,13 @@ struct SshTerminal {
     })
     .width(this.sshWorkspaceSidebarWidth())
     .height('100%')
+    .transition(this.sshSidePanelTransition(-1))
+  }
+
+  /** A side panel slides in from its own edge while it fades: -1 for the left one, 1 for the right. */
+  private sshSidePanelTransition(side: number): TransitionEffect {
+    if (AppMotion.reduced()) { return TransitionEffect.OPACITY; }
+    return TransitionEffect.OPACITY.combine(TransitionEffect.translate({ x: side * 24 }));
   }
 
   private sshWorkspaceInspectorTabView(): SshTerminalTabView {
@@ -2785,7 +3234,7 @@ struct SshTerminal {
       this.sshWorkspaceTab(this.sshWorkspaceSnapshot.activeTabId);
     if (active !== null) { return this.sshWorkspaceTabView(active); }
     return {
-      tabId: '', hostId: '', label: '未选择会话', address: '', state: 'disconnected',
+      tabId: '', hostId: '', label: t('ssh.sshterminal.1fb078', undefined, '未选择会话'), address: '', state: 'disconnected',
       sessionId: -1, generation: 0, pinned: false, active: false
     };
   }
@@ -2798,22 +3247,22 @@ struct SshTerminal {
         return 'Pane ' + (index + 1).toString() + ' / ' + frames.length.toString();
       }
     }
-    return '未显示在 Pane';
+    return t('ssh.sshterminal.f1c993', undefined, '未显示在分屏中');
   }
 
   private sshWorkspaceInspectorProfileLabel(): string {
     const tab: SshTerminalTabView = this.sshWorkspaceInspectorTabView();
-    if (tab.hostId.length === 0) { return '默认终端配置'; }
+    if (tab.hostId.length === 0) { return t('ssh.sshsessioninspector.888c69', undefined, '默认终端配置'); }
     const profile: SshTerminalResolvedProfile = this.resolvedTerminalProfileForHost(tab.hostId);
-    return profile.fontFamily + ' · ' + profile.fontSize.toString() + ' vp';
+    return profile.fontFamily + ' · ' + profile.fontSize.toString() + t('ssh.sshterminal.78e5d4', undefined, ' 号');
   }
 
   private sshWorkspaceInspectorGridLabel(): string {
     const tab: SshTerminalTabView = this.sshWorkspaceInspectorTabView();
     if (tab.hostId !== this.hostId.trim() || this.termCols <= 0 || this.termRows <= 0) {
-      return '等待终端尺寸';
+      return t('ssh.sshterminal.7ae337', undefined, '等待终端尺寸');
     }
-    return this.termCols.toString() + ' 列 × ' + this.termRows.toString() + ' 行';
+    return this.termCols.toString() + t('ssh.sshterminal.0e9f91', undefined, ' 列 × ') + this.termRows.toString() + t('ssh.sshterminal.0a4e6b', undefined, ' 行');
   }
 
   private sshWorkspaceInspectorActionEnabled(): boolean {
@@ -2850,6 +3299,7 @@ struct SshTerminal {
   @Builder
   private sshWorkspaceStatusBarSurface() {
     SshWorkspaceStatusBar({
+      chrome: this.sshChrome(),
       items: this.sshWorkspaceStatusView().items,
       compact: this.sshWorkspaceStatusView().compact
     })
@@ -2857,12 +3307,13 @@ struct SshTerminal {
     .focusable(this.sshWorkspaceModeEnabled())
     .focusOnTouch(false)
     .onFocus((): void => { this.sshWorkspaceFocusRegion = 'status_bar'; })
-    .onKeyEvent((event: KeyEvent): boolean => { return this.handleSshKeyEvent(event); })
+    .onKeyEvent((event: KeyEvent): boolean => { return this.handleSshKeyEvent(event, SSH_KEY_STAGE_INNER); })
   }
 
   @Builder
   private sshWorkspaceInspectorSurface() {
     SshSessionInspector({
+      chrome: this.sshChrome(),
       title: this.sshWorkspaceInspectorTabView().label,
       address: this.sshWorkspaceInspectorTabView().address,
       state: this.sshWorkspaceInspectorTabView().state,
@@ -2887,6 +3338,7 @@ struct SshTerminal {
     })
     .width(this.sshWorkspaceInspectorWidth())
     .height('100%')
+    .transition(this.sshSidePanelTransition(1))
   }
 
   private sshWorkspaceFrameForPane(paneId: string): SshWorkspacePaneFrame | null {
@@ -2925,7 +3377,7 @@ struct SshTerminal {
   private sshWorkspaceViewportHeightForTab(tabId: string, fallback: number): number {
     if (!this.sshWorkspaceModeEnabled()) { return fallback; }
     const frame: SshWorkspacePaneFrame | null = this.sshWorkspaceFrameForTab(tabId);
-    return frame === null ? fallback : Math.max(1, frame.heightVp - 48);
+    return frame === null ? fallback : Math.max(1, frame.heightVp - this.sshPaneBarHeight());
   }
 
   private focusSshWorkspacePaneForTab(tabId: string): void {
@@ -2989,7 +3441,7 @@ struct SshTerminal {
       void this.prepareSshImeOwnerSwitch().then((ready: boolean): void => {
         if (!this.isPageGenerationActive(page)) { return; }
         if (ready) { this.activateSshWorkspaceTab(tabId, true); }
-        else { promptAction.showToast({ message: '请先确认输入法候选并等待输入发送完成', duration: 1800 }); }
+        else { appToast(t('ssh.sshterminal.55aaa2', undefined, '请先确认输入法候选，等输入发送完成'), AppToastKind.INFO); }
       });
       return;
     }
@@ -2999,7 +3451,7 @@ struct SshTerminal {
     }
     const host: RemoteHost | undefined = this.srv.getHost(tab.hostId);
     if (host === undefined) {
-      promptAction.showToast({ message: '主机记录已不存在，可关闭该恢复占位', duration: 1800 });
+      appToast(t('ssh.sshterminal.772293', undefined, '主机记录已不存在，可关闭这个未连接的标签'), AppToastKind.INFO);
       return;
     }
     this.activateSshTerminalWorkspace();
@@ -3023,22 +3475,27 @@ struct SshTerminal {
   private splitSshWorkspacePane(paneId: string, direction: SshPaneDirection): void {
     const hiddenTabs: Array<string> = sshWorkspaceHiddenTabIds(this.sshWorkspaceSnapshot);
     if (hiddenTabs.length === 0) {
-      promptAction.showToast({ message: '请先新建或恢复另一个 SSH 标签再分屏', duration: 1800 });
+      appToast(t('ssh.sshterminal.df1800', undefined, '请先新建或恢复另一个 SSH 标签再分屏'), AppToastKind.INFO);
       return;
     }
     const newPaneId: string = this.sshWorkspaceNodeId('pane');
-    const changed: boolean = this.applySshWorkspaceAction({
-      kind: 'split_pane', paneId, splitNodeId: this.sshWorkspaceNodeId('split'),
-      newLeafId: newPaneId, tabId: hiddenTabs[0], direction, ratio: 0.5,
-      nowMs: Date.now()
-    }, '无法创建分屏');
+    let changed: boolean = false;
+    this.withSshPaneMotion((): void => {
+      changed = this.applySshWorkspaceAction({
+        kind: 'split_pane', paneId, splitNodeId: this.sshWorkspaceNodeId('split'),
+        newLeafId: newPaneId, tabId: hiddenTabs[0], direction, ratio: 0.5,
+        nowMs: Date.now()
+      }, t('ssh.sshterminal.d1cd4c', undefined, '无法创建分屏'));
+    });
     if (changed) { this.activateSshWorkspaceTab(hiddenTabs[0]); }
   }
 
   private mergeSshWorkspacePane(paneId: string): void {
-    this.applySshWorkspaceAction({ kind: 'merge_pane', paneId, nowMs: Date.now() },
-      '无法合并 Pane');
-    if (this.sshWorkspaceFocusedPaneId === paneId) { this.sshWorkspaceFocusedPaneId = ''; }
+    this.withSshPaneMotion((): void => {
+      this.applySshWorkspaceAction({ kind: 'merge_pane', paneId, nowMs: Date.now() },
+        t('ssh.sshterminal.106ab8', undefined, '无法合并分屏'));
+      if (this.sshWorkspaceFocusedPaneId === paneId) { this.sshWorkspaceFocusedPaneId = ''; }
+    });
     this.activateSshWorkspaceTab(this.sshWorkspaceSnapshot.activeTabId);
   }
 
@@ -3050,13 +3507,15 @@ struct SshTerminal {
       (currentIndex + 1) % this.sshWorkspaceSnapshot.tabOrder.length;
     const nextTabId: string = this.sshWorkspaceSnapshot.tabOrder[nextIndex];
     if (this.applySshWorkspaceAction({ kind: 'move_tab', paneId, tabId: nextTabId,
-      nowMs: Date.now() }, '无法切换 Pane 标签')) {
+      nowMs: Date.now() }, t('ssh.sshterminal.2b2f8e', undefined, '无法切换分屏中的标签'))) {
       this.activateSshWorkspaceTab(nextTabId);
     }
   }
 
   private toggleSshWorkspaceFocus(paneId: string): void {
-    this.sshWorkspaceFocusedPaneId = this.sshWorkspaceFocusedPaneId === paneId ? '' : paneId;
+    this.withSshPaneMotion((): void => {
+      this.sshWorkspaceFocusedPaneId = this.sshWorkspaceFocusedPaneId === paneId ? '' : paneId;
+    });
   }
 
   private adjustSshWorkspacePaneRatio(paneId: string, delta: number): void {
@@ -3064,14 +3523,16 @@ struct SshTerminal {
       this.sshWorkspaceSnapshot.paneRoot, paneId);
     if (parent === null) { return; }
     const signedDelta: number = parent.paneIsSecond ? -delta : delta;
-    this.applySshWorkspaceAction({ kind: 'set_split_ratio', paneId: parent.splitNodeId,
-      ratio: parent.ratio + signedDelta, nowMs: Date.now() }, '无法调整 Pane 比例');
+    this.withSshPaneMotion((): void => {
+      this.applySshWorkspaceAction({ kind: 'set_split_ratio', paneId: parent.splitNodeId,
+        ratio: parent.ratio + signedDelta, nowMs: Date.now() }, t('ssh.sshterminal.226ccb', undefined, '无法调整分屏比例'));
+    });
   }
 
   private removeSshWorkspaceTab(tabId: string): void {
     if (!this.sshWorkspaceModeEnabled() || this.sshWorkspaceTab(tabId) === null) { return; }
     this.applySshWorkspaceAction({ kind: 'close_tab', tabId, nowMs: Date.now() },
-      '无法关闭工作区标签');
+      t('ssh.sshterminal.b3275d', undefined, '无法关闭工作区标签'));
   }
 
   private requestSshWorkspaceTabClose(hostId: string): void {
@@ -3102,21 +3563,19 @@ struct SshTerminal {
       if (host !== undefined) { targets.push(host); }
     }
     if (targets.length === 0) {
-      promptAction.showToast({ message: '没有需要手动重连的工作区标签', duration: 1500 });
+      appToast(t('ssh.sshterminal.d7f661', undefined, '没有需要手动重连的工作区标签'), AppToastKind.INFO);
       return;
     }
     const requestPageGeneration: number = this.pageGeneration;
     const requestBindingGeneration: number = this.sshBindingGeneration;
-    const decision = await withRemoteInputDialog(this.sessionInputOwner, () => promptAction.showDialog({
-      title: '手动恢复 SSH 工作区？',
-      message: '将依次启动 ' + targets.length.toString() +
-        ' 个连接；每个主机仍执行原有锁定、Host Key、密码和 MFA 鉴权流程。',
-      buttons: [
-        { text: '取消', color: this.pal().text2 },
-        { text: '开始恢复', color: this.accentColor }
-      ]
+    const confirmed: boolean = await withRemoteInputDialog(this.sessionInputOwner, () => appConfirm({
+      title: t('ssh.sshterminal.1bd43e', undefined, '手动恢复 SSH 工作区？'),
+      message: t('ssh.sshterminal.5686d0', undefined, '将依次启动 ') + targets.length.toString() +
+        t('ssh.sshterminal.7b3e56', undefined, ' 个连接；每台主机仍会分别进行锁定验证、主机密钥核对、密码和 MFA 认证。'),
+      confirmLabel: t('ssh.sshterminal.86cc20', undefined, '开始恢复'),
+      uiContext: this.getUIContext()
     }));
-    if (decision.index !== 1 ||
+    if (!confirmed ||
       !this.isSshBindingGenerationActive(requestPageGeneration, requestBindingGeneration)) { return; }
     this.sshWorkspaceManualReconnectRunning = true;
     try {
@@ -3132,7 +3591,7 @@ struct SshTerminal {
       }
     } catch (err) {
       if (this.isSshBindingGenerationActive(requestPageGeneration, requestBindingGeneration)) {
-        promptAction.showToast({ message: (err as Error).message || '工作区恢复中断', duration: 1800 });
+        appToast((err as Error).message || t('ssh.sshterminal.f53bfe', undefined, '工作区恢复中断'), AppToastKind.ERROR);
       }
     } finally {
       if (this.isSshBindingGenerationActive(requestPageGeneration, requestBindingGeneration)) {
@@ -3198,16 +3657,6 @@ struct SshTerminal {
       clearTimeout(this.terminalSurfaceMountTimer);
       this.terminalSurfaceMountTimer = -1;
     }
-    if (this.terminalSurfaceCommitWakeTimer !== -1) {
-      clearTimeout(this.terminalSurfaceCommitWakeTimer);
-      this.terminalSurfaceCommitWakeTimer = -1;
-    }
-    if (this.terminalRendererReadyTimer !== -1) {
-      clearTimeout(this.terminalRendererReadyTimer);
-      this.terminalRendererReadyTimer = -1;
-    }
-    this.terminalSurfacePendingBindingKey = '';
-    this.terminalSurfaceMountRetryCount = 0;
     this.terminalSurfaceBindingKey = '';
     // Remove the visible child before the next binding is committed. Native
     // renderer handles remain in the per-host registry, so this only releases
@@ -3219,73 +3668,6 @@ struct SshTerminal {
     this.terminalSurfaceCommittedHostId = '';
     this.terminalSurfaceMounted = false;
     this.xtermReady = false;
-  }
-
-  /** Commit one visible host binding after the session callback is installed. */
-  private commitTerminalSurfaceBinding(bindingHostId: string, bindingKey: string): boolean {
-    const normalizedHostId: string = bindingHostId.trim();
-    const normalizedBindingKey: string = bindingKey.trim();
-    if (normalizedHostId.length === 0 || normalizedBindingKey.length === 0) { return false; }
-    const nextRenderRevision: number = this.terminalSurfaceRenderRevision + 1;
-    const nextViewKey: string = makeSshTerminalSurfaceRenderKey(normalizedHostId,
-      normalizedBindingKey, nextRenderRevision, this.shouldUseNativeTerminal());
-    if (nextViewKey.length === 0) { return false; }
-
-    const nextCommitSequence: number = this.terminalSurfaceCommitSequence + 1;
-    // Populate every prop consumed by the renderer before publishing the
-    // ForEach key. ArkUI may schedule a render between state assignments; the
-    // key is deliberately last so a new child can never be born with an empty
-    // committed host and then miss the remaining prop transition.
-    this.terminalSurfaceBindingKey = normalizedBindingKey;
-    this.terminalSurfaceRenderRevision = nextRenderRevision;
-    this.terminalSurfaceCommittedHostId = normalizedHostId;
-    this.terminalSurfaceCommitSequence = nextCommitSequence;
-    this.termOutputSequence = this.termOutputSequence + 1;
-    this.terminalSurfaceRefreshRequest = this.terminalSurfaceRefreshRequest + 1;
-    this.terminalSurfaceMounted = true;
-    this.terminalSurfaceViewKey = nextViewKey;
-    this.scheduleTerminalSurfaceCommitWake(normalizedHostId, normalizedBindingKey,
-      nextRenderRevision, nextCommitSequence);
-    return true;
-  }
-
-  /**
-   * The first XComponent frame can be created after the page commit. Advance
-   * both wake counters once more on the next UI turn so a reused renderer drains
-   * the target host FIFO and repaints even when initial @Watch delivery was
-   * coalesced with the keyed child creation.
-   */
-  private scheduleTerminalSurfaceCommitWake(hostId: string, bindingKey: string,
-    renderRevision: number, commitSequence: number, attempt: number = 0): void {
-    if (this.terminalSurfaceCommitWakeTimer !== -1) {
-      clearTimeout(this.terminalSurfaceCommitWakeTimer);
-      this.terminalSurfaceCommitWakeTimer = -1;
-    }
-    const pageGeneration: number = this.pageGeneration;
-    const bindingGeneration: number = this.sshBindingGeneration;
-    this.terminalSurfaceCommitWakeTimer = setTimeout((): void => {
-      this.terminalSurfaceCommitWakeTimer = -1;
-      if (!this.isSshBindingGenerationActive(pageGeneration, bindingGeneration) ||
-        this.hostId.trim() !== hostId.trim() ||
-        this.terminalSurfaceBindingKey.trim() !== bindingKey.trim() ||
-        this.terminalSurfaceRenderRevision !== renderRevision ||
-        this.terminalSurfaceCommitSequence !== commitSequence ||
-        !this.terminalSurfaceMounted || !this.connected) {
-        return;
-      }
-      this.termOutputSequence = this.termOutputSequence + 1;
-      this.terminalSurfaceRefreshRequest = this.terminalSurfaceRefreshRequest + 1;
-      const nextAttempt: number = attempt + 1;
-      // The renderer may report ready before or after this fence. Keep
-      // nudging the same committed binding only while the native path is still
-      // expected; a fallback renderer has its own keyed lifecycle and does not
-      // need this native retry loop.
-      if (this.shouldUseNativeTerminal() && !this.xtermReady &&
-        nextAttempt < SSH_TERMINAL_SURFACE_WAKE_RETRIES) {
-        this.scheduleTerminalSurfaceCommitWake(hostId, bindingKey, renderRevision,
-          commitSequence, nextAttempt);
-      }
-    }, attempt === 0 ? 32 : SSH_TERMINAL_SURFACE_WAKE_INTERVAL_MS);
   }
 
   /**
@@ -3302,126 +3684,40 @@ struct SshTerminal {
     // The visible renderer is xterm.js. Each tab owns its WebView, so a normal
     // host switch only changes the active tab and must never clear the shared
     // page binding or schedule a destroy/recreate cycle.
-    if (!this.shouldUseNativeTerminal()) {
-      const surfaceKey: string = this.xtermSurfaceCoreKey(bindingHostId);
-      if (surfaceKey.length === 0) { return; }
-      const normalizedHostId: string = bindingHostId.trim();
-      const nextRevision: number = sshXtermTabRenderRevision(
-        this.sshTabStore.sessionGeneration(normalizedHostId));
-      const bindingChanged: boolean = this.terminalSurfaceCommittedHostId.trim() !== normalizedHostId ||
-        this.terminalSurfaceBindingKey.trim() !== surfaceKey ||
-        this.terminalSurfaceRenderRevision !== nextRevision;
-      this.terminalSurfaceMounted = true;
-      this.terminalSurfaceCommittedHostId = normalizedHostId;
-      this.terminalSurfaceBindingKey = surfaceKey;
-      this.terminalSurfaceRenderRevision = nextRevision;
-      this.terminalSurfaceViewKey = surfaceKey;
-      this.xtermReady = this.xtermSurfaceReadyForHost(normalizedHostId);
-      if (bindingChanged) {
-        // The target WebView can already be mounted but hidden when the page
-        // commits a retained session. Nudge its idempotent post-load path so
-        // the target drains its host FIFO even if ArkUI coalesces the active
-        // prop and the binding commit into one render turn.
-        this.termOutputSequence = this.termOutputSequence + 1;
-        this.terminalSurfaceRefreshRequest = this.terminalSurfaceRefreshRequest + 1;
-      }
-      if (bindingChanged || !this.xtermReady) {
-        this.xtermReadyProbeRequest = this.xtermReadyProbeRequest + 1;
-        this.scheduleXtermReadyRecovery(normalizedHostId);
-      }
-      return;
+    const surfaceKey: string = this.xtermSurfaceCoreKey(bindingHostId);
+    if (surfaceKey.length === 0) { return; }
+    const normalizedHostId: string = bindingHostId.trim();
+    const nextRevision: number = sshXtermTabRenderRevision(
+      this.sshTabStore.sessionGeneration(normalizedHostId));
+    const bindingChanged: boolean = this.terminalSurfaceCommittedHostId.trim() !== normalizedHostId ||
+      this.terminalSurfaceBindingKey.trim() !== surfaceKey ||
+      this.terminalSurfaceRenderRevision !== nextRevision;
+    this.terminalSurfaceMounted = true;
+    this.terminalSurfaceCommittedHostId = normalizedHostId;
+    this.terminalSurfaceBindingKey = surfaceKey;
+    this.terminalSurfaceRenderRevision = nextRevision;
+    this.terminalSurfaceViewKey = surfaceKey;
+    this.xtermReady = this.xtermSurfaceReadyForHost(normalizedHostId);
+    if (bindingChanged) {
+      // The target WebView can already be mounted but hidden when the page
+      // commits a retained session. Nudge its idempotent post-load path so
+      // the target drains its host FIFO even if ArkUI coalesces the active
+      // prop and the binding commit into one render turn.
+      this.termOutputSequence = this.termOutputSequence + 1;
+      this.terminalSurfaceRefreshRequest = this.terminalSurfaceRefreshRequest + 1;
     }
-    const bindingKey: string = makeSshTerminalSurfaceBindingKey(bindingHostId,
-      this.terminalSurfaceGeneration, bindingGeneration, bindingSessionId);
-    if (bindingKey.length === 0) { return; }
-    if (this.terminalSurfaceMounted && this.terminalSurfaceBindingKey === bindingKey) {
-      return;
+    if (bindingChanged || !this.xtermReady) {
+      this.xtermReadyProbeRequest = this.xtermReadyProbeRequest + 1;
+      this.scheduleXtermReadyRecovery(normalizedHostId);
     }
-    if (this.terminalSurfaceMountTimer !== -1 &&
-      this.terminalSurfacePendingBindingKey === bindingKey) {
-      return;
-    }
-    // A native state probe can request the same binding while the previous
-    // mount turn is still pending. Replace that turn with the newest binding
-    // instead of silently leaving the page behind the loading view.
-    if (this.terminalSurfaceMountTimer !== -1) {
-      clearTimeout(this.terminalSurfaceMountTimer);
-      this.terminalSurfaceMountTimer = -1;
-    }
-    this.terminalSurfaceMounted = false;
-    this.xtermReady = false;
-    this.terminalSurfaceBindingKey = '';
-    if (this.terminalSurfacePendingBindingKey !== bindingKey) {
-      this.terminalSurfaceMountRetryCount = 0;
-    }
-    const mountToken: number = ++this.terminalSurfaceMountToken;
-    this.terminalSurfacePendingBindingKey = bindingKey;
-    this.terminalSurfaceMountTimer = setTimeout((): void => {
-      this.terminalSurfaceMountTimer = -1;
-      this.terminalSurfacePendingBindingKey = '';
-      if (mountToken !== this.terminalSurfaceMountToken || this.terminalClosing) {
-        return;
-      }
-      if (!this.isSshBindingActive(pageGeneration, bindingGeneration, bindingHostId) ||
-        this.sessionId !== bindingSessionId) {
-        return;
-      }
-      // Native connection state and ArkUI state can settle on adjacent turns.
-      // Keep the binding pending while the current session is still connecting
-      // instead of leaving the page permanently behind the loading view.
-      if (!this.connected) {
-        // An adopted session can report CONNECTING for one native turn after
-        // resumeSshSession() even though attachSshSession() has already
-        // installed the page callback and marked this binding live. Refresh
-        // the native state here so the mount does not wait for the 5-second
-        // latency probe to wake it up.
-        const mountTokenBeforeStateSync: number = this.terminalSurfaceMountToken;
-        this.syncNativeConnectionState();
-        // A CONNECTED probe schedules its own mount turn. Do not let the
-        // current timer commit the same binding a second time with a newer
-        // revision, which can race the renderer's final prop transaction.
-        if (mountTokenBeforeStateSync !== this.terminalSurfaceMountToken) {
-          return;
-        }
-      }
-      if (!this.connected) {
-        if (!this.connecting || this.terminalSurfaceMountRetryCount >= 120) {
-          return;
-        }
-        this.terminalSurfaceMountRetryCount++;
-        this.terminalSurfacePendingBindingKey = bindingKey;
-        this.terminalSurfaceMountTimer = setTimeout((): void => {
-          this.terminalSurfaceMountTimer = -1;
-          this.scheduleTerminalSurfaceMount(pageGeneration, bindingGeneration,
-            bindingHostId, bindingSessionId);
-        }, 32);
-        return;
-      }
-      this.terminalSurfaceMountRetryCount = 0;
-      if (!this.commitTerminalSurfaceBinding(bindingHostId, bindingKey)) { return; }
-      if (this.terminalRendererReadyTimer !== -1) {
-        clearTimeout(this.terminalRendererReadyTimer);
-      }
-      this.terminalRendererReadyTimer = setTimeout((): void => {
-        this.terminalRendererReadyTimer = -1;
-        if (this.isSshBindingActive(pageGeneration, bindingGeneration, bindingHostId) &&
-          this.sessionId === bindingSessionId && this.terminalSurfaceMounted &&
-          this.terminalSurfaceBindingKey === bindingKey && this.shouldUseNativeTerminal() &&
-          !this.xtermReady) {
-          hilog.warn(0x0000, 'SshTerminal',
-            '[terminal] native renderer ready timeout; fallback requested');
-          this.onNativeRendererUnavailable(bindingHostId, bindingKey);
-        }
-      }, SSH_NATIVE_RENDERER_READY_TIMEOUT_MS);
-    }, 32);
   }
 
   private tabStateLabel(state: SshTerminalTabState): string {
-    if (state === 'disconnected') { return '未连接'; }
-    if (state === 'connecting') { return '连接中'; }
-    if (state === 'reconnecting') { return '恢复中'; }
-    if (state === 'error') { return '错误'; }
-    return '已连接';
+    if (state === 'disconnected') { return t('ssh.sshbrowsertabstrip.f2f3e9', undefined, '未连接'); }
+    if (state === 'connecting') { return t('ssh.sshbrowsertabstrip.699ade', undefined, '连接中'); }
+    if (state === 'reconnecting') { return t('ssh.sshbrowsertabstrip.d6426a', undefined, '恢复中'); }
+    if (state === 'error') { return t('ssh.sshbrowsertabstrip.b859c7', undefined, '错误'); }
+    return t('ssh.sshbrowsertabstrip.65fe35', undefined, '已连接');
   }
 
   /**
@@ -3496,12 +3792,13 @@ struct SshTerminal {
   }
 
   private beginSshTabSwitch(host: RemoteHost): void {
+    this.releaseSshOutputPressure();
     const targetHostId: string = host.id.trim();
     if (targetHostId.length === 0 || this.terminalClosing || this.tabSwitchInFlight) { return; }
     if (targetHostId === this.hostId) {
       return;
     }
-    if (this.sshWorkbenchEnabled && this.sftpWorkspaceTabState.open) {
+    if (this.sftpWorkspaceTabState.open) {
       this.closeSftpWorkbenchTab();
     }
     this.closeTerminalSearch(false, true);
@@ -3531,7 +3828,7 @@ struct SshTerminal {
     void this.switchSshTab(host)
       .catch((err: Error): void => {
         if (!this.isPageGenerationActive(requestPageGeneration)) { return; }
-        const message: string = err?.message || 'SSH 主机切换失败';
+        const message: string = err?.message || t('ssh.sshterminal.dbcb23', undefined, 'SSH 主机切换失败');
         this.connecting = false;
         this.connectionError = message;
         this.sshTabStore.invalidateSession(targetHostId, 'error', message);
@@ -3633,40 +3930,94 @@ struct SshTerminal {
     return this.terminalInputNativeBindingKey() + ':' + this.terminalInputEditorEpoch.toString();
   }
 
-  private async prepareSshImeOwnerSwitch(): Promise<boolean> {
+  private terminalInputPendingCount(): number {
+    return this.terminalInputControlPending.length + this.terminalInputDataPending.length +
+      this.terminalInputOrderedPending.length;
+  }
+
+  /**
+   * Retire the terminal editor before another host takes the keyboard, so an
+   * IME commit for one host never lands in the next. Concurrent callers (a
+   * sidebar click and the pane focus it causes) share one attempt instead of
+   * the second one failing with a toast.
+   */
+  private prepareSshImeOwnerSwitch(): Promise<boolean> {
     const owner: string = this.terminalInputEditorKey();
     const binding: string = this.terminalInputNativeBindingKey();
-    if (this.sshImeSwitchPreparedOwner === owner && this.sshImeStopRequiredOwner !== binding && !this.terminalSoftwareKeyboardEditingObserved &&
-      this.terminalInputControlPending.length === 0 && this.terminalInputDataPending.length === 0 &&
-      this.terminalInputOrderedPending.length === 0) { return true; }
-    if (this.sshImeSwitchPending) { return false; }
+    if (this.sshImeSwitchPreparedOwner === owner && this.sshImeStopRequiredOwner !== binding &&
+      !this.terminalSoftwareKeyboardEditingObserved && this.terminalInputPendingCount() === 0) {
+      return Promise.resolve(true);
+    }
+    if (this.sshImeSwitchPromise !== null) { return this.sshImeSwitchPromise; }
+    const attempt: Promise<boolean> = this.runSshImeOwnerSwitch(binding);
+    this.sshImeSwitchPromise = attempt;
+    void attempt.finally((): void => {
+      if (this.sshImeSwitchPromise === attempt) { this.sshImeSwitchPromise = null; }
+    });
+    return attempt;
+  }
+
+  private async runSshImeOwnerSwitch(binding: string): Promise<boolean> {
     const page: number = this.pageGeneration;
     const needsStop: boolean = this.sshImeStopRequiredOwner === binding ||
       this.terminalSoftwareKeyboardEditingObserved || this.terminalSoftwareKeyboardIsVisible();
-    if (needsStop) { this.sshImeStopRequiredOwner = binding; }
     this.sshImeSwitchPending = true;
     this.clearTerminalInputFocusRetry();
     this.clearTerminalSoftwareKeyboardShowRequest();
-    let timer: number = -1;
     try {
       if (needsStop) {
-        const expired = new Promise<boolean>((resolve): void => { timer = setTimeout((): void => resolve(false), 1500); });
-        const stopped: boolean = await Promise.race([inputMethod.getController().stopInputSession(), expired]);
-        if (!stopped) { return false; }
-        if (!this.isPageGenerationActive(page) || owner !== this.terminalInputEditorKey()) { return false; }
+        // stopInputSession throws when the session already ended and can stay
+        // unanswered on a PC with a hardware keyboard. Either way the editor
+        // is retired below: every callback of the old editor checks its owner
+        // key, so a late commit is dropped instead of reaching the next host.
+        let timer: number = -1;
+        const expired = new Promise<boolean>((resolve): void => {
+          timer = setTimeout((): void => resolve(false), SSH_IME_SWITCH_STOP_TIMEOUT_MS);
+        });
+        let stopped: boolean = false;
+        try {
+          stopped = await Promise.race([inputMethod.getController().stopInputSession(), expired]);
+        } catch (error) {
+          hilog.info(0x0000, 'SshTerminal', '[input] ime switch stopInputSession error=' +
+            String((error as BusinessError).code));
+        } finally {
+          if (timer >= 0) { clearTimeout(timer); }
+        }
+        if (!stopped && this.isPageGenerationActive(page) && binding === this.terminalInputNativeBindingKey()) {
+          // Ending our own editor commits or drops the candidate while the old
+          // editor still owns input, so a commit goes to the host it was typed for.
+          hilog.info(0x0000, 'SshTerminal', '[input] ime switch falls back to stopEditing');
+          try { this.kbCtrl.stopEditing(); } catch (_err) { /* editor not mounted */ }
+          await new Promise<void>((resolve): void => { setTimeout(resolve, SSH_IME_SWITCH_SETTLE_MS); });
+        }
+      }
+      if (!this.isPageGenerationActive(page) || binding !== this.terminalInputNativeBindingKey()) {
+        hilog.info(0x0000, 'SshTerminal', '[input] ime switch binding changed while stopping');
+        return false;
+      }
+      if (needsStop) {
         this.sshImeStopRequiredOwner = '';
         this.terminalSoftwareKeyboardEditingObserved = false;
       }
-      if (!this.isPageGenerationActive(page) || owner !== this.terminalInputEditorKey()) { return false; }
       this.terminalInputAdmissionFault = false;
       this.flushTerminalInputQueue();
-      if (this.terminalInputAdmissionFault || this.terminalInputControlPending.length > 0 ||
-        this.terminalInputDataPending.length > 0 || this.terminalInputOrderedPending.length > 0) { return false; }
+      if (this.terminalInputPendingCount() > 0 && !this.sshConnectionIsConnected()) {
+        // Nothing can take these bytes: the visible tab has no live session.
+        hilog.info(0x0000, 'SshTerminal', '[input] ime switch drops input for a session that is not live');
+        this.clearTerminalInputQueue();
+      }
+      // An admission fault already dropped the stale bytes; only bytes a live
+      // session has not taken yet (a full native queue) hold the switch.
+      if (this.terminalInputPendingCount() > 0) {
+        hilog.info(0x0000, 'SshTerminal', '[input] ime switch blocked pending=' +
+          this.terminalInputPendingCount().toString() + ' fault=' + (this.terminalInputAdmissionFault ? '1' : '0'));
+        return false;
+      }
       this.resetKeyboardBuffer(); this.terminalInputEditorEpoch++;
       this.sshImeSwitchPreparedOwner = this.terminalInputEditorKey();
       return true;
     } catch (_error) { return false; }
-    finally { if (timer >= 0) { clearTimeout(timer); } this.sshImeSwitchPending = false; }
+    finally { this.sshImeSwitchPending = false; }
   }
 
   private async switchSshTab(host: RemoteHost): Promise<void> {
@@ -3680,7 +4031,7 @@ struct SshTerminal {
       const lockResult = await withRemoteInputDialog(this.sessionInputOwner, () => showLockGate(host.label, 'biometric'));
       if (!this.isSshBindingGenerationActive(pageGeneration, previousBindingGeneration)) { return; }
       if (!lockResult.ok) {
-        this.connectionError = lockGateErrorMessage(lockResult) || '验证未通过';
+        this.connectionError = lockGateErrorMessage(lockResult) || t('ssh.sshterminal.20e098', undefined, '验证未通过');
         this.connecting = false;
         this.connected = true;
         this.sshTabStore.activate(previousHostId);
@@ -3691,7 +4042,7 @@ struct SshTerminal {
     if (!this.isSshBindingGenerationActive(pageGeneration, previousBindingGeneration)) { return; }
 
     if (!(await this.prepareSshImeOwnerSwitch())) {
-      promptAction.showToast({ message: '输入法或排队输入尚未结束，请确认候选后再切换', duration: 1800 });
+      appToast(t('ssh.sshterminal.005627', undefined, '输入还没有完成，请先确认输入法候选再切换'), AppToastKind.INFO);
       return;
     }
     if (!this.isSshBindingGenerationActive(pageGeneration, previousBindingGeneration)) { return; }
@@ -3706,9 +4057,7 @@ struct SshTerminal {
     this.clearSshGenerationRebind();
     this.sshDataCallbackGeneration = 0;
 
-    // Preflight credentials are page-local, but their trust is host-specific.
-    // Clear the previous host's binding before opening a different tab so its
-    // host key can never be used to validate the new SSH endpoint.
+    // Preflight credentials are strictly host-specific.
     this.clearPreflightBinding();
 
     if (previousSessionId > 0 && previousHostId.length > 0) {
@@ -3750,7 +4099,7 @@ struct SshTerminal {
     this.refreshForwardingProfiles(targetHostId);
     this.visibleSshHostId = targetHostId;
     this.hostLabel = host.label;
-    this.userAtHost = formatUserAtHost(host.username, host.host, host.port);
+    this.userAtHost = this.sshHostLabelOf(host);
     this.sshHost = host.host;
     this.sshPort = host.port;
 
@@ -3769,20 +4118,19 @@ struct SshTerminal {
     this.clearTerminalInputQueue();
     this.terminalDecodeRemainder = new Uint8Array(0);
     this.terminalOutputQueueOverflowed = false;
-    this.nativeRendererUnavailable = false;
     // Do not let the previous host's ready bit survive the binding handoff.
     // The target tab is published only after the page-owned fields below have
     // reached their new-host values, so ArkUI cannot build a target WebView
     // against the old connected/ready state for one intermediate frame.
     this.xtermReady = false;
-    this.bracketedPasteEnabled = false;
+    this.terminalHasSelection = false;
     this.terminalMouseTracking = 0;
     this.terminalSgrMouse = false;
-    this.terminalApplicationCursorKeys = false;
     this.terminalApplicationKeypad = false;
     this.ctrlActive = false;
     this.altActive = false;
     this.shiftActive = false;
+    this.lockedModifiers = '';
     this.kbInput = '';
     this.terminalFocusMode = true;
     this.clearTerminalInputFocusRetry();
@@ -3810,6 +4158,8 @@ struct SshTerminal {
     this.sftpRootSheetSurfaceReady = false;
     this.sftpPath = '.';
     this.sftpEntries = [];
+    this.sftpFileChannel = SSH_FILE_CHANNEL_UNKNOWN;
+    this.sftpFileChannelErrorCode = 0;
     this.sftpSelectedPath = '';
     this.sftpSelectedName = '';
     this.sftpSelectedIsDir = false;
@@ -3827,7 +4177,7 @@ struct SshTerminal {
     this.sftpPeerSelectedIsDir = false;
     this.sftpPeerSelectedSize = 0;
     this.sftpPeerBusy = false;
-    this.sftpPeerStatus = '选择 SSH 主机后浏览远端目录';
+    this.sftpPeerStatus = t('ssh.sshterminal.b11a47', undefined, '选择 SSH 主机后浏览远端目录');
     this.sftpPeerSelectedMtime = -1;
     this.sftpPeerSessionId = -1;
     this.sftpPeerSessionGeneration = 0;
@@ -3877,6 +4227,7 @@ struct SshTerminal {
 
   private closeAllSshTabs(): void {
     this.releaseAllForwardingSessions();
+    this.releaseSftpBatchRuntimesForClosingPage();
     this.detachAllSftpSessionOwners();
     const sessionIds: number[] = this.sshTabStore.closeAll();
     for (let index = 0; index < sessionIds.length; index++) {
@@ -3905,7 +4256,6 @@ struct SshTerminal {
     this.flushSshSessionLogOutput();
     this.discardSshSessionLogHostRuntime(result.hostId);
     this.discardSshProductivityHostRuntime(result.hostId);
-    this.clearSftpBatchRuntimeForHost(result.hostId);
     this.sshTabStore.clearStartupExecutionKeysForHost(result.hostId);
     // A successful independent-window handoff has already moved the native
     // session into the target runtime. In that case only discard the source
@@ -3913,6 +4263,7 @@ struct SshTerminal {
     // session that no longer belongs to this loader and could race the new
     // window's first resume.
     if (disconnectNative && result.sessionId > 0) {
+      this.releaseSftpBatchRuntimes([{ hostId: result.hostId, sessionId: result.sessionId, generation: result.generation }]);
       this.detachSftpSessionOwner(result.hostId, result.sessionId);
       this.releaseForwardingSession(result.hostId, result.sessionId, result.generation);
       this.loader.disconnectSshSession(result.sessionId);
@@ -3923,9 +4274,6 @@ struct SshTerminal {
     this.xtermReadyGenerations.delete(result.hostId);
     this.xtermTranscriptRestoreHosts.delete(result.hostId);
     this.sshTerminalSafetyModes.delete(result.hostId);
-    const nativeBuffer: TerminalInputBuffer | undefined = this.nativeTerminalInputBuffers.get(result.hostId);
-    if (nativeBuffer !== undefined) { nativeBuffer.clear(); }
-    this.nativeTerminalInputBuffers.delete(result.hostId);
     this.terminalTranscriptDecodeRemainders.delete(result.hostId);
     this.terminalFallbackDecodeRemainders.delete(result.hostId);
     this.clearSshWorkspacePtyHost(result.hostId);
@@ -3933,10 +4281,6 @@ struct SshTerminal {
     this.clearTerminalProfileSessionHost(result.hostId);
     const rendererKey: string = this.xtermSurfaceCoreKey(result.hostId);
     this.terminalCoreRegistry.destroy(rendererKey, new TerminalCoreBridge());
-    // Tab switches only detach the visible surface; a closed tab must release
-    // the native renderer handle as well. Otherwise every closed host leaves a
-    // GPU/VT renderer in the runtime registry until the whole page disappears.
-    this.sshTerminalRendererRegistry.destroy(rendererKey, new SshTerminalRendererBridge());
     this.refreshSshTabViews();
   }
 
@@ -4037,7 +4381,7 @@ struct SshTerminal {
     }
     const neighbor: RemoteHost | null = this.activeCloseNeighbor(normalizedHostId);
     if (neighbor === null) {
-      promptAction.showToast({ message: '无法切换到相邻标签，当前连接保持不变', duration: 1800 });
+      appToast(t('ssh.sshterminal.8d1185', undefined, '无法切换到相邻标签，当前连接保持不变'), AppToastKind.ERROR);
       return;
     }
     const requestPageGeneration: number = this.pageGeneration;
@@ -4048,9 +4392,9 @@ struct SshTerminal {
       this.finalizeSshTabClose(normalizedHostId);
     }).catch((err: Error): void => {
       if (!this.isPageGenerationActive(requestPageGeneration)) { return; }
-      const message: string = err?.message || '关闭标签前切换失败';
+      const message: string = err?.message || t('ssh.sshterminal.7f06bd', undefined, '关闭标签前切换失败');
       this.connectionError = message;
-      promptAction.showToast({ message, duration: 1800 });
+      appToast(message, AppToastKind.ERROR);
     }).finally((): void => {
       if (this.isPageGenerationActive(requestPageGeneration)) {
         this.tabSwitchInFlight = false;
@@ -4077,12 +4421,12 @@ struct SshTerminal {
       this.sftpTransferSession !== null && this.sftpBusy;
     if (foregroundTransfer) {
       withRemoteInputDialog(this.sessionInputOwner, () => promptAction.showDialog({
-        title: '关闭 SSH 标签？',
-        message: '当前标签有前台传输。可保留任务记录并等待下次连接继续，或取消传输后断开连接。',
+        title: t('ssh.sshterminal.748834', undefined, '关闭 SSH 标签？'),
+        message: t('ssh.sshterminal.4a5d2b', undefined, '当前标签有前台传输。可保留任务记录并等待下次连接继续，或取消传输后断开连接。'),
         buttons: [
-          { text: '取消', color: this.pal().text2 },
-          { text: '保留任务并关闭', color: this.accentColor },
-          { text: '取消传输并关闭', color: this.pal().danger }
+          { text: t('ssh.sshconnectionpreflightsheet.4d0b46', undefined, '取消'), color: this.pal().text2 },
+          { text: t('ssh.sshterminal.c93789', undefined, '保留任务并关闭'), color: appUiAccentInk(this.accentColor, this.pal().text) },
+          { text: t('ssh.sshterminal.afec42', undefined, '取消传输并关闭'), color: this.pal().danger }
         ]
       })).then((result): void => {
         this.sshTabClosePromptInFlight = false;
@@ -4099,20 +4443,19 @@ struct SshTerminal {
       }).catch((_err: BusinessError): void => { this.sshTabClosePromptInFlight = false; });
       return;
     }
-    withRemoteInputDialog(this.sessionInputOwner, () => promptAction.showDialog({
-      title: '断开并关闭标签？',
-      message: '“' + (this.srv.getHost(normalizedHostId)?.label || 'SSH 会话') +
-        '”的连接将断开，其他标签不受影响。',
-      buttons: [
-        { text: '取消', color: this.pal().text2 },
-        { text: '断开并关闭', color: this.pal().danger }
-      ]
-    })).then((result): void => {
+    withRemoteInputDialog(this.sessionInputOwner, () => appConfirm({
+      title: t('ssh.sshterminal.f55a9e', undefined, '断开并关闭标签？'),
+      message: t('common.punct.quote_open', undefined, '「') + (this.srv.getHost(normalizedHostId)?.label || t('ssh.sshbroadcastsheet.01ce93', undefined, 'SSH 会话')) +
+        t('ssh.sshterminal.9fcdf5', undefined, '」的连接将断开，其他标签不受影响。'),
+      confirmLabel: t('ssh.sshbrowsertabstrip.ac7f6d', undefined, '断开并关闭'),
+      destructive: true,
+      uiContext: this.getUIContext()
+    })).then((confirmed: boolean): void => {
       this.sshTabClosePromptInFlight = false;
       if (!this.isSshBindingGenerationActive(requestPageGeneration, requestBindingGeneration)) {
         return;
       }
-      if (result.index === 1) { this.beginSshTabClose(normalizedHostId); }
+      if (confirmed) { this.beginSshTabClose(normalizedHostId); }
     }).catch((_err: BusinessError): void => { this.sshTabClosePromptInFlight = false; });
   }
 
@@ -4265,7 +4608,7 @@ struct SshTerminal {
     }
     const target: RemoteHost | undefined = this.srv.getHost(targetHostId);
     if (target === undefined) {
-      promptAction.showToast({ message: '目标主机已不存在，未关闭任何标签', duration: 1800 });
+      appToast(t('ssh.sshterminal.ea4ace', undefined, '目标主机已不存在，未关闭任何标签'), AppToastKind.INFO);
       return;
     }
     const requestPageGeneration: number = this.pageGeneration;
@@ -4277,7 +4620,7 @@ struct SshTerminal {
       }
     }).catch((err: Error): void => {
       if (this.isPageGenerationActive(requestPageGeneration)) {
-        promptAction.showToast({ message: err?.message || '批量关闭前切换失败', duration: 1800 });
+        appToast(err?.message || t('ssh.sshterminal.eacd35', undefined, '批量关闭前切换失败'), AppToastKind.ERROR);
       }
     }).finally((): void => {
       if (this.isPageGenerationActive(requestPageGeneration)) {
@@ -4291,30 +4634,28 @@ struct SshTerminal {
       this.sshTabClosePromptInFlight) { return; }
     const hostIds: Array<string> = this.sshTabsForBulkClose(targetHostId, rightOnly);
     if (hostIds.length === 0) {
-      promptAction.showToast({ message: rightOnly ? '右侧没有可关闭标签' : '没有可关闭的其他标签',
-        duration: 1500 });
+      appToast(rightOnly ? t('ssh.sshterminal.85a15a', undefined, '右侧没有可关闭标签') : t('ssh.sshterminal.79f98e', undefined, '没有可关闭的其他标签'), AppToastKind.INFO);
       return;
     }
     if (this.sftpBusy && hostIds.indexOf(this.hostId.trim()) >= 0) {
-      promptAction.showToast({ message: '当前标签有前台传输，请先单独处理该标签', duration: 1800 });
+      appToast(t('ssh.sshterminal.111993', undefined, '当前标签有前台传输，请先单独处理该标签'), AppToastKind.INFO);
       return;
     }
     const requestPageGeneration: number = this.pageGeneration;
     const requestBindingGeneration: number = this.sshBindingGeneration;
     this.sshTabClosePromptInFlight = true;
-    withRemoteInputDialog(this.sessionInputOwner, () => promptAction.showDialog({
-      title: rightOnly ? '关闭右侧标签？' : '关闭其他标签？',
-      message: '将断开并关闭 ' + hostIds.length.toString() + ' 个标签；固定标签会保留。',
-      buttons: [
-        { text: '取消', color: this.pal().text2 },
-        { text: '断开并关闭', color: this.pal().danger }
-      ]
-    })).then((result): void => {
+    withRemoteInputDialog(this.sessionInputOwner, () => appConfirm({
+      title: rightOnly ? t('ssh.sshterminal.a43d45', undefined, '关闭右侧标签？') : t('ssh.sshterminal.7d98b6', undefined, '关闭其他标签？'),
+      message: t('ssh.sshterminal.2c22e3', undefined, '将断开并关闭 ') + hostIds.length.toString() + t('ssh.sshterminal.6eb908', undefined, ' 个标签；固定标签会保留。'),
+      confirmLabel: t('ssh.sshbrowsertabstrip.ac7f6d', undefined, '断开并关闭'),
+      destructive: true,
+      uiContext: this.getUIContext()
+    })).then((confirmed: boolean): void => {
       this.sshTabClosePromptInFlight = false;
       if (!this.isSshBindingGenerationActive(requestPageGeneration, requestBindingGeneration)) {
         return;
       }
-      if (result.index === 1) { this.beginSshBulkClose(targetHostId, hostIds); }
+      if (confirmed) { this.beginSshBulkClose(targetHostId, hostIds); }
     }).catch((_err: BusinessError): void => { this.sshTabClosePromptInFlight = false; });
   }
 
@@ -4349,17 +4690,25 @@ struct SshTerminal {
       sftpAvailable: this.sshConnectionIsConnected(),
       transferCenterAvailable: true,
       forwardingAvailable: this.sshConnectionIsConnected(),
-      productivityAvailable: this.sshWorkbenchEnabled && this.sshProductivityReady,
+      productivityAvailable: this.sshProductivityReady,
       closeAvailable: active !== null,
       activePinned: active !== null && active.pinned
     };
-    this.sshCommandRegistry = buildSshCommandRegistry(hostRefs, sessionRefs, capabilities);
+    const keyContext: SshKeyContext = this.sshKeyContext();
+    this.sshCommandRegistry = buildSshCommandRegistry(hostRefs, sessionRefs, capabilities,
+      (actionId: string): string => sshShortcutPrimaryLabel(SshShortcutStore.getInstance().bindings(), actionId),
+      sshShortcutPaletteActions().map((definition: SshShortcutDefinition): SshCommandShortcutRef => ({
+        actionId: definition.id,
+        title: sshShortcutTitle(definition.id),
+        groupTitle: sshShortcutGroupTitle(definition.group),
+        available: sshShortcutBlockedReason(definition.id, keyContext).length === 0
+      })));
   }
 
   private openSshCommandPalette(): void {
-    if (!this.sshWorkbenchEnabled || this.terminalClosing || this.showSshCommandPalette ||
-      this.sshModalOwnsKeyboard()) { return; }
+    if (this.terminalClosing || this.showSshCommandPalette) { return; }
     if (this.terminalSearchVisible) { this.closeTerminalSearch(false, true); }
+    if (this.sshModalOwnsKeyboard()) { return; }
     this.pendingSshCommandId = '';
     this.pendingSshCommandFence = null;
     this.rebuildSshCommandRegistry();
@@ -4372,7 +4721,7 @@ struct SshTerminal {
       bindingGeneration: this.sshBindingGeneration,
       hostId: this.hostId.trim(),
       sessionGeneration: this.sshSessionGeneration,
-      workbenchEnabled: this.sshWorkbenchEnabled,
+      workbenchEnabled: true,
       modalActive: this.sshModalOwnsKeyboard()
     };
   }
@@ -4381,7 +4730,7 @@ struct SshTerminal {
     const command: SshCommandDescriptor | null =
       findSshCommand(this.sshCommandRegistry, commandId);
     if (!canExecuteSshCommand(command)) {
-      promptAction.showToast({ message: '该动作当前不可用', duration: 1500 });
+      appToast(t('ssh.sshterminal.435570', undefined, '该动作当前不可用'), AppToastKind.INFO);
       return;
     }
     this.pendingSshCommandId = commandId;
@@ -4390,6 +4739,10 @@ struct SshTerminal {
   }
 
   private performSshCommand(command: SshCommandDescriptor): void {
+    if (command.action === 'run_shortcut') {
+      this.performSshShortcut(command.targetId);
+      return;
+    }
     if (command.action === 'open_productivity') {
       this.openSshProductivity();
       return;
@@ -4464,13 +4817,33 @@ struct SshTerminal {
 
   private reloadSshProductivityAfterSecurityChange(): void {
     this.scrubSshProductivitySecurityState();
+    // Synchronously scrub SSH session log memory and search results on lock / account switch (P0-11).
+    this.cancelSshSessionLogSearch();
+    this.sshSessionLogStore.scrubMemory();
+    this.sshSessionLogReady = false;
+    this.sshSessionLogDocument = emptySshSessionLogDocument();
+    this.sshSessionLogResults = [];
     if (this.terminalClosing) { return; }
     try {
       const context: common.Context = getContext(this) as common.Context;
       this.sshProductivityReady = this.sshProductivityStore.init(context);
       this.refreshSshProductivityDocument();
+      const securityGeneration: number = DataCrypto.getInstance().stateGeneration();
+      void this.sshSessionLogStore.prepareAndInit(context).then((ready: boolean): void => {
+        if (this.terminalClosing || DataCrypto.getInstance().stateGeneration() !== securityGeneration) { return; }
+        this.sshSessionLogReady = ready;
+        this.refreshSshSessionLogDocument();
+      }).catch((): void => {
+        this.sshSessionLogReady = false;
+        this.sshSessionLogDocument = emptySshSessionLogDocument();
+        this.sshSessionLogResults = [];
+      });
     } catch (_err) {
       this.scrubSshProductivitySecurityState();
+      this.sshSessionLogStore.scrubMemory();
+      this.sshSessionLogReady = false;
+      this.sshSessionLogDocument = emptySshSessionLogDocument();
+      this.sshSessionLogResults = [];
     }
   }
 
@@ -4565,7 +4938,44 @@ struct SshTerminal {
     }, Math.max(0, Math.min(300, Math.floor(delayMs))));
   }
 
+  /** Each cause gets its own way out: unlock, start over, or just wait. */
+  private async handleSshStoreUnavailable(label: string, reason: SshStoreUnavailableReason,
+    discard: (context: common.Context) => boolean, reload: () => void): Promise<void> {
+    const context: common.Context = getContext(this) as common.Context;
+    if (reason === 'locked') {
+      appToast(sshStoreUnavailableMessage(label, reason), AppToastKind.INFO);
+      void requestCryptoUnlock(this.getUIContext(), context, t('ssh.sshterminal.4be8cf', undefined, '解锁后可使用') + label);
+      return;
+    }
+    if (reason !== 'unreadable') {
+      appToast(sshStoreUnavailableMessage(label, reason), AppToastKind.INFO);
+      return;
+    }
+    const confirmed: boolean = await appConfirm({
+      title: label + t('ssh.sshterminal.0bc1dc', undefined, '无法读取'),
+      message: t('ssh.sshterminal.7d6696', undefined, '这些内容已损坏或来自其他密钥（也可能属于本机的其他账号）。清除后可以重新开始，此操作不可恢复。'),
+      confirmLabel: t('ssh.sshterminal.7b15e5', undefined, '清除'),
+      destructive: true,
+      uiContext: this.getUIContext()
+    });
+    if (!confirmed) { return; }
+    if (!discard(context)) {
+      appToast(t('ssh.sshterminal.d1191a', undefined, '清除失败，请稍后重试'), AppToastKind.ERROR);
+      return;
+    }
+    reload();
+  }
+
   private openSshSessionLog(): void {
+    if (this.sshSessionLogsEnabled() && !this.sshSessionLogReady && !this.terminalClosing) {
+      void this.handleSshStoreUnavailable(t('ssh.sshsessionlogsheet.21bdf8', undefined, '会话日志'), this.sshSessionLogStore.unavailableReason(),
+        (context: common.Context): boolean => this.sshSessionLogStore.discardUnreadable(context),
+        (): void => {
+          this.sshSessionLogReady = this.sshSessionLogStore.init(getContext(this) as common.Context);
+          this.refreshSshSessionLogDocument();
+        });
+      return;
+    }
     if (!this.sshSessionLogsEnabled() || !this.sshSessionLogReady || this.terminalClosing ||
       this.showSshSessionLogSheet ||
       (this.sshModalOwnsKeyboard() && !this.showSshProductivitySheet)) { return; }
@@ -4657,7 +5067,7 @@ struct SshTerminal {
     this.closeTerminalSearch(false, true);
     this.refreshSshBroadcastTargets(true);
     if (this.sshBroadcastTargets.length === 0) {
-      promptAction.showToast({ message: '没有可见的 SSH 工作台会话', duration: 1600 });
+      appToast(t('ssh.sshterminal.546654', undefined, '没有可见的 SSH 工作台会话'), AppToastKind.INFO);
       return;
     }
     this.sshBroadcastText = '';
@@ -4700,7 +5110,7 @@ struct SshTerminal {
     const existingIndex: number = next.indexOf(target.hostId);
     if (selected && existingIndex < 0) {
       if (next.length >= SSH_BROADCAST_MAX_TARGETS) {
-        promptAction.showToast({ message: '最多选择 16 个会话', duration: 1500 });
+        appToast(t('ssh.sshterminal.ad1de1', undefined, '最多选择 16 个会话'), AppToastKind.INFO);
         return;
       }
       next.push(target.hostId);
@@ -4711,11 +5121,11 @@ struct SshTerminal {
   }
 
   private sshBroadcastPlanErrorMessage(code: string): string {
-    if (code === 'empty_text') { return '请输入要广播的内容'; }
-    if (code === 'invalid_text') { return '广播内容超过 4096 个字符'; }
-    if (code === 'no_targets') { return '没有可用的广播目标'; }
-    if (code === 'no_eligible_targets') { return '所选会话已断开或处于受保护模式'; }
-    return '广播目标超过上限';
+    if (code === 'empty_text') { return t('ssh.sshterminal.067753', undefined, '请输入要广播的内容'); }
+    if (code === 'invalid_text') { return t('ssh.sshterminal.8fed0a', undefined, '广播内容超过 4096 个字符'); }
+    if (code === 'no_targets') { return t('ssh.sshterminal.0793d4', undefined, '没有可用的广播目标'); }
+    if (code === 'no_eligible_targets') { return t('ssh.sshterminal.dde4ed', undefined, '所选会话已断开或处于受保护模式'); }
+    return t('ssh.sshterminal.6a9a84', undefined, '广播目标超过上限');
   }
 
   private async sendSshBroadcast(): Promise<void> {
@@ -4726,7 +5136,7 @@ struct SshTerminal {
     let plan = buildSshBroadcastPlan(
       this.sshBroadcastTargets, selected, this.sshBroadcastText, this.sshBroadcastMode);
     if (!plan.ok) {
-      promptAction.showToast({ message: this.sshBroadcastPlanErrorMessage(plan.code), duration: 1800 });
+      appToast(this.sshBroadcastPlanErrorMessage(plan.code), AppToastKind.ERROR);
       return;
     }
     const requestPageGeneration: number = this.pageGeneration;
@@ -4735,15 +5145,13 @@ struct SshTerminal {
     let confirmed: boolean = false;
     if (plan.requiresConfirmation) {
       try {
-        const decision = await withRemoteInputDialog(this.sessionInputOwner, () => promptAction.showDialog({
-          title: '确认安全广播？',
-          message: plan.confirmationReason + '。仅向当前精确 sessionId/generation 写入，认证/密码提示不会接收。',
-          buttons: [
-            { text: '取消', color: this.pal().text2 },
-            { text: '确认发送', color: this.pal().danger }
-          ]
+        confirmed = await withRemoteInputDialog(this.sessionInputOwner, () => appConfirm({
+          title: t('ssh.sshterminal.1c36f0', undefined, '确认安全广播？'),
+          message: plan.confirmationReason + t('ssh.sshterminal.e6bf9f', undefined, '。正在认证或输入密码的会话不会收到。'),
+          confirmLabel: t('ssh.sshterminal.0c78fb', undefined, '确认发送'),
+          destructive: true,
+          uiContext: this.getUIContext()
         }));
-        confirmed = decision.index === 1;
       } catch (_err) {
         confirmed = false;
       }
@@ -4758,12 +5166,12 @@ struct SshTerminal {
     plan = buildSshBroadcastPlan(
       this.sshBroadcastTargets, selected, this.sshBroadcastText, this.sshBroadcastMode);
     if (!plan.ok) {
-      promptAction.showToast({ message: this.sshBroadcastPlanErrorMessage(plan.code), duration: 1800 });
+      appToast(this.sshBroadcastPlanErrorMessage(plan.code), AppToastKind.ERROR);
       return;
     }
     if (confirmationPlan.requiresConfirmation &&
       !sshBroadcastConfirmationStillValid(confirmationPlan, plan)) {
-      promptAction.showToast({ message: '广播内容或目标已变化，请重新确认', duration: 1800 });
+      appToast(t('ssh.sshterminal.5cf990', undefined, '广播内容或目标已变化，请重新确认'), AppToastKind.INFO);
       return;
     }
     const liveViews: Array<SshTerminalTabView> = this.sshTabStore.views();
@@ -4796,13 +5204,10 @@ struct SshTerminal {
       if (result.accepted) { accepted++; } else { rejected++; }
     }
     this.closeSshBroadcast();
-    promptAction.showToast({
-      message: accepted > 0
-        ? '已广播到 ' + accepted.toString() + ' 个会话' +
-          (rejected > 0 ? '，' + rejected.toString() + ' 个目标已拒绝' : '')
-        : '没有目标通过实时身份校验',
-      duration: 2000
-    });
+    appToast(accepted > 0
+      ? t('ssh.sshterminal.90eeac', undefined, '已广播到 ') + accepted.toString() + t('ssh.sshterminal.339644', undefined, ' 个会话') +
+        (rejected > 0 ? t('common.punct.comma_sep', undefined, '，', this.i18nRevision) + rejected.toString() + t('ssh.sshterminal.dc958f', undefined, ' 个目标已拒绝') : '')
+      : t('ssh.sshterminal.d60144', undefined, '没有会话通过发送前的检查'), accepted > 0 ? AppToastKind.SUCCESS : AppToastKind.ERROR);
   }
 
   private setSshSessionLogEnabled(enabled: boolean): void {
@@ -4811,7 +5216,7 @@ struct SshTerminal {
     settings.enabled = enabled;
     settings.paused = enabled ? settings.paused : false;
     if (!this.sshSessionLogStore.setSettings(settings)) {
-      promptAction.showToast({ message: '会话日志设置保存失败', duration: 1800 });
+      appToast(t('ssh.sshterminal.64ad91', undefined, '会话日志设置保存失败'), AppToastKind.ERROR);
       return;
     }
     if (!enabled) {
@@ -4828,7 +5233,7 @@ struct SshTerminal {
     const settings = this.sshSessionLogStore.settingsSnapshot();
     settings.paused = paused;
     if (!this.sshSessionLogStore.setSettings(settings)) {
-      promptAction.showToast({ message: '会话日志设置保存失败', duration: 1800 });
+      appToast(t('ssh.sshterminal.64ad91', undefined, '会话日志设置保存失败'), AppToastKind.ERROR);
       return;
     }
     if (paused) {
@@ -4858,99 +5263,54 @@ struct SshTerminal {
       ? this.sshSessionLogStore.removeBookmark(hit.bookmarkId)
       : this.sshSessionLogStore.addBookmark(identity, hit.record.id, note.slice(0, 256), true);
     if (!ok) {
-      promptAction.showToast({ message: '书签保存失败', duration: 1500 });
+      appToast(t('ssh.sshterminal.982136', undefined, '书签保存失败'), AppToastKind.ERROR);
       return;
     }
     this.refreshSshSessionLogDocument();
   }
 
   private async exportSshSessionLogToFile(): Promise<void> {
-    if (!this.sshSessionLogsEnabled() || !this.sshSessionLogReady ||
+    if (this.sshSessionLogExportPending || !this.sshSessionLogsEnabled() || !this.sshSessionLogReady ||
       this.hostId.trim().length === 0) { return; }
     const exportHostId: string = this.hostId.trim();
     const exportPageGeneration: number = this.pageGeneration;
     const exportBindingGeneration: number = this.sshBindingGeneration;
-    let confirmed: boolean = false;
-    let exportUri: string = '';
-    let exportTargetOpened: boolean = false;
-    let exportDurable: boolean = false;
+    const exportAccount = AccountSessionCoordinator.getInstance().currentScope();
+    const isCurrent = (): boolean => this.sshAccountScopeCurrent(exportAccount) &&
+      matchesSshSessionLogExportFence(
+        exportHostId, exportPageGeneration, exportBindingGeneration,
+        this.hostId, this.pageGeneration, this.sshBindingGeneration,
+        this.sshSessionLogsEnabled() && this.sshSessionLogReady && !this.terminalClosing);
+    this.sshSessionLogExportPending = true;
     try {
-      const decision = await withRemoteInputDialog(this.sessionInputOwner, () => promptAction.showDialog({
-        title: '导出会话日志？',
-        message: '只导出当前主机经过二次脱敏的日志。保存后的文件将离开应用加密存储，请确认目标位置可信。',
-        buttons: [
-          { text: '取消', color: this.pal().text2 },
-          { text: '确认导出', color: this.pal().danger }
-        ]
-      }));
-      confirmed = decision.index === 1;
-    } catch (_err) {
-      confirmed = false;
-    }
-    if (!confirmed || !matchesSshSessionLogExportFence(
-      exportHostId, exportPageGeneration, exportBindingGeneration,
-      this.hostId, this.pageGeneration, this.sshBindingGeneration,
-      this.sshSessionLogsEnabled() && this.sshSessionLogReady && !this.terminalClosing)) {
-      return;
-    }
-    const result = this.sshSessionLogStore.export(exportHostId, undefined, true);
-    if (!result.ok || result.text.length === 0) {
-      promptAction.showToast({ message: '没有可导出的脱敏日志', duration: 1500 });
-      return;
-    }
-    try {
+      const confirmed: boolean = await withRemoteInputDialog(this.sessionInputOwner, () => appConfirm({
+        title: t('ssh.sshterminal.024b58', undefined, '导出会话日志？'),
+        message: t('ssh.sshterminal.dd2a84', undefined, '只导出当前主机的日志，导出前会再次隐藏敏感信息。保存后的文件不再受应用加密保护，请确认保存位置可信。'),
+        confirmLabel: t('ssh.sshterminal.471af8', undefined, '确认导出'),
+        destructive: true,
+        uiContext: this.getUIContext()
+      })).catch(() => false);
+      if (!confirmed || !isCurrent()) { return; }
+      const result = this.sshSessionLogStore.export(exportHostId, undefined, true);
+      if (!result.ok || result.text.length === 0) {
+        appToast(t('ssh.sshterminal.dc5cde', undefined, '没有可导出的脱敏日志'), AppToastKind.INFO);
+        return;
+      }
       const context: common.UIAbilityContext = getContext(this) as common.UIAbilityContext;
       const options: picker.DocumentSaveOptions = {
         newFileNames: ['ssh-session-log.txt']
       };
       const uris: Array<string> = await withRemoteInputDialog(this.sessionInputOwner, () => new picker.DocumentViewPicker(context).save(options));
-      if (!matchesSshSessionLogExportFence(
-        exportHostId, exportPageGeneration, exportBindingGeneration,
-        this.hostId, this.pageGeneration, this.sshBindingGeneration,
-        this.sshSessionLogsEnabled() && this.sshSessionLogReady && !this.terminalClosing) ||
-        uris.length === 0 || uris[0].trim().length === 0) { return; }
-      exportUri = uris[0].trim();
+      if (!isCurrent() || uris.length === 0 || uris[0].trim().length === 0) { return; }
       const bytes: Uint8Array = new util.TextEncoder().encode(result.text);
-      const output: fileIo.File = fileIo.openSync(exportUri,
-        fileIo.OpenMode.READ_WRITE | fileIo.OpenMode.CREATE | fileIo.OpenMode.TRUNC);
-      exportTargetOpened = true;
-      try {
-        const written = BoundedDocumentIo.writeFully(output.fd, bytes);
-        if (!written.ok || written.bytesWritten !== bytes.byteLength) {
-          throw new Error('short log export write');
-        }
-        fileIo.fsyncSync(output.fd);
-        exportDurable = true;
-      } finally {
-        fileIo.closeSync(output);
-      }
-      promptAction.showToast({
-        message: result.truncated ? '日志已保存（已按导出上限截断）' : '脱敏日志已保存',
-        duration: 1800
-      });
+      const saved = await saveSshDocument(uris[0].trim(), bytes, true, isCurrent);
+      if (saved === 'stale' || !isCurrent()) { return; }
+      if (saved !== 'ok') { throw new Error('short log export write'); }
+      appToast(result.truncated ? t('ssh.sshterminal.9386aa', undefined, '日志已保存（已按导出上限截断）') : t('ssh.sshterminal.ee123e', undefined, '脱敏日志已保存'), AppToastKind.SUCCESS);
     } catch (_err) {
-      if (shouldScrubFailedSshSessionLogExport(exportTargetOpened, exportDurable)) {
-        this.scrubFailedSshSessionLogExport(exportUri);
-      }
-      promptAction.showToast({ message: '日志导出失败', duration: 1800 });
-    }
-  }
-
-  /** Keep a failed authorized destination entry, but remove partial plaintext. */
-  private scrubFailedSshSessionLogExport(uri: string): void {
-    if (uri.length === 0) { return; }
-    let output: fileIo.File | null = null;
-    try {
-      output = fileIo.openSync(uri,
-        fileIo.OpenMode.READ_WRITE | fileIo.OpenMode.CREATE | fileIo.OpenMode.TRUNC);
-      fileIo.fsyncSync(output.fd);
-    } catch (_err) {
-      // The provider may revoke the grant after a failed write. Export remains
-      // failed and is never reported as durable in that case.
+      if (isCurrent()) { appToast(t('ssh.sshterminal.112346', undefined, '日志导出失败'), AppToastKind.ERROR); }
     } finally {
-      if (output !== null) {
-        try { fileIo.closeSync(output); } catch (_closeError) {}
-      }
+      this.sshSessionLogExportPending = false;
     }
   }
 
@@ -5090,18 +5450,22 @@ struct SshTerminal {
 
   private openSshProductivity(): void {
     if (!this.sshProductivityReady) {
-      promptAction.showToast({
-        message: '常用命令存储不可用；若已启用加密，请先解锁', duration: 2000
-      });
+      void this.handleSshStoreUnavailable(t('ssh.sshproductivitysheet.8b3f73', undefined, '常用命令'), this.sshProductivityStore.unavailableReason(),
+        (context: common.Context): boolean => this.sshProductivityStore.discardUnreadable(context),
+        (): void => { this.reloadSshProductivityAfterSecurityChange(); });
       return;
     }
-    if (this.terminalClosing ||
-      this.showSshProductivitySheet || this.sshModalOwnsKeyboard()) { return; }
-    this.closeTerminalSearch(false, true);
+    if (this.terminalClosing || this.showSshProductivitySheet) { return; }
+    // An open search bar is replaced by the sheet; it must not count as a modal that blocks it.
+    if (this.terminalSearchVisible) { this.closeTerminalSearch(false, true); }
+    if (this.sshModalOwnsKeyboard()) {
+      hilog.warn(0x0001, 'SshTerminal', 'openSshProductivity: blocked by an open modal');
+      return;
+    }
     this.sshProductivityQuery = '';
     this.refreshSshProductivityDocument(true);
     if (!this.sshProductivityReady) {
-      promptAction.showToast({ message: '常用命令读取失败，请重试', duration: 1900 });
+      appToast(t('ssh.sshterminal.9b1d8f', undefined, '常用命令读取失败，请重试'), AppToastKind.ERROR);
       return;
     }
     this.terminalFocusMode = false;
@@ -5124,12 +5488,10 @@ struct SshTerminal {
     const submission: SshSnippetInsertSubmission | null =
       buildSshSnippetInsertSubmission(snippet, values);
     if (submission === null) {
-      promptAction.showToast({ message: 'Snippet 变量尚未填写完整', duration: 1500 });
+      appToast(t('ssh.sshterminal.28fc8f', undefined, '命令里还有没填的内容'), AppToastKind.INFO);
       return;
     }
-    if (this.sshWorkbenchEnabled) {
-      this.sshProductivityTrackerForHost(this.hostId).reset();
-    }
+    this.sshProductivityTrackerForHost(this.hostId).reset();
     this.sshProductivitySecretExpansionPending = submission.containsSecret;
     this.sendTerminalBytes(submission.data, submission.control);
     this.closeSshProductivity();
@@ -5145,10 +5507,8 @@ struct SshTerminal {
     const saved: boolean = this.sshProductivityStore.upsertSnippet(snippet);
     this.refreshSshProductivityDocument();
     if (!saved) {
-      promptAction.showToast({
-        message: this.sshProductivityDocument.snippets.length >= 200 ?
-          '常用命令已达到 200 条上限' : '常用命令保存失败', duration: 1800
-      });
+      appToast(this.sshProductivityDocument.snippets.length >= 200 ?
+        t('ssh.sshterminal.85bd93', undefined, '常用命令已达到 200 条上限') : t('ssh.sshterminal.af4d9e', undefined, '常用命令保存失败'), AppToastKind.ERROR);
     }
     return saved;
   }
@@ -5159,14 +5519,12 @@ struct SshTerminal {
     }
     const saved: boolean = this.sshProductivityStore.removeSnippet(snippetId);
     this.refreshSshProductivityDocument();
-    promptAction.showToast({
-      message: saved ? '常用命令已删除' : '常用命令删除失败', duration: 1600
-    });
+    appToast(saved ? t('ssh.sshterminal.15e06a', undefined, '常用命令已删除') : t('ssh.sshterminal.e50795', undefined, '常用命令删除失败'), saved ? AppToastKind.SUCCESS : AppToastKind.ERROR);
     return saved;
   }
 
   private insertSshProductivityHistory(command: string): void {
-    if (!this.sshWorkbenchEnabled || !this.sshProductivityReady || !this.connected || this.sessionId <= 0 ||
+    if (!this.sshProductivityReady || !this.connected || this.sessionId <= 0 ||
       this.terminalClosing || command.trim().length === 0) { return; }
     this.sshProductivitySecretExpansionPending = false;
     this.sshProductivityTrackerForHost(this.hostId).reset();
@@ -5176,7 +5534,7 @@ struct SshTerminal {
 
   private setSshProductivitySetting(kind: 'history' | 'completion' | 'notification' | 'shell',
     enabled: boolean): void {
-    if (!this.sshWorkbenchEnabled || !this.sshProductivityReady) { return; }
+    if (!this.sshProductivityReady) { return; }
     if (kind === 'notification' && enabled) {
       void this.enableSshCompletionNotifications();
       return;
@@ -5200,7 +5558,7 @@ struct SshTerminal {
     this.sshNotificationAuthorizationPending = false;
     if (!enabled) {
       this.persistSshProductivitySetting('notification', false);
-      promptAction.showToast({ message: '系统通知未开启，命令完成提醒保持关闭', duration: 2200 });
+      appToast(t('ssh.sshterminal.54d6d3', undefined, '系统通知未开启，命令完成提醒保持关闭'), AppToastKind.INFO);
       return;
     }
     this.persistSshProductivitySetting('notification', true);
@@ -5222,7 +5580,7 @@ struct SshTerminal {
     kind: 'history' | 'completion' | 'notification' | 'shell', enabled: boolean
   ): void {
     if (!this.sshProductivityStore.setSetting(kind, enabled)) {
-      promptAction.showToast({ message: 'SSH 生产力设置保存失败', duration: 1800 });
+      appToast(t('ssh.sshterminal.22a254', undefined, '常用命令设置保存失败'), AppToastKind.ERROR);
       return;
     }
     if (kind === 'history' && !enabled) {
@@ -5249,14 +5607,12 @@ struct SshTerminal {
   }
 
   private setSshProductivityStartup(snippetId: string, enabled: boolean): boolean {
-    if (!this.sshWorkbenchEnabled || !this.sshProductivityReady) { return false; }
+    if (!this.sshProductivityReady) { return false; }
     const saved: boolean = this.sshProductivityStore.setStartupCommand({
       hostId: this.hostId.trim(), snippetId: snippetId.trim(), enabled
     });
     if (!saved) {
-      promptAction.showToast({
-        message: '插入型常用命令或含 secretRef 的片段不能设为启动命令', duration: 1900
-      });
+      appToast(t('ssh.sshterminal.6e253e', undefined, '只插入的命令和带密码的命令不能设为连接后自动执行'), AppToastKind.ERROR);
       this.refreshSshProductivityDocument();
       return false;
     }
@@ -5375,7 +5731,7 @@ struct SshTerminal {
     const safetyMode: SshTerminalSafetyModeSnapshot | null =
       this.sshTerminalSafetyModeForIdentity(
         normalizedHostId, this.sessionId, this.sshSessionGeneration);
-    if (!this.sshWorkbenchEnabled || !this.sshProductivityReady || !this.connected || this.sessionId <= 0 ||
+    if (!this.sshProductivityReady || !this.connected || this.sessionId <= 0 ||
       this.terminalClosing || normalizedHostId.length === 0 ||
       normalizedHostId !== this.hostId.trim() || this.sshAuthPrompt !== null ||
       this.showSshAuthPromptSheet || this.showPassphraseSheet ||
@@ -5390,7 +5746,7 @@ struct SshTerminal {
 
   private trackSshProductivityInput(data: string, control: boolean): void {
     if (data.length === 0 || this.sshProductivityTrackerSuppressed ||
-      !this.sshWorkbenchEnabled || !this.sshProductivityReady) { return; }
+      !this.sshProductivityReady) { return; }
     const normalizedHostId: string = this.hostId.trim();
     const sessionKey: string = this.sshProductivitySessionKey(normalizedHostId);
     if (sessionKey.length === 0) { return; }
@@ -5450,7 +5806,7 @@ struct SshTerminal {
   private observeSshShellOutput(hostId: string, text: string, sessionId: number,
     sessionGeneration: number): void {
     const normalizedHostId: string = hostId.trim();
-    if (!this.sshWorkbenchEnabled || !this.sshProductivityReady || text.length === 0 ||
+    if (!this.sshProductivityReady || text.length === 0 ||
       normalizedHostId.length === 0 || sessionId <= 0 || sessionGeneration <= 0) {
       return;
     }
@@ -5493,7 +5849,7 @@ struct SshTerminal {
           this.sshSessionLogCommandStarts.set(sessionKey, Date.now());
           this.appendSshSessionLogRecord({
             hostId: normalizedHostId, sessionId, generation: sessionGeneration
-          }, 'event', 'command_started', '命令开始');
+          }, 'event', 'command_started', t('ssh.sshterminal.83f4bc', undefined, '命令开始'));
         } else {
           this.sshProductivityPendingHistory.delete(sessionKey);
           const tracker: SshLocalCommandTracker | undefined =
@@ -5547,7 +5903,7 @@ struct SshTerminal {
         this.appendSshSessionLogRecord({
           hostId: normalizedHostId, sessionId, generation: sessionGeneration
         }, 'event', 'command_finished', event.exitCode === null
-          ? '命令结束' : '命令结束 · 退出码 ' + event.exitCode.toString());
+          ? t('ssh.sshterminal.88ff9b', undefined, '命令结束') : t('ssh.sshterminal.73a83e', undefined, '命令结束 · 退出码 ') + event.exitCode.toString());
         void this.sshNotificationService.publishCommandCompletion({
           enabled: settings.completionNotificationEnabled,
           hostLabel: completionLabel,
@@ -5577,12 +5933,12 @@ struct SshTerminal {
     }
     const tab: SshTerminalTabView | undefined = this.sshTabStore.views().find(
       (item: SshTerminalTabView): boolean => item.hostId === normalized);
-    return tab === undefined || tab.label.trim().length === 0 ? 'SSH 会话' : tab.label.trim();
+    return tab === undefined || tab.label.trim().length === 0 ? t('ssh.sshbroadcastsheet.01ce93', undefined, 'SSH 会话') : tab.label.trim();
   }
 
   private maybeRunSshStartupCommand(pageGeneration: number, bindingGeneration: number,
     bindingHostId: string, connectedSessionId: number, sessionGeneration: number): void {
-    if (!this.sshWorkbenchEnabled || !this.sshProductivityReady || this.terminalClosing || !this.connected ||
+    if (!this.sshProductivityReady || this.terminalClosing || !this.connected ||
       !this.isSshBindingActive(pageGeneration, bindingGeneration, bindingHostId) ||
       this.sessionId !== connectedSessionId) { return; }
     const fence: SshStartupFence = {
@@ -5651,11 +6007,13 @@ struct SshTerminal {
     this.softKeyboardRequested = false;
     this.clearTerminalInputFocusRetry();
     this.clearTerminalSoftwareKeyboardShowRequest();
+    this.sshChromeHoverKey = '';
+    this.sshTabPickerQuery = '';
     this.showSshTabPicker = true;
   }
 
   private sshTabStripHeight(): number {
-    return this.sshWorkbenchEnabled ? SSH_TAB_STRIP_HEIGHT_VP : 40;
+    return SSH_TAB_STRIP_HEIGHT_VP;
   }
 
   private sftpWorkspaceTabTitle(): string {
@@ -5671,7 +6029,7 @@ struct SshTerminal {
   }
 
   private activateSftpWorkbenchTab(): void {
-    if (!this.sshWorkbenchEnabled || !this.sftpWorkspaceTabState.open) { return; }
+    if (!this.sftpWorkspaceTabState.open) { return; }
     const owner: string = this.sftpWorkspaceTabState.ownerHostId;
     if (owner !== this.hostId.trim()) {
       const host: RemoteHost | undefined = this.srv.getHost(owner);
@@ -5728,7 +6086,7 @@ struct SshTerminal {
   }
 
   private openSftpTransferCenter(): void {
-    if (!this.sshWorkbenchEnabled || this.terminalClosing || this.showSftpTransferCenter ||
+    if (this.terminalClosing || this.showSftpTransferCenter ||
       this.sftpPeerHostPicker || this.showForwardingSheet || this.showForwardingConfirmSheet ||
       this.showSshCommandPalette || this.showSshTabPicker || this.showTerminalProfileSheet ||
       this.showSshAuthPromptSheet || this.showPassphraseSheet) {
@@ -5753,31 +6111,29 @@ struct SshTerminal {
     this.sftpTaskEngine.releaseBatchRuntime(normalizedBatchId);
   }
 
-  private clearSftpBatchRuntimeForHost(hostId: string): void {
-    const normalizedHostId: string = hostId.trim();
-    if (normalizedHostId.length === 0) { return; }
-    const batchIds: Set<string> = new Set<string>();
-    const records: Array<SshSftpTaskRecord> = this.sftpTaskStore.list();
-    for (let index = 0; index < records.length; index++) {
-      const record: SshSftpTaskRecord = records[index];
-      const sourceHostId: string = (record.sourceEndpoint?.hostId || '').trim();
-      const targetHostId: string = (record.targetEndpoint?.hostId || '').trim();
-      if (record.hostId.trim() === normalizedHostId || sourceHostId === normalizedHostId ||
-        targetHostId === normalizedHostId) {
-        const batchId: string = record.batchId.trim();
-        if (batchId.length > 0) { batchIds.add(batchId); }
-      }
+  private releaseSftpBatchRuntimes(sessions: SshSftpEngineSession[]): void {
+    for (const id of this.sftpTaskEngine.releaseBatchRuntimesForSessions(sessions)) {
+      this.sftpBatchLocalRoots.delete(id);
+      this.sftpBatchRemoteRoots.delete(id);
+      this.sftpBatchConflictPolicies.delete(id);
     }
-    batchIds.forEach((batchId: string): void => {
-      this.clearSftpBatchRuntime(batchId);
-    });
   }
 
-  private clearSftpBatchRuntimeMaps(releaseEngineRuntime: boolean = true): void {
+  private releaseSftpBatchRuntimesForClosingPage(): void {
+    const sessions: SshSftpEngineSession[] = [];
+    for (const owner of this.sftpSessionOwners.values()) { sessions.push(owner); }
+    for (const tab of this.sshTabViews) {
+      if (tab.sessionId > 0 && tab.generation > 0) {
+        sessions.push({ hostId: tab.hostId, sessionId: tab.sessionId, generation: tab.generation });
+      }
+    }
+    this.releaseSftpBatchRuntimes(sessions);
+  }
+
+  private clearSftpBatchRuntimeMaps(): void {
     this.sftpBatchLocalRoots.clear();
     this.sftpBatchRemoteRoots.clear();
     this.sftpBatchConflictPolicies.clear();
-    if (releaseEngineRuntime) { this.sftpTaskEngine.releaseAllBatchRuntimes(); }
   }
 
   private cancelSftpTransferCenterBatch(task: SshSftpTaskRecord): void {
@@ -5838,7 +6194,7 @@ struct SshTerminal {
     if (task.hostId !== this.hostId.trim()) {
       const host: RemoteHost | undefined = this.srv.getHost(task.hostId);
       if (host !== undefined) { this.navigateToSshTab(host); }
-      promptAction.showToast({ message: '已切换到任务所属主机，请在连接完成后重试', duration: 2200 });
+      appToast(t('ssh.sshterminal.d73bf5', undefined, '已切换到任务所属主机，请在连接完成后重试'), AppToastKind.INFO);
       return;
     }
     if (task.batchId.trim().length > 0) {
@@ -5851,11 +6207,9 @@ struct SshTerminal {
   @Builder
   private SftpTransferCenterContent() {
     SshTransferCenter({
-      sheetBackgroundColor: this.bindSheetBg('#111820'),
       maxBodyHeightVp: this.sshSheetBodyMaxVp(),
       tasks: this.sftpTransferCenterTasks(),
       summary: this.sftpTransferCenterSummary(),
-      compact: this.sshCompactChrome(),
       onClose: (): void => { this.closeSftpTransferCenter(); },
       onAction: (taskId: string, action: SshTransferCenterAction): void => {
         this.runSftpTransferCenterAction(taskId, action);
@@ -5866,7 +6220,7 @@ struct SshTerminal {
   @Builder
   private sshXtermTabSurface(tab: SshTerminalTabView, visible: boolean,
     rendererActive: boolean, interactive: boolean, viewportWidth: number,
-    viewportHeight: number, profile: SshTerminalResolvedProfile) {
+    viewportHeight: number) {
     SshXtermSurface({
       coreKey: this.xtermSurfaceCoreKey(tab.hostId),
       renderRevision: sshXtermTabRenderRevision(
@@ -5877,29 +6231,31 @@ struct SshTerminal {
       cols: this.termCols,
       rows: this.termRows,
       viewportWidth: this.sshWorkspaceViewportWidthForTab(tab.tabId, viewportWidth),
-      fontSize: this.sshTerminalFontSizeForSurface(tab.hostId, profile),
-      lineSpacing: normalizeSshTerminalLineSpacing(profile.lineSpacing),
-      bottomAlignSparseContent: this.virtualKeyBarRequested(),
+      fontSize: this.sshTerminalFontSizeForSurface(tab.hostId, this.sshSurfaceProfile(tab.hostId)),
+      lineSpacing: normalizeSshTerminalLineSpacing(this.sshSurfaceProfile(tab.hostId).lineSpacing),
+      bottomAlignSparseContent: this.sshPromptAtBottom,
       bottomAlignSafeRows: this.terminalBottomSafeRows(),
       bottomInsetPx: this.terminalXtermBottomInsetPx(),
-      keyboardCaretAvoidance: this.remoteKeyboardAvoidanceEnabled && this.virtualKeyBarRequested() &&
-        this.softKeyboardRequested && this.kbHeight > 0,
+      // 屏幕避让 is about a remote desktop picture; the terminal always keeps its caret above the keyboard.
+      underlapVp: this.sshSurfaceUnderlap(),
+      keyboardCaretAvoidance: false,
       keyboardCaretNearBottom: this.remoteKeyboardPlacement !== 'keepVisible',
       keyboardCaretGap: this.remoteKeyboardGapVp,
-      // A skin supplies colors and font; profiles keep cursor, scrollback and behavior.
-      profileEnabled: this.terminalProfileEnabled() || this.sshSkin(tab.hostId) !== null,
-      profileForegroundColor: this.sshSkin(tab.hostId)?.terminal.foreground ?? profile.foregroundColor,
-      profileBackgroundColor: this.sshSkin(tab.hostId)?.terminal.background ?? profile.backgroundColor,
-      profilePalette: this.sshSkin(tab.hostId)?.terminal.palette ?? profile.palette,
-      profileFontFamily: this.sshTerminalFontFamily(tab.hostId, profile.fontFamily),
-      profileCursorColor: this.sshSkin(tab.hostId)?.terminal.cursor ?? '',
-      profileSelectionColor: this.sshSkin(tab.hostId)?.terminal.selection ?? '',
-      profileFontWeight: profile.fontWeight,
-      profileCursorStyle: profile.cursorStyle,
-      profileCursorBlink: profile.cursorBlink,
-      profileScrollback: profile.scrollback,
-      profileBellStyle: profile.bellStyle,
-      profileCopyOnSelect: profile.copyOnSelect,
+      profileEnabled: this.terminalProfileEnabled(),
+      profileForegroundColor: this.sshSurfaceProfile(tab.hostId).foregroundColor,
+      profileBackgroundColor: this.sshSurfaceProfile(tab.hostId).backgroundColor,
+      profilePalette: this.sshSurfaceProfile(tab.hostId).palette,
+      profileFontFamily: this.sshTerminalFontFamily(),
+      profileCursorColor: '',
+      profileSelectionColor: '',
+      profileFontWeight: this.sshSurfaceProfile(tab.hostId).fontWeight,
+      profileCursorStyle: this.sshSurfaceProfile(tab.hostId).cursorStyle,
+      profileCursorBlink: this.sshSurfaceProfile(tab.hostId).cursorBlink,
+      profileScrollback: this.sshSurfaceProfile(tab.hostId).scrollback,
+      profileBellStyle: this.sshSurfaceProfile(tab.hostId).bellStyle,
+      profileCopyOnSelect: this.sshSurfaceProfile(tab.hostId).copyOnSelect,
+      profileLinkHandling: this.sshSurfaceProfile(tab.hostId).linkHandling,
+      profileMouseReporting: this.sshSurfaceProfile(tab.hostId).mouseReporting,
       reverseWheel: this.sshReverseWheel,
       wheelSpeed: normalizeRemoteWheelSpeed(this.sshWheelSpeed),
       viewportHeight: this.sshWorkspaceViewportHeightForTab(tab.tabId, viewportHeight),
@@ -5911,7 +6267,24 @@ struct SshTerminal {
         this.terminalFocusRequest : 0,
       copyRequest: this.sshWorkspaceInteractiveForTab(tab.tabId, interactive) ?
         this.copyRequest : 0,
+      copyAllRequest: this.sshWorkspaceInteractiveForTab(tab.tabId, interactive) ?
+        this.copyAllRequest : 0,
+      clearRequest: this.sshWorkspaceInteractiveForTab(tab.tabId, interactive) ? this.terminalClearRequest : 0,
+      selectMode: this.selectMode && this.sshWorkspaceInteractiveForTab(tab.tabId, interactive),
+      onSelectionPresence: (hasSelection: boolean): void => {
+        if (this.sshWorkspaceInteractiveForTab(tab.tabId, interactive)) { this.terminalHasSelection = hasSelection; }
+      },
+      onSecondaryClick: (x: number, y: number): void => {
+        if (this.sshWorkspaceInteractiveForTab(tab.tabId, interactive)) { this.handleTerminalSecondaryClick(tab, x, y); }
+      },
+      onOpenLink: (url: string): void => {
+        if (this.sshWorkspaceInteractiveForTab(tab.tabId, interactive)) { this.confirmOpenTerminalLink(url); }
+      },
+      onCopyFinished: (copied: boolean): void => {
+        if (this.sshWorkspaceInteractiveForTab(tab.tabId, interactive)) { this.handleTerminalCopyFinished(copied); }
+      },
       copiedText: this.copiedText,
+      onDocumentLost: (): void => { this.xtermTranscriptRestoreHosts.add(tab.hostId.trim()); },
       scrollToBottomRequest: this.sshWorkspaceInteractiveForTab(tab.tabId, interactive) ?
         this.scrollToBottomRequest : 0,
       forceScrollToBottomRequest: this.sshWorkspaceInteractiveForTab(tab.tabId, interactive) ?
@@ -5944,10 +6317,10 @@ struct SshTerminal {
         this.onXtermCaretForHost(tab.hostId, this.sshTabStore.sessionGeneration(tab.hostId), snapshot, surfaceIdentity);
       },
       onTerminalMode: (mouseTracking: boolean, applicationCursorKeys: boolean,
-        applicationKeypad: boolean, alternateBuffer: boolean, surfaceIdentity: string): void => {
+        applicationKeypad: boolean, alternateBuffer: boolean, bracketedPaste: boolean, surfaceIdentity: string): void => {
         this.onXtermTerminalModeForHost(tab.hostId,
           this.sshTabStore.sessionGeneration(tab.hostId), mouseTracking,
-          applicationCursorKeys, applicationKeypad, alternateBuffer, surfaceIdentity);
+          applicationCursorKeys, applicationKeypad, alternateBuffer, bracketedPaste, surfaceIdentity);
       },
       onSearchResult: (result: SshTerminalSearchResult, surfaceIdentity: string): void => {
         this.onXtermSearchResultForHost(tab.hostId,
@@ -5960,12 +6333,23 @@ struct SshTerminal {
       .opacity(visible ? 1 : 0)
       .zIndex(visible ? 1 : 0)
       .hitTestBehavior(visible ? HitTestMode.Default : HitTestMode.None)
+      .bindContextMenu(visible && this.termPointerMenuTabId === tab.tabId, this.TermPointerMenu(), {
+        anchorPosition: { x: this.termPointerMenuX, y: this.termPointerMenuY },
+        onWillAppear: (): void => { this.sessionInputOwner.appeared('SshTerminal:ContextMenu:pointer'); },
+        onDisappear: (): void => {
+          this.sessionInputOwner.disappeared('SshTerminal:ContextMenu:pointer');
+          if (this.termPointerMenuTabId === tab.tabId) { this.termPointerMenuTabId = ''; }
+          this.runTermPointerMenuAction();
+        }
+      })
   }
 
   @Builder
   private sshWorkspaceLivePane(tab: SshTerminalTabView) {
     Column() {
       SshWorkspacePaneChrome({
+        chrome: this.sshChrome(),
+        dense: this.isDesktopDevice,
         title: tab.label,
         status: this.sshTabDisplayState(tab),
         active: this.sshWorkspaceFrameForTab(tab.tabId)?.active === true,
@@ -5994,26 +6378,27 @@ struct SshTerminal {
         }
       })
       Stack() {
-        this.sshXtermTabSurface(tab, true, true, false, 1, 1,
-          this.resolvedTerminalProfileForHost(tab.hostId))
+        this.sshXtermTabSurface(tab, true, true, false, 1, 1)
         if (this.sshWorkspaceFrameForTab(tab.tabId)?.active === true &&
           !this.sshVisibleSurfaceReady()) {
-          Row({ space: 6 }) {
-            LoadingProgress().width(15).height(15).color(this.accentColor)
-            Text(this.connecting ? '正在鉴权/连接' : '正在准备终端')
-              .fontSize(10).fontColor('rgba(244,247,250,0.66)')
+          Row({ space: AppSpace.sm }) {
+            LoadingProgress().width(AppSize.iconXs).height(AppSize.iconXs)
+              .color(this.sshChrome().accent)
+            Text(this.connecting ? t('ssh.sshterminal.5b716c', undefined, '正在鉴权/连接') : t('ssh.sshterminal.5726c1', undefined, '正在准备终端'))
+              .fontSize(AppType.micro.size).fontColor(this.sshChrome().text2)
           }
-          .padding({ left: 10, right: 10, top: 6, bottom: 6 })
-          .borderRadius(13)
+          .padding({ left: 10, right: 10, top: AppSpace.sm, bottom: AppSpace.sm })
+          .borderRadius(AppRadius.full)
           .backgroundColor('rgba(15,19,25,0.86)')
           .align(Alignment.TopStart)
-          .margin({ top: 8, left: 8 })
+          .margin({ top: AppSpace.md, left: AppSpace.md })
+          .accessibilityGroup(true)
           .zIndex(6)
           .hitTestBehavior(HitTestMode.None)
         }
       }
       .width('100%')
-      .height(Math.max(1, (this.sshWorkspaceFrameForTab(tab.tabId)?.heightVp ?? 1) - 48))
+      .height(Math.max(1, (this.sshWorkspaceFrameForTab(tab.tabId)?.heightVp ?? 1) - this.sshPaneBarHeight()))
     }
     .width(this.sshWorkspaceFrameForTab(tab.tabId)?.widthVp ?? 1)
     .height(this.sshWorkspaceFrameForTab(tab.tabId)?.heightVp ?? 1)
@@ -6024,7 +6409,7 @@ struct SshTerminal {
     .backgroundColor(this.terminalBgColor())
     .border({ width: this.sshWorkspaceFrameForTab(tab.tabId)?.active === true ? 1 : 0.5,
       color: this.sshWorkspaceFrameForTab(tab.tabId)?.active === true ?
-        appUiTint(this.accentColor, 'AA') : 'rgba(255,255,255,0.12)' })
+        this.sshChrome().accent : this.sshChrome().divider })
     .clip(true)
     .zIndex(this.sshWorkspaceFrameForTab(tab.tabId)?.active === true ? 3 : 2)
   }
@@ -6033,9 +6418,11 @@ struct SshTerminal {
   private sshWorkspacePlaceholderPane(paneId: string) {
     Column() {
       SshWorkspacePaneChrome({
+        chrome: this.sshChrome(),
+        dense: this.isDesktopDevice,
         title: this.sshWorkspaceTabTitleById(
           this.sshWorkspaceFrameForPane(paneId)?.tabId ?? ''),
-        status: '未连接 · 恢复占位',
+        status: t('ssh.sshterminal.4abc32', undefined, '未连接'),
         active: this.sshWorkspaceFrameForPane(paneId)?.active === true,
         focused: this.sshWorkspaceFocusedPaneId === paneId,
         compact: (this.sshWorkspaceFrameForPane(paneId)?.widthVp ?? 1) < 520,
@@ -6062,14 +6449,25 @@ struct SshTerminal {
           this.adjustSshWorkspacePaneRatio(paneId, delta);
         }
       })
-      Column({ space: 10 }) {
+      Column({ space: AppSpace.md }) {
         SymbolGlyph($r('sys.symbol.doc'))
-          .fontSize(30).fontColor(['rgba(244,247,250,0.42)'])
-        Text('该 Pane 已从本地工作区恢复，但不会自动连接')
-          .fontSize(12).fontColor('rgba(244,247,250,0.62)').textAlign(TextAlign.Center)
-        Button('按原鉴权流程连接')
-          .height(SSH_WORKSPACE_CONTROL_HIT_SIZE_VP).fontSize(12).fontColor(Color.White)
-          .backgroundColor(this.accentColor).borderRadius(9)
+          .fontSize(AppSize.iconXl).fontColor([this.sshChrome().text3]).accessibilityLevel('no')
+        Text(t('ssh.sshterminal.97e46a', undefined, '这个分屏已从本机保存的工作区恢复，不会自动连接'))
+          .fontSize(AppType.caption.size).fontColor(this.sshChrome().text2).textAlign(TextAlign.Center)
+        // Fixed-dark pane: a local accent button (AppButton would draw the light theme's colours here).
+        Button(t('ssh.sshterminal.b1f73b', undefined, '连接'))
+          .height(Math.max(SSH_WORKSPACE_CONTROL_HIT_SIZE_VP, AppSize.minTouchTarget))
+          .fontSize(AppType.footnote.size).fontWeight(AppWeight.medium)
+          // The chrome's readable accent: a dark app accent (navy) all but vanished on the dark pane.
+          .fontColor(this.terminalBgColor())
+          .backgroundColor(this.sshChrome().accent).borderRadius(AppRadius.md)
+          .padding({ left: AppSpace.xl, right: AppSpace.xl })
+          .focusBox({
+            margin: LengthMetrics.vp(AppStroke.focus),
+            strokeColor: ColorMetrics.resourceColor(this.sshChrome().accent),
+            strokeWidth: LengthMetrics.vp(AppStroke.focus)
+          })
+          .accessibilityRole(AccessibilityRoleType.BUTTON)
           .onClick((): void => {
             const frame: SshWorkspacePaneFrame | null = this.sshWorkspaceFrameForPane(paneId);
             if (frame !== null) { this.activateSshWorkspaceTab(frame.tabId); }
@@ -6077,7 +6475,8 @@ struct SshTerminal {
       }
       .width('100%').height(0).layoutWeight(1)
       .justifyContent(FlexAlign.Center)
-      .padding({ left: 20, right: 20 })
+      .padding({ left: AppSpace.xxl, right: AppSpace.xxl })
+
     }
     .width(this.sshWorkspaceFrameForPane(paneId)?.widthVp ?? 1)
     .height(this.sshWorkspaceFrameForPane(paneId)?.heightVp ?? 1)
@@ -6085,110 +6484,54 @@ struct SshTerminal {
       x: this.sshWorkspaceFrameForPane(paneId)?.xVp ?? -10,
       y: this.sshWorkspaceFrameForPane(paneId)?.yVp ?? -10
     })
-    .backgroundColor('#10141A')
+    .backgroundColor(this.terminalBgColor())
     .border({ width: this.sshWorkspaceFrameForPane(paneId)?.active === true ? 1 : 0.5,
       color: this.sshWorkspaceFrameForPane(paneId)?.active === true ?
-        appUiTint(this.accentColor, 'AA') : 'rgba(255,255,255,0.12)' })
+        this.sshChrome().accent : this.sshChrome().divider })
     .clip(true)
     .zIndex(this.sshWorkspaceFrameForPane(paneId)?.active === true ? 3 : 2)
   }
 
   @Builder
-  private legacySshTabButton(tab: SshTerminalTabView) {
-    Row() {
-      Column() {
-        Text(tab.label.length > 0 ? tab.label : tab.address)
-          .fontSize(12).fontColor(tab.active ? this.chromeText(1) : this.chromeText(0.76))
-          .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
-        Text(this.sshTabDisplayState(tab))
-          .fontSize(9).fontColor(tab.state === 'error' ? '#FF7777' : this.chromeText(0.48))
-          .maxLines(1)
-      }.alignItems(HorizontalAlign.Start).layoutWeight(1)
-      if (tab.active) {
-        Column().width(5).height(5).borderRadius(3).backgroundColor('#34C759')
-      }
-    }
-    .height(34)
-    .width(142)
-    .padding({ left: 10, right: 10 })
-    .borderRadius(8)
-    .backgroundColor(tab.active ? 'rgba(0,125,255,0.34)' : 'rgba(255,255,255,0.07)')
-    .onClick((): void => {
-      const host: RemoteHost | undefined = this.srv.getHost(tab.hostId);
-      if (host !== undefined) { this.navigateToSshTab(host); }
-    })
-  }
-
-  @Builder
-  private legacySshTabStripItems() {
-    Row({ space: 6 }) {
-      ForEach(this.sshTabViews, (tab: SshTerminalTabView): void => {
-        this.legacySshTabButton(tab);
-      }, (tab: SshTerminalTabView): string => sshTerminalTabChromeRenderKey(tab))
-      if (sshTabStripShowsStandaloneNewSessionAction(this.sshHeaderActionPopupEnabled())) {
-        Row() {
-          SymbolGlyph($r('sys.symbol.plus')).fontSize(17).fontColor([this.chromeText(0.86)])
-        }
-        .width(34).height(34).justifyContent(FlexAlign.Center).borderRadius(8)
-        .backgroundColor('rgba(255,255,255,0.07)')
-        .onClick((): void => { this.openSshTabPicker(); })
-      }
-    }
-    .height(40).width('100%')
-    .padding({ left: 10, right: 10 })
-    .justifyContent(FlexAlign.Start)
-  }
-
-  @Builder
   private sshTabStripItems() {
-    if (this.sshWorkbenchEnabled) {
-      SshBrowserTabStrip({
-        skinText: this.sshSkin()?.chrome.barText ?? '',
-        skinAccent: this.sshSkin()?.chrome.accent ?? '',
-        tabs: this.sshWorkspaceModeEnabled() ? this.sshWorkspaceTabViews() : this.sshTabViews,
-        compact: this.sshCompactChrome(),
-        terminalTabsActive: this.sftpWorkspaceTabState.activeSurface === 'terminal',
-        sftpTabVisible: this.sftpWorkspaceTabState.open,
-        sftpTabActive: this.sftpWorkspaceTabState.open &&
-          this.sftpWorkspaceTabState.activeSurface === 'sftp',
-        sftpTabTitle: this.sftpWorkspaceTabTitle(),
-        onActivate: (hostId: string): void => {
-          this.activateSshTerminalWorkspace();
-          if (this.sshWorkspaceModeEnabled()) {
-            for (let index: number = 0; index < this.sshWorkspaceSnapshot.tabs.length; index++) {
-              if (this.sshWorkspaceSnapshot.tabs[index].hostId === hostId) {
-                this.activateSshWorkspaceTab(this.sshWorkspaceSnapshot.tabs[index].tabId);
-                return;
-              }
+    SshBrowserTabStrip({
+      chrome: this.sshChrome(),
+      tabs: this.sshWorkspaceModeEnabled() ? this.sshWorkspaceTabViews() : this.sshTabViews,
+      compact: this.sshCompactChrome(),
+      terminalTabsActive: this.sftpWorkspaceTabState.activeSurface === 'terminal',
+      sftpTabVisible: this.sftpWorkspaceTabState.open,
+      sftpTabActive: this.sftpWorkspaceTabState.open &&
+        this.sftpWorkspaceTabState.activeSurface === 'sftp',
+      sftpTabTitle: this.sftpWorkspaceTabTitle(),
+      onActivate: (hostId: string): void => {
+        this.activateSshTerminalWorkspace();
+        if (this.sshWorkspaceModeEnabled()) {
+          for (let index: number = 0; index < this.sshWorkspaceSnapshot.tabs.length; index++) {
+            if (this.sshWorkspaceSnapshot.tabs[index].hostId === hostId) {
+              this.activateSshWorkspaceTab(this.sshWorkspaceSnapshot.tabs[index].tabId);
+              return;
             }
-          } else {
-            const host: RemoteHost | undefined = this.srv.getHost(hostId);
-            if (host !== undefined) { this.navigateToSshTab(host); }
           }
-        },
-        onClose: (hostId: string): void => {
-          if (this.sshWorkspaceModeEnabled()) { this.requestSshWorkspaceTabClose(hostId); }
-          else { this.requestSshTabClose(hostId); }
-        },
-        onTogglePin: (hostId: string): void => { this.toggleSshTabPinned(hostId); },
-        onMove: (hostId: string, delta: number): void => { this.moveSshTab(hostId, delta); },
-        onMoveBefore: (hostId: string, beforeHostId: string): void => {
-          this.moveSshTabBefore(hostId, beforeHostId);
-        },
-        onRename: (hostId: string): void => { this.openSshTabRename(hostId); },
-        onCloseOthers: (hostId: string): void => { this.requestSshBulkClose(hostId, false); },
-        onCloseRight: (hostId: string): void => { this.requestSshBulkClose(hostId, true); },
-        onActivateSftp: (): void => { this.activateSftpWorkbenchTab(); },
-        onCloseSftp: (): void => { this.closeSftpWorkbenchTab(); }
-      })
-    } else {
-      Scroll() {
-        this.legacySshTabStripItems()
-      }
-      .scrollable(ScrollDirection.Horizontal)
-      .scrollBar(BarState.Off)
-      .width('100%').height(40)
-    }
+        } else {
+          const host: RemoteHost | undefined = this.srv.getHost(hostId);
+          if (host !== undefined) { this.navigateToSshTab(host); }
+        }
+      },
+      onClose: (hostId: string): void => {
+        if (this.sshWorkspaceModeEnabled()) { this.requestSshWorkspaceTabClose(hostId); }
+        else { this.requestSshTabClose(hostId); }
+      },
+      onTogglePin: (hostId: string): void => { this.toggleSshTabPinned(hostId); },
+      onMove: (hostId: string, delta: number): void => { this.moveSshTab(hostId, delta); },
+      onMoveBefore: (hostId: string, beforeHostId: string): void => {
+        this.moveSshTabBefore(hostId, beforeHostId);
+      },
+      onRename: (hostId: string): void => { this.openSshTabRename(hostId); },
+      onCloseOthers: (hostId: string): void => { this.requestSshBulkClose(hostId, false); },
+      onCloseRight: (hostId: string): void => { this.requestSshBulkClose(hostId, true); },
+      onActivateSftp: (): void => { this.activateSftpWorkbenchTab(); },
+      onCloseSftp: (): void => { this.closeSftpWorkbenchTab(); }
+    })
   }
 
   @Builder
@@ -6198,18 +6541,13 @@ struct SshTerminal {
     }
     .width('100%').height(this.sshTabStripHeight() + this.sshTopChromeLayout().standaloneTabTopInsetVp)
     .padding({ top: this.sshTopChromeLayout().standaloneTabTopInsetVp })
-    // The tab row and the host bar below read as one block: same color, the highlight
-    // gradient starts here instead of on the host bar, and no divider between them.
+    // The tab row and the host bar below read as one block: same colour, no divider between them.
     .backgroundColor(this.chromeBg())
-    .linearGradient({
-      direction: GradientDirection.Bottom,
-      colors: [[this.chromeText(0.07), 0], [this.chromeText(0), 1]]
-    })
     .id('ssh-workspace-focus-tab-strip-standalone')
     .focusable(this.sshWorkspaceModeEnabled())
     .focusOnTouch(false)
     .onFocus((): void => { this.sshWorkspaceFocusRegion = 'tab_strip'; })
-    .onKeyEvent((event: KeyEvent): boolean => { return this.handleSshKeyEvent(event); })
+    .onKeyEvent((event: KeyEvent): boolean => { return this.handleSshKeyEvent(event, SSH_KEY_STAGE_INNER); })
   }
 
   @Builder
@@ -6224,47 +6562,96 @@ struct SshTerminal {
     .focusable(this.sshWorkspaceModeEnabled())
     .focusOnTouch(false)
     .onFocus((): void => { this.sshWorkspaceFocusRegion = 'tab_strip'; })
-    .onKeyEvent((event: KeyEvent): boolean => { return this.handleSshKeyEvent(event); })
+    .onKeyEvent((event: KeyEvent): boolean => { return this.handleSshKeyEvent(event, SSH_KEY_STAGE_INNER); })
   }
 
   @Builder
   private sshTabPickerSheet() {
-    Column() {
-      Row() {
-        Text('选择 SSH 主机').fontSize(17).fontWeight(FontWeight.Medium)
-          .fontColor('#F4F7FA').layoutWeight(1)
-        SymbolGlyph($r('sys.symbol.xmark')).fontSize(18).fontColor(['rgba(242,244,247,0.78)'])
-          .width(34).height(34).onClick((): void => { this.showSshTabPicker = false; })
-      }.width('100%').alignItems(VerticalAlign.Center)
-      Scroll() {
-        Column({ space: 8 }) {
-          ForEach(this.sshTabHosts(), (host: RemoteHost): void => {
-            Row() {
-              Column() {
-                Text(host.label).fontSize(14).fontColor('#F4F7FA')
-                  .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
-                Text(formatUserAtHost(host.username, host.host, host.port))
-                  .fontSize(11).fontColor('rgba(242,244,247,0.56)')
-                  .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
-              }.alignItems(HorizontalAlign.Start).layoutWeight(1)
-              if (this.sshTabStore.has(host.id)) {
-                Text('已打开').fontSize(10).fontColor(this.accentColor)
-              }
-            }
-            .width('100%').height(52).padding({ left: 12, right: 12 })
-            .borderRadius(8).backgroundColor('rgba(255,255,255,0.07)')
-            .onClick((): void => { this.navigateToSshTab(host); })
-          }, (host: RemoteHost): string => host.id)
-        }.width('100%')
+    Column({ space: AppSpace.lg }) {
+      SshSheetHeader({
+        title: t('ssh.sshterminal.1956e7', undefined, '选择 SSH 主机'),
+        onClose: (): void => { this.showSshTabPicker = false; }
+      })
+      if (this.sshTabHosts().length > 6) {
+        SshSheetSearch({ text: this.sshTabPickerQuery, placeholder: t('ssh.ui.search_hosts', undefined, '搜索主机'),
+          onChange: (value: string): void => { this.sshTabPickerQuery = value; } })
       }
-      .layoutWeight(1).width('100%')
-      .scrollBar(BarState.Off)
+      Scroll() {
+        Column() {
+          AppGroup() { this.sshTabPickerRows() }
+        }.width('100%').padding({ bottom: AppSpace.lg })
+      }
+      .width('100%').constraintSize({ maxHeight: this.sshSheetBodyMaxVp() }).align(Alignment.Top)
+      .scrollBar(BarState.Auto).edgeEffect(EdgeEffect.Spring, { alwaysEnabled: false })
     }
-    .width('100%').height('100%')
-    .padding({ left: 16, right: 16, top: 20, bottom: 14 })
-    .backgroundColor(this.bindSheetBg('#171D25'))
+    .width('100%')
+    .padding({ left: AppSpace.sheetPadding, right: AppSpace.sheetPadding, top: AppSpace.md, bottom: AppSpace.lg })
+    .backgroundColor(this.pal().sheetBg)
     .borderRadius(this.sshTabPickerSheetLayout().bottomAnchored
-      ? { topLeft: 20, topRight: 20, bottomLeft: 0, bottomRight: 0 } : 20)
+      ? { topLeft: AppRadius.xxl, topRight: AppRadius.xxl, bottomLeft: 0, bottomRight: 0 } : AppRadius.xxl)
+  }
+
+  private sshTabPickerHosts(): RemoteHost[] {
+    const token: string = this.sshTabPickerQuery.trim().toLowerCase();
+    return token.length === 0 ? this.sshTabHosts() : this.sshTabHosts().filter((host: RemoteHost): boolean =>
+      (host.label + ' ' + this.sshHostLabelOf(host)).toLowerCase().indexOf(token) >= 0);
+  }
+
+  @Builder
+  private sshTabPickerRows() {
+    ForEach(this.sshTabPickerHosts(), (host: RemoteHost, index: number): void => {
+      if (index > 0) { AppGroupDivider({ pal: this.pal() }) }
+      Row({ space: AppSpace.lg }) {
+        Stack() {
+          SymbolGlyph($r('sys.symbol.computer_host_fill')).fontSize(AppSize.iconMd)
+            .fontColor([appUiAccentInk(this.accentColor, this.pal().text)]).accessibilityLevel('no')
+        }
+        .width(AppSize.controlMd).height(AppSize.controlMd).borderRadius(AppRadius.full)
+        .backgroundColor(this.pal().primarySoft)
+        Column({ space: AppSpace.xxs }) {
+          Text(host.label).fontSize(AppType.body.size).fontWeight(AppWeight.medium).fontColor(this.pal().text)
+            .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+          Text(this.sshHostLabelOf(host)).fontSize(AppType.caption.size).fontColor(this.pal().text2)
+            .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+        }.alignItems(HorizontalAlign.Start).layoutWeight(1)
+        if (this.sshTabStore.has(host.id)) {
+          Text(t('ssh.sshterminal.17230f', undefined, '已打开')).fontSize(AppType.caption.size)
+            .fontColor(appUiAccentInk(appUiButtonFill(this.accentColor), this.pal().text))
+        }
+        SymbolGlyph($r('sys.symbol.chevron_right')).fontSize(AppSize.iconXs).fontColor([this.pal().text3])
+          .accessibilityLevel('no')
+      }
+      .width('100%').constraintSize({ minHeight: AppSize.settingsRowMinHeight })
+      .padding({ left: AppSpace.lg, right: AppSpace.xl, top: AppSpace.sm, bottom: AppSpace.sm })
+      .backgroundColor(this.sshChromeHoverKey === 'picker:' + host.id ?
+        appUiLayer(this.pal().card, this.pal().hoverOverlay) : Color.Transparent)
+      .stateStyles({ pressed: { .backgroundColor(this.pal().surface) } })
+      .focusable(true)
+      .focusBox({
+        margin: LengthMetrics.vp(-AppStroke.focus),
+        strokeColor: ColorMetrics.resourceColor(appUiAccentInk(appUiButtonFill(this.accentColor), this.pal().text)),
+        strokeWidth: LengthMetrics.vp(AppStroke.focus)
+      })
+      .accessibilityGroup(true).accessibilityRole(AccessibilityRoleType.BUTTON)
+      .accessibilityText(host.label + t('common.punct.comma_sep', undefined, '，', this.i18nRevision) + this.sshHostLabelOf(host) +
+        (this.sshTabStore.has(host.id) ? t('ssh.sshterminal.a9e128', undefined, '，已打开') : ''))
+      .onHover((isHover: boolean): void => { this.setSshChromeHover('picker:' + host.id, isHover); })
+      .onClick((): void => { this.navigateToSshTab(host); })
+    }, (host: RemoteHost): string => host.id + (this.sshTabStore.has(host.id) ? ':open' : ''))
+    if (this.sshTabPickerHosts().length === 0) {
+      SshSheetEmpty({ symbol: $r('sys.symbol.computer_host_fill'), message: t('ssh.ui.no_host', undefined, '没有匹配的主机') })
+    }
+  }
+
+  private setSshMorePopupHover(key: string, isHover: boolean): void {
+    if (isHover) { this.sshMorePopupHoverKey = key; }
+    else if (this.sshMorePopupHoverKey === key) { this.sshMorePopupHoverKey = ''; }
+  }
+
+  /** Hover enter sets the row's key; leaving clears it only if no other row has taken it since. */
+  private setSshChromeHover(key: string, isHover: boolean): void {
+    if (isHover) { this.sshChromeHoverKey = key; }
+    else if (this.sshChromeHoverKey === key) { this.sshChromeHoverKey = ''; }
   }
 
   private sshTabPickerSheetLayout(): SshHostPickerSheetLayout {
@@ -6281,7 +6668,7 @@ struct SshTerminal {
   @Builder
   private sshCommandPaletteSheet() {
     SshCommandPalette({
-      sheetBackgroundColor: this.bindSheetBg('#171D25'),
+      sheetBackgroundColor: this.pal().sheetBg,
       commands: this.sshCommandRegistry,
       compact: this.breakpoint === 'sm',
       onExecute: (commandId: string): void => { this.queueSshCommand(commandId); },
@@ -6338,45 +6725,53 @@ struct SshTerminal {
     return Math.max(120, Math.min(560, room));
   }
 
+  @Builder sshTabRenameSheetKeyboardStable() {
+    KeyboardStableBox() { this.sshTabRenameSheet() }
+  }
+
   @Builder
   private sshTabRenameSheet() {
-    Column({ space: 14 }) {
-      Text('重命名标签显示标题')
-        .fontSize(17).fontWeight(FontWeight.Medium).fontColor('#F4F7FA').width('100%')
-      Text('只改变当前工作台中的标签标题，不修改主机名称或连接配置。')
-        .fontSize(11).fontColor('rgba(242,244,247,0.56)').width('100%')
-      TextInput({ text: this.sshTabRenameDraft, placeholder: '标签标题' })
+    Column({ space: AppSpace.lg }) {
+      SshSheetHeader({
+        title: t('ssh.sshterminal.1c6bf3', undefined, '重命名标签'),
+        subtitle: t('ssh.sshterminal.db7a21', undefined, '只改标签上的名称，不改主机'),
+        onClose: (): void => { this.closeSshTabRename(); }
+      })
+      TextInput({ text: this.sshTabRenameDraft, placeholder: t('ssh.sshterminal.d09251', undefined, '标签标题') })
         .id('sshTabRenameInput')
-        .width('100%').height(42).fontSize(13).fontColor('#F4F7FA')
-        .placeholderColor('rgba(242,244,247,0.42)').caretColor(this.accentColor)
-        .backgroundColor('rgba(255,255,255,0.07)').borderRadius(9)
+        .width('100%').height(AppSize.minTouchTarget).fontSize(AppType.body.size).fontColor(this.pal().text)
+        .placeholderColor(this.pal().text3)
+        .caretColor(appUiAccentInk(appUiButtonFill(this.accentColor), this.pal().text))
+        .backgroundColor(this.pal().surface).borderRadius(AppRadius.md)
+        .accessibilityDescription(t('ssh.sshterminal.d09251', undefined, '标签标题'))
         .enableAutoFill(false)
         .onChange((value: string): void => { this.sshTabRenameDraft = value.slice(0, 96); })
         .onSubmit((_key: EnterKeyType, event: SubmitEvent): void => {
           this.saveSshTabRename();
           event.keepEditableState();
         })
-      Row({ space: 10 }) {
-        Button('取消').height(38).layoutWeight(1).fontSize(12)
-          .backgroundColor('rgba(255,255,255,0.08)').fontColor('#F4F7FA')
-          .onClick((): void => {
-            this.showSshTabRenameSheet = false;
-            this.sshTabRenameHostId = '';
-            this.sshTabRenameDraft = '';
-          })
-        Button('保存').height(38).layoutWeight(1).fontSize(12)
-          .backgroundColor(this.accentColor).fontColor('#FFFFFF')
-          .enabled(this.sshTabRenameDraft.trim().length > 0)
-          .onClick((): void => { this.saveSshTabRename(); })
+      Row({ space: AppSpace.lg }) {
+        AppButton({ label: t('ssh.sshconnectionpreflightsheet.4d0b46', undefined, '取消'), kind: AppButtonKind.SECONDARY,
+          buttonSize: AppButtonSize.LG, stretch: true, onTap: (): void => { this.closeSshTabRename(); } }).layoutWeight(1)
+        AppButton({ label: t('ssh.sshaddflow.fadf24', undefined, '保存'), buttonSize: AppButtonSize.LG, stretch: true,
+          isEnabled: this.sshTabRenameDraft.trim().length > 0,
+          onTap: (): void => { this.saveSshTabRename(); } }).layoutWeight(1)
       }.width('100%')
     }
-    .width('100%').padding({ left: 20, right: 20, top: 20, bottom: 18 })
-    .backgroundColor(this.bindSheetBg('#171D25'))
+    .width('100%')
+    .padding({ left: AppSpace.sheetPadding, right: AppSpace.sheetPadding, top: AppSpace.md, bottom: AppSpace.xl })
+    .backgroundColor(this.pal().sheetBg)
     .onAppear((): void => {
       setTimeout((): void => {
         try { focusControl.requestFocus('sshTabRenameInput'); } catch (_err) {}
       }, 32);
     })
+  }
+
+  private closeSshTabRename(): void {
+    this.showSshTabRenameSheet = false;
+    this.sshTabRenameHostId = '';
+    this.sshTabRenameDraft = '';
   }
 
   private isSftpRequestActive(pageGeneration: number, sessionId: number,
@@ -6424,15 +6819,6 @@ struct SshTerminal {
     return 'busy-without-owner';
   }
 
-  private isAltGraphEvent(event: KeyEvent): boolean {
-    try {
-      return event.getModifierKeyState !== undefined &&
-        event.getModifierKeyState(['AltGraph']);
-    } catch (_err) {
-      return false;
-    }
-  }
-
   private isTerminalControlSequence(sequence: string): boolean {
     if (sequence.length === 0) { return false; }
     const first: number = sequence.charCodeAt(0);
@@ -6447,6 +6833,7 @@ struct SshTerminal {
     }, 4);
   }
 
+
   /**
    * Serialize ArkUI input before the native bounded queue. A queue-full
    * response leaves the head item in place and retries later, so a slow SSH
@@ -6454,11 +6841,7 @@ struct SshTerminal {
    */
   private flushTerminalInputQueue(): void {
     if (this.terminalClosing || this.sessionId <= 0) { return; }
-    /**
-     * Submit one lane head. The lane is selected below so an ordered paste
-     * cannot jump over older control/data input, while controls still retain
-     * their low-latency priority after the transaction boundary.
-     */
+    /** Submit one lane head; the oldest head of the three lanes goes first. */
     const flushHead = (queue: PendingTerminalInput[], lane: number): number => {
       if (queue.length === 0) { return 0; }
       const item: PendingTerminalInput = queue[0];
@@ -6500,34 +6883,14 @@ struct SshTerminal {
     };
 
     while (true) {
-      let lane: number = -1;
-      if (this.terminalInputOrderedPending.length > 0) {
-        // Preserve every item that was produced before the paste marker.
-        // Once the marker is the oldest pending item, flush the entire
-        // ordered lane before considering any later control/data item.
-        const boundary: number = this.terminalInputOrderedPending[0].order;
-        const controlBefore: boolean = this.terminalInputControlPending.length > 0 &&
-          this.terminalInputControlPending[0].order < boundary;
-        const dataBefore: boolean = this.terminalInputDataPending.length > 0 &&
-          this.terminalInputDataPending[0].order < boundary;
-        if (controlBefore && dataBefore) {
-          lane = this.terminalInputControlPending[0].order <=
-            this.terminalInputDataPending[0].order ? 0 : 1;
-        } else if (controlBefore) {
-          lane = 0;
-        } else if (dataBefore) {
-          lane = 1;
-        } else {
-          lane = 2;
-        }
-      } else if (this.terminalInputControlPending.length > 0) {
-        // Outside a paste transaction controls retain the reserved lane.
-        lane = 0;
-      } else if (this.terminalInputDataPending.length > 0) {
-        lane = 1;
-      } else {
-        return;
-      }
+      // Strictly the order the keys were pressed in. The lanes only separate
+      // the admission budgets; letting a control lane overtake queued text
+      // turned "ls", Enter into Enter, "ls" whenever the queue was full.
+      const lane: number = sshNextTerminalInputLane(
+        this.terminalInputControlPending.length > 0 ? this.terminalInputControlPending[0].order : -1,
+        this.terminalInputDataPending.length > 0 ? this.terminalInputDataPending[0].order : -1,
+        this.terminalInputOrderedPending.length > 0 ? this.terminalInputOrderedPending[0].order : -1);
+      if (lane < 0) { return; }
 
       const queue: PendingTerminalInput[] = lane === 2
         ? this.terminalInputOrderedPending
@@ -6580,24 +6943,24 @@ struct SshTerminal {
       controlItems,
       dataItems + orderedItems
     )) {
-      const message: string = orderedItems > 0 ? '粘贴输入队列已满，请稍后继续' :
-        (controlItems > 0 ? '控制输入队列已满，请稍后继续' : '输入队列已满，请稍后继续');
-      promptAction.showToast({ message, duration: 1200 });
+      const message: string = orderedItems > 0 ? t('ssh.sshterminal.f859f9', undefined, '粘贴内容太多，请稍后继续') :
+        (controlItems > 0 ? t('ssh.sshterminal.969261', undefined, '输入太快，请稍后继续') : t('ssh.sshterminal.dcfde4', undefined, '输入太快，请稍后继续'));
+      appToast(message, AppToastKind.INFO);
       return false;
     }
     if (this.terminalInputOrderedPendingBytes + orderedBytes >
         SSH_INPUT_PENDING_DATA_MAX_BYTES) {
-      promptAction.showToast({ message: '粘贴输入队列已满，请稍后继续', duration: 1200 });
+      appToast(t('ssh.sshterminal.f859f9', undefined, '粘贴内容太多，请稍后继续'), AppToastKind.INFO);
       return false;
     }
     if (this.terminalInputControlPendingBytes + controlBytes >
         SSH_INPUT_PENDING_CONTROL_MAX_BYTES) {
-      promptAction.showToast({ message: '控制输入队列已满，请稍后继续', duration: 1200 });
+      appToast(t('ssh.sshterminal.969261', undefined, '输入太快，请稍后继续'), AppToastKind.INFO);
       return false;
     }
     if (this.terminalInputDataPendingBytes + dataBytes >
         SSH_INPUT_PENDING_DATA_MAX_BYTES) {
-      promptAction.showToast({ message: '输入队列已满，请稍后继续', duration: 1200 });
+      appToast(t('ssh.sshterminal.dcfde4', undefined, '输入太快，请稍后继续'), AppToastKind.INFO);
       return false;
     }
     this.terminalInputOrder = nextOrder;
@@ -6650,11 +7013,6 @@ struct SshTerminal {
     for (let index = 0; index < pending.length; index++) {
       const chunk: ArrayBuffer = pending[index];
       if (chunk.byteLength === 0) { continue; }
-      // The current production surface is xterm. Do not duplicate every
-      // hidden-tab byte into a native FIFO that has no renderer consumer.
-      if (this.nativeTerminalFormFactor()) {
-        this.nativeTerminalInputBuffer(normalizedHostId).enqueue(chunk);
-      }
       const transcript: string = this.decodeTranscriptChunk(normalizedHostId, chunk);
       if (transcript.length > 0) {
         this.sshTranscriptStore.append(normalizedHostId, transcript);
@@ -6684,11 +7042,6 @@ struct SshTerminal {
       (normalizedHostId === this.hostId.trim() && this.sessionId > 0 &&
         (this.sessionId !== sessionId || this.sshSessionGeneration !== sessionGeneration))) {
       return;
-    }
-    // Keep raw replay bytes only when this form factor can actually mount the
-    // native renderer. xterm owns its own decoded FIFO below.
-    if (this.nativeTerminalFormFactor()) {
-      this.nativeTerminalInputBuffer(normalizedHostId).enqueue(data);
     }
     const transcript: string = this.decodeTranscriptChunk(normalizedHostId, data);
     if (transcript.length > 0) {
@@ -6742,6 +7095,7 @@ struct SshTerminal {
     }
     this.terminalOutputQueue.push(data);
     this.terminalOutputQueueBytes += data.byteLength;
+    this.syncSshOutputPressure(normalizedHostId);
     this.scheduleTerminalOutputFlush();
   }
 
@@ -6812,12 +7166,9 @@ struct SshTerminal {
         generation: outputSessionGeneration
       }, transcriptOutput);
     }
-    if (this.shouldUseNativeTerminal()) {
-      this.nativeTerminalInputBuffer(outputHostId).enqueue(merged);
-    } else {
-      const decodedOutput: string = this.decodeTerminalChunk(merged);
-      this.xtermOutputBufferForHost(outputHostId).enqueue(decodedOutput);
-    }
+    const decodedOutput: string = this.decodeTerminalChunk(merged);
+    this.xtermOutputBufferForHost(outputHostId).enqueue(decodedOutput);
+    this.syncSshOutputPressure(outputHostId);
     if (this.terminalOutputQueue.length > 0) {
       this.scheduleTerminalOutputFlush();
     }
@@ -6871,7 +7222,7 @@ struct SshTerminal {
     if (!this.terminalPinchActive || !this.sshPinchZoomEnabled) { return; }
     const nextFontSize: number = sshTerminalFontSizeForPinch(
       this.terminalPinchStartFontSize, event.scale);
-    if (this.terminalProfileEnabled()) {
+    if (!this.sshFontFollowsSettings()) {
       if (nextFontSize === this.terminalEffectiveFontSize) { return; }
       this.terminalEffectiveFontSize = nextFontSize;
       this.setCurrentSshTerminalFontOverride(nextFontSize);
@@ -6883,7 +7234,7 @@ struct SshTerminal {
   private finishTerminalPinchZoom(): void {
     if (!this.terminalPinchActive) { return; }
     this.terminalPinchActive = false;
-    if (this.terminalProfileEnabled()) {
+    if (!this.sshFontFollowsSettings()) {
       // Profile mode treats pinch as a live session zoom. Mutating the named
       // profile or legacy cloud appearance would make a viewport gesture
       // silently affect other hosts and future sessions.
@@ -6901,7 +7252,7 @@ struct SshTerminal {
   }
 
   private sshTerminalFontResetTarget(): number {
-    return this.terminalProfileEnabled() ?
+    return !this.sshFontFollowsSettings() ?
       sshTerminalFontSizeForPinch(this.resolvedTerminalProfile.fontSize, 1) :
       SSH_DEFAULT_TERMINAL_FONT_SIZE;
   }
@@ -6912,7 +7263,7 @@ struct SshTerminal {
     if (next === this.activeSshTerminalFontSize()) { return; }
     this.terminalPinchActive = false;
     this.clearTerminalZoomIndicatorTimer();
-    if (this.terminalProfileEnabled()) {
+    if (!this.sshFontFollowsSettings()) {
       this.terminalEffectiveFontSize = next;
       this.setCurrentSshTerminalFontOverride(next);
     } else {
@@ -6924,7 +7275,7 @@ struct SshTerminal {
     this.terminalPinchActive = false;
     this.clearTerminalZoomIndicatorTimer();
     const target: number = this.sshTerminalFontResetTarget();
-    if (this.terminalProfileEnabled()) {
+    if (!this.sshFontFollowsSettings()) {
       const sessionScopeKey: string = sshTerminalSessionProfileScopeKey(
         this.hostId.trim(), this.sshTabStore.sessionGeneration(this.hostId.trim()));
       if (sessionScopeKey.length > 0) {
@@ -6936,10 +7287,7 @@ struct SshTerminal {
       this.fontSize = this.sshSettings.saveFontSize(target);
     }
     this.terminalZoomIndicatorVisible = false;
-    promptAction.showToast({
-      message: this.terminalProfileEnabled() ? '已恢复当前终端配置字号' : '已恢复默认终端字号',
-      duration: 1200
-    });
+    appToast(!this.sshFontFollowsSettings() ? t('ssh.sshterminal.6398bf', undefined, '已恢复当前终端配置字号') : t('ssh.sshterminal.e17b28', undefined, '已恢复默认终端字号'), AppToastKind.SUCCESS);
   }
 
   private onSshPinchZoomSettingChange(): void {
@@ -7094,17 +7442,8 @@ struct SshTerminal {
   }
 
   private virtualKeyBarRequested(): boolean {
-    if (this.remoteKeyboardInputIntent === 'virtual') { return true; }
-    if (this.remoteKeyboardInputIntent === 'physical') { return false; }
-    // 手机保持原有输入和底部栏逻辑；设置项只作用于 Pad/PC。
-    // HarmonyOS phones expose the built-in IME as a keyboard input device on
-    // some models. The legacy phone layout always owns its bottom function
-    // rail; do not hide it because that system device looks physical.
-    if (this.breakpoint === 'sm') { return true; }
-    if (this.sshInputMode === 1) { return true; }
-    if (this.sshInputMode === 2) { return false; }
-    if (this.isDesktopDevice) { return false; }
-    return !this.physicalKeyboardConnected;
+    return sshKeyBarRequested(this.sshInputMode, this.remoteKeyboardInputIntent, this.breakpoint === 'sm',
+      this.isDesktopDevice, this.physicalKeyboardConnected);
   }
 
   private virtualKeyBarVisible(): boolean {
@@ -7146,6 +7485,8 @@ struct SshTerminal {
   }
 
   private terminalInputAnchorKeyboardEnabled(): boolean {
+    // 「输入法输入」 with a hardware keyboard: focusing the anchor attaches the input method (its candidate bar only).
+    if (this.sshImeMode && (this.isDesktopDevice || this.physicalKeyboardConnected)) { return true; }
     if (sshTerminalUsesNativeTouchInputAnchor(this.isDesktopDevice)) {
       return this.virtualKeyBarRequested();
     }
@@ -7154,6 +7495,28 @@ struct SshTerminal {
 
   private terminalUsesXtermInputOwner(): boolean {
     return resolveSshTerminalInputOwner(this.isDesktopDevice) === 'xterm';
+  }
+
+  /**
+   * The terminal page lies under the key bar, the software keyboard and the system inset below it, and keeps its size
+   * while they change: resizing a web page on every keyboard change is what flashed and stuttered.
+   */
+  private sshSurfaceUnderlap(): number {
+    if (this.sshWorkspaceModeEnabled() || !this.virtualKeyBarVisible()) { return 0; }
+    return VirtualKeyBar.TOTAL_H + this.barBottomOffset();
+  }
+
+  /** The key bar was laid out at its new place: start it from the old one. */
+  private glideKeyBar(): void {
+    const offset: number = this.barBottomOffset();
+    const delta: number = offset - this.keyBarOffset;
+    this.keyBarOffset = offset;
+    if (Math.abs(delta) < 1 || !this.virtualKeyBarVisible() || this.orientationTransitioning) { return; }
+    this.keyBarShift = delta;
+    setTimeout((): void => {
+      this.getUIContext().animateTo({ duration: SSH_KEYBOARD_GLIDE_MS, curve: curves.cubicBezierCurve(0.2, 0.8, 0.2, 1) },
+        (): void => { this.keyBarShift = 0; });
+    }, 0);
   }
 
   private virtualKeyBarHeight(): number {
@@ -7176,11 +7539,6 @@ struct SshTerminal {
     // Phone keeps a dedicated tab row in both orientations. Session actions
     // remain in the header's More menu regardless of the window breakpoint.
     if (!this.isDesktopDevice && !this.isPadDevice) { return false; }
-    if (!this.sshWorkbenchEnabled) {
-      // Pre-M2 chrome: a single tab only repeated the host and status beside it, so tabs appear from the second.
-      return this.sshTabViews.length > 1 &&
-        (this.isDesktopDevice || this.breakpoint !== 'sm');
-    }
     // Narrow free-form PC windows use the same full-width strip as phones so
     // labels keep enough room without squeezing the page-level action menu.
     return this.sshTabViews.length > 0 && !this.sshCompactChrome() &&
@@ -7189,7 +7547,7 @@ struct SshTerminal {
 
   private sshCompactChrome(): boolean {
     return sshCompactChromeEnabled(
-      this.sshWorkbenchEnabled,
+      true,
       this.sshWorkspaceAreaW > 0 ? this.sshWorkspaceAreaW : this.shellAreaW,
       this.breakpoint);
   }
@@ -7197,41 +7555,12 @@ struct SshTerminal {
   /** Workbench chrome exposes one text menu instead of a row of icon-only actions. */
   private sshHeaderActionPopupEnabled(): boolean {
     return sshHeaderUsesSingleActionMenu(
-      this.sshWorkbenchEnabled, this.isDesktopDevice, this.isPadDevice);
+      true, this.isDesktopDevice, this.isPadDevice);
   }
 
   private sshHeaderActionPopupWidth(): number {
-    const uiContext = this.getUIContext();
-    const measureTextVp = (text: string, fontSize: number): number => {
-      return uiContext.px2vp(uiContext.getMeasureUtils().measureText({
-        textContent: text,
-        fontSize
-      }));
-    };
-    const labels: string[] = [
-      '工作区与会话', '常用命令', '显示全部标签', '命令面板', '传输中心',
-      '恢复未连接的工作区标签', '显示工作区侧栏', '收起工作区侧栏',
-      '显示会话详情', '隐藏会话详情', '取消显示会话详情',
-      '终端搜索', '终端外观', '恢复终端字号', '语言与地区',
-      sshSessionLocaleLabel(this.sshSessionLocale, true), 'SFTP 文件',
-      '浏览与传输远端文件', '隧道转发', '切换横竖屏'
-    ];
-    let longestTextVp: number = 0;
-    labels.forEach((label: string): void => {
-      longestTextVp = Math.max(longestTextVp, measureTextVp(label, 14));
-    });
-    if (this.sshConnectionIsConnected()) {
-      const forwardingStatus: string = this.forwardingListeningCount() > 0
-        ? this.forwardingListeningCount().toString() + ' 条转发正在监听'
-        : (this.forwardingHasError() ? '有转发需要检查' : '管理端口转发');
-      longestTextVp = Math.max(longestTextVp, measureTextVp(forwardingStatus, 11));
-    }
-    // Popup shell + row paddings + icon/gap + trailing chevron.
-    const measuredWidth: number = Math.max(248, Math.ceil(longestTextVp + 90));
-    const availableWidth: number = this.sshWorkspaceAreaW > 0 ?
-      this.sshWorkspaceAreaW : this.shellAreaW;
-    if (availableWidth <= 0) { return measuredWidth; }
-    return Math.min(measuredWidth, Math.max(220, availableWidth - 24));
+    const availableWidth: number = this.sshWorkspaceAreaW > 0 ? this.sshWorkspaceAreaW : this.shellAreaW;
+    return availableWidth > 0 ? Math.min(340, Math.max(260, availableWidth - 24)) : 340;
   }
 
   private openSshHeaderAction(action: SshHeaderAction): void {
@@ -7246,12 +7575,24 @@ struct SshTerminal {
         hostId !== this.hostId.trim()) {
         return;
       }
-      if (action === 'new-session') {
+      // The popup's input lease ends only when ArkUI reports it hidden, which can come after this delay. A
+      // chosen action has already closed it: without retiring the lease, 常用命令, 命令面板, 终端搜索 and 终端外观
+      // saw a modal still open and silently did nothing.
+      if (!this.showSshHeaderActionPopup) {
+        this.sessionInputOwner.retire('SshTerminal:Popup:showSshHeaderActionPopup');
+      }
+      if (action === 'select-text') {
+        this.enterSelectMode();
+      } else if (action === 'paste') {
+        void this.pasteFromSystemClipboard();
+      } else if (action === 'new-session') {
         this.openSshTabPicker();
       } else if (action === 'tabs') {
         this.openSshTabPicker();
       } else if (action === 'palette') {
         this.openSshCommandPalette();
+      } else if (action === 'shortcuts') {
+        this.openSshShortcutSheet();
       } else if (action === 'quick-commands') {
         this.openSshProductivity();
       } else if (action === 'transfers') {
@@ -7274,7 +7615,7 @@ struct SshTerminal {
       } else if (action === 'orientation') {
         this.toggleSshOrientation();
       } else if (!this.sshConnectionIsConnected()) {
-        promptAction.showToast({ message: 'SSH 连接完成后才能使用此操作', duration: 1600 });
+        appToast(t('ssh.sshterminal.1b7a96', undefined, 'SSH 连接完成后才能使用此操作'), AppToastKind.INFO);
       } else if (action === 'sftp') {
         this.openSftpPanel();
       } else {
@@ -7285,11 +7626,15 @@ struct SshTerminal {
 
   private sshHeaderActionIcon(action: SshHeaderAction): Resource {
     switch (action) {
+      case 'select-text': return $r('sys.symbol.doc_plaintext');
+      case 'paste': return $r('sys.symbol.text_clipboard');
       case 'new-session': return $r('sys.symbol.plus');
-      case 'quick-commands': return $r('sys.symbol.text_clipboard');
+      case 'shortcuts': return $r('sys.symbol.keyboard');
+      case 'quick-commands': return $r('sys.symbol.star');
       case 'tabs': return $r('sys.symbol.rectangle_on_rectangle');
       case 'palette': return $r('sys.symbol.bolt_fill');
       case 'transfers': return $r('sys.symbol.arrow_down_to_line');
+      case 'join-workspace': return $r('sys.symbol.plus');
       case 'restore': return $r('sys.symbol.arrow_clockwise');
       case 'sidebar': return $r('sys.symbol.line_3_horizontal');
       case 'inspector': return $r('sys.symbol.info_circle');
@@ -7306,12 +7651,19 @@ struct SshTerminal {
   @Builder
   private SshFontSizeStep(symbol: Resource, delta: number, label: string) {
     Button() {
-      SymbolGlyph(symbol).fontSize(14).fontColor([this.pal().text])
+      SymbolGlyph(symbol).fontSize(AppSize.iconXs).fontColor([this.pal().text])
     }
-    .width(32).height(32).padding(0).borderRadius(16)
+    .width(AppSize.controlSm).height(AppSize.controlSm).padding(0).borderRadius(AppRadius.full)
     .backgroundColor(this.pal().surface)
+    // A 32vp body with a 44vp touch area.
+    .responseRegion({ x: -AppSpace.sm, y: -AppSpace.sm, width: AppSize.minTouchTarget, height: AppSize.minTouchTarget })
     .enabled(delta < 0 ? this.activeSshTerminalFontSize() > SSH_TERMINAL_FONT_SIZE_MIN :
       this.activeSshTerminalFontSize() < SSH_TERMINAL_FONT_SIZE_MAX)
+    .focusBox({
+      margin: LengthMetrics.vp(AppStroke.focus),
+      strokeColor: ColorMetrics.resourceColor(appUiSwitchOnColor(this.accentColor, this.pal().text)),
+      strokeWidth: LengthMetrics.vp(AppStroke.focus)
+    })
     .onClick((): void => { this.setSshTerminalFontSizeFromMore(this.activeSshTerminalFontSize() + delta); })
     .accessibilityText(label)
   }
@@ -7319,153 +7671,225 @@ struct SshTerminal {
   /** PC has no pinch: the size is chosen here, and the number restores the default. */
   @Builder
   private SshFontSizeRow() {
-    Row({ space: 12 }) {
+    Row({ space: AppSpace.lg }) {
       Stack() {
-        SymbolGlyph($r('sys.symbol.textformat')).fontSize(16).fontColor([this.pal().text2])
+        SymbolGlyph($r('sys.symbol.textformat')).fontSize(AppSize.iconSm).fontColor([this.pal().text2])
+          .accessibilityLevel('no')
       }
-      .width(32).height(32).borderRadius(10).backgroundColor(this.pal().surface)
-      Column({ space: 2 }) {
-        Text('终端字号').fontSize(14).fontColor(this.pal().text).maxLines(1)
-        Text('默认 ' + this.sshTerminalFontResetTarget().toString() + ' 号 · 点数字恢复')
-          .fontSize(11).fontColor(this.pal().text3).maxLines(1)
+      .width(AppSize.controlSm).height(AppSize.controlSm).borderRadius(AppRadius.md).backgroundColor(this.pal().surface)
+      Column({ space: AppSpace.xxs }) {
+        Text(t('ssh.sshterminal.17c003', undefined, '终端字号')).fontSize(AppType.body.size).fontColor(this.pal().text).maxLines(1)
+        Text(t('ssh.sshterminal.551fde', undefined, '默认 ') + this.sshTerminalFontResetTarget().toString() + t('ssh.sshterminal.84c511', undefined, ' 号 · 点数字恢复'))
+          .fontSize(AppType.caption.size).fontColor(this.pal().text3).maxLines(1)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
       }.alignItems(HorizontalAlign.Start).layoutWeight(1)
-      Row({ space: 6 }) {
-        this.SshFontSizeStep($r('sys.symbol.minus'), -1, '减小终端字号')
+      Row({ space: AppSpace.md }) {
+        this.SshFontSizeStep($r('sys.symbol.minus'), -1, t('ssh.sshterminal.8b84c8', undefined, '减小终端字号'))
         Text(this.activeSshTerminalFontSize().toString())
-          .fontSize(14).fontWeight(FontWeight.Medium).fontColor(this.pal().text)
-          .width(30).textAlign(TextAlign.Center)
+          .fontSize(AppType.body.size).fontWeight(AppWeight.medium).fontColor(this.pal().text)
+          .width(30).height(AppSize.minTouchTarget).textAlign(TextAlign.Center)
+          .borderRadius(AppRadius.sm)
+          .stateStyles({ pressed: { .backgroundColor(this.pal().pressedOverlay) },
+            normal: { .backgroundColor(Color.Transparent) } })
+          .focusable(true)
+          .focusBox({
+            margin: LengthMetrics.vp(AppStroke.focus),
+            strokeColor: ColorMetrics.resourceColor(appUiSwitchOnColor(this.accentColor, this.pal().text)),
+            strokeWidth: LengthMetrics.vp(AppStroke.focus)
+          })
           .onClick((): void => { this.resetSshTerminalFontSizeFromMore(); })
-          .accessibilityText('终端字号 ' + this.activeSshTerminalFontSize().toString() + '，点按恢复默认')
-        this.SshFontSizeStep($r('sys.symbol.plus'), 1, '增大终端字号')
+          .accessibilityRole(AccessibilityRoleType.BUTTON)
+          .accessibilityText(t('ssh.sshterminal.9ce1ab', undefined, '终端字号 ') + this.activeSshTerminalFontSize().toString() + t('ssh.sshterminal.1f659f', undefined, '，点按恢复默认'))
+        this.SshFontSizeStep($r('sys.symbol.plus'), 1, t('ssh.sshterminal.930004', undefined, '增大终端字号'))
       }
     }
-    .width('100%').constraintSize({ minHeight: 52 }).padding({ left: 12, right: 12 })
+    .width('100%').constraintSize({ minHeight: AppSize.controlXl }).padding({ left: AppSpace.lg, right: AppSpace.lg })
+  }
+
+  /** Rows that act at once (no sheet or page follows) carry no chevron. */
+  private sshHeaderActionOpensSurface(action: SshHeaderAction): boolean {
+    return action !== 'select-text' && action !== 'paste' && action !== 'restore' && action !== 'sidebar' &&
+      action !== 'inspector' && action !== 'reset-font' && action !== 'orientation';
+  }
+
+  /** One of the most used tools at the top of 「更多」. */
+  @Builder
+  private SshHeaderActionTile(label: string, action: SshHeaderAction, badge: number) {
+    Column({ space: AppSpace.sm }) {
+      Stack({ alignContent: Alignment.TopEnd }) {
+        Stack() {
+          SymbolGlyph(this.sshHeaderActionIcon(action)).fontSize(AppSize.iconMd)
+            .fontColor([appUiAccentInk(this.accentColor, this.pal().text)]).accessibilityLevel('no')
+        }
+        .width(AppSize.minTouchTarget).height(AppSize.minTouchTarget).borderRadius(AppRadius.full)
+        .backgroundColor(this.sshMorePopupHoverKey === action ?
+          appUiLayer(this.pal().surface, this.pal().hoverOverlay) : this.pal().surface)
+        if (badge > 0) {
+          Text(badge > 99 ? '99+' : badge.toString()).fontSize(AppType.micro.size).fontColor(Color.White)
+            .constraintSize({ minWidth: 18 }).height(18).textAlign(TextAlign.Center)
+            .padding({ left: AppSpace.xs, right: AppSpace.xs })
+            .borderRadius(9).backgroundColor(this.pal().danger).margin({ top: -4, right: -4 })
+        }
+      }
+      Text(label).fontSize(AppType.caption.size).fontColor(this.pal().text).maxLines(1)
+        .maxFontScale(AppType.denseMaxFontScale).textOverflow({ overflow: TextOverflow.Ellipsis })
+    }
+    .width('25%').padding({ top: AppSpace.md, bottom: AppSpace.md })
+    .opacity(this.sshConnectionIsConnected() || action === 'palette' || action === 'transfers' ||
+      action === 'quick-commands' ? 1 : 0.5)
+    .borderRadius(AppRadius.lg)
+    .stateStyles({ pressed: { .backgroundColor(this.pal().surface) }, normal: { .backgroundColor(Color.Transparent) } })
+    .focusable(true)
+    .focusBox({
+      margin: LengthMetrics.vp(-AppStroke.focus),
+      strokeColor: ColorMetrics.resourceColor(appUiSwitchOnColor(this.accentColor, this.pal().text)),
+      strokeWidth: LengthMetrics.vp(AppStroke.focus)
+    })
+    .onHover((isHover: boolean): void => { this.setSshMorePopupHover(action, isHover); })
+    .bindTips(this.sshHeaderActionTip(label, action), SSH_TIP_TIMING)
+    .onClick((): void => { this.openSshHeaderAction(action); })
+    .accessibilityGroup(true).accessibilityRole(AccessibilityRoleType.BUTTON).accessibilityText(label)
+  }
+
+  /** The shortcut that does what a 「更多」 item does, so the menu teaches the keys. */
+  private sshHeaderActionHint(action: SshHeaderAction): string {
+    const id: string = action === 'new-session' ? 'tab.new' : action === 'palette' ? 'palette.open' :
+      action === 'transfers' ? 'tools.transfers' : action === 'sidebar' ? 'view.sidebar' :
+      action === 'inspector' ? 'view.inspector' : action === 'profile' ? 'view.appearance' :
+      action === 'reset-font' ? 'font.reset' : action === 'search' ? 'search.open' : action === 'sftp' ? 'tools.sftp' :
+      action === 'forwarding' ? 'tools.forwarding' : action === 'quick-commands' ? 'tools.snippets' :
+      action === 'shortcuts' ? 'shortcuts.open' : action === 'paste' ? 'clipboard.paste' : '';
+    return id.length > 0 ? this.sshShortcutHint(id) : '';
+  }
+
+  private sshHeaderActionTip(label: string, action: SshHeaderAction): string {
+    const hint: string = this.sshHeaderActionHint(action);
+    return hint.length > 0 ? label + '  ' + hint : label;
   }
 
   @Builder
-  private SshHeaderActionRow(label: string, detail: string, action: SshHeaderAction) {
-    Row({ space: 12 }) {
-      Stack() {
-        SymbolGlyph(this.sshHeaderActionIcon(action)).fontSize(16)
-          .fontColor([action === 'sftp' ? this.accentColor : this.pal().text2])
+  private SshHeaderActionRow(label: string, value: string, action: SshHeaderAction) {
+    Row({ space: AppSpace.lg }) {
+      SymbolGlyph(this.sshHeaderActionIcon(action)).fontSize(AppSize.iconSm).width(AppSize.iconLg)
+        .fontColor([this.pal().text2]).accessibilityLevel('no')
+      Text(label).fontSize(AppType.body.size).fontColor(this.pal().text).maxLines(1).layoutWeight(1)
+        .textOverflow({ overflow: TextOverflow.Ellipsis })
+      if (value.length > 0) {
+        Text(value).fontSize(AppType.footnote.size).fontColor(this.pal().text3).maxLines(1)
+          .constraintSize({ maxWidth: '55%' }).textOverflow({ overflow: TextOverflow.Ellipsis })
+      } else if (this.isDesktopDevice && this.sshHeaderActionHint(action).length > 0) {
+        // Keys first on a PC: the row says its shortcut where a touch device has nothing to show.
+        Text(this.sshHeaderActionHint(action)).fontSize(AppType.footnote.size).fontColor(this.pal().text3).maxLines(1)
+          .fontFeature('"tnum" on')
       }
-      .width(32).height(32).borderRadius(10)
-      .backgroundColor(action === 'sftp' ? appUiTint(this.accentColor, '1F') : this.pal().surface)
-      Column({ space: 2 }) {
-        Text(label).fontSize(14).fontColor(this.pal().text).maxLines(1)
-          .textOverflow({ overflow: TextOverflow.Ellipsis })
-        if (detail.length > 0) {
-          Text(detail).fontSize(11).fontColor(this.pal().text3).maxLines(1)
-            .textOverflow({ overflow: TextOverflow.Ellipsis })
-        }
-      }.alignItems(HorizontalAlign.Start).layoutWeight(1)
-      SymbolGlyph($r('sys.symbol.chevron_right')).fontSize(14).fontColor([this.pal().text3])
+      if (this.sshHeaderActionOpensSurface(action)) {
+        SymbolGlyph($r('sys.symbol.chevron_right')).fontSize(AppSize.iconXs).fontColor([this.pal().text3])
+          .accessibilityLevel('no')
+      }
     }
-    .width('100%').constraintSize({ minHeight: 52 }).padding({ left: 12, right: 12 })
-    .stateStyles({ pressed: { .backgroundColor(this.pal().surface) }, normal: { .backgroundColor(Color.Transparent) } })
+    .width('100%').height(AppSize.minTouchTarget).padding({ left: AppSpace.xl, right: AppSpace.xl })
+    .backgroundColor(this.sshMorePopupHoverKey === action ? appUiLayer(this.pal().sheetBg, this.pal().hoverOverlay) :
+      Color.Transparent)
+    .stateStyles({ pressed: { .backgroundColor(this.pal().surface) } })
+    .animation(AppMotion.ease(AppMotion.instant))
+    .focusable(true)
+    .focusBox({
+      margin: LengthMetrics.vp(-AppStroke.focus),
+      strokeColor: ColorMetrics.resourceColor(appUiSwitchOnColor(this.accentColor, this.pal().text)),
+      strokeWidth: LengthMetrics.vp(AppStroke.focus)
+    })
+    .onHover((isHover: boolean): void => { this.setSshMorePopupHover(action, isHover); })
     .onClick((): void => { this.openSshHeaderAction(action); })
-    .accessibilityText(label + (detail.length > 0 ? '，' + detail : ''))
+    .accessibilityGroup(true)
+    .accessibilityRole(AccessibilityRoleType.BUTTON)
+    .accessibilityText(label + (value.length > 0 ? t('common.punct.comma_sep', undefined, '，', this.i18nRevision) + value : ''))
+  }
+
+  @Builder
+  private SshHeaderActionDivider() {
+    Divider().strokeWidth(AppStroke.hairline).color(this.pal().divider)
+      .margin({ left: AppSpace.xl, right: AppSpace.xl, top: AppSpace.sm, bottom: AppSpace.sm })
   }
 
   @Builder SshHeaderActionPopup() {
     Scroll() {
       Column() {
-        Text(this.isDesktopDevice ? (this.remoteSessionQuickExitDisabled ?
-          '工作区与会话 · 仅按钮退出' : '工作区与会话 · Ctrl+Shift+Q 退出') : '工作区与会话')
-          .fontSize(12).fontColor(this.pal().text3)
-          .margin({ left: 14, right: 14, top: 8, bottom: 6 })
+        // The core tools stay here while a tab is connecting or in error: the action itself checks the connection.
+        Flex({ wrap: FlexWrap.Wrap }) {
+          this.SshHeaderActionTile(t('ssh.sshterminal.c3111e', undefined, '文件传输'), 'sftp', 0)
+          this.SshHeaderActionTile(t('ssh.sshsessioninspector.14c34b', undefined, '端口转发') +
+            (this.forwardingListeningCount() > 0 ? ' · ' + this.forwardingListeningCount().toString() : ''), 'forwarding',
+            this.forwardingHasError() ? 1 : 0)
+          this.SshHeaderActionTile(t('ssh.sshproductivitysheet.8b3f73', undefined, '常用命令'), 'quick-commands', 0)
+          this.SshHeaderActionTile(t('ssh.sshworkspacesidebar.e6d13d', undefined, '传输中心'), 'transfers',
+            this.sftpTransferAttentionCount())
+          this.SshHeaderActionTile(t('ssh.sshterminal.de7fb7', undefined, '粘贴'), 'paste', 0)
+          this.SshHeaderActionTile(t('ssh.sshterminal.d28131', undefined, '选择文本'), 'select-text', 0)
+          this.SshHeaderActionTile(t('ssh.sshworkspacesidebar.5c28d8', undefined, '命令面板'), 'palette', 0)
+        }.width('100%').padding({ left: AppSpace.md, right: AppSpace.md })
+        this.SshHeaderActionDivider()
 
-        Divider().strokeWidth(0.5).color(this.pal().cardBorder).width('100%')
-        this.SshHeaderActionRow('新建 SSH 会话', '选择主机并打开新标签', 'new-session')
-        this.SshHeaderActionRow('常用命令', this.sshProductivityReady
-          ? this.sshProductivityDocument.snippets.length.toString() + ' 条 · 可新增、编辑和插入'
-          : '本地存储不可用；若已启用加密，请先解锁', 'quick-commands')
-
-        if (this.sshWorkbenchEnabled) {
-          this.SshHeaderActionRow('显示全部标签',
-            this.sshWorkspaceSnapshot.tabs.length.toString() + ' 个工作区标签', 'tabs')
-          this.SshHeaderActionRow('命令面板', '运行 SSH 工作台命令', 'palette')
-          this.SshHeaderActionRow('传输中心', this.sftpTransferAttentionCount() > 0
-            ? this.sftpTransferAttentionCount().toString() + ' 个任务需要处理'
-            : '查看上传、下载与任务状态', 'transfers')
-          if (this.sshWorkspaceDisconnectedCount() > 0) {
-            this.SshHeaderActionRow('恢复未连接的工作区标签',
-              this.sshWorkspaceDisconnectedCount().toString() + ' 个标签等待手动恢复', 'restore')
-          }
-          if (this.sshWorkspaceSidebarSupported()) {
-            this.SshHeaderActionRow(this.sshWorkspaceSnapshot.sidebarVisible ?
-              '收起工作区侧栏' : '显示工作区侧栏',
-            this.sshWorkspaceSnapshot.sidebarVisible ?
-              '隐藏左侧工作区与会话导航' : '显示左侧工作区与会话导航', 'sidebar')
-          }
-          if (this.sshWorkspaceInspectorSupported()) {
-            this.SshHeaderActionRow(this.sshWorkspaceInspectorVisible() ?
-              '隐藏会话详情' : (this.sshWorkspaceSnapshot.inspectorVisible ?
-                '取消显示会话详情' : '显示会话详情'),
-            this.sshWorkspaceInspectorVisible() ? '隐藏右侧当前会话信息' :
-              (this.sshWorkspaceSnapshot.inspectorVisible ?
-                '当前空间不足，已保留显示偏好' : '显示右侧当前会话信息'), 'inspector')
-          }
+        this.SshHeaderActionRow(t('ssh.sshworkspacesidebar.4d48ff', undefined, '新建 SSH 会话'), '', 'new-session')
+        this.SshHeaderActionRow(t('ssh.sshterminal.0149e3', undefined, '显示全部标签'),
+          this.sshWorkspaceSnapshot.tabs.length.toString(), 'tabs')
+        if (this.sshWorkspaceDisconnectedCount() > 0) {
+          this.SshHeaderActionRow(t('ssh.sshterminal.485943', undefined, '恢复未连接的工作区标签'),
+            this.sshWorkspaceDisconnectedCount().toString(), 'restore')
         }
+        if (this.sshWorkspaceSidebarSupported()) {
+          this.SshHeaderActionRow(this.sshWorkspaceSnapshot.sidebarVisible ?
+            t('ssh.sshworkspacesidebar.17db4c', undefined, '收起工作区侧栏') :
+            t('ssh.sshterminal.c3c06f', undefined, '显示工作区侧栏'), '', 'sidebar')
+        }
+        if (this.sshWorkspaceInspectorSupported()) {
+          this.SshHeaderActionRow(this.sshWorkspaceInspectorVisible() ?
+            t('ssh.sshterminal.bac732', undefined, '隐藏会话详情') : (this.sshWorkspaceSnapshot.inspectorVisible ?
+              t('ssh.sshterminal.7aff35', undefined, '不显示会话详情') : t('ssh.sshterminal.8a17a9', undefined, '显示会话详情')),
+          !this.sshWorkspaceInspectorVisible() && this.sshWorkspaceSnapshot.inspectorVisible ?
+            t('ssh.sshterminal.fe1dc1', undefined, '窗口空间不足，放大窗口后会显示') : '', 'inspector')
+        }
+        this.SshHeaderActionDivider()
 
-        Divider().strokeWidth(0.5).color(this.pal().cardBorder).width('100%')
         if (this.terminalSearchAvailable()) {
-          this.SshHeaderActionRow('终端搜索', this.terminalSearchVisible
-            ? '搜索栏已打开' : '在当前终端输出中查找', 'search')
+          this.SshHeaderActionRow(t('ssh.sshterminal.7645c4', undefined, '终端搜索'), '', 'search')
         }
         if (this.terminalProfileEnabled()) {
-          this.SshHeaderActionRow('终端外观', '字体、配色与光标', 'profile')
+          this.SshHeaderActionRow(t('ssh.sshsessioninspector.bff59c', undefined, '终端外观'), '', 'profile')
         }
         if (this.isDesktopDevice) {
           this.SshFontSizeRow()
         } else {
-          this.SshHeaderActionRow('恢复终端字号',
-            '回到 ' + this.sshTerminalFontResetTarget().toString() + ' 号字', 'reset-font')
+          this.SshHeaderActionRow(t('ssh.sshterminal.7953fe', undefined, '恢复终端字号'),
+            this.sshTerminalFontResetTarget().toString(), 'reset-font')
         }
+        this.SshHeaderActionDivider()
 
-        Divider().strokeWidth(0.5).color(this.pal().cardBorder).width('100%')
-        this.SshHeaderActionRow('语言与地区',
+        this.SshHeaderActionRow(t('ssh.shortcut.title', undefined, '快捷键'), '', 'shortcuts')
+        this.SshHeaderActionRow(t('ssh.sshterminal.835c06', undefined, '语言与地区'),
           sshSessionLocaleLabel(this.sshSessionLocale, true), 'locale')
         if (!this.isDesktopDevice) {
-          this.SshHeaderActionRow('切换横竖屏', '旋转当前 SSH 会话', 'orientation')
+          this.SshHeaderActionRow(t('ssh.sshterminal.f59815', undefined, '切换横竖屏'), '', 'orientation')
         }
-
-        // Keep core SSH tools discoverable even while a newly selected tab is
-        // connecting or showing an error. The action boundary below already
-        // blocks execution until that exact active session is connected; hiding
-        // the rows made File Transfer and Forwarding appear to have been removed.
-        Divider().strokeWidth(0.5).color(this.pal().cardBorder).width('100%')
-        this.SshHeaderActionRow('文件传输（SFTP）', this.sshConnectionIsConnected()
-          ? '浏览与传输远端文件' : '当前 SSH 标签连接后可用', 'sftp')
-        this.SshHeaderActionRow('隧道转发', this.sshConnectionIsConnected()
-          ? (this.forwardingListeningCount() > 0
-            ? this.forwardingListeningCount().toString() + ' 条转发正在监听'
-            : (this.forwardingHasError() ? '有转发需要检查' : '管理端口转发'))
-          : '当前 SSH 标签连接后可用', 'forwarding')
+        if (this.isDesktopDevice && !this.remoteSessionQuickExitDisabled) {
+          Text(t('ssh.ui.quick_exit', undefined, 'Ctrl+Shift+Q 断开并返回')).fontSize(AppType.caption.size)
+            .fontColor(this.pal().text3).width('100%')
+            .padding({ left: AppSpace.xl, right: AppSpace.xl, top: AppSpace.sm })
+        }
       }
-      .width('100%').padding({ top: 2, bottom: 6 })
+      .width('100%').padding({ top: AppSpace.md, bottom: AppSpace.md })
     }
     .width('100%')
-    .constraintSize({ maxHeight: this.isDesktopDevice ? 560 : 460 })
+    // Landscape phones and short windows are lower than the fixed limit: keep the menu inside the window.
+    .constraintSize({ maxHeight: Math.max(200, Math.min(640,
+      (this.shellAreaH > 0 ? this.shellAreaH : 720) - 96)) })
     .scrollable(ScrollDirection.Vertical)
-    .scrollBar(BarState.Auto)
-    .borderRadius(14)
-    .backgroundColor(this.pal().card)
-    .shadow({ radius: 18, color: 'rgba(0,0,0,0.28)', offsetY: 6 })
-    .transition(TransitionEffect.asymmetric(
-      TransitionEffect.scale({ x: 0.88, y: 0.88 }).combine(TransitionEffect.OPACITY)
-        .animation({ duration: 180, curve: Curve.FastOutSlowIn }),
-      TransitionEffect.scale({ x: 0.88, y: 0.88 }).combine(TransitionEffect.OPACITY)
-        .animation({ duration: 120, curve: Curve.FastOutSlowIn })
-    ))
+    .scrollBar(BarState.Off)
+    .edgeEffect(EdgeEffect.Spring, { alwaysEnabled: false })
+    .borderRadius(AppRadius.xl)
+    .backgroundColor(this.pal().sheetBg)
+    .transition(AppMotion.fadeScaleTransition())
   }
 
-  private sshInlineHostWidth(): number {
-    if (this.sshCompactChrome()) { return 120; }
-    if (this.isDesktopDevice) { return 220; }
-    return this.breakpoint === 'md' ? 160 : 200;
-  }
 
   private headerTopOffset(): number {
     // Phone tabs own the top inset when present; otherwise the header owns it.
@@ -7538,7 +7962,7 @@ struct SshTerminal {
     const caret: SshTerminalCaretSnapshot | null = this.currentTerminalCaret();
     if (caret !== null && caret.visible && this.virtualKeyBarRequested()) {
       return Math.max(0, Math.min(this.terminalPaneHeight() - 1,
-        (caret.y + caret.height) / caret.viewportHeight * this.terminalPaneHeight()));
+        caret.y + caret.height));
     }
     if (this.breakpoint === 'sm' || this.sshInputMode !== 1) { return 0; }
     return Math.max(0, this.terminalPaneHeight() - 2);
@@ -7613,6 +8037,10 @@ struct SshTerminal {
     if (rawButton === 1 || rawButton === 0) { return 0; }
     if (rawButton === 4) { return 1; }
     if (rawButton === 2) { return 2; }
+    // Side buttons reach the app only while it tracks the mouse: xterm buttons 8 (Back) and 9 (Forward) encode as
+    // 128 and 129.
+    if (rawButton === (MouseButton.Back as number)) { return 128; }
+    if (rawButton === (MouseButton.Forward as number)) { return 129; }
     return -1;
   }
 
@@ -7679,12 +8107,30 @@ struct SshTerminal {
 
   private handleTerminalAxis = (event: AxisEvent): void => {
     if (this.selectMode || this.terminalMouseTracking === 0) { return; }
-    const raw: number = event.getVerticalAxisValue();
-    if (!Number.isFinite(raw) || raw === 0) { return; }
+    if (event.action === AxisAction.END || event.action === AxisAction.CANCEL) { return; }
+    let rawVertical: number = event.getVerticalAxisValue();
+    let rawHorizontal: number = event.getHorizontalAxisValue();
+    if (event.sourceTool === SourceTool.TOUCHPAD) {
+      const axes: TouchpadAxes = filterTouchpadAxes(rawHorizontal, rawVertical);
+      rawHorizontal = axes.x;
+      rawVertical = axes.y;
+    }
+    const hasVertical: boolean = Number.isFinite(rawVertical) && rawVertical !== 0;
+    const hasHorizontal: boolean = Number.isFinite(rawHorizontal) && rawHorizontal !== 0;
+    if (!hasVertical && !hasHorizontal) { return; }
     const position: number[] = this.terminalMousePosition(event.x as number, event.y as number);
-    const wheelButton: number = raw < 0 ? 64 : 65;
-    this.sendTerminalBytes(this.encodeTerminalMouse(
-      wheelButton, position[0], position[1], this.terminalMouseModifiers(event), false, false), true);
+    const modifiers: number = this.terminalMouseModifiers(event);
+    if (hasVertical) {
+      const wheelButton: number = rawVertical < 0 ? 64 : 65;
+      this.sendTerminalBytes(this.encodeTerminalMouse(
+        wheelButton, position[0], position[1], modifiers, false, false), true);
+    }
+    if (hasHorizontal) {
+      // xterm horizontal wheel buttons: 66 = scroll left, 67 = scroll right (aligned with vertical axis sign).
+      const hWheelButton: number = rawHorizontal < 0 ? 66 : 67;
+      this.sendTerminalBytes(this.encodeTerminalMouse(
+        hWheelButton, position[0], position[1], modifiers, false, false), true);
+    }
   };
 
   private handleTerminalPanEnd(): void {
@@ -7706,6 +8152,7 @@ struct SshTerminal {
   }
 
   private onKeyboardInsetChange(): void {
+    this.glideKeyBar();
     if (this.terminalUsesDesktopInputLayout() || !this.connected) { return; }
     this.recalcGrid();
     if (!this.terminalFollowsBottom()) { return; }
@@ -7736,13 +8183,12 @@ struct SshTerminal {
       this.recalcGrid();
       return;
     }
-    if ((this.remoteKeyboardInputIntent === 'virtual' || this.sshInputMode === 1) && this.connected) {
+    if (this.virtualKeyBarRequested() && this.connected) {
       // The settings card can change the mode while this page is retained.
       // Re-enter the IME after the mode property has propagated to TextArea.
       this.focusKeyboard(true);
     }
-    if (this.remoteKeyboardInputIntent === 'physical' ||
-      (this.remoteKeyboardInputIntent !== 'virtual' && this.sshInputMode === 2)) {
+    if (!this.virtualKeyBarRequested()) {
       this.softKeyboardRequested = false;
       this.clearTerminalSoftwareKeyboardShowRequest();
       try { this.kbCtrl.stopEditing(); } catch (_err) { /* input may not be mounted */ }
@@ -7759,15 +8205,18 @@ struct SshTerminal {
     if (!this.isPageGenerationActive(pageGeneration)) { return; }
     if (snapshot.state === 'ready') {
       this.sftpLocalPath = snapshot.rootPath;
+      this.sftpLocalProviderUnavailable = false;
       this.sftpLocalProviderStatus = snapshot.rootLabel.length > 0
-        ? snapshot.rootLabel : '本机传输箱';
+        ? snapshot.rootLabel : t('ssh.sshterminal.6abf59', undefined, '本机传输箱');
     } else if (snapshot.state === 'needsAuthorization') {
       this.sftpLocalPath = '';
+      this.sftpLocalProviderUnavailable = false;
       this.sftpLocalProviderStatus = snapshot.plan.kind === 'directory'
-        ? '请选择并授权本机目录' : '本机传输箱';
+        ? t('ssh.sshterminal.35094c', undefined, '请选择并授权本机目录') : t('ssh.sshterminal.6abf59', undefined, '本机传输箱');
     } else {
       this.sftpLocalPath = '';
-      this.sftpLocalProviderStatus = '本机文件能力不可用';
+      this.sftpLocalProviderUnavailable = true;
+      this.sftpLocalProviderStatus = t('ssh.sshterminal.1af771', undefined, '本机文件不可用');
     }
     await this.refreshSftpLocal(pageGeneration);
   }
@@ -7781,7 +8230,7 @@ struct SshTerminal {
     if (this.sftpBusy || this.sftpPickerBusy) { return; }
     const requestPageGeneration: number = this.pageGeneration;
     this.sftpPickerBusy = true;
-    this.sftpStatus = '正在打开本机目录选择器...';
+    this.sftpStatus = t('ssh.sshterminal.d63f43', undefined, '正在打开本机目录选择器…');
     try {
       // The terminal keeps a hidden TextInput focused for SSH input. Release it
       // before launching the system picker so the picker is attached to the
@@ -7795,19 +8244,20 @@ struct SshTerminal {
       if (!this.isPageGenerationActive(requestPageGeneration)) { return; }
       if (snapshot.state === 'ready') {
         this.sftpLocalPath = snapshot.rootPath;
+        this.sftpLocalProviderUnavailable = false;
         this.sftpLocalSelectedUri = '';
         this.sftpLocalSelectedName = '';
         this.sftpLocalSelectedIsDir = false;
         this.sftpLocalSelectedSize = 0;
         this.sftpLocalProviderStatus = snapshot.rootLabel.length > 0
-          ? snapshot.rootLabel : '已授权目录';
-        this.sftpStatus = '本机目录已授权，正在刷新...';
+          ? snapshot.rootLabel : t('ssh.sshterminal.5fb672', undefined, '已授权目录');
+        this.sftpStatus = t('ssh.sshterminal.682e9c', undefined, '本机目录已授权，正在刷新…');
       } else if (snapshot.plan.kind === 'directory') {
-        this.sftpStatus = '本机目录授权未完成，请重新选择目录';
+        this.sftpStatus = t('ssh.sshterminal.4fbf06', undefined, '本机目录授权未完成，请重新选择目录');
       }
     } catch (err) {
       if (this.isPageGenerationActive(requestPageGeneration)) {
-        this.sftpStatus = '本机目录授权失败: ' + JSON.stringify(err);
+        this.sftpStatus = t('ssh.sshterminal.1f36bd', undefined, '本机目录授权失败，请重新选择');
       }
     } finally {
       if (this.isPageGenerationActive(requestPageGeneration)) {
@@ -7849,20 +8299,20 @@ struct SshTerminal {
 
   private sftpTaskStageLabel(stage: SshSftpTaskStage): string {
     switch (stage) {
-      case 'queued': return '排队中';
-      case 'inspecting': return '检查中';
-      case 'awaitingConflictDecision': return '等待冲突处理';
-      case 'transferring': return '传输中';
-      case 'paused': return '已暂停';
-      case 'waitingForConnection': return '等待连接';
-      case 'verifying': return '校验中';
-      case 'committing': return '提交中';
-      case 'needsAuthorization': return '需要本机授权';
-      case 'needsAuthentication': return '需要重新认证';
-      case 'failed': return '失败';
-      case 'cancelled': return '已取消';
-      case 'completed': return '已完成';
-      default: return '未知状态';
+      case 'queued': return t('ssh.sshtransfercenterpolicy.4dcbbc', undefined, '排队中');
+      case 'inspecting': return t('ssh.sshterminal.9908c9', undefined, '检查中');
+      case 'awaitingConflictDecision': return t('ssh.sshtransfercenterpolicy.0e8e6a', undefined, '等待冲突处理');
+      case 'transferring': return t('ssh.sshtransfercenterpolicy.cb2170', undefined, '传输中');
+      case 'paused': return t('ssh.sshterminal.fcbae4', undefined, '已暂停');
+      case 'waitingForConnection': return t('ssh.sshterminal.5496f3', undefined, '等待连接');
+      case 'verifying': return t('ssh.sshterminal.f64375', undefined, '校验中');
+      case 'committing': return t('ssh.sshterminal.4cc708', undefined, '正在完成');
+      case 'needsAuthorization': return t('ssh.sshterminal.4ac7c0', undefined, '需要本机授权');
+      case 'needsAuthentication': return t('ssh.sshterminal.8fab3f', undefined, '需要重新认证');
+      case 'failed': return t('ssh.sshforwardingsheet.3e3c80', undefined, '失败');
+      case 'cancelled': return t('ssh.sshterminal.a5ffdc', undefined, '已取消');
+      case 'completed': return t('ssh.sshtransfercenterpolicy.e99b48', undefined, '已完成');
+      default: return t('ssh.sshterminal.4e72a1', undefined, '未知状态');
     }
   }
 
@@ -7896,7 +8346,7 @@ struct SshTerminal {
     if (event.kind === 'conflict' && record !== null) {
       this.sftpBusy = false;
       this.sftpTransferSession = null;
-      this.sftpStatus = 'SFTP 等待处理冲突: ' + record.fileName;
+      this.sftpStatus = t('ssh.sshterminal.b75dc7', undefined, '等待处理同名文件：') + record.fileName;
       void this.resolveSftpEngineConflict(event, record);
       return;
     }
@@ -7908,7 +8358,7 @@ struct SshTerminal {
       this.sftpTransferSession = null;
       this.sftpEngineBatchId = '';
       this.sftpEngineBatchTargetHostId = '';
-      this.sftpStatus = 'SFTP 批次已完成';
+      this.sftpStatus = t('ssh.sshterminal.50b966', undefined, '批量传输已完成');
       this.refreshRecoveredSftpTasks();
       return;
     }
@@ -7917,7 +8367,7 @@ struct SshTerminal {
       this.sftpProgress = record !== null && record.totalBytes > 0
         ? Math.min(1, record.verifiedOffset / record.totalBytes) : -1;
       this.sftpStatus = event.reason === 'waiting-for-connection'
-        ? 'SFTP 任务等待 SSH 会话' : 'SFTP 批次已暂停: ' + event.reason;
+        ? t('ssh.sshterminal.15f9d8', undefined, 'SFTP 任务等待 SSH 会话') : t('ssh.sshterminal.b868d5', undefined, '批量传输已暂停：') + event.reason;
       if (record !== null) {
         this.sftpTransferSession = this.engineTransferSession(record, event.reason);
       }
@@ -7931,7 +8381,7 @@ struct SshTerminal {
       this.sftpBusy = true;
       this.sftpProgress = record.totalBytes > 0
         ? Math.min(1, record.verifiedOffset / record.totalBytes) : 0;
-      this.sftpProgressLabel = record.direction === 'upload' ? '上传中' : '下载中';
+      this.sftpProgressLabel = record.direction === 'upload' ? t('ssh.sshterminal.6818eb', undefined, '上传中') : t('ssh.sshterminal.327d59', undefined, '下载中');
     } else if (record.stage === 'waitingForConnection' || record.stage === 'paused' ||
       record.stage === 'awaitingConflictDecision') {
       this.sftpBusy = false;
@@ -7971,14 +8421,14 @@ struct SshTerminal {
     const requestBatchId: string = event.batchId.trim();
     const remoteToRemote: boolean = record.sourceEndpoint?.kind === 'ssh' &&
       record.targetEndpoint?.kind === 'ssh';
-    const side: string = remoteToRemote ? '目标 SSH' :
-      (record.direction === 'upload' ? '远端' : '本机');
+    const side: string = remoteToRemote ? t('ssh.sshterminal.a62472', undefined, '目标 SSH') :
+      (record.direction === 'upload' ? t('ssh.sshterminal.e28c4a', undefined, '远端') : t('ssh.sshterminal.8b4c1c', undefined, '本机'));
     const decision: SftpConflictDecision = await this.askSftpConflictAction(record.fileName, side);
     if (!this.isSshBindingGenerationActive(requestPageGeneration, requestBindingGeneration) ||
       requestBatchId.length === 0 || this.sftpEngineBatchId.trim() !== requestBatchId) { return; }
     if (decision.action === 'cancel') {
       this.sftpTaskEngine.cancelBatch(event.batchId);
-      this.sftpStatus = '已取消 SFTP 批次';
+      this.sftpStatus = t('ssh.sshterminal.608944', undefined, '已取消批量传输');
       return;
     }
     const policy: SshSftpConflictPolicy = decision.action === 'skip' ? 'skip' :
@@ -7992,20 +8442,20 @@ struct SshTerminal {
     const localRoot: string | undefined = this.sftpBatchLocalRoots.get(id);
     const remoteRoot: string | undefined = this.sftpBatchRemoteRoots.get(id);
     if (id.length === 0 || localRoot === undefined || remoteRoot === undefined) {
-      this.sftpStatus = '[SFTP-BATCH] 批次本机或远端根目录未绑定';
+      this.sftpStatus = t('ssh.sshterminal.99c20a', undefined, '批量传输的本机或远端根目录还没有选定（SFTP-BATCH）');
       return;
     }
     if (!this.sftpTaskEngine.bindBatch(id, this.hostId, localRoot, remoteRoot,
       this.sftpConflictPolicyForBatch(id), this.sftpDropBatches.has(id))) {
-      this.sftpStatus = '[SFTP-BATCH] 批次引擎绑定失败';
+      this.sftpStatus = t('ssh.sshterminal.e1f299', undefined, '批量传输没有启动，请重试（SFTP-BATCH）');
       return;
     }
     this.sftpBusy = true;
     this.sftpEngineBatchId = id;
     this.sftpEngineBatchTargetHostId = this.hostId;
     this.sftpProgress = 0;
-    this.sftpProgressLabel = '准备中';
-    this.sftpStatus = 'SFTP 批次开始执行';
+    this.sftpProgressLabel = t('ssh.sshterminal.4f1f8a', undefined, '准备中');
+    this.sftpStatus = t('ssh.sshterminal.e1d2df', undefined, '批量传输已开始');
     this.sftpTaskEngine.startBatch(id);
   }
 
@@ -8014,7 +8464,7 @@ struct SshTerminal {
     const owner: string = targetHostId.trim();
     this.logSftpRemoteDiagnostic('bind start batch=' + id);
     if (id.length === 0 || owner.length === 0) {
-      this.sftpStatus = '[SFTP-REMOTE] 批次绑定信息无效';
+      this.sftpStatus = t('ssh.sshterminal.d00a28', undefined, '两台主机间的传输信息无效（SFTP-REMOTE）');
       this.logSftpRemoteDiagnostic('bind rejected: empty batch or owner', true);
       return;
     }
@@ -8024,15 +8474,15 @@ struct SshTerminal {
       this.sftpConflictPolicyForBatch(id));
     this.logSftpRemoteDiagnostic('bind result batch=' + id + ' accepted=' + bound.toString());
     if (!bound) {
-      this.sftpStatus = '[SFTP-REMOTE] 双 SSH 批次绑定失败';
+      this.sftpStatus = t('ssh.sshterminal.e5c9a5', undefined, '两台主机间的传输没有启动，请重试（SFTP-REMOTE）');
       return;
     }
     this.sftpBusy = true;
     this.sftpEngineBatchId = id;
     this.sftpEngineBatchTargetHostId = owner;
     this.sftpProgress = 0;
-    this.sftpProgressLabel = '准备双 SSH 传输';
-    this.sftpStatus = '双 SSH 传输开始执行';
+    this.sftpProgressLabel = t('ssh.sshterminal.fb2398', undefined, '准备两台主机间的传输');
+    this.sftpStatus = t('ssh.sshterminal.a4f6cd', undefined, '两台主机间的传输已开始');
     this.logSftpRemoteDiagnostic('start requested batch=' + id);
     this.sftpTaskEngine.startBatch(id);
   }
@@ -8045,12 +8495,12 @@ struct SshTerminal {
 
   private sftpPeerHostLabel(): string {
     const host: RemoteHost | undefined = this.sftpPeerHost();
-    return host === undefined ? '选择 SSH 主机' : host.label;
+    return host === undefined ? t('ssh.sshterminal.1956e7', undefined, '选择 SSH 主机') : host.label;
   }
 
   private sftpPeerHostAddress(): string {
     const host: RemoteHost | undefined = this.sftpPeerHost();
-    return host === undefined ? '' : formatUserAtHost(host.username, host.host, host.port);
+    return host === undefined ? '' : this.sshHostLabelOf(host);
   }
 
   /** Every SSH consumer resolves the same canonical, fail-closed route profile. */
@@ -8063,24 +8513,24 @@ struct SshTerminal {
     if (!plan.proxyAuthRequired ||
       (plan.route.type !== 'http_connect' && plan.route.type !== 'socks5')) { return ''; }
     const password: string = await this.promptSshSecret(
-      plan.route.type === 'http_connect' ? 'HTTP 代理认证' : 'SOCKS5 代理认证',
-      plan.proxyUsername.length > 0 ? '请输入 ' + plan.proxyUsername + ' 的代理密码' : '请输入代理密码',
-      '代理密码');
+      plan.route.type === 'http_connect' ? t('ssh.sshterminal.2be504', undefined, 'HTTP 代理认证') : t('ssh.sshterminal.75d638', undefined, 'SOCKS5 代理认证'),
+      plan.proxyUsername.length > 0 ? t('ssh.sshterminal.75f8cf', undefined, '请输入 ') + plan.proxyUsername + t('ssh.sshterminal.8ef42f', undefined, ' 的代理密码') : t('ssh.sshterminal.f686da', undefined, '请输入代理密码'),
+      t('ssh.sshterminal.bd6755', undefined, '代理密码'));
     if (!this.isSshBindingActive(pageGeneration, bindingGeneration, hostId)) { return ''; }
-    if (password.length === 0) { throw new Error('已取消代理认证 [E-SSH-PROXY-AUTH-CANCELLED]'); }
+    if (password.length === 0) { throw new Error(t('ssh.sshterminal.4caed8', undefined, '已取消代理认证（E-SSH-PROXY-AUTH-CANCELLED）')); }
     return password;
   }
 
   private async terminalJumpHandoffs(host: RemoteHost, plan: SshProxyRuntimePlan,
-    pageGeneration: number, bindingGeneration: number): Promise<SshJumpHopHandoff[]> {
+    isCurrent: () => boolean): Promise<SshJumpHopHandoff[]> {
     if (plan.route.type !== 'ssh_jump') { return []; }
     if (!sshProxyRuntimeHasStrictJumpBindings(plan)) {
-      throw new Error('ProxyJump 每一跳都必须配置 SHA256 host-key 指纹 [E-SSH-JUMP-HOSTKEY]');
+      throw new Error(t('ssh.sshterminal.5112b1', undefined, 'ProxyJump 每一跳都必须配置 SHA256 主机密钥指纹（E-SSH-JUMP-HOSTKEY）'));
     }
     const handoffs: SshJumpHopHandoff[] = [];
     for (let index: number = 0; index < plan.route.hops.length; index++) {
       const hop: SshJumpHop = plan.route.hops[index];
-      const label: string = '第 ' + (index + 1).toString() + ' 跳 ' +
+      const label: string = t('ssh.sshterminal.f49534', undefined, '第 ') + (index + 1).toString() + t('ssh.sshterminal.78f85a', undefined, ' 跳 ') +
         formatUserAtHost(hop.username, hop.host, hop.port);
       if (hop.authMethod === 'kbd-interactive') {
         handoffs.push({ password: '', privateKeyPem: '', privateKeyPassphrase: '',
@@ -8090,11 +8540,14 @@ struct SshTerminal {
       if (hop.authMethod === 'password') {
         let password: string = plan.source === 'legacy' && index === 0 ? host.sshProxyPassword : '';
         if (password.length === 0) {
-          password = await this.promptSshSecret('ProxyJump 认证', label + ' 的 SSH 密码', 'SSH 密码');
-          if (!this.isSshBindingActive(pageGeneration, bindingGeneration, host.id)) { return []; }
+          password = savedSshJumpPassword(HostSyncService.getInstance().getAllHosts(), hop);
         }
         if (password.length === 0) {
-          throw new Error('已取消第 ' + (index + 1).toString() + ' 跳认证 [E-SSH-JUMP-AUTH-CANCELLED]');
+          password = await this.promptSshSecret(t('ssh.sshterminal.138223', undefined, 'ProxyJump 认证'), label + t('ssh.sshterminal.38c7cb', undefined, ' 的 SSH 密码'), t('ssh.sshterminal.0c953d', undefined, 'SSH 密码'));
+          if (!isCurrent()) { return []; }
+        }
+        if (password.length === 0) {
+          throw new Error(t('ssh.sshterminal.19af6c', undefined, '已取消第 ') + (index + 1).toString() + t('ssh.sshterminal.15a283', undefined, ' 跳认证（E-SSH-JUMP-AUTH-CANCELLED）'));
         }
         handoffs.push({ password, privateKeyPem: '', privateKeyPassphrase: '',
           keyboardInteractiveResponses: [] });
@@ -8104,21 +8557,23 @@ struct SshTerminal {
         (plan.source === 'legacy' && index === 0 ? host.sshProxyKeyId : '');
       const key = KeyVaultService.getInstance().getSshKey(keyId);
       if (key === undefined || key.privateKey.length === 0) {
-        throw new Error('第 ' + (index + 1).toString() +
-          ' 跳私钥不存在或已从密钥保险库移除 [E-SSH-JUMP-KEY-MISSING]');
+        throw new Error(t('ssh.sshterminal.f49534', undefined, '第 ') + (index + 1).toString() +
+          t('ssh.sshterminal.c44da3', undefined, ' 跳私钥不存在或已从密钥保险库移除（E-SSH-JUMP-KEY-MISSING）'));
       }
       let passphrase: string = plan.source === 'legacy' && index === 0
         ? (this.preflightProxyPassphrase || host.sshProxyKeyPassphrase) : '';
-      let info: SshPrivateKeyInfo = this.loader.inspectSshPrivateKey(key.privateKey, passphrase);
+      let info: SshPrivateKeyInfo = await this.loader.inspectSshPrivateKeyAsync(key.privateKey, passphrase);
+      if (!isCurrent()) { return []; }
       if (info.ok && !info.encrypted) {
         passphrase = '';
       } else if (!info.ok || passphrase.length === 0) {
-        passphrase = await this.promptSshSecret('ProxyJump 私钥', label + ' 的私钥密码', '私钥密码');
-        if (!this.isSshBindingActive(pageGeneration, bindingGeneration, host.id)) { return []; }
-        info = this.loader.inspectSshPrivateKey(key.privateKey, passphrase);
+        passphrase = await this.promptSshSecret(t('ssh.sshterminal.14354f', undefined, 'ProxyJump 私钥'), label + t('ssh.sshterminal.8f3960', undefined, ' 的私钥密码'), t('ssh.sshterminal.31ee35', undefined, '私钥密码'));
+        if (!isCurrent()) { return []; }
+        info = await this.loader.inspectSshPrivateKeyAsync(key.privateKey, passphrase);
+        if (!isCurrent()) { return []; }
         if (!info.ok) {
-          throw new Error('第 ' + (index + 1).toString() +
-            ' 跳私钥密码错误或密钥不可用 [E-SSH-JUMP-PASSPHRASE]');
+          throw new Error(t('ssh.sshterminal.f49534', undefined, '第 ') + (index + 1).toString() +
+            t('ssh.sshterminal.3b56a3', undefined, ' 跳私钥密码错误或密钥不可用（E-SSH-JUMP-PASSPHRASE）'));
         }
       }
       handoffs.push({ password: '', privateKeyPem: key.privateKey,
@@ -8139,26 +8594,26 @@ struct SshTerminal {
     if (!plan.proxyAuthRequired ||
       (plan.route.type !== 'http_connect' && plan.route.type !== 'socks5')) { return ''; }
     const password: string = await this.promptSshSecret(
-      plan.route.type === 'http_connect' ? 'SFTP HTTP 代理认证' : 'SFTP SOCKS5 代理认证',
-      plan.proxyUsername.length > 0 ? '请输入 ' + plan.proxyUsername + ' 的代理密码' : '请输入代理密码',
-      '代理密码');
+      plan.route.type === 'http_connect' ? t('ssh.sshterminal.38a843', undefined, 'SFTP HTTP 代理认证') : t('ssh.sshterminal.780465', undefined, 'SFTP SOCKS5 代理认证'),
+      plan.proxyUsername.length > 0 ? t('ssh.sshterminal.75f8cf', undefined, '请输入 ') + plan.proxyUsername + t('ssh.sshterminal.8ef42f', undefined, ' 的代理密码') : t('ssh.sshterminal.f686da', undefined, '请输入代理密码'),
+      t('ssh.sshterminal.bd6755', undefined, '代理密码'));
     if (!this.isSftpPeerConnectRequestActive(pageGeneration, selectionEpoch, host.id)) {
-      throw new Error('SFTP 会话请求已过期');
+      throw new Error(t('ssh.sshterminal.97ddce', undefined, 'SFTP 会话请求已过期'));
     }
-    if (password.length === 0) { throw new Error('已取消代理认证 [E-SSH-PROXY-AUTH-CANCELLED]'); }
+    if (password.length === 0) { throw new Error(t('ssh.sshterminal.4caed8', undefined, '已取消代理认证（E-SSH-PROXY-AUTH-CANCELLED）')); }
     return password;
   }
 
   private async sftpPeerJumpHandoffs(host: RemoteHost, plan: SshProxyRuntimePlan,
-    pageGeneration: number, selectionEpoch: number): Promise<SshJumpHopHandoff[]> {
+    isCurrent: () => boolean): Promise<SshJumpHopHandoff[]> {
     if (plan.route.type !== 'ssh_jump') { return []; }
     if (!sshProxyRuntimeHasStrictJumpBindings(plan)) {
-      throw new Error('ProxyJump 每一跳都必须配置 SHA256 host-key 指纹 [E-SSH-JUMP-HOSTKEY]');
+      throw new Error(t('ssh.sshterminal.5112b1', undefined, 'ProxyJump 每一跳都必须配置 SHA256 主机密钥指纹（E-SSH-JUMP-HOSTKEY）'));
     }
     const handoffs: SshJumpHopHandoff[] = [];
     for (let index: number = 0; index < plan.route.hops.length; index++) {
       const hop: SshJumpHop = plan.route.hops[index];
-      const label: string = '第 ' + (index + 1).toString() + ' 跳 ' +
+      const label: string = t('ssh.sshterminal.f49534', undefined, '第 ') + (index + 1).toString() + t('ssh.sshterminal.78f85a', undefined, ' 跳 ') +
         formatUserAtHost(hop.username, hop.host, hop.port);
       if (hop.authMethod === 'kbd-interactive') {
         handoffs.push({ password: '', privateKeyPem: '', privateKeyPassphrase: '',
@@ -8168,15 +8623,18 @@ struct SshTerminal {
       if (hop.authMethod === 'password') {
         let password: string = plan.source === 'legacy' && index === 0 ? host.sshProxyPassword : '';
         if (password.length === 0) {
-          password = await this.promptSshSecret('SFTP ProxyJump 认证',
-            label + ' 的 SSH 密码', 'SSH 密码');
-          if (!this.isSftpPeerConnectRequestActive(pageGeneration, selectionEpoch, host.id)) {
-            throw new Error('SFTP 会话请求已过期');
+          password = savedSshJumpPassword(HostSyncService.getInstance().getAllHosts(), hop);
+        }
+        if (password.length === 0) {
+          password = await this.promptSshSecret(t('ssh.sshterminal.9bcecb', undefined, 'SFTP ProxyJump 认证'),
+            label + t('ssh.sshterminal.38c7cb', undefined, ' 的 SSH 密码'), t('ssh.sshterminal.0c953d', undefined, 'SSH 密码'));
+          if (!isCurrent()) {
+            throw new Error(t('ssh.sshterminal.97ddce', undefined, 'SFTP 会话请求已过期'));
           }
         }
         if (password.length === 0) {
-          throw new Error('已取消第 ' + (index + 1).toString() +
-            ' 跳认证 [E-SSH-JUMP-AUTH-CANCELLED]');
+          throw new Error(t('ssh.sshterminal.19af6c', undefined, '已取消第 ') + (index + 1).toString() +
+            t('ssh.sshterminal.15a283', undefined, ' 跳认证（E-SSH-JUMP-AUTH-CANCELLED）'));
         }
         handoffs.push({ password, privateKeyPem: '', privateKeyPassphrase: '',
           keyboardInteractiveResponses: [] });
@@ -8186,24 +8644,26 @@ struct SshTerminal {
         (plan.source === 'legacy' && index === 0 ? host.sshProxyKeyId : '');
       const key = KeyVaultService.getInstance().getSshKey(keyId);
       if (key === undefined || key.privateKey.length === 0) {
-        throw new Error('第 ' + (index + 1).toString() +
-          ' 跳私钥不存在或已从密钥保险库移除 [E-SSH-JUMP-KEY-MISSING]');
+        throw new Error(t('ssh.sshterminal.f49534', undefined, '第 ') + (index + 1).toString() +
+          t('ssh.sshterminal.c44da3', undefined, ' 跳私钥不存在或已从密钥保险库移除（E-SSH-JUMP-KEY-MISSING）'));
       }
       let passphrase: string = plan.source === 'legacy' && index === 0
         ? host.sshProxyKeyPassphrase : '';
-      let info: SshPrivateKeyInfo = this.loader.inspectSshPrivateKey(key.privateKey, passphrase);
+      let info: SshPrivateKeyInfo = await this.loader.inspectSshPrivateKeyAsync(key.privateKey, passphrase);
+      if (!isCurrent()) { throw new Error(t('ssh.sshterminal.97ddce', undefined, 'SFTP 会话请求已过期')); }
       if (info.ok && !info.encrypted) {
         passphrase = '';
       } else if (!info.ok || passphrase.length === 0) {
-        passphrase = await this.promptSshSecret('SFTP ProxyJump 私钥',
-          label + ' 的私钥密码', '私钥密码');
-        if (!this.isSftpPeerConnectRequestActive(pageGeneration, selectionEpoch, host.id)) {
-          throw new Error('SFTP 会话请求已过期');
+        passphrase = await this.promptSshSecret(t('ssh.sshterminal.5c2e56', undefined, 'SFTP ProxyJump 私钥'),
+          label + t('ssh.sshterminal.8f3960', undefined, ' 的私钥密码'), t('ssh.sshterminal.31ee35', undefined, '私钥密码'));
+        if (!isCurrent()) {
+          throw new Error(t('ssh.sshterminal.97ddce', undefined, 'SFTP 会话请求已过期'));
         }
-        info = this.loader.inspectSshPrivateKey(key.privateKey, passphrase);
+        info = await this.loader.inspectSshPrivateKeyAsync(key.privateKey, passphrase);
+        if (!isCurrent()) { throw new Error(t('ssh.sshterminal.97ddce', undefined, 'SFTP 会话请求已过期')); }
         if (!info.ok) {
-          throw new Error('第 ' + (index + 1).toString() +
-            ' 跳私钥密码错误或密钥不可用 [E-SSH-JUMP-PASSPHRASE]');
+          throw new Error(t('ssh.sshterminal.f49534', undefined, '第 ') + (index + 1).toString() +
+            t('ssh.sshterminal.3b56a3', undefined, ' 跳私钥密码错误或密钥不可用（E-SSH-JUMP-PASSPHRASE）'));
         }
       }
       handoffs.push({ password: '', privateKeyPem: key.privateKey,
@@ -8213,6 +8673,9 @@ struct SshTerminal {
   }
 
   private attachSftpSessionOwner(session: SshSftpEngineSession): SshSftpTrackedSession | null {
+    // Before the engine can resume a task on this session, so the native side
+    // resolves its file channel with the host's saved preference.
+    this.applySshFileChannelPreference(session.hostId, session.sessionId);
     const ownerToken: SshSftpTrackedSession | null = this.sftpTaskEngine.attachSession(session);
     if (ownerToken !== null) { this.sftpSessionOwners.set(ownerToken.hostId, ownerToken); }
     return ownerToken;
@@ -8305,12 +8768,12 @@ struct SshTerminal {
   private async buildSftpPeerSessionConfig(host: RemoteHost,
     requestPageGeneration: number = this.pageGeneration,
     selectionEpoch: number = this.sftpPeerSelectionEpoch): Promise<SessionConfig> {
-    if (!this.isPageGenerationActive(requestPageGeneration) ||
-      selectionEpoch !== this.sftpPeerSelectionEpoch) {
-      throw new Error('SFTP 会话请求已过期');
-    }
+    const scope = AccountSessionCoordinator.getInstance().currentScope();
+    const isCurrent = (): boolean => this.isSftpPeerConnectRequestActive(
+      requestPageGeneration, selectionEpoch, host.id) && this.sshAccountScopeCurrent(scope);
+    if (!isCurrent()) { throw new Error(t('ssh.sshterminal.97ddce', undefined, 'SFTP 会话请求已过期')); }
     if (!this.sshProxyProfilesReady) {
-      throw new Error('SSH 连接方式存储不可读 [E-SSH-PROXY-STORE]');
+      throw new Error(t('ssh.sshterminal.c8c2e7', undefined, '无法读取保存的 SSH 连接方式（E-SSH-PROXY-STORE）'));
     }
     const proxyPlan: SshProxyRuntimePlan = this.terminalSshProxyPlan(host);
     if (!proxyPlan.valid) {
@@ -8318,8 +8781,8 @@ struct SshTerminal {
     }
     const targetPins: SshHostKeyPins = sshHostKeyPinsForRoute(host, proxyPlan);
     if (!targetPins.trusted) {
-      throw new Error('SSH 主机指纹尚未绑定当前连接路径，请先从主机列表完成安全预检 ' +
-        '[E-SSH-SFTP-TRUST-BINDING]');
+      throw new Error(t('ssh.sshterminal.82a806', undefined, '这条 SSH 连接还没有确认主机指纹，请先从主机列表完成安全检查') +
+        '（E-SSH-SFTP-TRUST-BINDING）');
     }
     let keyData: string = host.sshKeyData;
     let keyEncryptedHint: boolean = false;
@@ -8333,31 +8796,27 @@ struct SshTerminal {
     const useKey: boolean = host.sshUseKey && keyData.length > 0;
     let keyPassphrase: string = host.sshKeyPassphrase;
     if (useKey) {
-      let keyInfo: SshPrivateKeyInfo = this.loader.inspectSshPrivateKey(keyData, keyPassphrase);
+      let keyInfo: SshPrivateKeyInfo = await this.loader.inspectSshPrivateKeyAsync(keyData, keyPassphrase);
+      if (!isCurrent()) { throw new Error(t('ssh.sshterminal.97ddce', undefined, 'SFTP 会话请求已过期')); }
       if (keyInfo.ok && !keyInfo.encrypted) {
         keyPassphrase = '';
       } else if (keyPassphrase.length === 0 || keyEncryptedHint || !keyInfo.ok) {
-        if (!this.isPageGenerationActive(requestPageGeneration) ||
-          selectionEpoch !== this.sftpPeerSelectionEpoch) {
-          throw new Error('SFTP 会话请求已过期');
-        }
         keyPassphrase = await this.promptPassphrase();
-        if (!this.isPageGenerationActive(requestPageGeneration) ||
-          selectionEpoch !== this.sftpPeerSelectionEpoch) {
-          throw new Error('SFTP 会话请求已过期');
-        }
-        keyInfo = this.loader.inspectSshPrivateKey(keyData, keyPassphrase);
-        if (!keyInfo.ok) { throw new Error('SSH 私钥密码错误或密钥不可用'); }
+        if (!isCurrent()) { throw new Error(t('ssh.sshterminal.97ddce', undefined, 'SFTP 会话请求已过期')); }
+        keyInfo = await this.loader.inspectSshPrivateKeyAsync(keyData, keyPassphrase);
+        if (!isCurrent()) { throw new Error(t('ssh.sshterminal.97ddce', undefined, 'SFTP 会话请求已过期')); }
+        if (!keyInfo.ok) { throw new Error(t('ssh.sshterminal.61303e', undefined, 'SSH 私钥密码错误或密钥不可用')); }
       }
     }
 
-    const proxyPassword: string = await this.sftpPeerProxyPassword(
-      host, proxyPlan, requestPageGeneration, selectionEpoch);
+    const proxyPassword: string = isRustDeskTunnelRouteType(proxyPlan.route.type) ?
+      this.tunnelDeviceSecrets(proxyPlan, host.id).password :
+      await this.sftpPeerProxyPassword(host, proxyPlan, requestPageGeneration, selectionEpoch);
+    if (!isCurrent()) { throw new Error(t('ssh.sshterminal.97ddce', undefined, 'SFTP 会话请求已过期')); }
+    const tunnelSecrets: RustDeskTunnelSecrets = this.tunnelDeviceSecrets(proxyPlan, host.id);
     const jumpHandoffs: SshJumpHopHandoff[] = await this.sftpPeerJumpHandoffs(
-      host, proxyPlan, requestPageGeneration, selectionEpoch);
-    if (!this.isSftpPeerConnectRequestActive(requestPageGeneration, selectionEpoch, host.id)) {
-      throw new Error('SFTP 会话请求已过期');
-    }
+      host, proxyPlan, isCurrent);
+    if (!isCurrent()) { throw new Error(t('ssh.sshterminal.97ddce', undefined, 'SFTP 会话请求已过期')); }
     return {
       protocol: 'ssh',
       host: host.host,
@@ -8369,13 +8828,16 @@ struct SshTerminal {
       customHostname: host.customHostname,
       gatewayHost: '',
       gatewayPort: 0,
-      sshRoute: proxyPlan.route,
+      sshRoute: isRustDeskTunnelRouteType(proxyPlan.route.type) ? rustDeskTunnelInteractiveRoute(proxyPlan.route) :
+        proxyPlan.route,
       sshJumpHopHandoffs: jumpHandoffs,
       sshProxyType: proxyPlan.route.type,
       sshProxyHost: proxyPlan.proxyHost,
       sshProxyPort: proxyPlan.proxyPort,
       sshProxyUsername: proxyPlan.proxyUsername,
       sshProxyPassword: proxyPassword,
+      sshRustDeskServerKey: tunnelSecrets.serverKey,
+      sshRustDeskToken: tunnelSecrets.token,
       sshProxyAuthMethod: proxyPlan.route.type === 'ssh_jump' && proxyPlan.route.hops.length > 0
         ? proxyPlan.route.hops[0].authMethod : undefined,
       sshProxyPrivateKeyPem: '',
@@ -8393,8 +8855,11 @@ struct SshTerminal {
       sshJumpHostKeyRawBase64: host.sshJumpHostKeyRawBase64,
       sshJumpHostKeyFingerprintSha256: host.sshJumpHostKeyFingerprintSha256,
       sshHostKeyPromptEnabled: true,
+      sshTargetHostKeyStrict: false,
       sshTrustHostId: host.id,
-      sshHostKeyRouteIdentity: targetPins.routeIdentity
+      sshHostKeyRouteIdentity: targetPins.routeIdentity,
+      sshLegacyAlgorithms: sshLegacyAlgorithmsFor(host),
+      sshCompression: sshCompressionFor(host)
     };
   }
 
@@ -8403,6 +8868,7 @@ struct SshTerminal {
     requestPageGeneration: number = this.pageGeneration,
     selectionEpoch: number = this.sftpPeerSelectionEpoch): Promise<SshSftpEngineSession | null> {
     const owner: string = hostId.trim();
+    const scope = AccountSessionCoordinator.getInstance().currentScope();
     this.logSftpRemoteDiagnostic('ensure session pageGeneration=' + requestPageGeneration.toString() +
       ' selectionEpoch=' + selectionEpoch.toString());
     if (!this.isPageGenerationActive(requestPageGeneration) ||
@@ -8426,7 +8892,7 @@ struct SshTerminal {
         this.logSftpRemoteDiagnostic('ensure waiting session=' +
           trackedSessionId.toString() + ' state=' + trackedState.toString(), true);
         if (selectionEpoch === this.sftpPeerSelectionEpoch && this.sftpPeerHostId === owner) {
-          this.sftpPeerStatus = 'SSH 会话正在恢复，请稍后重试';
+          this.sftpPeerStatus = t('ssh.sshterminal.3b3e3e', undefined, 'SSH 会话正在恢复，请稍后重试');
         }
         return null;
       }
@@ -8439,9 +8905,9 @@ struct SshTerminal {
     if (host.locked) {
       const lockResult = await withRemoteInputDialog(this.sessionInputOwner, () => showLockGate(host.label, 'biometric'));
       if (!this.isPageGenerationActive(requestPageGeneration) ||
-        selectionEpoch !== this.sftpPeerSelectionEpoch || !lockResult.ok) {
+        selectionEpoch !== this.sftpPeerSelectionEpoch || !this.sshAccountScopeCurrent(scope) || !lockResult.ok) {
         if (selectionEpoch === this.sftpPeerSelectionEpoch && this.sftpPeerHostId === owner) {
-          this.sftpPeerStatus = lockResult.ok ? 'SSH 主机验证已失效' : '验证未通过';
+          this.sftpPeerStatus = lockResult.ok ? t('ssh.sshterminal.8b4b90', undefined, 'SSH 主机验证已失效') : t('ssh.sshterminal.20e098', undefined, '验证未通过');
         }
         return null;
       }
@@ -8451,7 +8917,7 @@ struct SshTerminal {
       const pendingHostId: string = this.sftpPeerConnectHostId;
       const pendingId: number = await pending;
       if (!this.isPageGenerationActive(requestPageGeneration) ||
-        selectionEpoch !== this.sftpPeerSelectionEpoch) {
+        selectionEpoch !== this.sftpPeerSelectionEpoch || !this.sshAccountScopeCurrent(scope)) {
         this.logSftpRemoteDiagnostic('ensure rejected phase=wait-peer-connect-stale', true);
         return null;
       }
@@ -8472,7 +8938,7 @@ struct SshTerminal {
       let phase: string = 'start';
       try {
         if (selectionEpoch === this.sftpPeerSelectionEpoch && this.sftpPeerHostId === owner) {
-          this.sftpPeerStatus = '正在建立 ' + host.label + ' 的 SFTP 会话...';
+          this.sftpPeerStatus = t('ssh.sshterminal.b4fe2b', undefined, '正在建立 ') + host.label + t('ssh.sshterminal.4a3571', undefined, ' 的 SFTP 会话…');
         }
         phase = 'wait-pending-teardown';
         if (!(await this.loader.waitForPendingTeardown())) {
@@ -8480,7 +8946,7 @@ struct SshTerminal {
           return -1;
         }
         if (!this.isPageGenerationActive(requestPageGeneration) ||
-          selectionEpoch !== this.sftpPeerSelectionEpoch) {
+          selectionEpoch !== this.sftpPeerSelectionEpoch || !this.sshAccountScopeCurrent(scope)) {
           this.logSftpRemoteDiagnostic('ensure aborted phase=' + phase + ' reason=stale', true);
           return -1;
         }
@@ -8488,7 +8954,7 @@ struct SshTerminal {
         const config: SessionConfig = await this.buildSftpPeerSessionConfig(host,
           requestPageGeneration, selectionEpoch);
         if (!this.isPageGenerationActive(requestPageGeneration) ||
-          selectionEpoch !== this.sftpPeerSelectionEpoch) {
+          selectionEpoch !== this.sftpPeerSelectionEpoch || !this.sshAccountScopeCurrent(scope)) {
           this.logSftpRemoteDiagnostic('ensure aborted phase=' + phase + ' reason=stale', true);
           return -1;
         }
@@ -8497,7 +8963,7 @@ struct SshTerminal {
         phase = 'connect';
         const connectedSessionId: number = await this.loader.connectSshAsync(config, false);
         if (!this.isPageGenerationActive(requestPageGeneration) ||
-          selectionEpoch !== this.sftpPeerSelectionEpoch) {
+          selectionEpoch !== this.sftpPeerSelectionEpoch || !this.sshAccountScopeCurrent(scope)) {
           this.logSftpRemoteDiagnostic('ensure aborted phase=' + phase +
             ' session=' + connectedSessionId.toString() +
             ' reason=stale', true);
@@ -8520,7 +8986,7 @@ struct SshTerminal {
           return -1;
         }
         this.sshTabStore.open(owner, host.label,
-          formatUserAtHost(host.username, host.host, host.port));
+          this.sshHostLabelOf(host));
         this.sshTabStore.update(owner, 'connected', connectedSessionId, '', generation);
         if (this.sftpRightEndpoint === 'ssh' && this.sftpPeerHostId === owner) {
           this.sftpPeerSessionId = connectedSessionId;
@@ -8542,10 +9008,11 @@ struct SshTerminal {
       this.sftpPeerConnectPromise = null;
       this.sftpPeerConnectHostId = '';
     }
+    if (!this.sshAccountScopeCurrent(scope)) { return null; }
     if (connectedSessionId <= 0) {
       if (selectionEpoch === this.sftpPeerSelectionEpoch &&
         this.sftpRightEndpoint === 'ssh' && this.sftpPeerHostId === owner) {
-        this.sftpPeerStatus = 'SSH 主机未连接，认证未完成';
+        this.sftpPeerStatus = t('ssh.sshterminal.315d93', undefined, 'SSH 主机未连接，认证未完成');
       }
       return null;
     }
@@ -8569,7 +9036,7 @@ struct SshTerminal {
     const host: RemoteHost | undefined = this.srv.getHost(owner);
     if (owner.length === 0 || host === undefined || host.protocol !== 'ssh' ||
       this.terminalClosing || !this.showSftpPanel) {
-      this.sftpPeerStatus = 'SSH 主机不可用，请重新选择';
+      this.sftpPeerStatus = t('ssh.sshterminal.9f4cb3', undefined, 'SSH 主机不可用，请重新选择');
       this.sftpPeerBusy = false;
       return;
     }
@@ -8591,7 +9058,7 @@ struct SshTerminal {
     this.sftpPeerSessionId = -1;
     this.sftpPeerSessionGeneration = 0;
     this.sftpPeerBusy = true;
-    this.sftpPeerStatus = '正在准备 ' + host.label + ' 的 SFTP 会话...';
+    this.sftpPeerStatus = t('ssh.sshterminal.622f95', undefined, '正在准备 ') + host.label + t('ssh.sshterminal.4a3571', undefined, ' 的 SFTP 会话…');
     this.refreshRecoveredSftpTasks();
     // Commit the endpoint immediately so the right pane changes at once. The
     // session/list read is delayed by one ArkUI turn so the route swap cannot
@@ -8608,7 +9075,7 @@ struct SshTerminal {
     const selectionEpoch: number = ++this.sftpPeerSelectionEpoch;
     this.sftpPeerRequestToken++;
     this.sftpPeerBusy = false;
-    this.sftpPeerStatus = '正在切换到 ' + host.label + '...';
+    this.sftpPeerStatus = t('ssh.sshterminal.17eeeb', undefined, '正在切换到 ') + host.label + '…';
     this.sftpPendingPeerHostId = owner;
     this.sftpPendingPeerSelectionEpoch = selectionEpoch;
     if (this.sftpPeerHostPicker || this.sftpPeerHostPickerClosing) {
@@ -8644,7 +9111,7 @@ struct SshTerminal {
     this.sftpPeerSelectedMtime = -1;
     this.sftpPeerSessionId = -1;
     this.sftpPeerSessionGeneration = 0;
-    this.sftpPeerStatus = '本机传输箱';
+    this.sftpPeerStatus = t('ssh.sshterminal.6abf59', undefined, '本机传输箱');
     this.refreshRecoveredSftpTasks();
   }
 
@@ -8668,7 +9135,7 @@ struct SshTerminal {
     this.sftpPeerSelectedMtime = -1;
     this.sftpPeerSessionId = -1;
     this.sftpPeerSessionGeneration = 0;
-    this.sftpPeerStatus = '选择 SSH 主机后浏览远端目录';
+    this.sftpPeerStatus = t('ssh.sshterminal.b11a47', undefined, '选择 SSH 主机后浏览远端目录');
     this.refreshRecoveredSftpTasks();
   }
 
@@ -8693,7 +9160,7 @@ struct SshTerminal {
     this.sftpPendingPeerHostId = '';
     this.sftpPendingPeerSelectionEpoch = 0;
     this.sftpPeerBusy = false;
-    this.sftpPeerStatus = '请选择新的 SSH 主机';
+    this.sftpPeerStatus = t('ssh.sshterminal.b20301', undefined, '请选择新的 SSH 主机');
     this.openSftpPeerPicker();
   }
 
@@ -8733,14 +9200,14 @@ struct SshTerminal {
     const requestSelectionEpoch: number = this.sftpPeerSelectionEpoch;
     const requestToken: number = ++this.sftpPeerRequestToken;
     this.sftpPeerBusy = true;
-    this.sftpPeerStatus = '正在准备 SSH 会话...';
+    this.sftpPeerStatus = t('ssh.sshterminal.7a7d53', undefined, '正在准备 SSH 会话…');
     const session: SshSftpEngineSession | null = await this.ensureSftpHostSession(
       hostId, requestPageGeneration, requestSelectionEpoch);
     if (session === null) {
       if (this.isPageGenerationActive(requestPageGeneration) &&
         requestToken === this.sftpPeerRequestToken &&
         requestSelectionEpoch === this.sftpPeerSelectionEpoch && this.sftpPeerHostId === hostId) {
-        this.sftpPeerStatus = 'SSH 主机不可用或需要认证';
+        this.sftpPeerStatus = t('ssh.sshterminal.40495c', undefined, 'SSH 主机不可用或需要认证');
         this.sftpPeerBusy = false;
       }
       return;
@@ -8754,13 +9221,16 @@ struct SshTerminal {
     this.sftpPeerSessionGeneration = session.generation;
     const target: string = this.normalizeRemoteDir(path);
     this.sftpPeerBusy = true;
-    this.sftpPeerStatus = '正在读取远端目录...';
+    this.sftpPeerStatus = t('ssh.sshterminal.7ab736', undefined, '正在读取远端目录…');
     try {
+      const peerPreference: SshFileChannelPreference = this.applySshFileChannelPreference(hostId, session.sessionId);
       const result: SftpListAsyncResult = await this.loader.listRemoteDirAsync(
         session.sessionId, target, session.generation);
       if (!this.isSftpPeerRequestActive(requestPageGeneration, requestToken, hostId, session)) { return; }
-      if (result.errorCode < 0) {
-        this.sftpPeerStatus = '[SFTP-LIST] 读取失败 ret=' + result.errorCode.toString();
+      if (result.errorCode < 0 && result.truncated !== true) {
+        const channelError: string = sshFileTransferErrorText(result.errorCode, peerPreference);
+        this.sftpPeerStatus = channelError.length > 0 ? channelError :
+          t('ssh.sshterminal.a4e80c', undefined, '读取目录失败，请检查权限后重试（SFTP-LIST，') + result.errorCode.toString() + t('common.punct.close_paren', undefined, '）');
         return;
       }
       this.sftpPeerEntries = this.sortSftpEntries(result.entries.slice());
@@ -8772,10 +9242,12 @@ struct SshTerminal {
       this.sftpPeerSelectedIsDir = false;
       this.sftpPeerSelectedSize = 0;
       this.sftpPeerSelectedMtime = -1;
-      this.sftpPeerStatus = '已加载 ' + result.entries.length.toString() + ' 项';
+      this.sftpPeerStatus = result.truncated === true
+        ? t('ssh.sshterminal.directory_list_truncated', undefined, '目录中的项目很多，当前显示部分结果。')
+        : t('ssh.sshterminal.23fa82', undefined, '已加载 ') + result.entries.length.toString() + t('ssh.sshcommandpalette.12de8e', undefined, ' 项');
     } catch (_err) {
       if (this.isSftpPeerRequestActive(requestPageGeneration, requestToken, hostId, session)) {
-        this.sftpPeerStatus = '[SFTP-LIST] 读取目录失败';
+        this.sftpPeerStatus = t('ssh.sshterminal.f7d399', undefined, '读取目录失败，请重试（SFTP-LIST）');
       }
     } finally {
       if (this.isSftpPeerRequestActive(requestPageGeneration, requestToken, hostId, session)) {
@@ -8791,8 +9263,8 @@ struct SshTerminal {
     this.sftpPeerSelectedIsDir = entry.isDirectory;
     this.sftpPeerSelectedSize = entry.size;
     this.sftpPeerSelectedMtime = entry.mtime;
-    this.sftpPeerStatus = entry.isDirectory ? '已选择目录 ' + entry.name :
-      '已选择 ' + entry.name + ' (' + this.formatFileSize(entry.size) + ')';
+    this.sftpPeerStatus = entry.isDirectory ? t('ssh.sshterminal.6cd482', undefined, '已选择目录 ') + entry.name :
+      t('ssh.sshterminal.6b6312', undefined, '已选择 ') + entry.name + ' (' + this.formatFileSize(entry.size) + ')';
   }
 
   private sftpPeerOperationSession(): SshSftpEngineSession | null {
@@ -8811,12 +9283,12 @@ struct SshTerminal {
     if (this.sftpBusy || this.sftpPeerBusy || this.sftpPeerSelectedPath.length === 0) { return; }
     const trimmed: string = this.sftpPeerNameInput.trim();
     if (!this.isValidRemoteName(trimmed)) {
-      this.sftpPeerStatus = '[SFTP-RENAME] 新名称无效';
+      this.sftpPeerStatus = t('ssh.sshterminal.c0fb87', undefined, '新名称无效，请换一个名称（SFTP-RENAME）');
       return;
     }
     const session: SshSftpEngineSession | null = this.sftpPeerOperationSession();
     if (session === null) {
-      this.sftpPeerStatus = 'SSH 主机尚未完成认证';
+      this.sftpPeerStatus = t('ssh.sshterminal.c79def', undefined, 'SSH 主机尚未完成认证');
       return;
     }
     const pageGeneration: number = this.pageGeneration;
@@ -8825,11 +9297,11 @@ struct SshTerminal {
     const oldPath: string = this.sftpPeerSelectedPath;
     const newPath: string = this.joinRemotePath(this.parentRemotePath(oldPath), trimmed);
     if (this.comparableRemotePath(oldPath) === this.comparableRemotePath(newPath)) {
-      this.sftpPeerStatus = '新名称与原名称相同';
+      this.sftpPeerStatus = t('ssh.sshterminal.89e717', undefined, '新名称与原名称相同');
       return;
     }
     this.sftpPeerBusy = true;
-    this.sftpPeerStatus = '正在重命名...';
+    this.sftpPeerStatus = t('ssh.sshterminal.129dec', undefined, '正在重命名…');
     let errorCode: number = -1;
     try {
       const result = await this.loader.renameRemotePathAsync(
@@ -8845,10 +9317,10 @@ struct SshTerminal {
     }
     if (!this.isSftpPeerRequestActive(pageGeneration, requestToken, hostId, session)) { return; }
     if (errorCode < 0) {
-      this.sftpPeerStatus = '[SFTP-RENAME] 重命名失败 ret=' + errorCode.toString();
+      this.sftpPeerStatus = t('ssh.sshterminal.03b080', undefined, '重命名失败，请检查权限后重试（SFTP-RENAME，') + errorCode.toString() + t('common.punct.close_paren', undefined, '）');
       return;
     }
-    this.sftpPeerStatus = '已重命名为 ' + trimmed;
+    this.sftpPeerStatus = t('ssh.sshterminal.e20ce6', undefined, '已重命名为 ') + trimmed;
     void this.refreshSftpPeer(this.sftpPeerPath);
   }
 
@@ -8856,12 +9328,12 @@ struct SshTerminal {
     if (this.sftpBusy || this.sftpPeerBusy) { return; }
     const candidate: string = this.sftpPeerNameInput.trim();
     if (candidate.length > 0 && !this.isValidRemoteName(candidate)) {
-      this.sftpPeerStatus = '[SFTP-MKDIR] 目录名无效';
+      this.sftpPeerStatus = t('ssh.sshterminal.efd917', undefined, '文件夹名称无效，请换一个名称（SFTP-MKDIR）');
       return;
     }
     const session: SshSftpEngineSession | null = this.sftpPeerOperationSession();
     if (session === null) {
-      this.sftpPeerStatus = 'SSH 主机尚未完成认证';
+      this.sftpPeerStatus = t('ssh.sshterminal.c79def', undefined, 'SSH 主机尚未完成认证');
       return;
     }
     const dirName: string = candidate.length > 0 ? candidate : 'NewFolder-' + Date.now().toString();
@@ -8870,7 +9342,7 @@ struct SshTerminal {
     const requestToken: number = ++this.sftpPeerRequestToken;
     const hostId: string = this.sftpPeerHostId.trim();
     this.sftpPeerBusy = true;
-    this.sftpPeerStatus = '正在创建目录...';
+    this.sftpPeerStatus = t('ssh.sshterminal.dc6162', undefined, '正在创建目录…');
     let errorCode: number = -1;
     try {
       const result = await this.loader.makeRemoteDirAsync(
@@ -8886,11 +9358,11 @@ struct SshTerminal {
     }
     if (!this.isSftpPeerRequestActive(pageGeneration, requestToken, hostId, session)) { return; }
     if (errorCode < 0) {
-      this.sftpPeerStatus = '[SFTP-MKDIR] 创建失败 ret=' + errorCode.toString();
+      this.sftpPeerStatus = t('ssh.sshterminal.36d8bd', undefined, '创建文件夹失败，请检查权限后重试（SFTP-MKDIR，') + errorCode.toString() + t('common.punct.close_paren', undefined, '）');
       return;
     }
     this.sftpPeerNameInput = '';
-    this.sftpPeerStatus = '已创建目录 ' + dirName;
+    this.sftpPeerStatus = t('ssh.sshterminal.ac86ce', undefined, '已创建目录 ') + dirName;
     void this.refreshSftpPeer(this.sftpPeerPath);
   }
 
@@ -8900,21 +9372,20 @@ struct SshTerminal {
     const requestToken: number = this.sftpPeerRequestToken;
     const session: SshSftpEngineSession | null = this.sftpPeerOperationSession();
     if (session === null) {
-      this.sftpPeerStatus = 'SSH 主机尚未完成认证';
+      this.sftpPeerStatus = t('ssh.sshterminal.c79def', undefined, 'SSH 主机尚未完成认证');
       return;
     }
     const path: string = this.sftpPeerSelectedPath;
     const name: string = this.sftpPeerSelectedName;
     const isDirectory: boolean = this.sftpPeerSelectedIsDir;
-    withRemoteInputDialog(this.sessionInputOwner, () => promptAction.showDialog({
-      title: isDirectory ? '删除远端目录' : '删除远端文件',
-      message: '确定删除 ' + name + ' 吗？' + (isDirectory ? ' 目录必须为空。' : ''),
-      buttons: [
-        { text: '取消', color: this.pal().text2 },
-        { text: '删除', color: this.pal().danger }
-      ]
-    })).then((res): void => {
-      if (res.index !== 1 || !this.isSftpPeerRequestActive(
+    withRemoteInputDialog(this.sessionInputOwner, () => appConfirm({
+      title: isDirectory ? t('ssh.sshterminal.a072ef', undefined, '删除远端目录') : t('ssh.sshterminal.166177', undefined, '删除远端文件'),
+      message: t('ssh.sshterminal.b71806', undefined, '确定删除「') + name + t('ssh.sshterminal.a83b28', undefined, '」吗？删除后无法恢复。') + (isDirectory ? t('ssh.sshterminal.267cef', undefined, '目录必须为空。') : ''),
+      confirmLabel: t('ssh.sshkeycard.3755f5', undefined, '删除'),
+      destructive: true,
+      uiContext: this.getUIContext()
+    })).then((confirmed: boolean): void => {
+      if (!confirmed || !this.isSftpPeerRequestActive(
         pageGeneration, requestToken, this.sftpPeerHostId.trim(), session)) { return; }
       void this.deleteSftpPeerPath(path, isDirectory, pageGeneration, session);
     }).catch((_err: BusinessError): void => {
@@ -8933,7 +9404,7 @@ struct SshTerminal {
         this.sftpPeerHostId.trim() !== hostId) { return; }
     }
     this.sftpPeerBusy = true;
-    this.sftpPeerStatus = '正在删除...';
+    this.sftpPeerStatus = t('ssh.sshterminal.ac8071', undefined, '正在删除…');
     let errorCode: number = -1;
     try {
       const result = isDirectory
@@ -8950,10 +9421,10 @@ struct SshTerminal {
     }
     if (!this.isSftpPeerRequestActive(pageGeneration, requestToken, hostId, session)) { return; }
     if (errorCode < 0) {
-      this.sftpPeerStatus = '[SFTP-DELETE] 删除失败 ret=' + errorCode.toString();
+      this.sftpPeerStatus = t('ssh.sshterminal.46e2ae', undefined, '删除失败，请检查权限后重试（SFTP-DELETE，') + errorCode.toString() + t('common.punct.close_paren', undefined, '）');
       return;
     }
-    this.sftpPeerStatus = '已删除 ' + this.sftpPeerSelectedName;
+    this.sftpPeerStatus = t('ssh.sshterminal.782de2', undefined, '已删除 ') + this.sftpPeerSelectedName;
     void this.refreshSftpPeer(this.parentRemotePath(path));
   }
 
@@ -9043,7 +9514,7 @@ struct SshTerminal {
     } catch (_err) {
       if (this.isPageGenerationActive(requestPageGeneration)) {
         this.sftpLocalEntries = [];
-        this.sftpStatus = '[SFTP-LOCAL] 本机目录不可读，请重新授权';
+        this.sftpStatus = t('ssh.sshterminal.c929d5', undefined, '无法读取本机目录，请重新授权（SFTP-LOCAL）');
       }
     }
   }
@@ -9053,11 +9524,11 @@ struct SshTerminal {
     this.sftpLocalSelectedName = entry.name;
     this.sftpLocalSelectedIsDir = entry.isDirectory;
     this.sftpLocalSelectedSize = entry.size;
-    this.sftpStatus = entry.isDirectory ? '已选择本机目录 ' + entry.name :
-      '已选择本机文件 ' + entry.name + ' (' + this.formatFileSize(entry.size) + ')';
+    this.sftpStatus = entry.isDirectory ? t('ssh.sshterminal.ef13ff', undefined, '已选择本机目录 ') + entry.name :
+      t('ssh.sshterminal.a72151', undefined, '已选择本机文件 ') + entry.name + ' (' + this.formatFileSize(entry.size) + ')';
   }
 
-  private onSshContinuationConnectionChange(): void {
+  private onSshConnectionChange(): void {
     this.syncSshSystemKeyCapture();
   }
 
@@ -9080,7 +9551,7 @@ struct SshTerminal {
       return;
     }
     if (providerRoot.length === 0) {
-      this.sftpStatus = '[SFTP-DROP] 请先授权本机文件目录';
+      this.sftpStatus = t('ssh.sshterminal.8cadd6', undefined, '请先授权本机文件目录（SFTP-DROP）');
       event.setResult(DragResult.DRAG_FAILED);
       return;
     }
@@ -9094,7 +9565,7 @@ struct SshTerminal {
       requestSessionId, requestSessionGeneration)) {
       if (this.isSftpRequestActive(requestPageGeneration, requestSessionId,
         requestSessionGeneration)) {
-        this.sftpStatus = '[SFTP-DROP] 暂存目录校验失败';
+        this.sftpStatus = t('ssh.sshterminal.a85ca6', undefined, '暂存目录校验失败，请重试（SFTP-DROP）');
       }
       event.setResult(DragResult.DRAG_FAILED);
       return;
@@ -9103,7 +9574,7 @@ struct SshTerminal {
     if (!created) {
       if (this.isSftpRequestActive(requestPageGeneration, requestSessionId,
         requestSessionGeneration)) {
-        this.sftpStatus = '[SFTP-DROP] 无法创建受控暂存目录';
+        this.sftpStatus = t('ssh.sshterminal.7e45fb', undefined, '无法创建暂存目录，请重试（SFTP-DROP）');
       }
       event.setResult(DragResult.DRAG_FAILED);
       return;
@@ -9116,7 +9587,7 @@ struct SshTerminal {
     }
     let queuedBatchId: string = '';
     this.sftpBusy = true;
-    this.sftpStatus = '正在安全读取拖入文件...';
+    this.sftpStatus = t('ssh.sshterminal.96b276', undefined, '正在读取拖入的文件…');
     try {
       const data: unifiedDataChannel.UnifiedData = event.getData();
       if (!this.isSftpRequestActive(requestPageGeneration, requestSessionId,
@@ -9135,14 +9606,14 @@ struct SshTerminal {
       }
       if (!staged.accepted) {
         await this.sftpLocalProvider.remove(stagingRoot, true);
-        this.sftpStatus = '[SFTP-DROP] 拒绝拖入: ' + staged.reason;
+        this.sftpStatus = t('ssh.sshterminal.04eb4f', undefined, '无法接收拖入的文件（SFTP-DROP，') + staged.reason + t('common.punct.close_paren', undefined, '）');
         event.setResult(DragResult.DRAG_FAILED);
         return;
       }
       const plan = planSshSftpBatch(staged.stagedFiles, SFTP_BATCH_LIMITS);
       if (!plan.accepted) {
         await this.sftpLocalProvider.remove(stagingRoot, true);
-        this.sftpStatus = '[SFTP-DROP] 批量计划拒绝: ' + plan.reason;
+        this.sftpStatus = t('ssh.sshterminal.998f60', undefined, '无法批量上传拖入的文件（SFTP-DROP，') + plan.reason + t('common.punct.close_paren', undefined, '）');
         event.setResult(DragResult.DRAG_FAILED);
         return;
       }
@@ -9156,7 +9627,7 @@ struct SshTerminal {
         this.hostId, 'upload', this.sftpPath, plan);
       if (!result.accepted) {
         await this.sftpLocalProvider.remove(stagingRoot, true);
-        this.sftpStatus = '[SFTP-DROP] 创建任务失败: ' + result.reason;
+        this.sftpStatus = t('ssh.sshterminal.a4d30d', undefined, '创建上传任务失败（SFTP-DROP，') + result.reason + t('common.punct.close_paren', undefined, '）');
         event.setResult(DragResult.DRAG_FAILED);
         return;
       }
@@ -9164,15 +9635,15 @@ struct SshTerminal {
       this.sftpBatchLocalRoots.set(result.batchId, stagingRoot);
       this.sftpBatchRemoteRoots.set(result.batchId, this.sftpPath);
       this.sftpDropBatches.add(result.batchId);
-      this.sftpStatus = '已安全暂存 ' + staged.stagedFiles.length.toString() +
-        ' 个文件并加入上传队列';
+      this.sftpStatus = t('ssh.sshterminal.e9d41a', undefined, '已暂存 ') + staged.stagedFiles.length.toString() +
+        t('ssh.sshterminal.e12a45', undefined, ' 个文件并加入上传队列');
       this.refreshRecoveredSftpTasks();
       event.setResult(DragResult.DRAG_SUCCESSFUL);
     } catch (_err) {
       await this.sftpLocalProvider.remove(stagingRoot, true);
       if (this.isSftpRequestActive(requestPageGeneration, requestSessionId,
         requestSessionGeneration)) {
-        this.sftpStatus = '[SFTP-DROP] UDMF 文件读取失败';
+        this.sftpStatus = t('ssh.sshterminal.0aab71', undefined, '无法读取拖入的文件（SFTP-DROP）');
       }
       event.setResult(DragResult.DRAG_FAILED);
     } finally {
@@ -9198,7 +9669,7 @@ struct SshTerminal {
     const remoteRoot: string = this.sftpPath;
     let queuedBatchId: string = '';
     this.sftpBusy = true;
-    this.sftpStatus = '正在扫描本机目录 ' + rootName + '...';
+    this.sftpStatus = t('ssh.sshterminal.d81a2e', undefined, '正在扫描本机目录 ') + rootName + '…';
     try {
       const scanned: SshSftpTreeItem[] = await this.sftpLocalProvider.walk(sourceRoot);
       if (!this.isSftpRequestActive(requestPageGeneration, requestSessionId,
@@ -9232,13 +9703,13 @@ struct SshTerminal {
       }
       const plan = planSshSftpBatch(items);
       if (!plan.accepted) {
-        this.sftpStatus = '[SFTP-BATCH] 批量计划拒绝: ' + plan.reason;
+        this.sftpStatus = t('ssh.sshterminal.22416d', undefined, '无法批量上传（SFTP-BATCH，') + plan.reason + t('common.punct.close_paren', undefined, '）');
         return;
       }
       const result: SshSftpBatchTaskEnqueueResult = this.sftpTaskStore.enqueueBatch(
         this.hostId, 'upload', remoteRoot, plan);
       if (!result.accepted) {
-        this.sftpStatus = '[SFTP-BATCH] 创建任务失败: ' + result.reason;
+        this.sftpStatus = t('ssh.sshterminal.2692c0', undefined, '创建上传任务失败（SFTP-BATCH，') + result.reason + t('common.punct.close_paren', undefined, '）');
         return;
       }
       this.sftpBatchLocalRoots.set(result.batchId, sourceRoot);
@@ -9248,12 +9719,12 @@ struct SshTerminal {
       const directoryCount: number = result.records.filter(
         (record: SshSftpTaskRecord): boolean => record.isDirectory).length;
       const fileCount: number = result.records.length - directoryCount;
-      this.sftpStatus = '已加入批量上传 ' + fileCount.toString() + ' 个文件、' +
-        directoryCount.toString() + ' 个目录，总计 ' + this.formatFileSize(plan.totalBytes) + '，等待执行';
+      this.sftpStatus = t('ssh.sshterminal.ea932e', undefined, '已加入批量上传 ') + fileCount.toString() + t('ssh.sshterminal.d36148', undefined, ' 个文件、') +
+        directoryCount.toString() + t('ssh.sshterminal.e9ce2b', undefined, ' 个目录，总计 ') + this.formatFileSize(plan.totalBytes) + t('ssh.sshterminal.3b8c9f', undefined, '，等待执行');
     } catch (_err) {
       if (this.isSftpRequestActive(requestPageGeneration, requestSessionId,
         requestSessionGeneration)) {
-        this.sftpStatus = '[SFTP-BATCH] 本机目录扫描失败';
+        this.sftpStatus = t('ssh.sshterminal.1259fb', undefined, '扫描本机目录失败（SFTP-BATCH）');
       }
     } finally {
       if (this.isSftpRequestActive(requestPageGeneration, requestSessionId,
@@ -9432,7 +9903,7 @@ struct SshTerminal {
     let policy: SshSftpConflictPolicy = action === 'skip' ? 'skip' :
       action === 'keepBoth' ? 'keepBoth' : 'overwrite';
     if (resolution.requiresDecision) {
-      const decision: SftpConflictDecision = await this.askSftpConflictAction(fileName, '本机');
+      const decision: SftpConflictDecision = await this.askSftpConflictAction(fileName, t('ssh.sshterminal.8b4c1c', undefined, '本机'));
       if (!this.isSftpRequestActive(requestPageGeneration, requestSessionId,
         requestSessionGeneration)) {
         return { action: 'failed', policy: 'ask', targetPath: target };
@@ -9498,7 +9969,7 @@ struct SshTerminal {
     if (this.sftpBusy || this.sessionId <= 0 || !this.sftpSelectedIsDir ||
       this.sftpSelectedPath.length === 0 || !this.sftpLocalSelectedIsDir ||
       this.sftpLocalSelectedUri.length === 0) {
-      this.sftpStatus = '请先在本机文件区选择下载目标目录';
+      this.sftpStatus = t('ssh.sshterminal.b11d90', undefined, '请先在本机文件区选择下载目标目录');
       return;
     }
     const requestPageGeneration: number = this.pageGeneration;
@@ -9509,7 +9980,7 @@ struct SshTerminal {
     const localParent: string = this.sftpLocalSelectedUri;
     let queuedBatchId: string = '';
     this.sftpBusy = true;
-    this.sftpStatus = '正在扫描远端目录 ' + remoteName + '...';
+    this.sftpStatus = t('ssh.sshterminal.7a3e7a', undefined, '正在扫描远端目录 ') + remoteName + '…';
     try {
       const scanned: SshSftpTreeItem[] | null = await this.scanRemoteSftpBatch(
         remotePath, remoteName, requestPageGeneration, requestSessionId,
@@ -9517,12 +9988,12 @@ struct SshTerminal {
       if (!this.isSftpRequestActive(requestPageGeneration, requestSessionId,
         requestSessionGeneration)) { return; }
       if (scanned === null) {
-        this.sftpStatus = '[SFTP-BATCH] 远端目录扫描失败或超出批次限制';
+        this.sftpStatus = t('ssh.sshterminal.09d6a8', undefined, '扫描远端目录失败，或内容超出批量传输上限（SFTP-BATCH）');
         return;
       }
       const plan = planSshSftpBatch(scanned, SFTP_BATCH_LIMITS);
       if (!plan.accepted) {
-        this.sftpStatus = '[SFTP-BATCH] 批量下载计划拒绝: ' + plan.reason;
+        this.sftpStatus = t('ssh.sshterminal.f7db8b', undefined, '无法批量下载（SFTP-BATCH，') + plan.reason + t('common.punct.close_paren', undefined, '）');
         return;
       }
       const localRoot: string | null = await this.prepareLocalSftpDownloadRoot(
@@ -9531,14 +10002,14 @@ struct SshTerminal {
       if (!this.isSftpRequestActive(requestPageGeneration, requestSessionId,
         requestSessionGeneration)) { return; }
       if (localRoot === null) {
-        this.sftpStatus = '[SFTP-BATCH] 无法创建本机下载目录 ' + remoteName;
+        this.sftpStatus = t('ssh.sshterminal.9a939d', undefined, '无法创建本机下载目录（SFTP-BATCH）：') + remoteName;
         return;
       }
       const remoteRoot: string = this.parentRemotePath(remotePath);
       const result: SshSftpBatchTaskEnqueueResult = this.sftpTaskStore.enqueueBatch(
         this.hostId, 'download', remoteRoot, plan);
       if (!result.accepted) {
-        this.sftpStatus = '[SFTP-BATCH] 创建下载任务失败: ' + result.reason;
+        this.sftpStatus = t('ssh.sshterminal.008116', undefined, '创建下载任务失败（SFTP-BATCH，') + result.reason + t('common.punct.close_paren', undefined, '）');
         return;
       }
       this.sftpBatchLocalRoots.set(result.batchId, localRoot);
@@ -9548,12 +10019,12 @@ struct SshTerminal {
       const directoryCount: number = result.records.filter(
         (record: SshSftpTaskRecord): boolean => record.isDirectory).length;
       const fileCount: number = result.records.length - directoryCount;
-      this.sftpStatus = '已加入批量下载 ' + fileCount.toString() + ' 个文件、' +
-        directoryCount.toString() + ' 个目录，总计 ' + this.formatFileSize(plan.totalBytes) + '，等待执行';
+      this.sftpStatus = t('ssh.sshterminal.8829ea', undefined, '已加入批量下载 ') + fileCount.toString() + t('ssh.sshterminal.d36148', undefined, ' 个文件、') +
+        directoryCount.toString() + t('ssh.sshterminal.e9ce2b', undefined, ' 个目录，总计 ') + this.formatFileSize(plan.totalBytes) + t('ssh.sshterminal.3b8c9f', undefined, '，等待执行');
     } catch (_err) {
       if (this.isSftpRequestActive(requestPageGeneration, requestSessionId,
         requestSessionGeneration)) {
-        this.sftpStatus = '[SFTP-BATCH] 远端目录扫描失败';
+        this.sftpStatus = t('ssh.sshterminal.921278', undefined, '扫描远端目录失败（SFTP-BATCH）');
       }
     } finally {
       if (this.isSftpRequestActive(requestPageGeneration, requestSessionId,
@@ -9582,17 +10053,17 @@ struct SshTerminal {
       return;
     }
     if (!this.sftpRightEndpointChosen) {
-      this.sftpStatus = '请先选择右侧本机文件或 SSH 主机';
+      this.sftpStatus = t('ssh.sshterminal.cd49b5', undefined, '请先选择右侧本机文件或 SSH 主机');
       this.logSftpRemoteDiagnostic('enqueue rejected phase=preflight reason=endpoint-not-chosen', true);
       return;
     }
     if (endpoint !== 'ssh' || peerHostId.length === 0) {
-      this.sftpStatus = '请先选择右侧 SSH 主机';
+      this.sftpStatus = t('ssh.sshterminal.226c05', undefined, '请先选择右侧 SSH 主机');
       this.logSftpRemoteDiagnostic('enqueue rejected phase=preflight reason=peer-endpoint-missing', true);
       return;
     }
     if (this.sftpBusy || this.sftpPeerBusy || this.sftpBatchRunning) {
-      this.sftpStatus = '已有 SFTP 操作进行中，请等待当前操作结束';
+      this.sftpStatus = t('ssh.sshterminal.539ac7', undefined, '已有 SFTP 操作进行中，请等待当前操作结束');
       this.logSftpRemoteDiagnostic('enqueue rejected phase=preflight reason=busy detail=' +
         this.sftpBusyDiagnostic() + ' peerBusy=' + this.sftpPeerBusy.toString(), true);
       return;
@@ -9615,7 +10086,7 @@ struct SshTerminal {
       ' requestToken=' + requestToken.toString());
     if (sourceHostId.length === 0 || targetHostId.length === 0 || sourcePath.length === 0 ||
       sourceName.length === 0 || targetRoot.trim().length === 0) {
-      this.sftpStatus = '请选择源文件或目录';
+      this.sftpStatus = t('ssh.sshterminal.f45e4d', undefined, '请选择源文件或目录');
       this.logSftpRemoteDiagnostic('enqueue rejected phase=selection-validation reason=incomplete', true);
       return;
     }
@@ -9626,13 +10097,13 @@ struct SshTerminal {
       const sameFinalPath: boolean = this.comparableRemotePath(sourcePath) ===
         this.comparableRemotePath(targetPath);
       if (sameDirectory || sameFinalPath) {
-        this.sftpStatus = '源和目标是同一 SSH 路径，已阻止传输';
+        this.sftpStatus = t('ssh.sshterminal.0e7903', undefined, '源和目标是同一 SSH 路径，已阻止传输');
         this.logSftpRemoteDiagnostic('enqueue rejected phase=selection-validation reason=same-endpoint-path', true);
         return;
       }
     }
     this.sftpBusy = true;
-    this.sftpStatus = forward ? '正在准备传输到目标 SSH...' : '正在准备传输到当前 SSH...';
+    this.sftpStatus = forward ? t('ssh.sshterminal.14b76b', undefined, '正在准备传输到目标 SSH…') : t('ssh.sshterminal.b653f2', undefined, '正在准备传输到当前 SSH…');
     let phase: string = 'source-session';
     try {
       if (!this.isSftpRemoteRequestActive(requestPageGeneration, requestSelectionEpoch, requestToken)) {
@@ -9655,7 +10126,7 @@ struct SshTerminal {
       if (!this.isSftpRemoteRequestActive(requestPageGeneration, requestSelectionEpoch, requestToken) ||
         sourceSession === null ||
         targetSession === null) {
-        this.sftpStatus = '双 SSH 会话不可用，请完成认证后重试';
+        this.sftpStatus = t('ssh.sshterminal.4bf312', undefined, '两台主机的会话不可用，请完成认证后重试');
         this.logSftpRemoteDiagnostic('session preparation failed phase=' + phase +
           ' pageActive=' + this.isPageGenerationActive(requestPageGeneration).toString() +
           ' selectionEpoch=' + this.sftpPeerSelectionEpoch.toString(), true);
@@ -9670,7 +10141,7 @@ struct SshTerminal {
             sourceSession.sessionId, sourceSession.generation)
           : await this.scanSftpRemoteTree(sourcePath, sourceName, sourceSession, requestPageGeneration);
         if (scanned === null) {
-          this.sftpStatus = '源 SSH 目录扫描失败，批次未创建';
+          this.sftpStatus = t('ssh.sshterminal.0bce3a', undefined, '扫描源主机的目录失败，没有创建传输任务');
           this.logSftpRemoteDiagnostic('source directory scan failed phase=' + phase, true);
           return;
         }
@@ -9679,7 +10150,7 @@ struct SshTerminal {
       } else {
         if (!Number.isFinite(sourceSize) || sourceSize < 0 ||
           !Number.isFinite(sourceMtime) || sourceMtime < 0) {
-          this.sftpStatus = '源文件身份不可验证，批次未创建';
+          this.sftpStatus = t('ssh.sshterminal.611941', undefined, '无法确认源文件，没有创建传输任务');
           this.logSftpRemoteDiagnostic('enqueue rejected phase=source-identity-validation', true);
           return;
         }
@@ -9706,7 +10177,7 @@ struct SshTerminal {
         ' items=' + plan.items.length.toString() + ' bytes=' + plan.totalBytes.toString() +
         ' reason=' + plan.reason);
       if (!plan.accepted) {
-        this.sftpStatus = '[SFTP-REMOTE] 批量计划拒绝: ' + plan.reason;
+        this.sftpStatus = t('ssh.sshterminal.4b6dda', undefined, '无法在两台主机间批量传输（SFTP-REMOTE，') + plan.reason + t('common.punct.close_paren', undefined, '）');
         this.logSftpRemoteDiagnostic('enqueue rejected phase=plan reason=' + plan.reason, true);
         return;
       }
@@ -9722,7 +10193,7 @@ struct SshTerminal {
         ' batch=' + result.batchId + ' records=' + result.records.length.toString() +
         ' reason=' + result.reason);
       if (!result.accepted) {
-        this.sftpStatus = '[SFTP-REMOTE] 创建任务失败: ' + result.reason;
+        this.sftpStatus = t('ssh.sshterminal.501626', undefined, '创建两台主机间的传输任务失败（SFTP-REMOTE，') + result.reason + t('common.punct.close_paren', undefined, '）');
         this.logSftpRemoteDiagnostic('enqueue rejected phase=store reason=' + result.reason, true);
         return;
       }
@@ -9730,14 +10201,14 @@ struct SshTerminal {
       const directoryCount: number = result.records.filter(
         (record: SshSftpTaskRecord): boolean => record.isDirectory).length;
       const fileCount: number = result.records.length - directoryCount;
-      this.sftpStatus = (forward ? '已加入传输到 ' : '已加入传输到当前 SSH ') +
-        this.sftpPeerHostLabel() + '：' + fileCount.toString() + ' 个文件、' +
-        directoryCount.toString() + ' 个目录，总计 ' + this.formatFileSize(plan.totalBytes);
+      this.sftpStatus = (forward ? t('ssh.sshterminal.7feb39', undefined, '已加入传输到 ') : t('ssh.sshterminal.64f4cc', undefined, '已加入传输到当前 SSH ')) +
+        this.sftpPeerHostLabel() + t('common.punct.colon_sep', undefined, '：', this.i18nRevision) + fileCount.toString() + t('ssh.sshterminal.d36148', undefined, ' 个文件、') +
+        directoryCount.toString() + t('ssh.sshterminal.e9ce2b', undefined, ' 个目录，总计 ') + this.formatFileSize(plan.totalBytes);
       phase = 'engine-start';
       this.startSftpRemoteEngineBatch(result.batchId, targetHostId);
     } catch (_err) {
       if (this.isPageGenerationActive(requestPageGeneration)) {
-        this.sftpStatus = '[SFTP-REMOTE] 双 SSH 批次准备失败';
+        this.sftpStatus = t('ssh.sshterminal.bde09f', undefined, '准备两台主机间的传输失败（SFTP-REMOTE）');
       }
       this.logSftpRemoteDiagnostic('enqueue exception phase=' + phase, true);
     } finally {
@@ -9811,7 +10282,7 @@ struct SshTerminal {
     const sourceRoot: string | undefined = this.sftpBatchLocalRoots.get(batchId);
     const remoteRoot: string | undefined = this.sftpBatchRemoteRoots.get(batchId);
     if (sourceRoot === undefined || remoteRoot === undefined) {
-      this.sftpStatus = '[SFTP-BATCH] 批次需要重新授权本机目录';
+      this.sftpStatus = t('ssh.sshterminal.145d52', undefined, '需要重新授权本机目录，才能继续批量传输（SFTP-BATCH）');
       return;
     }
     const tasks: SshSftpTaskRecord[] = this.sftpTaskStore.listBatch(this.hostId, batchId)
@@ -9839,7 +10310,7 @@ struct SshTerminal {
         if (!this.isSftpRequestActive(requestPageGeneration, requestSessionId,
           requestSessionGeneration)) { return; }
         if (sourceUri === null) {
-          this.sftpStatus = '[SFTP-BATCH] 找不到本机项目 ' + task.fileName + '，已停在当前任务';
+          this.sftpStatus = t('ssh.sshterminal.5d4f92', undefined, '找不到本机项目「') + task.fileName + t('ssh.sshterminal.eb3a7b', undefined, '」，已停在当前任务（SFTP-BATCH）');
           return;
         }
         if (task.isDirectory) {
@@ -9847,19 +10318,19 @@ struct SshTerminal {
           if (!this.isSftpRequestActive(requestPageGeneration, requestSessionId,
             requestSessionGeneration)) { return; }
           if (sourceEntry === null || !sourceEntry.isDirectory) {
-            this.sftpStatus = '[SFTP-BATCH] 本机目录不可读 ' + task.fileName + '，已停在当前任务';
+            this.sftpStatus = t('ssh.sshterminal.5d10ca', undefined, '无法读取本机目录「') + task.fileName + t('ssh.sshterminal.eb3a7b', undefined, '」，已停在当前任务（SFTP-BATCH）');
             return;
           }
           if (!await this.ensureRemoteSftpDirectory(task.remotePath, requestPageGeneration,
             requestSessionId, requestSessionGeneration)) {
             if (!this.isSftpRequestActive(requestPageGeneration, requestSessionId,
               requestSessionGeneration)) { return; }
-            this.sftpStatus = '[SFTP-BATCH] 无法创建远端目录 ' + task.fileName + '，已停在当前任务';
+            this.sftpStatus = t('ssh.sshterminal.74d2a2', undefined, '无法创建远端目录「') + task.fileName + t('ssh.sshterminal.eb3a7b', undefined, '」，已停在当前任务（SFTP-BATCH）');
             return;
           }
           const completed = this.sftpTaskStore.command(task.taskId, { kind: 'complete' });
           if (!completed.accepted) {
-            this.sftpStatus = '[SFTP-BATCH] 目录任务无法落盘完成状态 ' + task.fileName;
+            this.sftpStatus = t('ssh.sshterminal.e8c826', undefined, '无法保存目录任务的完成状态（SFTP-BATCH）：') + task.fileName;
             return;
           }
           completedDirectories++;
@@ -9869,7 +10340,7 @@ struct SshTerminal {
           requestPageGeneration, requestSessionId, requestSessionGeneration)) {
           if (!this.isSftpRequestActive(requestPageGeneration, requestSessionId,
             requestSessionGeneration)) { return; }
-          this.sftpStatus = '[SFTP-BATCH] 无法创建远端目录，已停在 ' + task.fileName;
+          this.sftpStatus = t('ssh.sshterminal.b4231f', undefined, '无法创建远端目录，已停止（SFTP-BATCH）：') + task.fileName;
           return;
         }
         const offset: number = task.verifiedOffset >= 0 ? task.verifiedOffset : 0;
@@ -9895,8 +10366,8 @@ struct SshTerminal {
         requestSessionGeneration)) { return; }
       this.sftpBatchConflictPolicies.delete(batchId);
       this.clearSftpBatchRuntime(batchId);
-      this.sftpStatus = '批量上传完成，共 ' + completedFiles.toString() + ' 个文件、' +
-        completedDirectories.toString() + ' 个目录';
+      this.sftpStatus = t('ssh.sshterminal.db8bc6', undefined, '批量上传完成，共 ') + completedFiles.toString() + t('ssh.sshterminal.d36148', undefined, ' 个文件、') +
+        completedDirectories.toString() + t('ssh.sshterminal.c4577e', undefined, ' 个目录');
       this.refreshSftp(this.sftpPath);
     } finally {
       if (runToken !== this.sftpBatchRunToken) { return; }
@@ -9918,7 +10389,7 @@ struct SshTerminal {
     }
     const localRoot: string | undefined = this.sftpBatchLocalRoots.get(batchId);
     if (localRoot === undefined || !this.sftpBatchRemoteRoots.has(batchId)) {
-      this.sftpStatus = '[SFTP-BATCH] 批次需要重新选择本机下载目录';
+      this.sftpStatus = t('ssh.sshterminal.60410d', undefined, '需要重新选择本机下载目录，才能继续批量传输（SFTP-BATCH）');
       return;
     }
     const tasks: SshSftpTaskRecord[] = this.sftpTaskStore.listBatch(this.hostId, batchId)
@@ -9949,12 +10420,12 @@ struct SshTerminal {
           if (!this.isSftpRequestActive(requestPageGeneration, requestSessionId,
             requestSessionGeneration)) { return; }
           if (localDirectory === null) {
-            this.sftpStatus = '[SFTP-BATCH] 无法创建本机目录 ' + task.fileName + '，已停在当前任务';
+            this.sftpStatus = t('ssh.sshterminal.80a4ca', undefined, '无法创建本机目录「') + task.fileName + t('ssh.sshterminal.eb3a7b', undefined, '」，已停在当前任务（SFTP-BATCH）');
             return;
           }
           const completed = this.sftpTaskStore.command(task.taskId, { kind: 'complete' });
           if (!completed.accepted) {
-            this.sftpStatus = '[SFTP-BATCH] 目录任务无法落盘完成状态 ' + task.fileName;
+            this.sftpStatus = t('ssh.sshterminal.e8c826', undefined, '无法保存目录任务的完成状态（SFTP-BATCH）：') + task.fileName;
             return;
           }
           completedDirectories++;
@@ -9972,7 +10443,7 @@ struct SshTerminal {
         if (!this.isSftpRequestActive(requestPageGeneration, requestSessionId,
           requestSessionGeneration)) { return; }
         if (localParent === null || finalUri === null) {
-          this.sftpStatus = '[SFTP-BATCH] 本机路径无效 ' + task.fileName + '，已停在当前任务';
+          this.sftpStatus = t('ssh.sshterminal.96be74', undefined, '本机路径无效「') + task.fileName + t('ssh.sshterminal.eb3a7b', undefined, '」，已停在当前任务（SFTP-BATCH）');
           return;
         }
         let targetUri: string = finalUri;
@@ -9983,12 +10454,12 @@ struct SshTerminal {
           if (!this.isSftpRequestActive(requestPageGeneration, requestSessionId,
             requestSessionGeneration)) { return; }
           if (conflict.action === 'failed') {
-            this.sftpStatus = '[SFTP-BATCH] 本机目标冲突未处理 ' + task.fileName;
+            this.sftpStatus = t('ssh.sshterminal.79215e', undefined, '本机同名文件的冲突还没有处理（SFTP-BATCH）：') + task.fileName;
             return;
           }
           if (conflict.action === 'skip') {
             if (!this.completeSftpBatchFileTask(task)) {
-              this.sftpStatus = '[SFTP-BATCH] 跳过任务状态无法落盘 ' + task.fileName;
+              this.sftpStatus = t('ssh.sshterminal.4cea57', undefined, '无法保存已跳过的任务状态（SFTP-BATCH）：') + task.fileName;
               return;
             }
             completedFiles++;
@@ -10001,7 +10472,7 @@ struct SshTerminal {
         if (!this.isSftpRequestActive(requestPageGeneration, requestSessionId,
           requestSessionGeneration)) { return; }
         if (partialPath.length === 0) {
-          this.sftpStatus = '[SFTP-BATCH] 无法建立本机 partial ' + task.fileName;
+          this.sftpStatus = t('ssh.sshterminal.1ac98b', undefined, '无法创建本机临时文件（SFTP-BATCH）：') + task.fileName;
           return;
         }
         if (offset > 0) {
@@ -10012,7 +10483,7 @@ struct SshTerminal {
           if (partialIdentity === null || partialIdentity.size !== offset || partialIdentity.mtime < 0 ||
             task.partialSize !== offset || task.partialMtime < 0 ||
             task.partialMtime !== partialIdentity.mtime) {
-            this.sftpStatus = '[SFTP-BATCH] partial 身份不匹配 ' + task.fileName + '，拒绝续传';
+            this.sftpStatus = t('ssh.sshterminal.36409b', undefined, '无法续传「') + task.fileName + t('ssh.sshterminal.196b41', undefined, '」，本机未完成的文件与任务不匹配（SFTP-BATCH）');
             return;
           }
         }
@@ -10039,8 +10510,8 @@ struct SshTerminal {
         requestSessionGeneration)) { return; }
       this.sftpBatchConflictPolicies.delete(batchId);
       this.clearSftpBatchRuntime(batchId);
-      this.sftpStatus = '批量下载完成，共 ' + completedFiles.toString() + ' 个文件、' +
-        completedDirectories.toString() + ' 个目录';
+      this.sftpStatus = t('ssh.sshterminal.cd6139', undefined, '批量下载完成，共 ') + completedFiles.toString() + t('ssh.sshterminal.d36148', undefined, ' 个文件、') +
+        completedDirectories.toString() + t('ssh.sshterminal.c4577e', undefined, ' 个目录');
     } finally {
       if (runToken !== this.sftpBatchRunToken) { return; }
       this.sftpBatchRunning = false;
@@ -10099,14 +10570,14 @@ struct SshTerminal {
       .sort((left: SshSftpTaskRecord, right: SshSftpTaskRecord): number =>
         left.sequence - right.sequence);
     if (tasks.length === 0) {
-      this.sftpStatus = '[SFTP-BATCH] 找不到待恢复任务';
+      this.sftpStatus = t('ssh.sshterminal.368575', undefined, '找不到要恢复的任务（SFTP-BATCH）');
       return;
     }
     const rootName: string = this.batchSourceRootName(tasks);
     const remoteRoot: string = this.batchRemoteRoot(tasks[0]);
     const isDownloadBatch: boolean = tasks[0].direction === 'download';
     if (rootName.length === 0 || remoteRoot.length === 0) {
-      this.sftpStatus = '[SFTP-BATCH] 批次路径元数据无效，拒绝恢复';
+      this.sftpStatus = t('ssh.sshterminal.111cc6', undefined, '批量传输的路径记录无效，无法恢复（SFTP-BATCH）');
       return;
     }
 
@@ -10115,8 +10586,8 @@ struct SshTerminal {
     const requestSessionGeneration: number = this.sshSessionGeneration;
     this.sftpBusy = true;
     this.sftpStatus = isDownloadBatch
-      ? '请选择本机目录 ' + rootName + ' 作为下载目标'
-      : '请选择本机目录 ' + rootName + ' 以恢复批次';
+      ? t('ssh.sshterminal.05386d', undefined, '请选择本机目录「') + rootName + t('ssh.sshterminal.3cb3a8', undefined, '」作为下载位置')
+      : t('ssh.sshterminal.05386d', undefined, '请选择本机目录「') + rootName + t('ssh.sshterminal.019ca3', undefined, '」以恢复批量传输');
     try {
       let sourceRoot: string = '';
       if (isDownloadBatch) {
@@ -10199,16 +10670,16 @@ struct SshTerminal {
       if (!this.isSftpRequestActive(requestPageGeneration, requestSessionId,
         requestSessionGeneration)) { return; }
       if (sourceRoot.length === 0) {
-        this.sftpStatus = '[SFTP-BATCH] 请在本机文件区选中目录 ' + rootName + ' 后再次恢复';
+        this.sftpStatus = t('ssh.sshterminal.998bc9', undefined, '请在本机文件区选中目录「') + rootName + t('ssh.sshterminal.2e8e5a', undefined, '」后再次恢复（SFTP-BATCH）');
         return;
       }
       this.sftpBatchLocalRoots.set(id, sourceRoot);
       this.sftpBatchRemoteRoots.set(id, remoteRoot);
-      this.sftpStatus = isDownloadBatch ? '已重新绑定下载目录，开始恢复' : '已重新绑定批次目录，开始恢复';
+      this.sftpStatus = isDownloadBatch ? t('ssh.sshterminal.c51b69', undefined, '已重新选择下载目录，开始恢复') : t('ssh.sshterminal.04b171', undefined, '已重新选择批量传输的目录，开始恢复');
     } catch (_err) {
       if (this.isSftpRequestActive(requestPageGeneration, requestSessionId,
         requestSessionGeneration)) {
-        this.sftpStatus = '[SFTP-BATCH] 本机目录重新授权失败';
+        this.sftpStatus = t('ssh.sshterminal.267cf0', undefined, '重新授权本机目录失败（SFTP-BATCH）');
       }
       return;
     } finally {
@@ -10230,7 +10701,7 @@ struct SshTerminal {
         task.stage !== 'completed' && task.stage !== 'cancelled' &&
         task.sourceEndpoint?.kind === 'ssh' && task.targetEndpoint?.kind === 'ssh');
     if (tasks.length === 0) {
-      this.sftpStatus = '[SFTP-REMOTE] 找不到待恢复双 SSH 任务';
+      this.sftpStatus = t('ssh.sshterminal.c6eb57', undefined, '找不到要恢复的两台主机间传输任务（SFTP-REMOTE）');
       return;
     }
     const first: SshSftpTaskRecord = tasks[0];
@@ -10238,7 +10709,7 @@ struct SshTerminal {
     const targetHostId: string = (first.targetEndpoint?.hostId || '').trim();
     const requestPageGeneration: number = this.pageGeneration;
     this.sftpBusy = true;
-    this.sftpStatus = '正在恢复双 SSH 会话...';
+    this.sftpStatus = t('ssh.sshterminal.2ca6f4', undefined, '正在恢复两台主机的会话…');
     try {
       const source: SshSftpEngineSession | null = await this.ensureSftpHostSession(
         sourceHostId, requestPageGeneration);
@@ -10248,7 +10719,7 @@ struct SshTerminal {
         return;
       }
       if (source === null || target === null) {
-        this.sftpStatus = '[SFTP-REMOTE] 源或目标 SSH 需要认证';
+        this.sftpStatus = t('ssh.sshterminal.a4efc5', undefined, '源主机或目标主机需要认证（SFTP-REMOTE）');
         return;
       }
       for (let index: number = 0; index < tasks.length; index++) {
@@ -10262,7 +10733,7 @@ struct SshTerminal {
         }
       }
       this.sftpEngineBatchTargetHostId = targetHostId;
-      this.sftpStatus = '双 SSH 任务已恢复，开始继续传输';
+      this.sftpStatus = t('ssh.sshterminal.9deedf', undefined, '两台主机间的传输已恢复，正在继续');
       this.startSftpRemoteEngineBatch(id, targetHostId);
     } finally {
       if (this.isPageGenerationActive(requestPageGeneration)) {
@@ -10276,7 +10747,7 @@ struct SshTerminal {
     const id: string = batchId.trim();
     if (id.length === 0 || this.sftpBusy || this.sessionId <= 0) { return; }
     if (!this.sftpBatchLocalRoots.has(id) || !this.sftpBatchRemoteRoots.has(id)) {
-      this.sftpStatus = '[SFTP-BATCH] 批次需要重新授权本机目录';
+      this.sftpStatus = t('ssh.sshterminal.145d52', undefined, '需要重新授权本机目录，才能继续批量传输（SFTP-BATCH）');
       return;
     }
     const current: TransferSession | null = this.sftpTransferSession;
@@ -10355,7 +10826,6 @@ struct SshTerminal {
     this.sshTabStore = record.runtime.sshTabStore;
     this.sshTranscriptStore = record.runtime.sshTranscriptStore;
     this.terminalCoreRegistry = record.runtime.terminalCoreRegistry;
-    this.sshTerminalRendererRegistry = record.runtime.sshTerminalRendererRegistry;
     this.sshNativeFacade = record.runtime.sshNativeFacade;
     this.sshForwardingController = record.runtime.sshForwardingController;
     RemoteSessionWindowCoordinator.getInstance().registerPageOwner(id, {
@@ -10387,9 +10857,8 @@ struct SshTerminal {
 
   private stageIndependentWindowAfterAuthentication(params: Object): void {
     const values: Record<string, Object> = params as Record<string, Object>;
-    // PC always hands the authenticated session to its own window; a Pad workspace does so to open in split screen.
-    if (this.sessionWindowId.length > 0 ||
-      (!this.isDesktopDevice && values['workspaceSplitWindow'] !== true)) { return; }
+    // PC always hands the authenticated session to its own window.
+    if (this.sessionWindowId.length > 0 || !this.isDesktopDevice) { return; }
     if (values['pcWindowAfterAuthentication'] !== true) { return; }
     const preflightKind: string = typeof values['pcWindowPreflightKind'] === 'string' ?
       values['pcWindowPreflightKind'] as string : '';
@@ -10585,7 +11054,6 @@ struct SshTerminal {
 
       // The target owns the same authenticated native session and the one-use
       // view token. Removing the carrier page must not cancel its restoration.
-
       this.pcWindowHandoffComplete = true;
       // Remove only the transferred source tab. Other SSH tabs remain owned by
       // this page and can continue running while the new window owns the
@@ -10645,10 +11113,7 @@ struct SshTerminal {
       this.pcWindowHandoffStarted = false;
       hilog.error(0x0016, 'SshTerminal',
         'authenticated SSH window handoff failed code=' + sshDiagnosticErrorCode(err));
-      promptAction.showToast({
-        message: 'SSH 独立窗口创建失败，已安全断开会话',
-        duration: 2400
-      });
+      appToast(t('ssh.sshterminal.5f891b', undefined, 'SSH 独立窗口创建失败，会话已断开'), AppToastKind.ERROR);
       this.sshTabStore.invalidateSession(bindingHostId, 'error', 'windowLaunchFailed');
       this.sessionId = -1;
       this.sshSessionGeneration = 0;
@@ -10792,10 +11257,10 @@ struct SshTerminal {
     void RemoteSessionWindowCoordinator.getInstance().toggleFullscreen(
       this.sessionWindowId).then((changed: boolean): void => {
       if (!changed) {
-        promptAction.showToast({ message: '窗口全屏切换暂不可用', duration: 1800 });
+        appToast(t('ssh.sshterminal.9ab7b2', undefined, '窗口全屏切换暂不可用'), AppToastKind.INFO);
       }
     }).catch((_err: Error): void => {
-      promptAction.showToast({ message: '窗口全屏切换失败', duration: 1800 });
+      appToast(t('ssh.sshterminal.179ffc', undefined, '窗口全屏切换失败'), AppToastKind.ERROR);
     });
   }
 
@@ -10803,7 +11268,7 @@ struct SshTerminal {
     this.sshWindowPageDisposed = false;
     void HarmonySystemKeyCapture.getInstance().refreshInventory();
     this.sessionInputOwner.observe((): void => { this.onSessionLocalInputOwnerChange(); });
-    SshSkinStore.getInstance().load(getContext(this) as common.Context);
+    SshShortcutStore.getInstance().load(getContext(this) as common.Context);
     // A reused route must not expose a previous page's passphrase prompt or
     // retain its resolver while the new SSH binding is being established.
     this.clearSshSecretPrompt();
@@ -10815,7 +11280,8 @@ struct SshTerminal {
     this.sshAuthPromptPageShown = false;
     this.sshAuthPromptPageReadyAtMs = 0;
     this.clearSshAuthPromptPendingIdentity();
-    const routeParams: Object = router.getParams();
+    const routeParams: Object = RemoteSessionWindowCoordinator.getInstance().paramsForWindowPage(
+      'pages/SshTerminal', this.getUIContext().getRouter().getParams(), this.getUIContext().getSharedLocalStorage());
     this.bindIndependentSessionWindow(routeParams);
     this.stageIndependentWindowAfterAuthentication(routeParams);
     this.stopSshAuthPromptPolling(true);
@@ -10833,8 +11299,9 @@ struct SshTerminal {
     this.clearSshWorkspaceSaveTimer();
     this.sshWorkspaceInitSequence++;
     this.sshWorkspaceReady = false;
-    this.sshWorkspaceSnapshot = createEmptySshWorkspace('ssh-default', 'SSH 工作区', 0);
+    this.sshWorkspaceSnapshot = createEmptySshWorkspace('ssh-default', t('ssh.sshworkspacesidebar.84d0bd', undefined, 'SSH 工作区'), 0);
     this.sshWorkspaceFocusedPaneId = '';
+    this.sshWorkspaceSaveErrorActive = false;
     this.sshWorkspacePersistenceError = '';
     this.sshWorkspaceManualReconnectRunning = false;
     this.clearSshWorkspacePtyResizeTimers();
@@ -10877,7 +11344,7 @@ struct SshTerminal {
     this.sftpDropBatches.clear();
     ++this.sftpBatchRunToken;
     this.sftpBatchRunning = false;
-    this.clearSftpBatchRuntimeMaps(false);
+    this.clearSftpBatchRuntimeMaps();
     this.sshCommandRegistry = [];
     this.pendingSshCommandId = '';
     this.sshTabClosePromptInFlight = false;
@@ -10902,14 +11369,11 @@ struct SshTerminal {
       // AppStorage. Read the durable appearance here as well so mobile xterm
       // never boots with a default font that masks the user's saved choice.
       const sshContext: common.Context = getContext(this) as common.Context;
-      this.sshWorkbenchEnabled = this.sshWorkspaceCapabilityStore.load(sshContext,
-        sshWorkbenchHostIsPc(this.isDesktopDevice));
       this.refreshSshWorkspaceCapabilitySelection();
       this.sshProductivityReady = this.sshProductivityStore.init(sshContext);
       this.refreshSshProductivityDocument();
       void this.reconcileSshCompletionNotificationSetting(pageGeneration);
-      await this.sshSessionLogStore.prepare(sshContext);
-      this.sshSessionLogReady = this.sshSessionLogStore.init(sshContext);
+      this.sshSessionLogReady = await this.sshSessionLogStore.prepareAndInit(sshContext);
       this.refreshSshSessionLogDocument();
       const appearance: SshTerminalAppearance = this.sshSettings.init(sshContext);
       this.terminalProfileStore.init(sshContext, appearance);
@@ -10926,7 +11390,6 @@ struct SshTerminal {
     }
     this.clearTerminalInputFocusRetry();
     this.clearTerminalSoftwareKeyboardShowRequest();
-    this.nativeRendererUnavailable = false;
     this.clearPreflightBinding();
     this.clearSshTabPickerExitRecovery();
     this.showSshTabPicker = false;
@@ -10940,6 +11403,7 @@ struct SshTerminal {
       if (this.isPageGenerationActive(pageGeneration)) {
         this.refreshSshTabViews();
         this.reconcileTerminalProfileSessionScope();
+        this.syncSshBackgroundTasksForAbilitySignal();
       }
     });
     this.refreshSshTabViews();
@@ -10965,6 +11429,13 @@ struct SshTerminal {
           if (!this.isPageGenerationActive(pageGeneration)) { return; }
           this.onSftpEngineEvent(event);
         });
+      // Resumed transfers resolve their file channel with the host's saved
+      // preference (singleton service, so no page is retained).
+      const hostSync: HostSyncService = this.srv;
+      this.sftpTaskEngine.setFileChannelPreferenceResolver((hostId: string): number => {
+        const host: RemoteHost | undefined = hostSync.getHost(hostId);
+        return sshFileChannelPreferenceNative(normalizeSshFileChannelPreference(host?.sshFileChannel));
+      });
       // The engine defers session attachment until its provider restore has
       // completed, so SFTP retains its lifecycle guarantees without blocking
       // SSH connection and terminal first paint.
@@ -10991,10 +11462,9 @@ struct SshTerminal {
     this.clearTerminalInputQueue();
     this.terminalDecodeRemainder = new Uint8Array(0);
     this.terminalOutputQueueOverflowed = false;
-    this.bracketedPasteEnabled = false;
+    this.terminalHasSelection = false;
     this.terminalMouseTracking = 0;
     this.terminalSgrMouse = false;
-    this.terminalApplicationCursorKeys = false;
     this.terminalApplicationKeypad = false;
     this.termOutputSequence++;
     this.connected = false;
@@ -11011,6 +11481,7 @@ struct SshTerminal {
     this.ctrlActive = false;
     this.altActive = false;
     this.shiftActive = false;
+    this.lockedModifiers = '';
     this.kbInput = '';
     this.selectMode = false;
     this.terminalMouseDownButton = -1;
@@ -11039,6 +11510,8 @@ struct SshTerminal {
     this.sftpRootSheetSurfaceReady = false;
     this.sftpPath = '.';
     this.sftpEntries = [];
+    this.sftpFileChannel = SSH_FILE_CHANNEL_UNKNOWN;
+    this.sftpFileChannelErrorCode = 0;
     this.sftpSelectedPath = '';
     this.sftpSelectedName = '';
     this.sftpSelectedIsDir = false;
@@ -11060,7 +11533,7 @@ struct SshTerminal {
     this.sftpPeerSelectedIsDir = false;
     this.sftpPeerSelectedSize = 0;
     this.sftpPeerBusy = false;
-    this.sftpPeerStatus = '选择 SSH 主机后浏览远端目录';
+    this.sftpPeerStatus = t('ssh.sshterminal.b11a47', undefined, '选择 SSH 主机后浏览远端目录');
     this.sftpPeerSelectedMtime = -1;
     this.sftpPeerSessionId = -1;
     this.sftpPeerSessionGeneration = 0;
@@ -11107,18 +11580,16 @@ struct SshTerminal {
       this.refreshForwardingProfiles();
       this.visibleSshHostId = initialHostId;
       this.hostLabel = initialHost.label;
-      this.userAtHost = formatUserAtHost(initialHost.username, initialHost.host, initialHost.port);
+      this.userAtHost = this.sshHostLabelOf(initialHost);
       this.sshTabStore.openAndActivate(initialHostId, this.hostLabel, this.userAtHost);
       this.reconcileRetainedSshTabStates();
       this.refreshSshTabViews();
     }
-    if (this.sshWorkbenchEnabled) {
-      try {
-        void this.initializeSshWorkspace(getContext(this) as common.Context, pageGeneration);
-      } catch (err) {
-        hilog.warn(0x0017, 'SshTerminal', '[workspace] init scheduling failed: ' +
-          sshDiagnosticErrorCode(err));
-      }
+    try {
+      void this.initializeSshWorkspace(getContext(this) as common.Context, pageGeneration);
+    } catch (err) {
+      hilog.warn(0x0017, 'SshTerminal', '[workspace] init scheduling failed: ' +
+        sshDiagnosticErrorCode(err));
     }
 
     // 进入 SSH 终端跟随设备当前朝向（不锁定窗口方向）；用户仍可手动切换横竖屏。
@@ -11161,20 +11632,18 @@ struct SshTerminal {
         if (transcript.length > 0) {
           this.xtermOutputBufferForHost(this.hostId).enqueue(transcript);
         }
-        if (!this.nativeTerminalFormFactor()) {
-          this.replayNativeOutputToXterm(this.hostId);
-        }
+        this.restoreTranscriptToXterm(this.hostId);
         this.sftpTaskUnsubscribe = this.sftpTaskStore.subscribe((event): void => {
           if (!this.isPageGenerationActive(pageGeneration)) { return; }
           this.sftpTransferCenterRevision++;
           if (event.record.hostId !== this.hostId || this.sftpBusy) { return; }
           this.refreshRecoveredSftpTasks();
           if (event.record.stage === 'needsAuthorization') {
-            this.sftpStatus = 'SFTP 任务需要重新授权本机文件后才能继续';
+            this.sftpStatus = t('ssh.sshterminal.44bf7c', undefined, 'SFTP 任务需要重新授权本机文件后才能继续');
           } else if (event.record.stage === 'needsAuthentication') {
-            this.sftpStatus = 'SFTP 任务需要重新认证 SSH 会话后才能继续';
+            this.sftpStatus = t('ssh.sshterminal.65427f', undefined, 'SFTP 任务需要重新认证 SSH 会话后才能继续');
           } else if (event.record.stage === 'waitingForConnection') {
-            this.sftpStatus = 'SFTP 任务等待 SSH 会话，可重新打开后重试';
+            this.sftpStatus = t('ssh.sshterminal.105858', undefined, 'SFTP 任务等待 SSH 会话，可重新打开后重试');
           }
         });
 
@@ -11206,7 +11675,7 @@ struct SshTerminal {
           } else {
             hilog.warn(0x0001, 'SshTerminal', 'preflight token expired or missing');
             this.connecting = false;
-            this.connectionError = 'SSH 连接缺少安全预检, 请从主机列表重新连接';
+            this.connectionError = t('ssh.sshterminal.2c8bd4', undefined, 'SSH 连接还没有完成安全检查，请从主机列表重新连接');
             return;
           }
         }
@@ -11214,7 +11683,7 @@ struct SshTerminal {
         const host: RemoteHost | undefined = this.srv.getHost(this.hostId);
         if (host) {
           this.hostLabel = host.label;
-          this.userAtHost = formatUserAtHost(host.username, host.host, host.port);
+          this.userAtHost = this.sshHostLabelOf(host);
           // The tab was published before the orientation await so the xterm
           // document can already be warming up. These assignments keep the
           // route-owned metadata authoritative after the await.
@@ -11224,14 +11693,14 @@ struct SshTerminal {
             (task: SshSftpTaskRecord): boolean => task.stage !== 'completed' && task.stage !== 'cancelled');
           this.refreshRecoveredSftpTasks();
           if (recoveredTasks.length > 0) {
-            this.sftpStatus = '有 ' + recoveredTasks.length.toString() +
-              ' 个未完成 SFTP 任务，需要重新授权后重试';
+            this.sftpStatus = t('ssh.sshterminal.3ad5e1', undefined, '有 ') + recoveredTasks.length.toString() +
+              t('ssh.sshterminal.890bec', undefined, ' 个未完成 SFTP 任务，需要重新授权后重试');
           }
           const authenticated: boolean = (p['authenticated'] as boolean) === true;
           if (host.locked && !authenticated) {
             const r = await withRemoteInputDialog(this.sessionInputOwner, () => showLockGate(host.label, 'biometric'));
             if (!this.isSshBindingActive(pageGeneration, bindingGeneration, this.hostId)) { return; }
-            if (!r.ok) { this.connecting = false; this.connectionError = lockGateErrorMessage(r) || '验证未通过'; return; }
+            if (!r.ok) { this.connecting = false; this.connectionError = lockGateErrorMessage(r) || t('ssh.sshterminal.20e098', undefined, '验证未通过'); return; }
           }
           if (!this.isSshBindingActive(pageGeneration, bindingGeneration, this.hostId)) { return; }
           const authenticatedHandoff: string = (p['sshAuthenticatedHandoff'] as string) || '';
@@ -11241,7 +11710,7 @@ struct SshTerminal {
             if (handedSessionId <= 0 || !await this.attachSshSession(
               pageGeneration, bindingGeneration, handedSessionId, this.hostId)) {
               this.connecting = false;
-              this.connectionError = '已鉴权 SSH 会话交接失败，请返回主机列表重试';
+              this.connectionError = t('ssh.sshterminal.bd3417', undefined, '已鉴权 SSH 会话交接失败，请返回主机列表重试');
             }
           } else if (windowPreauthenticated || p['sessionWindowRestored'] === true) {
             const handedSessionId: number = p['sessionWindowRestored'] === true ?
@@ -11249,7 +11718,7 @@ struct SshTerminal {
             if (handedSessionId <= 0 || !await this.attachSshSession(
               pageGeneration, bindingGeneration, handedSessionId, this.hostId)) {
               this.connecting = false;
-              this.connectionError = '已鉴权 SSH 会话交接失败，未重新发起登录';
+              this.connectionError = t('ssh.sshterminal.54f5b1', undefined, '已鉴权 SSH 会话交接失败，未重新发起登录');
               hilog.error(0x0016, 'SshTerminal',
                 'window runtime missing authenticated SSH handoff');
             }
@@ -11274,7 +11743,7 @@ struct SshTerminal {
     if (this.sshWindowPageDisposed) { return; }
     this.sshWindowPageDisposed = true;
     this.clearSshPipRearm();
-    this.sshSkinStopPro?.(); this.sshSkinStopPro = null;
+    this.releaseSshOutputPressure();
     // Scrub page-local authentication material before any asynchronous
     // teardown work can leave this page instance reachable.
     this.clearSshSecretPrompt();
@@ -11331,7 +11800,7 @@ struct SshTerminal {
     this.sftpDropBatches.clear();
     ++this.sftpBatchRunToken;
     this.sftpBatchRunning = false;
-    this.clearSftpBatchRuntimeMaps(false);
+    this.clearSftpBatchRuntimeMaps();
     this.pendingSshCommandId = '';
     this.showSshTabRenameSheet = false;
     this.sshTabRenameHostId = '';
@@ -11395,18 +11864,11 @@ struct SshTerminal {
         sshDiagnosticErrorCode(err));
     }
     if (shouldReleaseSshSftpRuntimeOnPageTeardown(preserveSshInBackground)) {
-      this.sftpTaskEngine.releaseAllBatchRuntimes();
+      this.releaseSftpBatchRuntimesForClosingPage();
     }
+    this.finishSshPipOnPageDeparture(preserveSshInBackground && abilityBackground && backgroundContext !== null);
     if (preserveSshInBackground) {
       if (backgroundContext !== null) {
-        if (this.sessionWindowId.length === 0 && this.sshPipService.isPreparedOrPreparing()) {
-          this.sshPipService.update(this.makeSshPipInfo('后台保留'));
-          void this.sshPipService.start().then((started: boolean): void => {
-            hilog.info(0x0017, 'SshTerminal', 'SSH PiP auto-start=' + started.toString());
-          });
-        } else {
-          hilog.info(0x0017, 'SshTerminal', 'SSH PiP skipped: prepare was not requested');
-        }
         for (let index = 0; index < backgroundInfos.length; index++) {
           const backgroundInfo: SshTerminalBackgroundInfo = backgroundInfos[index];
           // A tab switch detaches its SFTP owner even though the native SSH
@@ -11433,7 +11895,6 @@ struct SshTerminal {
         hilog.warn(0x0016, 'SshTerminal', 'SSH session detached without background task context');
       }
     } else {
-      if (this.sessionWindowId.length === 0) { void this.sshPipService.stop(); }
       if (backgroundContext !== null) {
         if (this.sessionWindowId.length === 0) {
           void this.sshBackgroundTaskService.stop(backgroundContext);
@@ -11519,9 +11980,8 @@ struct SshTerminal {
     if (this.sshWindowRollback) {
       this.releaseAllForwardingSessions();
       this.detachAllSftpSessionOwners();
-      this.clearNativeTerminalBuffers();
+      this.clearTerminalDecodeRemainders();
       this.terminalCoreRegistry.destroyAll(new TerminalCoreBridge());
-      this.sshTerminalRendererRegistry.destroyAll(new SshTerminalRendererBridge());
     } else if (shouldCloseAllSshSessions) {
       this.releaseAllForwardingSessions();
       this.detachAllSftpSessionOwners();
@@ -11532,12 +11992,8 @@ struct SshTerminal {
           this.loader.disconnectSshSession(allSessionIds[index]);
         }
       }
-      this.clearNativeTerminalBuffers();
+      this.clearTerminalDecodeRemainders();
       this.terminalCoreRegistry.destroyAll(new TerminalCoreBridge());
-      // Native GPU renderers outlive the transient XComponent while tabs are
-      // switched, but they must not outlive the SSH page's final teardown.
-      // Otherwise a later entry can inherit a handle bound to a dead surface.
-      this.sshTerminalRendererRegistry.destroyAll(new SshTerminalRendererBridge());
       if (requestSessionId > 0) {
         this.loader.disconnectSshSession(requestSessionId);
       } else {
@@ -11562,9 +12018,10 @@ struct SshTerminal {
 
   onBackPress(): boolean {
     if (this.terminalClosing) { return true; }
+    // 「关闭快捷退出」 comes first: 返回 then never leaves and never asks.
     if (shouldConsumeRemoteSessionBack(
       this.remoteSessionQuickExitDisabled, this.sshSessionActive())) {
-      promptAction.showToast({ message: 'SSH 会话中，请使用返回按钮退出', duration: 1200 });
+      appToast(t('ssh.sshterminal.d8fff5', undefined, 'SSH 会话中，请使用返回按钮退出'), AppToastKind.INFO);
       return true;
     }
     this.closeSessionAndBack();
@@ -11578,13 +12035,25 @@ struct SshTerminal {
     this.scheduleSshContextualGuide(760);
   }
 
+  onPageHide(): void {
+  }
+
+  private nativeSshSessionLive(sessionId: number): boolean {
+    const nativeState: number = this.loader.getConnectionState(sessionId);
+    return nativeState === SSH_STATE_CONNECTED || nativeState === SSH_STATE_RECONNECTING;
+  }
 
   private backgroundSshInfos(): SshTerminalBackgroundInfo[] {
     const result: SshTerminalBackgroundInfo[] = [];
     const seenSessions: Set<number> = new Set<number>();
     const views: SshTerminalTabView[] = this.sshTabStore.views();
+    const currentHostId: string = this.hostId.trim();
+    let storeKnowsCurrentHost: boolean = false;
     for (let index = 0; index < views.length; index++) {
       const view: SshTerminalTabView = views[index];
+      if (view.hostId.trim() === currentHostId) {
+        storeKnowsCurrentHost = true;
+      }
       if (view.sessionId <= 0 || (view.state !== 'connected' && view.state !== 'reconnecting')) {
         continue;
       }
@@ -11598,9 +12067,12 @@ struct SshTerminal {
     }
     // The tab registry is normally updated before this callback. Keep a
     // current-page fallback for a detach race so the active session is not
-    // omitted from the background handoff.
-    if (this.sessionId > 0 && this.hostId.trim().length > 0 &&
-      !seenSessions.has(this.sessionId)) {
+    // omitted from the background handoff. The registry can lag the native
+    // session (still "connecting"), so the native state decides; an ended tab
+    // keeps this.sessionId until retry or teardown, but its native session is
+    // closed and must not hold a task and notification.
+    if (this.sessionId > 0 && currentHostId.length > 0 && !seenSessions.has(this.sessionId) &&
+      (!storeKnowsCurrentHost || this.nativeSshSessionLive(this.sessionId))) {
       result.push({
         hostId: this.hostId,
         sessionId: this.sessionId,
@@ -12003,7 +12475,7 @@ struct SshTerminal {
   }
 
   private pal(): Palette {
-    return this.theme === 'light' ? buildLight(this.accentColor) : buildDark(this.accentColor);
+    return themePalette(this.theme, this.accentColor);
   }
 
   private clearSshContextualGuideRetry(): void {
@@ -12043,13 +12515,11 @@ struct SshTerminal {
     this.syncSshBackgroundTasksForAbilitySignal();
   }
 
+  /** Called on every Ability background/foreground signal and on every tab-state change. */
   private syncSshBackgroundTasksForAbilitySignal(): void {
-    const isBackground: boolean = this.sshContextualGuideInBackground();
-    const backgroundInfos: SshTerminalBackgroundInfo[] = this.backgroundSshInfos();
-    const action: SshBackgroundSignalAction = decideSshBackgroundSignalAction(
-      isBackground, this.terminalClosing, backgroundInfos.length,
-      this.sshSignalBackgroundTasks.size());
-    if (action === SshBackgroundSignalAction.none) { return; }
+    const plan: SshBackgroundTaskSyncPlan = planSshBackgroundTaskSync(this.terminalClosing,
+      this.backgroundSshInfos(), this.sshSignalBackgroundTasks.snapshot());
+    if (plan.start.length === 0 && plan.stop.length === 0) { return; }
 
     let context: common.UIAbilityContext;
     try {
@@ -12060,18 +12530,8 @@ struct SshTerminal {
       return;
     }
 
-    if (action === SshBackgroundSignalAction.stop) {
-      const tracked: SshTerminalBackgroundInfo[] = this.sshSignalBackgroundTasks.snapshot();
-      this.sshSignalBackgroundTasks.clear();
-      for (let index: number = 0; index < tracked.length; index++) {
-        const info: SshTerminalBackgroundInfo = tracked[index];
-        void this.sshBackgroundTaskService.stopSession(context, info.sessionId, info.hostId);
-      }
-      return;
-    }
-
-    for (let index: number = 0; index < backgroundInfos.length; index++) {
-      const info: SshTerminalBackgroundInfo = backgroundInfos[index];
+    for (let index: number = 0; index < plan.start.length; index++) {
+      const info: SshTerminalBackgroundInfo = plan.start[index];
       this.sshSignalBackgroundTasks.track(info);
       void this.sshBackgroundTaskService.start(context, info).then(
         (started: boolean): void => {
@@ -12083,6 +12543,12 @@ struct SshTerminal {
           }
           hilog.warn(0x0016, 'SshTerminal', 'background task rejected; live SSH session retained');
         });
+    }
+    // Stops come after starts: a reconnect that changed the session ID keeps the shared task alive.
+    for (let index: number = 0; index < plan.stop.length; index++) {
+      const info: SshTerminalBackgroundInfo = plan.stop[index];
+      this.sshSignalBackgroundTasks.untrack(info);
+      void this.sshBackgroundTaskService.stopSession(context, info.sessionId, info.hostId);
     }
   }
 
@@ -12102,7 +12568,7 @@ struct SshTerminal {
       const shownInRuntimeSession: boolean = guideVisibility.wasShownInRuntimeSession(
         guide.storageKey, this.sshContextualGuideSessionIdentity());
       if (shouldRetrySessionContextualGuide(
-        this.sshConnectionIsConnected(), alreadyShown, this.guideAlwaysVisible,
+        this.sshConnectionIsConnected(), alreadyShown, guideVisibility.isAlwaysVisible(),
         shownInRuntimeSession) &&
         !this.sshContextualGuideInBackground()) {
         // Authentication and workbench Sheets can outlive the connected
@@ -12127,7 +12593,7 @@ struct SshTerminal {
     if (!shouldShowSessionContextualGuide(
       this.sshConnectionIsConnected() && this.sshAuthPromptPageShown &&
         !this.sshContextualGuideInBackground() && !this.terminalClosing,
-      alreadyShown, blockingOverlayVisible, this.guideAlwaysVisible,
+      alreadyShown, blockingOverlayVisible, guideVisibility.isAlwaysVisible(),
       shownInRuntimeSession)) {
       return;
     }
@@ -12141,80 +12607,146 @@ struct SshTerminal {
     } catch (_) {}
   }
 
-  /** The skin for a host (the active tab by default), or null for the free appearance. */
-  private sshSkin(hostId: string = this.hostId): SshSkin | null {
-    if (this.sshSkinRevision < 0 || this.sshSkinProTick < 0) { return null; }
-    return SshSkinStore.getInstance().resolve(hostId);
-  }
-
-  /** The skin font, else the monospace default (profile fonts are not offered here). */
-  private sshTerminalFontFamily(hostId: string, profileFont: string): string {
-    const skin: SshSkin | null = this.sshSkin(hostId);
-    if (skin !== null) { return sshSkinFont(skin.fontId).css; }
+  /** The terminal uses the system monospace font. */
+  private sshTerminalFontFamily(): string {
     return 'monospace';
   }
 
-  private terminalBgColor(): string {
-    return this.sshSkin()?.terminal.background ?? '#0D0D0D';
+  private sshTerminalColors(): SshSkinTerminalColors {
+    const profile: SshTerminalResolvedProfile = this.resolvedTerminalProfile;
+    const custom: boolean = this.terminalProfileEnabled();
+    const foreground: string = custom ? profile.foregroundColor : SSH_DEFAULT_TERMINAL_FOREGROUND_COLOR;
+    return { background: custom ? profile.backgroundColor : SSH_DEFAULT_TERMINAL_BACKGROUND_COLOR, foreground, cursor: foreground,
+      selection: foreground, palette: profile.palette };
   }
 
+  private terminalBgColor(): string { return this.sshTerminalColors().background; }
+
+  /** The frame around the terminal, derived from the terminal's colours. */
+  private sshChrome(): SshChromeTokens {
+    const colors: SshSkinTerminalColors = this.sshTerminalColors();
+    const key: string = colors.background + colors.foreground + this.accentColor;
+    if (this.sshChromeCache === null || this.sshChromeCacheKey !== key) {
+      this.sshChromeCacheKey = key;
+      this.sshChromeCache = resolveSshChrome(sshSkinAutoChrome({ background: colors.background,
+        foreground: colors.background === SSH_DEFAULT_TERMINAL_BACKGROUND_COLOR ?
+          SSH_DEFAULT_TERMINAL_FOREGROUND_COLOR : colors.foreground, cursor: colors.cursor,
+        selection: colors.selection, palette: colors.palette }, this.accentColor), this.accentColor);
+    }
+    return this.sshChromeCache;
+  }
+
+  /** Connecting / preparing / failed body of the terminal area before the surface is ready. */
+  @Builder
+  SshConnectionStateBody(busy: boolean, preparing: boolean) {
+    Column({ space: 0 }) {
+      if (busy) {
+        LoadingProgress().width(AppSize.spinnerMd).height(AppSize.spinnerMd)
+          .color(appUiAccentInk(this.accentColor, this.sshPal().text))
+          .accessibilityLevel('no')
+        Text(preparing ? t('ssh.sshterminal.11f03e', undefined, '正在准备终端…') : t('ssh.sshterminal.703c7f', undefined, '正在连接…'))
+          .fontSize(AppType.footnote.size).lineHeight(AppType.footnote.lineHeight)
+          .fontColor(this.sshPal().text2).margin({ top: AppSpace.md })
+      } else {
+        SymbolGlyph($r('sys.symbol.exclamationmark_circle')).fontSize(28).fontColor([this.sshPal().danger])
+          .accessibilityLevel('no')
+        Text(this.connectionError.length > 0 ? this.connectionError : t('ssh.sshterminal.570f6d', undefined, '连接已断开'))
+          .fontSize(AppType.body.size).lineHeight(AppType.body.lineHeight).fontColor(this.sshPal().text)
+          .textAlign(TextAlign.Center)
+          .maxLines(6).textOverflow({ overflow: TextOverflow.Ellipsis }).margin({ top: AppSpace.md })
+        // The terminal area follows the SSH skin (sshPal), not the app theme, so these stay local buttons.
+        Row({ space: AppSpace.lg }) {
+          Button(t('ssh.sshkeyinstallsheet.11d024', undefined, '返回')).height(AppSize.minTouchTarget).layoutWeight(1).borderRadius(AppRadius.md)
+            .fontSize(AppType.callout.size).fontWeight(AppWeight.medium)
+            .backgroundColor(this.sshPal().card).fontColor(this.sshPal().text)
+            .hoverEffect(HoverEffect.Highlight)
+            .focusable(true)
+            .focusBox({
+              margin: LengthMetrics.vp(AppStroke.focus),
+              strokeColor: ColorMetrics.resourceColor(appUiSwitchOnColor(this.accentColor, this.sshPal().text)),
+              strokeWidth: LengthMetrics.vp(AppStroke.focus)
+            })
+            .accessibilityRole(AccessibilityRoleType.BUTTON)
+            .onClick((): void => { this.closeSessionAndBack(); })
+          Button(t('ssh.sshkeyinstallsheet.e2d53a', undefined, '重试')).height(AppSize.minTouchTarget).layoutWeight(1).borderRadius(AppRadius.md)
+            .fontSize(AppType.callout.size).fontWeight(AppWeight.semibold)
+            .backgroundColor(appUiButtonFill(this.accentColor)).fontColor(appUiOnAccentText(this.accentColor))
+            .hoverEffect(HoverEffect.Highlight)
+            .focusable(true)
+            .focusBox({
+              margin: LengthMetrics.vp(AppStroke.focus),
+              strokeColor: ColorMetrics.resourceColor(appUiSwitchOnColor(this.accentColor, this.sshPal().text)),
+              strokeWidth: LengthMetrics.vp(AppStroke.focus)
+            })
+            .accessibilityRole(AccessibilityRoleType.BUTTON)
+            .onClick((): void => { this.retryConnection(); })
+        }.width('100%').margin({ top: AppSpace.xxl })
+        if (this.sshLegacyAlgorithmsOffered()) {
+          Button() {
+            Text(t('ssh.connection_options.enable_legacy_retry', undefined, '开启「兼容老旧设备」并重试'))
+              .fontSize(AppType.callout.size).fontWeight(AppWeight.medium).fontColor(this.sshPal().text)
+          }.height(AppSize.minTouchTarget).width('100%').borderRadius(AppRadius.md)
+            .backgroundColor(this.sshPal().card).margin({ top: AppSpace.md })
+            .accessibilityRole(AccessibilityRoleType.BUTTON)
+            .onClick((): void => { this.enableSshLegacyAlgorithmsAndRetry(); })
+        }
+        if (this.sshWakeOffered()) {
+          // 网络唤醒 is set up for this host: the machine may simply be asleep.
+          Button() {
+            Row({ space: AppSpace.sm }) {
+              SymbolGlyph($r('sys.symbol.power')).fontSize(AppSize.iconSm).fontColor([this.sshPal().text])
+              Text(t('nav_hosts.wol.wake_and_connect', undefined, '唤醒并连接'))
+                .fontSize(AppType.callout.size).fontWeight(AppWeight.medium).fontColor(this.sshPal().text)
+            }
+          }.height(AppSize.minTouchTarget).width('100%').borderRadius(AppRadius.md)
+            .backgroundColor(this.sshPal().card).margin({ top: AppSpace.md })
+            .accessibilityRole(AccessibilityRoleType.BUTTON)
+            .onClick((): void => { this.sshWakeAndReturn(); })
+        }
+      }
+    }
+    .width('100%').constraintSize({ maxWidth: 420 }).padding({ left: AppSpace.xxxl, right: AppSpace.xxxl })
+    .alignItems(HorizontalAlign.Center)
+  }
+
+  /** Palette for text drawn on the terminal's own background. */
   private sshPal(): Palette {
-    const skin: SshSkin | null = this.sshSkin();
-    if (skin === null) { return buildDark(this.accentColor); }
-    const pal: Palette = skin.dark ? buildDark(skin.chrome.accent) : buildLight(skin.chrome.accent);
-    pal.bg = skin.terminal.background;
-    pal.sheetBg = skin.chrome.sheet;
-    pal.card = skin.chrome.chip;
-    pal.surface = skin.chrome.chip;
-    pal.cardBorder = skin.chrome.divider;
-    pal.divider = skin.chrome.divider;
-    pal.text = skin.chrome.barText;
-    pal.text2 = skin.chrome.barTextDim;
-    pal.text3 = skin.chrome.barTextDim;
-    pal.terminalBg = skin.terminal.background;
-    pal.terminalBar = skin.chrome.bar;
-    pal.terminalFg = skin.terminal.foreground;
+    const chrome: SshChromeTokens = this.sshChrome();
+    const pal: Palette = chrome.dark ? buildDark(chrome.accent) : buildLight(chrome.accent);
+    pal.bg = this.terminalBgColor();
+    pal.card = chrome.chip;
+    pal.surface = chrome.chip;
+    pal.cardBorder = chrome.divider;
+    pal.divider = chrome.divider;
+    pal.text = chrome.text;
+    pal.text2 = chrome.text2;
+    pal.text3 = chrome.text3;
     return pal;
   }
 
-  private bindSheetBg(originalBackground: string): string {
-    return this.theme === 'dark' ? this.pal().sheetBg : originalBackground;
-  }
+  // The terminal's frame follows the terminal (or its skin), never the app theme; sheets follow the app theme.
+  private chromeBg(): string { return this.sshChrome().bar; }
 
-  // SSH 终端始终深色模式 — 顶栏和底栏不跟随系统主题, 固定深色背景+亮色文字
-  private chromeBg(): string {
-    return this.sshSkin()?.chrome.bar ?? '#11151C';
-  }
-
-  /** Text on the terminal bars: the skin's bar text, or the classic light text on dark chrome. */
   private chromeText(opacity: number): string {
-    const skin: SshSkin | null = this.sshSkin();
-    if (skin === null) { return opacity >= 1 ? '#F4F7FA' : 'rgba(242,244,247,' + opacity.toString() + ')'; }
-    const alpha: string = Math.round(Math.max(0, Math.min(1, opacity)) * 255).toString(16).toUpperCase();
-    return '#' + (alpha.length < 2 ? '0' + alpha : alpha) + skin.chrome.barText.substring(1);
+    return opacity >= 1 ? this.sshChrome().text : sshSkinAlpha(this.sshChrome().text, opacity);
   }
 
-  /** Floating buttons over the terminal: an opaque bar-colored disc. */
-  private floatingChromeBg(): string {
-    return this.sshSkin()?.chrome.bar ?? 'rgba(20,25,33,0.90)';
-  }
+  /** Floating pieces over the terminal: an opaque step above the bar. */
+  private floatingChromeBg(): string { return this.sshChrome().raised; }
 
-  private chromeChipBg(): string {
-    return this.sshSkin()?.chrome.chip ?? 'rgba(255,255,255,0.08)';
-  }
+  private chromeChipBg(): string { return this.sshChrome().chip; }
 
   private connectionDotColor(): string {
-    if (this.sshConnectionIsConnected()) { return '#34C759'; }
-    if (this.connecting) { return this.accentColor; }
-    return this.pal().danger;
+    if (this.sshConnectionIsConnected()) { return this.sshChrome().success; }
+    return this.connecting ? this.sshChrome().warning : this.sshChrome().danger;
   }
 
   private connectionLabel(): string {
     if (this.sshConnectionIsConnected()) {
-      return this.latencyMs >= 0 ? `已连接 ${this.latencyMs}ms` : '已连接 --ms';
+      return this.latencyMs >= 0 ? t('ssh.sshterminal.7360f2', [{ key: 'v0', value: String(this.latencyMs) }], '已连接 {v0}ms') : t('ssh.sshterminal.4389ba', undefined, '已连接 --ms');
     }
-    if (this.connecting) { return '连接中'; }
-    return '断开';
+    if (this.connecting) { return t('ssh.sshbrowsertabstrip.699ade', undefined, '连接中'); }
+    return t('ssh.sshterminal.28fb7c', undefined, '断开');
   }
 
   private clearSshGenerationRebind(): void {
@@ -12367,7 +12899,7 @@ struct SshTerminal {
     this.connecting = false;
     this.markForegroundSftpWaitingForConnection();
     const message: string = this.loader.getConnectionLastMessage(this.sessionId);
-    this.connectionError = message.length > 0 ? message : 'SSH 会话已断开';
+    this.connectionError = message.length > 0 ? message : t('ssh.sshterminal.d76edf', undefined, 'SSH 会话已断开');
     this.releaseForwardingSession(this.hostId, this.sessionId, this.sshSessionGeneration);
     this.markXtermSurfaceNotReady(this.hostId);
     this.sshTabStore.invalidateSession(this.hostId, 'error', this.connectionError);
@@ -12411,6 +12943,22 @@ struct SshTerminal {
 
   private startLatencyProbe(): void {
     this.stopLatencyProbe();
+    const epoch: number = this.sshLifecycleEpoch;
+    const page: number = this.pageGeneration;
+    this.sshLifecycleStop = observeSshLifecycle((updates: SshLifecycleNotice[]): void => {
+      if (this.sshLifecycleEpoch !== epoch || !this.isPageGenerationActive(page)) { return; }
+      const sessionId: number = this.sessionId;
+      const generation: number = this.sshSessionGeneration;
+      if (updates.some((update: SshLifecycleNotice): boolean =>
+        update.sessionId === sessionId && update.generation === generation)) {
+        this.syncNativeConnectionState();
+      }
+      if (this.sshTabStore.views().some((tab: SshTerminalTabView): boolean =>
+        tab.sessionId !== sessionId && updates.some((update: SshLifecycleNotice): boolean =>
+          update.sessionId === tab.sessionId && update.generation === tab.generation))) {
+        this.reconcileRetainedSshTabStates();
+      }
+    });
     this.probeLatencyOnce();
     this.latencyTimer = setInterval((): void => {
       this.probeLatencyOnce();
@@ -12418,6 +12966,9 @@ struct SshTerminal {
   }
 
   private stopLatencyProbe(): void {
+    this.sshLifecycleEpoch++;
+    this.sshLifecycleStop?.();
+    this.sshLifecycleStop = null;
     ++this.latencyProbeToken;
     if (this.latencyTimer !== -1) {
       clearInterval(this.latencyTimer);
@@ -12430,9 +12981,9 @@ struct SshTerminal {
   private passphraseResolve: ((v: string) => void) | null = null;
   @State passphraseInput: string = '';
   @State passphraseShowPw: boolean = false;
-  @State secretPromptTitle: string = '私钥密码';
-  @State secretPromptMessage: string = '此私钥已加密，请输入密码';
-  @State secretPromptPlaceholder: string = '输入密码';
+  @State secretPromptTitle: string = t('ssh.sshterminal.31ee35', undefined, '私钥密码');
+  @State secretPromptMessage: string = t('ssh.sshterminal.9d0453', undefined, '此私钥已加密，请输入密码');
+  @State secretPromptPlaceholder: string = t('ssh.sshterminal.c75717', undefined, '输入密码');
   // T-210: preflight token 数据 (从 HostList 传递)
   private preflightHostId: string = '';
   private preflightPassphrase: string = '';
@@ -12474,7 +13025,7 @@ struct SshTerminal {
   }
 
   private promptPassphrase(): Promise<string> {
-    return this.promptSshSecret('私钥密码', '此私钥已加密，请输入密码', '输入密码');
+    return this.promptSshSecret(t('ssh.sshterminal.31ee35', undefined, '私钥密码'), t('ssh.sshterminal.9d0453', undefined, '此私钥已加密，请输入密码'), t('ssh.sshterminal.c75717', undefined, '输入密码'));
   }
 
   private promptSshSecret(title: string, message: string, placeholder: string): Promise<string> {
@@ -12489,59 +13040,77 @@ struct SshTerminal {
     });
   }
 
+  @Builder passphraseSheetKeyboardStable() {
+    KeyboardStableBox() { this.passphraseSheet() }
+  }
+
   @Builder passphraseSheet() {
     Column() {
-      Text(this.secretPromptTitle).fontSize(18).fontWeight(FontWeight.Bold)
-        .fontColor(this.pal().text).margin({ bottom: 8 })
-      Text(this.secretPromptMessage).fontSize(14)
-        .fontColor(this.pal().text2).margin({ bottom: 16 })
-      Row() {
-        TextInput({ placeholder: this.secretPromptPlaceholder, text: this.passphraseInput })
-          .type(this.passphraseShowPw ? InputType.Normal : InputType.Password)
-          .height(40).backgroundColor(this.pal().surface).borderRadius(8)
-          .fontColor(this.pal().text).placeholderColor(this.pal().text3)
-          .layoutWeight(1).padding({ left: 12, right: 12 })
-          .onChange((v: string) => { this.passphraseInput = v; })
-        SymbolGlyph(this.passphraseShowPw ? $r('sys.symbol.eye_slash') : $r('sys.symbol.eye'))
-          .fontSize(18).fontColor([this.pal().text3]).margin({ left: 8 })
-          .onClick(() => { this.passphraseShowPw = !this.passphraseShowPw; })
-      }.width('100%').margin({ bottom: 20 })
-      Row() {
-        Button('取消').fontSize(14).height(38).layoutWeight(1)
-          .backgroundColor(this.pal().surface).fontColor(this.pal().text2).borderRadius(8)
-          .onClick(() => {
-            this.resolveSshSecretPrompt('');
+      Text(this.secretPromptTitle).fontSize(AppType.title3.size).lineHeight(AppType.title3.lineHeight)
+        .fontWeight(AppWeight.bold).fontColor(this.pal().text).width('100%')
+        .maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis }).margin({ bottom: AppSpace.md })
+      Text(this.secretPromptMessage).fontSize(AppType.body.size).lineHeight(AppType.body.lineHeight)
+        .fontColor(this.pal().text2).width('100%').margin({ bottom: AppSpace.xl })
+      Row({ space: AppSpace.xs }) {
+        Column() {
+          AppFormField({
+            value: this.passphraseInput,
+            placeholder: this.secretPromptPlaceholder,
+            secure: !this.passphraseShowPw,
+            onChange: (v: string): void => { this.passphraseInput = v; }
           })
-          .onMouse(this.handleTerminalMouse)
-          .onAxisEvent(this.handleTerminalAxis)
-        Button('确定').fontSize(14).height(38).layoutWeight(1)
-          .backgroundColor(this.accentColor).fontColor('#FFFFFF').borderRadius(8).margin({ left: 12 })
-          .onClick(() => {
+        }.layoutWeight(1)
+        AppIconButton({
+          symbol: this.passphraseShowPw ? $r('sys.symbol.eye_slash') : $r('sys.symbol.eye'),
+          label: this.passphraseShowPw ? t('ssh.sshterminal.c97042', undefined, '隐藏密码') : t('ssh.sshterminal.f60cb7', undefined, '显示密码'),
+          diameter: AppSize.minTouchTarget,
+          iconSize: AppSize.iconMd,
+          onTap: (): void => { this.passphraseShowPw = !this.passphraseShowPw; }
+        })
+      }.width('100%').margin({ bottom: AppSpace.xxl })
+      Row({ space: AppSpace.lg }) {
+        // The mouse/axis forwarding on 取消 is kept as it was (SSH-073 asks whether it is intended).
+        Row() {
+          AppButton({
+            label: t('ssh.sshconnectionpreflightsheet.4d0b46', undefined, '取消'), kind: AppButtonKind.SECONDARY, stretch: true,
+            onTap: (): void => { this.resolveSshSecretPrompt(''); }
+          }).layoutWeight(1)
+        }
+        .layoutWeight(1)
+        .onMouse(this.handleTerminalMouse)
+        .onAxisEvent(this.handleTerminalAxis)
+        AppButton({
+          label: t('ssh.sshterminal.f526c8', undefined, '确定'), kind: AppButtonKind.PRIMARY, stretch: true,
+          onTap: (): void => {
             const value: string = this.passphraseInput;
             this.resolveSshSecretPrompt(value);
-          })
+          }
+        }).layoutWeight(1)
       }.width('100%')
-    }.padding(20)
+    }.padding(AppSpace.sheetPadding)
   }
 
   private async connect(host: RemoteHost, pageGeneration: number,
     bindingGeneration: number): Promise<void> {
     const connectBeganAt: number = Date.now();
     const bindingHostId: string = host.id.trim();
-    if (!this.isSshBindingActive(pageGeneration, bindingGeneration, bindingHostId)) { return; }
+    const scope = AccountSessionCoordinator.getInstance().currentScope();
+    const isCurrent = (): boolean => this.isSshBindingActive(pageGeneration, bindingGeneration, bindingHostId)
+      && this.sshAccountScopeCurrent(scope);
+    if (!isCurrent()) { return; }
     // This path creates a new native identity after adoption/reconnect failed;
     // any UTF-8 suffix from the previous identity must not cross into it.
     this.resetTerminalDecodeState(bindingHostId);
     this.sshTabStore.openAndActivate(bindingHostId, host.label,
-      formatUserAtHost(host.username, host.host, host.port));
+      this.sshHostLabelOf(host));
     this.sshTabStore.beginConnection(bindingHostId);
     this.markXtermSurfaceNotReady(bindingHostId);
     this.refreshSshTabViews();
     try {
       if (!(await this.loader.waitForPendingTeardown())) {
-        throw new Error('上一会话资源清理未完成 [E-TEARDOWN-PENDING]');
+        throw new Error(t('ssh.sshterminal.fd9db4', undefined, '上一会话的资源还没有清理完成，请稍后重试（E-TEARDOWN-PENDING）'));
       }
-      if (!this.isSshBindingActive(pageGeneration, bindingGeneration, bindingHostId)) { return; }
+      if (!isCurrent()) { return; }
       this.sshHost = host.host;
       this.sshPort = host.port;
       // 密钥解析: sshKeyId 优先 (引用 KeyVault), 回退 sshKeyData (旧副本)
@@ -12561,18 +13130,19 @@ struct SshTerminal {
       let keyPassphrase: string = (preflightMatchesHost ? this.preflightPassphrase : '') ||
         host.sshKeyPassphrase || '';
       if (useKey) {
-        const keyInfo: SshPrivateKeyInfo = this.loader.inspectSshPrivateKey(keyData, keyPassphrase);
+        const keyInfo: SshPrivateKeyInfo = await this.loader.inspectSshPrivateKeyAsync(keyData, keyPassphrase);
+        if (!isCurrent()) { return; }
         if (keyInfo.ok && !keyInfo.encrypted) {
           keyPassphrase = '';
         } else if (keyPassphrase === '' && (keyEncryptedHint || keyInfo.encrypted)) {
           // fallback: 无 preflight token 时弹窗 (兼容直接路由进入的旧路径)
           keyPassphrase = await this.promptPassphrase();
-          if (!this.isSshBindingActive(pageGeneration, bindingGeneration, bindingHostId)) { return; }
+          if (!isCurrent()) { return; }
         }
       }
-      if (!this.isSshBindingActive(pageGeneration, bindingGeneration, bindingHostId)) { return; }
+      if (!isCurrent()) { return; }
       if (!this.sshProxyProfilesReady) {
-        throw new Error('SSH 连接方式存储不可读 [E-SSH-PROXY-STORE]');
+        throw new Error(t('ssh.sshterminal.c8c2e7', undefined, '无法读取保存的 SSH 连接方式（E-SSH-PROXY-STORE）'));
       }
       const proxyPlan: SshProxyRuntimePlan = this.terminalSshProxyPlan(host);
       if (!proxyPlan.valid) {
@@ -12580,7 +13150,7 @@ struct SshTerminal {
       }
       const targetBinding: SshHostKeyRouteBinding = sshHostKeyRouteBinding(host, proxyPlan);
       if (!targetBinding.ok) {
-        throw new Error('SSH 连接路径无法建立安全身份 [E-SSH-HOSTKEY-ROUTE]');
+        throw new Error(t('ssh.sshterminal.14751a', undefined, '无法为这条 SSH 连接确认主机身份（E-SSH-HOSTKEY-ROUTE）'));
       }
       const targetPins: SshHostKeyPins = sshHostKeyPinsForRoute(host, proxyPlan);
       if (preflightMatchesHost && (!targetBinding.ok || !targetPins.trusted ||
@@ -12588,15 +13158,17 @@ struct SshTerminal {
         this.preflightExpectedHostKeyRaw !== targetPins.rawBase64 ||
         this.preflightExpectedHostKeyFp !== targetPins.fingerprintSha256)) {
         this.clearPreflightBinding();
-        throw new Error('SSH 安全预检与当前连接路径不一致，请从主机列表重新连接 ' +
-          '[E-SSH-PREFLIGHT-ROUTE-STALE]');
+        throw new Error(t('ssh.sshterminal.97a2d5', undefined, 'SSH 安全检查与当前连接方式不一致，请从主机列表重新连接') +
+          '（E-SSH-PREFLIGHT-ROUTE-STALE）');
       }
       const preflightRouteSecretsCurrent: boolean = preflightMatchesHost &&
         this.preflightRouteSecretsIdentity.length > 0 &&
         this.preflightRouteSecretsIdentity === targetBinding.identity;
       const proxyPassword: string = preflightRouteSecretsCurrent ? this.preflightProxyPassword :
-        await this.terminalProxyPassword(proxyPlan, pageGeneration, bindingGeneration, bindingHostId);
-      if (!this.isSshBindingActive(pageGeneration, bindingGeneration, bindingHostId)) { return; }
+        (isRustDeskTunnelRouteType(proxyPlan.route.type) ? this.tunnelDeviceSecrets(proxyPlan, host.id).password :
+          await this.terminalProxyPassword(proxyPlan, pageGeneration, bindingGeneration, bindingHostId));
+      if (!isCurrent()) { return; }
+      const tunnelSecrets: RustDeskTunnelSecrets = this.tunnelDeviceSecrets(proxyPlan, host.id);
       const jumpHandoffs: SshJumpHopHandoff[] = preflightRouteSecretsCurrent ?
         this.preflightJumpHandoffs.map((handoff: SshJumpHopHandoff): SshJumpHopHandoff => ({
           password: handoff.password || '',
@@ -12604,8 +13176,8 @@ struct SshTerminal {
           privateKeyPassphrase: handoff.privateKeyPassphrase || '',
           keyboardInteractiveResponses: (handoff.keyboardInteractiveResponses || []).map(
             (response: string): string => response)
-        })) : await this.terminalJumpHandoffs(host, proxyPlan, pageGeneration, bindingGeneration);
-      if (!this.isSshBindingActive(pageGeneration, bindingGeneration, bindingHostId)) { return; }
+        })) : await this.terminalJumpHandoffs(host, proxyPlan, isCurrent);
+      if (!isCurrent()) { return; }
 
       const cfg: SessionConfig = {
         protocol: 'ssh',
@@ -12620,13 +13192,16 @@ struct SshTerminal {
         // credential and never falls back to the target credential.
         gatewayHost: '',
         gatewayPort: 0,
-        sshRoute: proxyPlan.route,
+        sshRoute: isRustDeskTunnelRouteType(proxyPlan.route.type) ? rustDeskTunnelInteractiveRoute(proxyPlan.route) :
+          proxyPlan.route,
         sshJumpHopHandoffs: jumpHandoffs,
         sshProxyType: proxyPlan.route.type,
         sshProxyHost: proxyPlan.proxyHost,
         sshProxyPort: proxyPlan.proxyPort,
         sshProxyUsername: proxyPlan.proxyUsername,
         sshProxyPassword: proxyPassword,
+        sshRustDeskServerKey: tunnelSecrets.serverKey,
+        sshRustDeskToken: tunnelSecrets.token,
         sshProxyAuthMethod: proxyPlan.route.type === 'ssh_jump' && proxyPlan.route.hops.length > 0
           ? proxyPlan.route.hops[0].authMethod : undefined,
         sshProxyPrivateKeyPem: '',
@@ -12643,8 +13218,12 @@ struct SshTerminal {
         expectedHostKeyRawBase64: targetPins.rawBase64,
         expectedHostKeyFingerprintSha256: targetPins.fingerprintSha256,
         sshHostKeyPromptEnabled: true,
+        sshTargetHostKeyStrict: false,
         sshTrustHostId: host.id,
         sshHostKeyRouteIdentity: targetBinding.identity,
+        sshLegacyAlgorithms: sshLegacyAlgorithmsFor(host),
+        sshCompression: sshCompressionFor(host),
+        sshAgentForwarding: sshAgentForwardingFor(host, useKey, useKey ? keyData : ''),
         sshJumpHostKeyRawBase64: (preflightMatchesHost ? this.preflightExpectedJumpHostKeyRaw : '') ||
           host.sshJumpHostKeyRawBase64,
         sshJumpHostKeyFingerprintSha256: (preflightMatchesHost ? this.preflightExpectedJumpHostKeyFp : '') ||
@@ -12670,7 +13249,7 @@ struct SshTerminal {
         this.sshAuthPromptPendingSessionId, this.sshAuthPromptPendingGeneration);
       const connectedSessionId: number = await connectPromise;
       this.clearSshAuthPromptPendingIdentity(connectPromise.sessionId);
-      if (!this.isSshBindingActive(pageGeneration, bindingGeneration, bindingHostId)) {
+      if (!isCurrent()) {
         // ExtensionLoader cancels an in-flight connect during page teardown;
         // only disconnect a resolved session if it is still the current one.
         if (connectedSessionId > 0) { this.loader.disconnectSshSession(connectedSessionId); }
@@ -12680,21 +13259,25 @@ struct SshTerminal {
       hilog.info(0x0001, 'SshTerminal',
         '[connect] sessionId=' + connectedSessionId.toString() + ' auth=' + cfg.authMethod);
       if (connectedSessionId <= 0) {
-        throw new Error('连接失败 (code=' + connectedSessionId.toString() + ')');
+        if (sshIsAlgorithmMismatch(connectedSessionId)) {
+          this.sshAlgorithmMismatchHostId = host.id;
+          throw new Error(sshAlgorithmMismatchMessage(sshLegacyAlgorithmsFor(host)));
+        }
+        throw new Error(t('ssh.sshterminal.b24dd6', undefined, '连接失败 (code=') + connectedSessionId.toString() + ')');
       }
       this.publishSshRouteSecretCapture(host, proxyPlan, targetBinding.identity,
         connectedSessionId, connectPromise.generation);
       if (!await this.attachSshSession(
         pageGeneration, bindingGeneration, connectedSessionId, bindingHostId)) {
-        if (this.isSshBindingActive(pageGeneration, bindingGeneration, bindingHostId)) {
-          throw new Error('SSH 会话重新绑定失败');
+        if (isCurrent()) {
+          throw new Error(t('ssh.sshterminal.abc4ce', undefined, 'SSH 会话重新绑定失败'));
         }
         return;
       }
     } catch (err) {
       this.clearSshRouteSecretCapture();
-      const msg: string = (err as Error).message || 'SSH 连接失败';
-      if (!this.isSshBindingActive(pageGeneration, bindingGeneration, bindingHostId)) { return; }
+      const msg: string = (err as Error).message || t('ssh.sshterminal.a3655b', undefined, 'SSH 连接失败');
+      if (!isCurrent()) { return; }
       this.connecting = false;
       // The PC carrier is only a pre-window authentication placeholder.  If
       // the existing password/key/KBI flow fails, release that carrier so the
@@ -12709,7 +13292,7 @@ struct SshTerminal {
           'independent SSH carrier released after authentication failure');
       }
       await this.srv.updateConnectionHealth(bindingHostId, -1, false);
-      if (!this.isSshBindingActive(pageGeneration, bindingGeneration, bindingHostId)) { return; }
+      if (!isCurrent()) { return; }
       hilog.error(0x0001, 'SshTerminal', '[connect] failed code=' +
         sshDiagnosticErrorCode(err));
       const nativeCode: number = parseInt(sshDiagnosticErrorCode(err), 10);
@@ -12780,7 +13363,7 @@ struct SshTerminal {
     if (!this.bindForwardingSession(bindingHostId, connectedSessionId, sessionGeneration)) {
       // Forwarding is an optional SSH channel feature. Keep the terminal live,
       // but fail the workspace closed instead of issuing unowned native calls.
-      this.forwardingStatus = '失败：隧道运行时无法绑定当前 SSH 会话';
+      this.forwardingStatus = t('ssh.sshterminal.851750', undefined, '失败：端口转发无法用于当前 SSH 会话');
       hilog.error(0x0001, 'SshTerminal', '[forwarding] session bind rejected session=' +
         connectedSessionId.toString() + '/' +
         sessionGeneration.toString());
@@ -12837,10 +13420,8 @@ struct SshTerminal {
     this.scheduleTerminalSurfaceMount(pageGeneration, bindingGeneration, bindingHostId,
       connectedSessionId);
     this.publishIndependentWindowReady('ssh-session-attached');
-    // Receipt restoration starts only after callback, SFTP generation and the
-    // authenticated page binding are committed, never from a raw CONNECTED poll.
-    this.startLatencyProbe();
     void this.prepareSshPip(pageGeneration, bindingGeneration, bindingHostId);
+    this.startLatencyProbe();
 
     if (this.isDesktopDevice) {
       setTimeout((): void => {
@@ -12899,10 +13480,26 @@ struct SshTerminal {
     });
   }
 
-  private makeSshPipInfo(status: string = '已连接'): SshTerminalPipInfo {
+  private makeSshPipInfo(status: SshPipPublicStatus = 'connected'): SshTerminalPipInfo {
     return {
       status: status
     };
+  }
+
+  private finishSshPipOnPageDeparture(keepInSystemBackground: boolean): void {
+    if (this.sessionWindowId.length > 0) { return; }
+    if (!keepInSystemBackground) {
+      void this.sshPipService.stop();
+      return;
+    }
+    if (!this.sshPipService.isPreparedOrPreparing()) {
+      hilog.info(0x0017, 'SshTerminal', 'SSH PiP skipped: prepare was not requested');
+      return;
+    }
+    this.sshPipService.update(this.makeSshPipInfo('background'));
+    void this.sshPipService.start().then((started: boolean): void => {
+      hilog.info(0x0017, 'SshTerminal', 'SSH PiP auto-start=' + started.toString());
+    });
   }
 
   private async prepareSshPip(pageGeneration: number, bindingGeneration: number,
@@ -12953,8 +13550,49 @@ struct SshTerminal {
     }
   }
 
+  private sshWakeOffered(): boolean {
+    if (this.hostId.length === 0) { return false; }
+    const host: RemoteHost | undefined = this.srv.getHost(this.hostId);
+    return host !== undefined && hostWakeReady(host);
+  }
+
+  /** The host list owns the wake sheet; it wakes the host and reconnects from there. */
+  private sshWakeAndReturn(): void {
+    if (!this.sshWakeOffered()) { return; }
+    // Clear first: the same id twice in a row must still reach the host list's @Watch.
+    AppStorage.setOrCreate<string>(PENDING_HOST_WAKE_KEY, '');
+    AppStorage.setOrCreate<string>(PENDING_HOST_WAKE_KEY, this.hostId);
+    this.closeSessionAndBack();
+  }
+
+  /** The error screen offers the switch only while it is off for the host whose connect hit -25. */
+  private sshLegacyAlgorithmsOffered(): boolean {
+    if (this.hostId.length === 0 || this.sshAlgorithmMismatchHostId !== this.hostId) { return false; }
+    const host: RemoteHost | undefined = this.srv.getHost(this.hostId);
+    return host !== undefined && host.protocol === 'ssh' && !sshLegacyAlgorithmsFor(host);
+  }
+
+  /** The user's explicit choice: turn 「兼容老旧设备」 on for this host on this device, then reconnect. */
+  private enableSshLegacyAlgorithmsAndRetry(): void {
+    if (!this.sshLegacyAlgorithmsOffered()) { return; }
+    const existing: RemoteHost | undefined = this.srv.getHost(this.hostId);
+    if (existing === undefined) { return; }
+    const next: RemoteHost = existing.runtimeClone();
+    next.sshLegacyAlgorithms = true;
+    if (!this.srv.updateHost(next)) {
+      appToast(t('ssh.connection_options.save_failed', undefined, '本机主机设置保存失败，未开启「兼容老旧设备」'),
+        AppToastKind.ERROR);
+      return;
+    }
+    existing.sshLegacyAlgorithms = true;
+    appToast(t('ssh.connection_options.legacy_enabled', undefined, '已为这台主机开启「兼容老旧设备」'),
+      AppToastKind.SUCCESS);
+    void this.retryConnection();
+  }
+
   private async retryConnection(): Promise<void> {
     if (this.terminalClosing || this.connecting || this.hostId.length === 0) { return; }
+    this.sshAlgorithmMismatchHostId = '';
     const pageGeneration: number = this.pageGeneration;
     const bindingHostId: string = this.hostId;
     const bindingGeneration: number = ++this.sshBindingGeneration;
@@ -12962,12 +13600,11 @@ struct SshTerminal {
     this.sshDataCallbackGeneration = 0;
     const host: RemoteHost | undefined = this.srv.getHost(this.hostId);
     if (!host) {
-      this.connectionError = '主机记录不存在';
+      this.connectionError = t('ssh.sshterminal.fa5720', undefined, '主机记录不存在');
       return;
     }
     this.connecting = true;
     this.connectionError = '';
-    this.nativeRendererUnavailable = false;
     this.terminalSurfaceGeneration = this.terminalSurfaceGeneration + 1;
     this.resetTerminalSurfaceBinding();
     this.sshTabStore.beginConnection(this.hostId);
@@ -13000,7 +13637,7 @@ struct SshTerminal {
 
   private selectSshSessionLocale(): void {
     if (this.connecting) {
-      promptAction.showToast({ message: '当前正在连接，请连接完成后再切换地区语言', duration: 1800 });
+      appToast(t('ssh.sshterminal.a7b088', undefined, '当前正在连接，请连接完成后再切换地区语言'), AppToastKind.INFO);
       return;
     }
     const requestPageGeneration: number = this.pageGeneration;
@@ -13008,8 +13645,8 @@ struct SshTerminal {
     const requestHostId: string = this.hostId.trim();
     const options: SshSessionLocaleOption[] = sshSessionLocaleOptions();
     withRemoteInputDialog(this.sessionInputOwner, () => promptAction.showDialog({
-      title: 'SSH 会话地区语言',
-      message: '仅对此主机保存。连接时通过 SSH 环境请求发送 LANG。通用 UTF-8 适合没有中文 locale、但需要显示中文的服务器；中文选项需要服务器已安装对应 locale。服务器拒绝环境请求时仍会继续连接。',
+      title: t('ssh.sshterminal.376113', undefined, 'SSH 会话地区语言'),
+      message: t('ssh.sshterminal.58c8e8', undefined, '仅对此主机保存，连接时把 LANG 发送给服务器。通用 UTF-8 适合没有中文语言环境、但需要显示中文的服务器；选择中文需要服务器已安装对应的语言环境。服务器不接受时仍会继续连接。'),
       buttons: [
         { text: options[0].label, color: this.pal().text2 },
         { text: options[1].label, color: this.pal().text },
@@ -13025,26 +13662,24 @@ struct SshTerminal {
       this.sshSessionLocale = this.sshSettings.saveSshSessionLocale(selected.value, requestHostId);
       if (this.sshSessionLocale === previous) { return; }
       if (!this.sshConnectionIsConnected()) {
-        promptAction.showToast({ message: selected.label + '将在下次连接时应用', duration: 1800 });
+        appToast(selected.label + t('ssh.sshterminal.075cf6', undefined, '将在下次连接时应用'), AppToastKind.INFO);
         return;
       }
       if (!this.isSshBindingActive(requestPageGeneration, requestBindingGeneration, requestHostId)) {
         return;
       }
-      withRemoteInputDialog(this.sessionInputOwner, () => promptAction.showDialog({
-        title: '重新连接以应用',
-        message: '已选择“' + selected.label + '”。LANG 只能在 SSH Shell 启动前发送，是否现在重新连接？',
-        buttons: [
-          { text: '稍后', color: this.pal().text2 },
-          { text: '重新连接', color: this.accentColor }
-        ]
-      })).then((reconnectResult): void => {
-        if (reconnectResult.index === 1 &&
+      // Dismissing the reconnect prompt keeps the new preference for next time.
+      withRemoteInputDialog(this.sessionInputOwner, (): Promise<boolean> => appConfirm({
+        title: t('ssh.sshterminal.ecaa8f', undefined, '重新连接以应用'),
+        message: t('ssh.sshterminal.47b17f', undefined, '已选择「') + selected.label + t('ssh.sshterminal.b38a89', undefined, '」。LANG 只能在连接开始时发送，是否现在重新连接？'),
+        cancelLabel: t('ssh.sshterminal.479fcc', undefined, '稍后'),
+        confirmLabel: t('ssh.sshterminal.bac95e', undefined, '重新连接'),
+        uiContext: this.getUIContext()
+      })).then((reconnect: boolean): void => {
+        if (reconnect &&
           this.isSshBindingActive(requestPageGeneration, requestBindingGeneration, requestHostId)) {
           void this.retryConnection();
         }
-      }).catch((_err: BusinessError): void => {
-        // Dismissing the reconnect prompt keeps the new preference for next time.
       });
     }).catch((_err: BusinessError): void => {
       // Closing the locale picker leaves the current connection unchanged.
@@ -13073,6 +13708,10 @@ struct SshTerminal {
       this.closeSftpPanel();
       return;
     }
+    this.finishSessionAndBack();
+  }
+
+  private finishSessionAndBack(): void {
     this.explicitSessionClose = true;
     if (this.sessionWindowId.length > 0) {
       try {
@@ -13081,13 +13720,13 @@ struct SshTerminal {
         RemoteSessionWindowCoordinator.getInstance().release(this.sessionWindowId);
         void context.terminateSelf();
       } catch (_err) {
-        router.back();
+        try { this.getUIContext().getRouter().back(); } catch (_routerErr) {}
       }
       return;
     }
     if (!shouldCoordinateSshPipExit(
       this.sessionWindowId, this.sshPipService.isPreparedOrPreparing())) {
-      router.back();
+      try { this.getUIContext().getRouter().back(); } catch (_routerErr) {}
       return;
     }
     this.stopSshPipBeforeBack();
@@ -13122,7 +13761,7 @@ struct SshTerminal {
     }
     this.clearSshPipExitNavigationTimer();
     this.sshPipExitInFlight = false;
-    router.back();
+    try { this.getUIContext().getRouter().back(); } catch (_routerErr) {}
   }
 
   private clearSshPipExitNavigationTimer(): void {
@@ -13220,7 +13859,7 @@ struct SshTerminal {
       identity.hostId, identity.sessionId, identity.generation);
     const phase: SshProductivityShellPhase =
       this.sshProductivityShellPhases.get(sessionKey) ?? 'idle';
-    const trustedCommandInput: boolean = this.sshWorkbenchEnabled && this.sshProductivityReady &&
+    const trustedCommandInput: boolean = this.sshProductivityReady &&
       this.sshProductivityDocument.settings.shellIntegrationEnabled &&
       sshSessionLogInputPhaseAllowed(phase);
     if (!this.sshSessionLogCaptureContext(identity, true) || !trustedCommandInput) {
@@ -13244,23 +13883,19 @@ struct SshTerminal {
     else { this.sshSessionLogInputBuffers.delete(key); }
   }
 
-  private onTerminalModeChange(mode: TerminalCoreMode): void {
-    this.bracketedPasteEnabled = mode.bracketedPaste;
-    this.terminalMouseTracking = mode.mouseTracking;
-    this.terminalSgrMouse = mode.sgrMouse;
-    this.terminalApplicationCursorKeys = mode.applicationCursorKeys;
-    this.terminalApplicationKeypad = mode.applicationKeypad;
+  private activeTerminalMode(): SshTerminalSafetyModeSnapshot | null {
+    return this.sshTerminalSafetyModeForIdentity(this.hostId, this.sessionId, this.sshSessionGeneration);
   }
 
-  private replayNativeOutputToXterm(hostId: string): void {
+  private terminalApplicationCursorKeys(): boolean {
+    const mode: SshTerminalSafetyModeSnapshot | null = this.activeTerminalMode();
+    return mode !== null && mode.applicationCursorKeys;
+  }
+
+  /** Rebuild the visible xterm document from the one bounded transcript. */
+  private restoreTranscriptToXterm(hostId: string): void {
     const normalizedHostId: string = hostId.trim();
     if (normalizedHostId.length === 0) { return; }
-    const buffer: TerminalInputBuffer | undefined =
-      this.nativeTerminalInputBuffers.get(normalizedHostId);
-    // Every raw chunk placed in this buffer is also committed to the bounded
-    // transcript. Rebuild the xterm document from that single source even if
-    // the native renderer already drained the byte buffer before it failed.
-    if (buffer !== undefined) { buffer.clear(); }
     this.terminalFallbackDecodeRemainders.set(normalizedHostId, new Uint8Array(0));
     const xtermOutputBuffer: XtermOutputBuffer =
       this.xtermOutputBufferForHost(normalizedHostId);
@@ -13270,49 +13905,11 @@ struct SshTerminal {
     this.termOutputSequence++;
   }
 
-  private onNativeRendererReady(hostId: string, surfaceIdentity: string): void {
-    if (this.terminalClosing || this.hostId.trim() !== hostId.trim() ||
-      this.terminalSurfaceBindingKey.trim() !== surfaceIdentity.trim() ||
-      !this.terminalSurfaceMounted ||
-      !this.shouldUseNativeTerminal()) { return; }
-    if (this.terminalRendererReadyTimer !== -1) {
-      clearTimeout(this.terminalRendererReadyTimer);
-      this.terminalRendererReadyTimer = -1;
-    }
-    this.xtermReady = true;
-    this.focusKeyboard(false);
-    this.requestTerminalScrollToBottomSettled();
-    this.publishIndependentWindowReady('native-renderer-ready');
-  }
-
-  private onNativeRendererUnavailable(hostId: string, surfaceIdentity: string): void {
-    if (this.terminalClosing || this.hostId.trim() !== hostId.trim() ||
-      this.terminalSurfaceBindingKey.trim() !== surfaceIdentity.trim() ||
-      !this.terminalSurfaceMounted) { return; }
-    if (this.terminalRendererReadyTimer !== -1) {
-      clearTimeout(this.terminalRendererReadyTimer);
-      this.terminalRendererReadyTimer = -1;
-    }
-    if (this.nativeRendererUnavailable) { return; }
-    hilog.warn(0x0000, 'SshTerminal',
-      '[terminal] native renderer unavailable; fallback requested');
-    this.nativeRendererUnavailable = true;
-    this.xtermReady = false;
-    this.terminalSurfaceCommitSequence = this.terminalSurfaceCommitSequence + 1;
-    this.terminalSurfaceViewKey = makeSshTerminalSurfaceRenderKey(hostId,
-      surfaceIdentity, this.terminalSurfaceRenderRevision, false);
-    this.replayNativeOutputToXterm(hostId);
-    // The fallback document is a new visible renderer. Advance the same
-    // page-owned repaint fence used by the native path so its initial output
-    // cannot depend on a coincidentally delivered output sequence watch.
-    this.terminalSurfaceRefreshRequest = this.terminalSurfaceRefreshRequest + 1;
-    this.requestTerminalScrollToBottomSettled();
-  }
-
   /** 发送文本到 SSH 服务端; 修饰键 active 时由统一策略编码组合。 */
   private onTerminalData(data: string): void {
     const encoded: string = encodeTextInput(data, this.virtualModifiers());
     this.sendTerminalBytes(encoded, this.isTerminalControlSequence(encoded));
+    this.consumeOneShotModifiers();
   }
 
   /** Forward xterm's fallback input only when it belongs to the active tab. */
@@ -13379,7 +13976,7 @@ struct SshTerminal {
 
   private onXtermTerminalModeForHost(hostId: string, sessionGeneration: number,
     mouseTracking: boolean, applicationCursorKeys: boolean, applicationKeypad: boolean,
-    alternateBuffer: boolean, surfaceIdentity: string): void {
+    alternateBuffer: boolean, bracketedPaste: boolean, surfaceIdentity: string): void {
     const normalizedHostId: string = hostId.trim();
     const reportedRevision: number = sshXtermTabRenderRevision(sessionGeneration);
     const sessionId: number = this.sshTabStore.sessionId(normalizedHostId);
@@ -13398,7 +13995,10 @@ struct SshTerminal {
       generation: sessionGeneration,
       rawMode: mouseTracking === true || applicationCursorKeys === true ||
         applicationKeypad === true,
-      alternateBuffer: alternateBuffer === true
+      alternateBuffer: alternateBuffer === true,
+      mouseTracking: mouseTracking === true,
+      applicationCursorKeys: applicationCursorKeys === true,
+      bracketedPaste: bracketedPaste === true
     });
     if (this.showSshBroadcastSheet) { this.refreshSshBroadcastTargets(false); }
   }
@@ -13420,6 +14020,8 @@ struct SshTerminal {
         reportedRevision.toString() + ' expected=' + expectedRevision.toString());
       return;
     }
+    // A new document has no selection, and nothing reports the old one going away.
+    if (normalizedHostId === this.hostId.trim()) { this.terminalHasSelection = false; }
     // A session tab can rebuild its WebView after its transcript was already
     // consumed by the previous document. Compare the actual document
     // revision, not just host presence: the first session attach commonly
@@ -13483,14 +14085,45 @@ struct SshTerminal {
     this.schedulePtyResize();
   }
 
-  private setVirtualModifier(modifier: string, active: boolean): void {
+  private setVirtualModifier(modifier: string, mode: TerminalKeyBarModifierMode): void {
+    const active: boolean = mode !== 'off';
     if (modifier === 'ctrl') { this.ctrlActive = active; }
     else if (modifier === 'alt') { this.altActive = active; }
     else if (modifier === 'shift') { this.shiftActive = active; }
+    const locked: string[] = this.lockedModifiers.split(',')
+      .filter((item: string): boolean => item.length > 0 && item !== modifier);
+    if (mode === 'locked') { locked.push(modifier); }
+    this.lockedModifiers = locked.join(',');
+  }
+
+  /** A key has gone out: a modifier armed for one key is done, a locked one stays. */
+  private consumeOneShotModifiers(): void {
+    if (!this.ctrlActive && !this.altActive && !this.shiftActive) { return; }
+    const locked: string[] = this.lockedModifiers.split(',');
+    if (locked.indexOf('ctrl') < 0) { this.ctrlActive = false; }
+    if (locked.indexOf('alt') < 0) { this.altActive = false; }
+    if (locked.indexOf('shift') < 0) { this.shiftActive = false; }
+  }
+
+  private toggleSshSoftwareKeyboard(): void {
+    if (!this.terminalSoftwareKeyboardIsVisible()) {
+      this.focusKeyboard(true, false, true);
+      return;
+    }
+    this.softKeyboardRequested = false;
+    this.clearTerminalSoftwareKeyboardShowRequest();
+    try { this.kbCtrl.stopEditing(); } catch (_err) { /* not mounted */ }
+  }
+
+  private onVirtualKeyBarKey(sequence: string): void {
+    const encoded: string = sshVirtualKeyBarSequence(
+      sequence, this.terminalApplicationCursorKeys(), this.virtualModifiers());
+    this.sendTerminalBytes(encoded, this.isTerminalControlSequence(encoded));
+    this.consumeOneShotModifiers();
   }
 
   private terminalProfileEnabled(): boolean {
-    return this.sshWorkbenchEnabled && this.terminalProfileStore.isReady();
+    return this.terminalProfileStore.isReady();
   }
 
   /** Retain at most the live generation's session profile for one host. */
@@ -13518,9 +14151,9 @@ struct SshTerminal {
   }
 
   private activeSshTerminalFontSize(): number {
-    return this.terminalProfileEnabled() ?
-      sshTerminalFontSizeForPinch(this.terminalEffectiveFontSize, 1) :
-      sshTerminalFontSizeForPinch(this.fontSize, 1);
+    return this.sshFontFollowsSettings() ?
+      sshTerminalFontSizeForPinch(this.fontSize, 1) :
+      sshTerminalFontSizeForPinch(this.terminalEffectiveFontSize, 1);
   }
 
   private setCurrentSshTerminalFontOverride(value: number): void {
@@ -13535,22 +14168,41 @@ struct SshTerminal {
 
   private sshTerminalFontSizeForSurface(hostId: string,
     profile: SshTerminalResolvedProfile): number {
-    if (!this.terminalProfileEnabled()) {
-      return sshTerminalFontSizeForPinch(this.fontSize, 1);
+    let resolved: number = 0;
+    if (!this.terminalProfileEnabled() || (!this.isDesktopDevice && this.onlySettingsAppearance(profile))) {
+      resolved = sshTerminalFontSizeForPinch(this.fontSize, 1);
+    } else {
+      const revision: number = this.terminalFontOverrideRevision;
+      const normalizedHostId: string = hostId.trim();
+      const sessionScopeKey: string = sshTerminalSessionProfileScopeKey(
+        normalizedHostId, this.sshTabStore.sessionGeneration(normalizedHostId));
+      const override: number | undefined = sessionScopeKey.length > 0 ?
+        this.terminalSessionFontSizeOverrides.get(sessionScopeKey) : undefined;
+      // The migrated compatibility profile only mirrors the settings appearance; the
+      // 设置 > 终端字体大小 value stays authoritative unless a real profile sets a size.
+      const onlyLegacy: boolean = this.onlySettingsAppearance(profile);
+      resolved = override === undefined || revision < 0 ?
+        (onlyLegacy ? sshTerminalFontSizeForPinch(this.fontSize, 1) : profile.fontSize) :
+        sshTerminalFontSizeForPinch(override, 1);
     }
-    const revision: number = this.terminalFontOverrideRevision;
-    const normalizedHostId: string = hostId.trim();
-    const sessionScopeKey: string = sshTerminalSessionProfileScopeKey(
-      normalizedHostId, this.sshTabStore.sessionGeneration(normalizedHostId));
-    const override: number | undefined = sessionScopeKey.length > 0 ?
-      this.terminalSessionFontSizeOverrides.get(sessionScopeKey) : undefined;
-    // The migrated compatibility profile only mirrors the settings appearance; the
-    // 设置 > 终端字体大小 value stays authoritative unless a real profile sets a size.
-    const onlyLegacy: boolean = profile.appliedProfileIds.every((id: string): boolean =>
-      id === SSH_TERMINAL_PROFILE_LEGACY_ID);
-    return override === undefined || revision < 0 ?
-      (onlyLegacy ? sshTerminalFontSizeForPinch(this.fontSize, 1) : profile.fontSize) :
-      sshTerminalFontSizeForPinch(override, 1);
+    return resolved;
+  }
+
+  /**
+   * The profile a terminal surface draws with, read inside its builder: an argument would keep the one it was first
+   * mounted with, and a changed colour or font would reach only the next session.
+   */
+  private sshSurfaceProfile(hostId: string): SshTerminalResolvedProfile {
+    if (this.sshSurfaceProfileCacheRevision !== this.terminalProfileRevision) {
+      this.sshSurfaceProfileCache.clear();
+      this.sshSurfaceProfileCacheRevision = this.terminalProfileRevision;
+    }
+    let profile: SshTerminalResolvedProfile | undefined = this.sshSurfaceProfileCache.get(hostId);
+    if (profile === undefined) {
+      profile = this.resolvedTerminalProfileForHost(hostId);
+      this.sshSurfaceProfileCache.set(hostId, profile);
+    }
+    return profile;
   }
 
   private resolvedTerminalProfileForHost(hostId: string): SshTerminalResolvedProfile {
@@ -13569,16 +14221,31 @@ struct SshTerminal {
       (this.terminalSessionProfileIds.get(sessionScopeKey) ?? '') : '';
     const sessionProfile: SshTerminalProfileV1 | null = sessionProfileId.length > 0 ?
       this.terminalProfileStore.profile(sessionProfileId) : null;
-    return this.terminalProfileStore.resolve(normalizedHostId, sessionProfile);
+    return this.sshAppearanceProfile(this.terminalProfileStore.resolve(normalizedHostId, sessionProfile));
   }
 
-  private restoreLegacyTerminalAppearance(): void {
+  /** No named profile applies (the migrated one only mirrors 设置): colour, size and spacing are those of 设置. */
+  private sshAppearanceProfile(profile: SshTerminalResolvedProfile): SshTerminalResolvedProfile {
+    if (!this.onlySettingsAppearance(profile)) { return profile; }
     const appearance: SshTerminalAppearance = this.sshSettings.get();
-    this.fontSize = appearance.fontSize;
-    this.lineSpacing = appearance.lineSpacing;
+    profile.foregroundColor = appearance.foregroundColor;
+    profile.fontSize = appearance.fontSize;
+    profile.lineSpacing = appearance.lineSpacing;
+    return profile;
+  }
+
+  private onlySettingsAppearance(profile: SshTerminalResolvedProfile): boolean {
+    return profile.appliedProfileIds.every((id: string): boolean => id === SSH_TERMINAL_PROFILE_LEGACY_ID);
+  }
+
+  /** A pinch on a phone or Pad keeps the size for next time, as 设置 does; with a named profile, or on a PC, it is the session's. */
+  private sshFontFollowsSettings(): boolean {
+    return !this.terminalProfileEnabled() ||
+      (!this.isDesktopDevice && this.onlySettingsAppearance(this.resolvedTerminalProfile));
   }
 
   private refreshTerminalProfileForHost(hostId: string = this.hostId): void {
+    this.terminalProfileRevision = this.terminalProfileRevision + 1;
     if (!this.terminalProfileStore.isReady()) {
       this.terminalProfiles = [];
       this.terminalGlobalProfileId = '';
@@ -13586,7 +14253,6 @@ struct SshTerminal {
       this.terminalSessionProfileId = '';
       this.resolvedTerminalProfileSessionKey = '';
       this.resolvedTerminalProfile = defaultSshTerminalResolvedProfile();
-      if (!this.sshWorkbenchEnabled) { this.restoreLegacyTerminalAppearance(); }
       return;
     }
     const normalizedHostId: string = hostId.trim();
@@ -13601,17 +14267,13 @@ struct SshTerminal {
     this.terminalHostProfileId = this.terminalProfileStore.hostProfileId(normalizedHostId);
     this.terminalSessionProfileId = sessionProfile === null ? '' : sessionProfile.id;
     this.resolvedTerminalProfileSessionKey = sessionScopeKey;
-    this.resolvedTerminalProfile = this.terminalProfileStore.resolve(
-      normalizedHostId, sessionProfile);
-    if (this.sshWorkbenchEnabled) {
-      const override: number | undefined = sessionScopeKey.length > 0 ?
-        this.terminalSessionFontSizeOverrides.get(sessionScopeKey) : undefined;
-      this.terminalEffectiveFontSize = override === undefined ?
-        this.resolvedTerminalProfile.fontSize : sshTerminalFontSizeForPinch(override, 1);
-      this.lineSpacing = this.resolvedTerminalProfile.lineSpacing;
-    } else {
-      this.restoreLegacyTerminalAppearance();
-    }
+    this.resolvedTerminalProfile = this.sshAppearanceProfile(this.terminalProfileStore.resolve(
+      normalizedHostId, sessionProfile));
+    const override: number | undefined = sessionScopeKey.length > 0 ?
+      this.terminalSessionFontSizeOverrides.get(sessionScopeKey) : undefined;
+    this.terminalEffectiveFontSize = override === undefined ?
+      this.resolvedTerminalProfile.fontSize : sshTerminalFontSizeForPinch(override, 1);
+    this.lineSpacing = this.resolvedTerminalProfile.lineSpacing;
   }
 
   private reconcileTerminalProfileSessionScope(): void {
@@ -13634,8 +14296,9 @@ struct SshTerminal {
   }
 
   private openTerminalProfileSheet(): void {
-    if (!this.terminalProfileEnabled() || this.sshModalOwnsKeyboard()) { return; }
-    this.closeTerminalSearch(false);
+    if (!this.terminalProfileEnabled()) { return; }
+    if (this.terminalSearchVisible) { this.closeTerminalSearch(false); }
+    if (this.sshModalOwnsKeyboard()) { return; }
     this.refreshTerminalProfileForHost();
     this.terminalFocusMode = false;
     this.showTerminalProfileSheet = true;
@@ -13650,7 +14313,7 @@ struct SshTerminal {
 
   private saveTerminalProfile(profile: SshTerminalProfileV1): void {
     if (!this.terminalProfileStore.upsertProfile(profile)) {
-      promptAction.showToast({ message: 'Profile 保存失败', duration: 1800 });
+      appToast(t('ssh.sshterminal.938ef1', undefined, '终端配置保存失败'), AppToastKind.ERROR);
       return;
     }
     if (profile.id === this.terminalProfileStore.globalProfileId()) {
@@ -13663,7 +14326,7 @@ struct SshTerminal {
     const removedGlobalProfile: boolean =
       profileId === this.terminalProfileStore.globalProfileId();
     if (!this.terminalProfileStore.removeProfile(profileId)) {
-      promptAction.showToast({ message: 'Profile 删除失败', duration: 1800 });
+      appToast(t('ssh.sshterminal.1cbe13', undefined, '终端配置删除失败'), AppToastKind.ERROR);
       return;
     }
     this.terminalSessionProfileIds.forEach((value: string, hostId: string): void => {
@@ -13675,7 +14338,7 @@ struct SshTerminal {
 
   private setGlobalTerminalProfile(profileId: string): void {
     if (!this.terminalProfileStore.setGlobalProfile(profileId)) {
-      promptAction.showToast({ message: '无法应用全局 Profile', duration: 1800 });
+      appToast(t('ssh.sshterminal.40a361', undefined, '没能对所有主机应用终端配置'), AppToastKind.ERROR);
       return;
     }
     this.publishGlobalProfileCompatibility();
@@ -13684,7 +14347,7 @@ struct SshTerminal {
 
   private setHostTerminalProfile(profileId: string): void {
     if (!this.terminalProfileStore.assignHost(this.hostId, profileId)) {
-      promptAction.showToast({ message: '无法应用主机 Profile', duration: 1800 });
+      appToast(t('ssh.sshterminal.92ac48', undefined, '没能对这台主机应用终端配置'), AppToastKind.ERROR);
       return;
     }
     this.refreshTerminalProfileForHost();
@@ -13695,7 +14358,7 @@ struct SshTerminal {
     const sessionScopeKey: string = sshTerminalSessionProfileScopeKey(
       normalizedHostId, this.sshTabStore.sessionGeneration(normalizedHostId));
     if (sessionScopeKey.length === 0) {
-      promptAction.showToast({ message: 'SSH 会话就绪后才能应用会话 Profile', duration: 1800 });
+      appToast(t('ssh.sshterminal.6d3a9d', undefined, '会话连接好后才能应用'), AppToastKind.INFO);
       return;
     }
     if (profileId.length > 0 && this.terminalProfileStore.profile(profileId) === null) { return; }
@@ -13704,10 +14367,15 @@ struct SshTerminal {
     this.refreshTerminalProfileForHost();
   }
 
+  @Builder TerminalProfileSheetContentKeyboardStable() {
+    KeyboardStableBox() { this.TerminalProfileSheetContent() }
+  }
+
   @Builder
   private TerminalProfileSheetContent() {
     SshTerminalProfileSheet({
-      sheetBackgroundColor: this.bindSheetBg('#171D25'),
+      promptAtBottom: this.sshPromptAtBottom,
+      onPromptAtBottom: (value: boolean): void => { this.sshSettings.savePromptAtBottom(value); },
       maxBodyHeightVp: this.sshSheetBodyMaxVp(),
       profiles: this.terminalProfiles,
       resolvedProfile: this.resolvedTerminalProfile,
@@ -13734,24 +14402,36 @@ struct SshTerminal {
     })
   }
 
+  /**
+   * A centred sheet's width: its preferred width, but never wider than the window. The md breakpoint starts at
+   * 600vp (Pad split screen, small PC windows), narrower than the 620-760vp these sheets prefer.
+   */
+  private sshCenterSheetWidth(preferred: number): number {
+    const page: number = this.shellAreaW > 0 ? this.shellAreaW : 800;
+    return Math.max(1, Math.min(preferred, page - 32));
+  }
+
   /** Tallest scrolling body for a content-sized SSH sheet: the visible page minus keyboard and chrome. */
   private sshSheetBodyMaxVp(): number {
     const page: number = this.shellAreaH > 0 ? this.shellAreaH : 720;
-    return Math.max(160, Math.min(640, page - this.kbHeight - 140));
+    return Math.max(160, Math.min(640, page - this.kbHeight - 190));
+  }
+
+  @Builder SshProductivitySheetContentKeyboardStable() {
+    KeyboardStableBox() { this.SshProductivitySheetContent() }
   }
 
   @Builder
   private SshProductivitySheetContent() {
     SshProductivitySheet({
-      sheetBackgroundColor: this.bindSheetBg('#171D25'),
       // Content determines the sheet height; only long forms/lists scroll.
       // The SSH page owns keyboard avoidance, so use its live keyboard inset.
       maxBodyHeightVp: Math.max(48, Math.min(600,
-        (this.shellAreaH > 0 ? this.shellAreaH : 720) - this.kbHeight - 128)),
+        (this.shellAreaH > 0 ? this.shellAreaH : 720) - this.kbHeight - 190)),
       document: this.sshProductivityDocument,
       ready: this.sshProductivityReady,
       connected: this.sshProductivityInsertionAllowed(),
-      advancedEnabled: this.sshWorkbenchEnabled,
+      advancedEnabled: true,
       sessionLogsEnabled: this.sshSessionLogsEnabled(),
       broadcastEnabled: this.sshBroadcastInputEnabled(),
       hostId: this.hostId,
@@ -13805,13 +14485,24 @@ struct SshTerminal {
   }
 
   @Builder
+  private SshShortcutSheetContent() {
+    KeyboardStableBox() {
+      SshShortcutSheet({ bodyMaxHeightVp: this.sshSheetBodyMaxVp() - 56, onClose: (): void => { this.showSshShortcutSheet = false; } })
+    }
+  }
+
+  @Builder SshSessionLogSheetContentKeyboardStable() {
+    KeyboardStableBox() { this.SshSessionLogSheetContent() }
+  }
+
+  @Builder
   private SshSessionLogSheetContent() {
     SshSessionLogSheet({
-      sheetBackgroundColor: this.bindSheetBg('#171D25'),
       maxBodyHeightVp: this.sshSheetBodyMaxVp(),
       document: this.sshSessionLogDocument,
       results: this.sshSessionLogResults,
       ready: this.sshSessionLogReady,
+      readOnly: this.sshSessionLogStore.readOnly(),
       hostLabel: this.hostLabel,
       query: this.sshSessionLogQuery,
       onClose: (): void => { this.closeSshSessionLog(); },
@@ -13825,10 +14516,13 @@ struct SshTerminal {
     })
   }
 
+  @Builder SshBroadcastSheetContentKeyboardStable() {
+    KeyboardStableBox() { this.SshBroadcastSheetContent() }
+  }
+
   @Builder
   private SshBroadcastSheetContent() {
     SshBroadcastSheet({
-      sheetBackgroundColor: this.bindSheetBg('#341A1A'),
       maxBodyHeightVp: this.sshSheetBodyMaxVp(),
       targets: this.sshBroadcastTargets,
       selectedHostIds: this.sshBroadcastSelectedHostIds,
@@ -13851,8 +14545,7 @@ struct SshTerminal {
   }
 
   private terminalSearchAvailable(): boolean {
-    return this.sshWorkbenchEnabled && !this.terminalClosing &&
-      this.hostId.trim().length > 0 && this.sshTabViews.length > 0;
+    return !this.terminalClosing && this.hostId.trim().length > 0 && this.sshTabViews.length > 0;
   }
 
   private sshLocalInputWasBlocked: boolean = false;
@@ -13860,6 +14553,7 @@ struct SshTerminal {
   private sshRestoreSoftwareAfterLocal: boolean = false;
   private onSessionLocalInputOwnerChange(): void {
     this.syncSshSystemKeyCapture();
+    this.sshKeyTracker.reset();
     this.sessionInputOwner.invalidate();
     const blocked: boolean = this.sshModalOwnsKeyboard();
     if (blocked) {
@@ -13875,10 +14569,17 @@ struct SshTerminal {
       this.clearTerminalInputFocusRetry(); this.clearTerminalSoftwareKeyboardShowRequest();
     } else if (this.sshLocalInputWasBlocked && this.sshRestoreFocusAfterLocal &&
       this.terminalInputFocusEligible()) {
+      this.dismissBorrowedSoftwareKeyboard();
       this.focusKeyboard(this.sshRestoreSoftwareAfterLocal);
       this.sshRestoreFocusAfterLocal = false; this.sshRestoreSoftwareAfterLocal = false;
     }
     this.sshLocalInputWasBlocked = blocked;
+  }
+
+  /** A search field or sheet raised the software keyboard; with a hardware keyboard the terminal must not inherit it. */
+  private dismissBorrowedSoftwareKeyboard(): void {
+    if (this.virtualKeyBarRequested() || this.sshImeMode || this.sshRestoreSoftwareAfterLocal) { return; }
+    try { inputMethod.getController().hideTextInput().catch((_err: Error): void => {}); } catch (_err) { /* none up */ }
   }
 
   private sshModalOwnsKeyboard(): boolean {
@@ -13894,6 +14595,7 @@ struct SshTerminal {
     if (this.sshTabPickerClosing) { flags.push('sshTabPickerClosing'); }
     if (this.showTerminalProfileSheet) { flags.push('showTerminalProfileSheet'); }
     if (this.showSshCommandPalette) { flags.push('showSshCommandPalette'); }
+    if (this.showSshShortcutSheet) { flags.push('showSshShortcutSheet'); }
     if (this.showSshProductivitySheet) { flags.push('showSshProductivitySheet'); }
     if (this.showSshSessionLogSheet) { flags.push('showSshSessionLogSheet'); }
     if (this.showSshBroadcastSheet) { flags.push('showSshBroadcastSheet'); }
@@ -13943,13 +14645,13 @@ struct SshTerminal {
     const request = createSshTerminalSearchRequest(
       requestId, this.terminalSearchQuery, direction, options);
     if (request === null) {
-      this.terminalSearchValidationMessage = '无法创建搜索请求';
+      this.terminalSearchValidationMessage = t('ssh.sshterminal.477792', undefined, '无法创建搜索请求');
       this.clearTerminalSearchDecorations();
       return;
     }
     const payload: string = encodeSshTerminalSearchRequest(request);
     if (payload.length === 0) {
-      this.terminalSearchValidationMessage = '无法创建搜索请求';
+      this.terminalSearchValidationMessage = t('ssh.sshterminal.477792', undefined, '无法创建搜索请求');
       this.clearTerminalSearchDecorations();
       return;
     }
@@ -14046,11 +14748,11 @@ struct SshTerminal {
 
   private terminalSearchErrorMessage(result: SshTerminalSearchResult): string {
     if (result.errorCode === '' || result.errorCode === 'empty_query') { return ''; }
-    if (result.errorCode === 'invalid_regex') { return '正则表达式无效'; }
-    if (result.errorCode === 'query_too_long') { return '搜索内容过长'; }
-    if (result.errorCode === 'search_unavailable') { return '当前终端搜索不可用'; }
+    if (result.errorCode === 'invalid_regex') { return t('ssh.sshterminal.b44059', undefined, '正则表达式无效'); }
+    if (result.errorCode === 'query_too_long') { return t('ssh.sshterminal.375d01', undefined, '搜索内容过长'); }
+    if (result.errorCode === 'search_unavailable') { return t('ssh.sshterminal.4a4109', undefined, '当前终端搜索不可用'); }
     if (result.errorCode === 'stale_result') { return ''; }
-    return '搜索执行失败';
+    return t('ssh.sshterminal.f73bc2', undefined, '搜索执行失败');
   }
 
   private onXtermSearchResultForHost(hostId: string, sessionGeneration: number,
@@ -14075,59 +14777,12 @@ struct SshTerminal {
   }
 
   private xtermSearchRequestForTab(tab: SshTerminalTabView): string {
-    if (!this.terminalSearchVisible || !this.sshWorkbenchEnabled ||
+    if (!this.terminalSearchVisible ||
       !this.sshTabSurfaceActive(tab) ||
       tab.hostId.trim() !== this.terminalSearchTargetHostId) {
       return '';
     }
     return this.terminalSearchRequestPayload;
-  }
-
-  private onSshWorkbenchFlagChange(): void {
-    this.refreshSshWorkspaceCapabilitySelection();
-    if (!this.sshWorkbenchEnabled) {
-      this.clearSshWorkspaceSaveTimer();
-      if (this.sshWorkspaceReady) {
-        this.sshWorkspaceStore.save(this.sshWorkspaceSnapshot, true);
-      }
-      this.sshWorkspaceInitSequence++;
-      this.sshWorkspaceReady = false;
-      this.sshWorkspaceFocusedPaneId = '';
-      this.closeTerminalSearch(true, true);
-      this.showTerminalProfileSheet = false;
-      this.showSshCommandPalette = false;
-      this.showSshProductivitySheet = false;
-      this.showSshSessionLogSheet = false;
-      this.cancelSshSessionLogSearch();
-      this.showSshBroadcastSheet = false;
-      this.sshBroadcastActive = false;
-      this.sshBroadcastTargets = [];
-      this.sshBroadcastSelectedHostIds = [];
-      this.sshBroadcastText = '';
-      this.sshBroadcastMode = 'insert';
-      this.sshTerminalSafetyModes.clear();
-      this.sshSessionLogInputBuffers.clear();
-      this.sshSessionLogPendingOutput.clear();
-      this.sshSessionLogOutputSanitizeStates.clear();
-      this.resetSshProductivityRuntime();
-      this.pendingSshCommandId = '';
-      this.showSshTabRenameSheet = false;
-      this.sshTabRenameHostId = '';
-      this.sshTabRenameDraft = '';
-      this.showSftpTransferCenter = false;
-      if (this.sftpWorkspaceTabState.open) { this.closeSftpWorkbenchTab(); }
-    } else if (!this.terminalClosing && this.pageGeneration > 0) {
-      this.refreshSshProductivityDocument();
-      try {
-        void this.initializeSshWorkspace(
-          this.getUIContext().getHostContext() as common.Context, this.pageGeneration);
-      } catch (err) {
-        hilog.warn(0x0017, 'SshTerminal', '[workspace] flag-on init failed: ' +
-          sshDiagnosticErrorCode(err));
-      }
-    }
-    this.refreshTerminalProfileForHost();
-    this.rebuildSshCommandRegistry();
   }
 
   private onSshBroadcastInputFlagChange(): void {
@@ -14168,7 +14823,7 @@ struct SshTerminal {
    */
   private refreshSshWorkspaceCapabilitySelection(): void {
     const capabilities = resolveSshWorkspaceCapabilities(
-      probeSshWorkspacePlatformFacts(this.sshWorkbenchEnabled));
+      probeSshWorkspacePlatformFacts(true));
     this.sshWorkspaceLayoutEngine = capabilities.layoutEngine;
     hilog.info(0x0017, 'SshTerminal', '[workspace] capability layout=' +
       capabilities.layoutEngine + ' chrome=' + capabilities.chromeTreatment +
@@ -14183,89 +14838,205 @@ struct SshTerminal {
     }
   }
 
-  private sshShortcutKey(keyCode: number): SshShortcutKey {
-    if (keyCode === KeyCode.KEYCODE_F6) { return 'F6'; }
-    if (keyCode === KeyCode.KEYCODE_F) { return 'F'; }
-    if (keyCode === KeyCode.KEYCODE_J) { return 'J'; }
-    if (keyCode === KeyCode.KEYCODE_T) { return 'T'; }
-    if (keyCode === KeyCode.KEYCODE_W) { return 'W'; }
-    if (keyCode >= KeyCode.KEYCODE_1 && keyCode <= KeyCode.KEYCODE_9) { return 'DIGIT'; }
-    if (keyCode === KeyCode.KEYCODE_ENTER || keyCode === KeyCode.KEYCODE_NUMPAD_ENTER) {
-      return 'ENTER';
-    }
-    if (keyCode === KeyCode.KEYCODE_ESCAPE) { return 'ESCAPE'; }
-    if (keyCode === KeyCode.KEYCODE_TAB) { return 'TAB'; }
-    return 'OTHER';
+  private sshShortcutTabs(): Array<SshTerminalTabView> {
+    return this.sshWorkspaceModeEnabled() ? this.sshWorkspaceTabViews() : this.sshTabViews;
   }
 
-  private sshShortcutDigit(keyCode: number): number {
-    if (keyCode < KeyCode.KEYCODE_1 || keyCode > KeyCode.KEYCODE_9) { return -1; }
-    return keyCode - KeyCode.KEYCODE_1 + 1;
+  private sshKeyContext(): SshKeyContext {
+    return {
+      modalOpen: this.sshModalOwnsKeyboard() && !this.terminalSearchVisible,
+      searchOpen: this.terminalSearchVisible,
+      terminalFocused: this.terminalFocusMode,
+      connected: this.sshConnectionIsConnected(),
+      composing: this.imeCallbackState.previewActive,
+      imeMode: this.sshImeMode,
+      fullScreenProgram: this.terminalInFullScreenProgram(),
+      hasSelection: this.terminalHasSelection,
+      searchAvailable: this.terminalSearchAvailable(),
+      paletteAvailable: !this.terminalClosing,
+      paneWorkspace: this.sshWorkspaceModeEnabled(),
+      paneCount: this.sshWorkspaceModeEnabled() ? this.sshWorkspacePaneLayout().frames.length : 0,
+      tabCount: this.sshShortcutTabs().length,
+      fullscreenAvailable: this.sessionWindowId.length > 0,
+      fileTransferAvailable: this.sshConnectionIsConnected(),
+      snippetsAvailable: !this.terminalClosing,
+      appearanceAvailable: this.terminalProfileEnabled(),
+      legacyCapture: this.resolvedTerminalProfile.captureGlobalShortcuts,
+      smartCopy: SshShortcutStore.getInstance().settings().smartCopy,
+      smartPaste: SshShortcutStore.getInstance().settings().smartPaste
+    };
   }
 
-  private applySshShortcutDecision(event: KeyEvent, decision: SshShortcutDecision): boolean | null {
-    if (decision.action === 'let_modal_handle' ||
-      decision.action === 'let_text_editor_handle' || decision.action === 'none') {
-      return false;
+  /** Run what the policy decided, except sending to the terminal. */
+  private performSshKeyDecision(decision: SshKeyDecision): void {
+    if (decision.kind === 'action') {
+      this.performSshShortcut(decision.actionId, decision.tabIndex);
+      return;
     }
-    if (decision.action === 'open_terminal_search') {
-      try { event.stopPropagation(); } catch (_err) {}
-      this.openTerminalSearch();
-      return true;
-    }
-    if (decision.action === 'focus_terminal_search') {
-      try { event.stopPropagation(); } catch (_err) {}
-      this.focusTerminalSearch();
-      return true;
-    }
-    if (decision.action === 'search_next' || decision.action === 'search_previous') {
-      try { event.stopPropagation(); } catch (_err) {}
-      this.requestTerminalSearch(decision.action === 'search_previous' ? 'previous' : 'next');
-      return true;
-    }
-    if (decision.action === 'close_terminal_search') {
-      try { event.stopPropagation(); } catch (_err) {}
-      this.closeTerminalSearch();
-      return true;
-    }
-    if (decision.action === 'open_command_palette') {
-      try { event.stopPropagation(); } catch (_err) {}
-      this.openSshCommandPalette();
-      return true;
-    }
-    if (decision.action === 'open_new_session_picker') {
-      try { event.stopPropagation(); } catch (_err) {}
-      this.openSshTabPicker();
-      return true;
-    }
-    if (decision.action === 'close_active_tab') {
-      try { event.stopPropagation(); } catch (_err) {}
-      const active: SshTerminalTabView | null = this.activeSshTab();
-      if (active !== null) { this.requestSshTabClose(active.hostId); }
-      return true;
-    }
-    if (decision.action === 'activate_tab_index') {
-      try { event.stopPropagation(); } catch (_err) {}
-      if (decision.tabIndex >= 0 && decision.tabIndex < this.sshTabViews.length) {
-        const host: RemoteHost | undefined =
-          this.srv.getHost(this.sshTabViews[decision.tabIndex].hostId);
-        if (host !== undefined) { this.navigateToSshTab(host); }
+    if (decision.reason.length === 0) { return; }
+    const now: number = Date.now();
+    if (now - this.sshShortcutHintAt < 1500) { return; }
+    this.sshShortcutHintAt = now;
+    appToast(decision.reason, AppToastKind.INFO);
+  }
+
+  private activateSshShortcutTab(index: number): void {
+    const tabs: Array<SshTerminalTabView> = this.sshShortcutTabs();
+    if (index < 0 || index >= tabs.length) { return; }
+    const tab: SshTerminalTabView = tabs[index];
+    this.activateSshTerminalWorkspace();
+    if (this.sshWorkspaceModeEnabled()) {
+      for (let at: number = 0; at < this.sshWorkspaceSnapshot.tabs.length; at++) {
+        if (this.sshWorkspaceSnapshot.tabs[at].hostId === tab.hostId) {
+          this.activateSshWorkspaceTab(this.sshWorkspaceSnapshot.tabs[at].tabId);
+          return;
+        }
       }
-      return true;
     }
-    if (decision.action === 'focus_next_region' ||
-      decision.action === 'focus_previous_region') {
-      try { event.stopPropagation(); } catch (_err) {}
-      this.cycleSshWorkspaceFocus(decision.action === 'focus_previous_region');
-      return true;
+    const host: RemoteHost | undefined = this.srv.getHost(tab.hostId);
+    if (host !== undefined) { this.navigateToSshTab(host); }
+  }
+
+  private stepSshShortcutTab(delta: number): void {
+    const tabs: Array<SshTerminalTabView> = this.sshShortcutTabs();
+    if (tabs.length < 2) { return; }
+    let current: number = tabs.findIndex((tab: SshTerminalTabView): boolean => tab.hostId === this.hostId.trim());
+    if (current < 0) { current = 0; }
+    this.activateSshShortcutTab((current + delta + tabs.length) % tabs.length);
+  }
+
+  private stepSshShortcutPane(delta: number): void {
+    const frames: Array<SshWorkspacePaneFrame> = this.sshWorkspacePaneLayout().frames;
+    if (frames.length < 2) { return; }
+    let current: number = frames.findIndex((frame: SshWorkspacePaneFrame): boolean =>
+      frame.paneId === this.sshWorkspaceSnapshot.activePaneId);
+    if (current < 0) { current = 0; }
+    this.focusSshWorkspacePane(frames[(current + delta + frames.length) % frames.length]);
+  }
+
+  private scrollSshTerminal(lines: number): void {
+    this.terminalExternalScrollLines = lines;
+    this.terminalExternalScrollRequest = this.terminalExternalScrollRequest + 1;
+  }
+
+  private stepSshTerminalFont(delta: number): void {
+    if (delta === 0) { this.resetSshTerminalFontSizeFromMore(); }
+    else { this.setSshTerminalFontSizeFromMore(this.activeSshTerminalFontSize() + delta); }
+    this.terminalZoomIndicatorVisible = true;
+    this.clearTerminalZoomIndicatorTimer();
+    this.terminalZoomIndicatorTimer = setTimeout((): void => {
+      this.terminalZoomIndicatorTimer = -1;
+      this.terminalZoomIndicatorVisible = false;
+    }, 700);
+  }
+
+  private openSshShortcutSheet(): void {
+    if (this.terminalClosing || this.showSshShortcutSheet) { return; }
+    if (this.terminalSearchVisible) { this.closeTerminalSearch(false, false); }
+    if (this.sshModalOwnsKeyboard()) { return; }
+    this.terminalFocusMode = false;
+    this.showSshShortcutSheet = true;
+  }
+
+  private closeSshShortcutSheet(): void {
+    this.showSshShortcutSheet = false;
+    setTimeout((): void => {
+      if (!this.terminalClosing && !this.showSshShortcutSheet) { this.focusKeyboard(false); }
+    }, 32);
+  }
+
+  private toggleSshImeMode(): void {
+    const enabled: boolean = !this.sshImeMode;
+    SshShortcutStore.getInstance().saveImeMode(enabled);
+    appToast(enabled ? t('ssh.shortcut.ime_on', undefined, '输入法输入已打开：可用实体键盘输入中文') :
+      t('ssh.shortcut.ime_off', undefined, '输入法输入已关闭：按键直接发送到终端'), AppToastKind.INFO);
+  }
+
+  /** The editor must be rebuilt for the new keyboard attachment to take effect. */
+  private onSshImeModeChange(): void {
+    this.syncSshSystemKeyCapture();
+    if (!this.terminalInputFocusEligible()) { return; }
+    try { this.kbCtrl.stopEditing(); } catch (_err) { /* not mounted */ }
+    this.resetKeyboardBuffer();
+    this.terminalInputEditorEpoch++;
+    setTimeout((): void => {
+      if (this.terminalInputFocusEligible()) { this.focusKeyboard(false, false, true); }
+    }, 48);
+  }
+
+  private performSshShortcut(actionId: string, tabIndex: number = -1): void {
+    if (this.terminalClosing) { return; }
+    const activePaneId: string = this.sshWorkspaceSnapshot.activePaneId;
+    switch (actionId) {
+      case 'clipboard.copy': this.doCopy(); return;
+      case 'clipboard.paste': void this.pasteFromSystemClipboard(); return;
+      case 'clipboard.copyAll': this.doCopyAll(); return;
+      case 'search.open':
+      case 'search.focus':
+        if (this.terminalSearchVisible) { this.focusTerminalSearch(); } else { this.openTerminalSearch(); }
+        return;
+      case 'search.next': this.requestTerminalSearch('next'); return;
+      case 'search.previous': this.requestTerminalSearch('previous'); return;
+      case 'search.close': this.closeTerminalSearch(); return;
+      case 'terminal.clear':
+        this.sshTranscriptStore.clear(this.hostId.trim());
+        this.terminalClearRequest = this.terminalClearRequest + 1;
+        return;
+      case 'scroll.pageUp': this.scrollSshTerminal(-Math.max(1, this.termRows - 1)); return;
+      case 'scroll.pageDown': this.scrollSshTerminal(Math.max(1, this.termRows - 1)); return;
+      case 'scroll.lineUp': this.scrollSshTerminal(-1); return;
+      case 'scroll.lineDown': this.scrollSshTerminal(1); return;
+      case 'scroll.top': this.scrollSshTerminal(-1000000); return;
+      case 'scroll.bottom': this.forceScrollToBottomRequest = this.forceScrollToBottomRequest + 1; return;
+      case 'input.imeMode': this.toggleSshImeMode(); return;
+      case 'tab.new': this.openSshTabPicker(); return;
+      case 'tab.close': {
+        const active: SshTerminalTabView | null = this.activeSshTab();
+        if (active === null) { return; }
+        if (this.sshWorkspaceModeEnabled()) { this.requestSshWorkspaceTabClose(active.hostId); }
+        else { this.requestSshTabClose(active.hostId); }
+        return;
+      }
+      case 'tab.next': this.stepSshShortcutTab(1); return;
+      case 'tab.previous': this.stepSshShortcutTab(-1); return;
+      case SSH_SHORTCUT_TAB_SELECT: this.activateSshShortcutTab(tabIndex); return;
+      case 'pane.splitRight': this.splitSshWorkspacePane(activePaneId, 'horizontal'); return;
+      case 'pane.splitDown': this.splitSshWorkspacePane(activePaneId, 'vertical'); return;
+      case 'pane.next': this.stepSshShortcutPane(1); return;
+      case 'pane.previous': this.stepSshShortcutPane(-1); return;
+      case 'pane.maximize': this.toggleSshWorkspaceFocus(activePaneId); return;
+      case 'pane.merge': this.mergeSshWorkspacePane(activePaneId); return;
+      case 'pane.grow': this.adjustSshWorkspacePaneRatio(activePaneId, 0.05); return;
+      case 'pane.shrink': this.adjustSshWorkspacePaneRatio(activePaneId, -0.05); return;
+      case 'font.increase': this.stepSshTerminalFont(1); return;
+      case 'font.decrease': this.stepSshTerminalFont(-1); return;
+      case 'font.reset': this.stepSshTerminalFont(0); return;
+      case 'view.fullscreen': this.toggleIndependentWindowFullscreen(); return;
+      case 'view.sidebar': this.setSshWorkspaceSidebarVisible(!this.sshWorkspaceSnapshot.sidebarVisible); return;
+      case 'view.inspector': this.setSshWorkspaceInspectorVisible(!this.sshWorkspaceSnapshot.inspectorVisible); return;
+      case 'view.appearance': this.openTerminalProfileSheet(); return;
+      case 'focus.next': this.cycleSshWorkspaceFocus(false); return;
+      case 'focus.previous': this.cycleSshWorkspaceFocus(true); return;
+      case 'palette.open': this.openSshCommandPalette(); return;
+      case 'shortcuts.open': this.openSshShortcutSheet(); return;
+      case 'tools.snippets': this.openSshProductivity(); return;
+      case 'tools.sftp': this.openSftpPanel(); return;
+      case 'tools.transfers': this.openSftpTransferCenter(); return;
+      case 'tools.forwarding': this.openForwardingSheet(); return;
+      case 'session.reconnect':
+        if (this.sshConnectionIsConnected()) {
+          appToast(t('ssh.shortcut.already_connected', undefined, '当前会话已连接'), AppToastKind.INFO);
+        } else { void this.retryConnection(); }
+        return;
+      case 'session.quit':
+        if (!remoteSessionShortcutExitAllowed(this.remoteSessionQuickExitDisabled, this.sshSessionActive())) {
+          appToast(t('ssh.sshterminal.191486', undefined, '快捷退出已关闭，请使用返回按钮退出'), AppToastKind.INFO);
+          return;
+        }
+        this.closeSessionAndBack();
+        return;
+      default: return;
     }
-    if (decision.action === 'escape_terminal_focus') {
-      this.terminalFocusMode = false;
-      return false;
-    }
-    // send_to_terminal deliberately falls through to the existing lossless
-    // encoder; Ctrl/Cmd+C/V/A/X/Z/Y are never repurposed here.
-    return null;
   }
 
   /**
@@ -14273,8 +15044,12 @@ struct SshTerminal {
    * do not consistently deliver external-keyboard events to onKeyPreIme when
    * the IME is closed; onKeyEvent is the required fallback for that path.
    */
-  private handleSshKeyEvent(event: KeyEvent): boolean {
-    if (HarmonySystemKeyCapture.getInstance().activeFor(this.sshSystemKeyOwner)) { return true; }
+  private handleSshKeyEvent(event: KeyEvent, stage: number): boolean {
+    const imeStage: boolean = stage === SSH_KEY_STAGE_PRE_IME;
+    if (isHarmonySystemKeyEvent(event.keyCode, event.keyText)) { return false; }
+    if (event.type === KeyType.Up) { this.sshKeyTracker.release(normalizeSshKeyCode(event.keyCode)); }
+    // Not intercepted, so it is not a duplicate, unless the interceptor holds this very key.
+    if (HarmonySystemKeyCapture.getInstance().holdsKey(this.sshSystemKeyOwner, event.keyCode)) { return true; }
     if (this.sshModalOwnsKeyboard() && !this.showSshBroadcastSheet) { return false; }
     if (event.type === KeyType.Down && this.showSshBroadcastSheet &&
       event.keyCode === KeyCode.KEYCODE_ESCAPE) {
@@ -14289,11 +15064,6 @@ struct SshTerminal {
       return true;
     }
     if (this.sshModalOwnsKeyboard()) { return false; }
-    if (this.sessionWindowId.length > 0 && event.keyCode === KeyCode.KEYCODE_F11) {
-      try { event.stopPropagation(); } catch (_err) {}
-      if (event.type === KeyType.Down) { this.toggleIndependentWindowFullscreen(); }
-      return true;
-    }
     if (event.type !== KeyType.Down) { return false; }
     const likelyHardware: boolean = this.isLikelyHardwareKeyEvent(event);
     const knownPhysicalKeyboard: boolean = this.isKnownPhysicalKeyboardEvent(event);
@@ -14311,7 +15081,8 @@ struct SshTerminal {
     const rawCode: number = event.keyCode;
     const code: number = normalizeSshKeyCode(rawCode);
     const ctrl: boolean = this.keyModifier(event, 'Ctrl');
-    const meta: boolean = this.keyModifier(event, 'Meta');
+    // getModifierKeyState knows only Ctrl, Alt and Shift (it throws for Meta): the event's own field is the Meta state.
+    const meta: boolean = event.metaKey === 1;
     const alt: boolean = this.keyModifier(event, 'Alt');
     const shift: boolean = this.keyModifier(event, 'Shift');
     const unicodePresent: boolean = event.unicode !== undefined && event.unicode !== null;
@@ -14326,38 +15097,28 @@ struct SshTerminal {
       ' virtual=' + (knownVirtualKeyboard ? '1' : '0') +
       ' ime=' + (softwareKeyboardActive ? '1' : '0') +
       ' likely=' + (likelyHardware ? '1' : '0'));
-    if (inputOwner === 'ime') {
-      // Let TextInput own composition, committed text and submit semantics.
-      // Consuming this event would bypass onDidInsert/onSubmit and turn a
-      // Chinese IME's phonetic keys into raw terminal bytes.
-      return false;
+    const timestamp: number = event.timestamp ?? 0;
+    if (this.sshKeyTracker.handledBefore(code, timestamp, stage)) {
+      try { event.stopPropagation(); } catch (_err) { /* best effort */ }
+      return true;
     }
-    const shortcutChord: SshShortcutChord = {
-      key: this.sshShortcutKey(code), ctrl, meta, alt, shift,
-      digit: this.sshShortcutDigit(code)
-    };
-    const shortcutContext: SshShortcutContext = {
-      modalOpen: this.sshModalOwnsKeyboard(),
-      searchOpen: this.terminalSearchVisible,
-      textEditorFocused: false,
-      terminalFocused: this.terminalFocusMode,
-      terminalSearchEnabled: this.sshWorkbenchEnabled,
-      workspaceShortcutsEnabled: this.sshWorkbenchEnabled,
-      focusCycleEnabled: this.sshWorkspaceModeEnabled(),
-      captureGlobalShortcuts: this.resolvedTerminalProfile.captureGlobalShortcuts,
-      tabCount: this.sshTabViews.length
-    };
-    const routed: boolean | null = this.applySshShortcutDecision(
-      event, routeSshShortcut(shortcutChord, shortcutContext));
-    if (routed !== null) { return routed; }
-    // PC 退出快捷键: Ctrl+Shift+Q
-    if (this.isDesktopDevice && code === KeyCode.KEYCODE_Q && ctrl && shift) {
-      if (!remoteSessionShortcutExitAllowed(
-        this.remoteSessionQuickExitDisabled, this.sshSessionActive())) {
-        promptAction.showToast({ message: '快捷退出已关闭，请使用返回按钮退出', duration: 1200 });
-        return true;
-      }
-      this.closeSessionAndBack();
+    // Let TextInput own composition, committed text and submit semantics. Consuming a plain key here would bypass
+    // onDidInsert/onSubmit and turn a Chinese IME's phonetic keys into raw terminal bytes. A chord is not text.
+    // With no software keyboard up nothing is being composed, so a key that types nothing is taken before the editor
+    // can act on it (Esc would end its editing and the focus with it).
+    if (inputOwner === 'ime' && !ctrl && !alt && !meta &&
+      ((imeStage && softwareKeyboardActive) || sshKeyBelongsToTextInput(code, shift))) { return false; }
+    const source: SshKeySource = inputOwner === 'ime' ? 'ime' : 'hardware';
+    this.sshHardwareKeySeen = !softwareKeyboardActive;
+    const keyInput: SshKeyInput = { code, ctrl, alt, shift, meta, source, imeStage,
+      repeat: this.sshKeyTracker.repeatOf(code, timestamp, Date.now(), stage) };
+    const decision: SshKeyDecision = routeSshKey(
+      keyInput, this.sshKeyContext(), SshShortcutStore.getInstance().bindings());
+    if (decision.kind === 'pass') { return false; }
+    if (decision.kind !== 'terminal') {
+      this.sshKeyTracker.markHandled();
+      try { event.stopPropagation(); } catch (_err) { /* best effort */ }
+      this.performSshKeyDecision(decision);
       return true;
     }
     const encoded: SshEncodedKey = encodePhysicalKey({
@@ -14367,24 +15128,31 @@ struct SshTerminal {
       ctrl: ctrl || this.ctrlActive,
       alt: alt || this.altActive,
       shift: shift || this.shiftActive,
-      capsLock: event.isCapsLockOn === true,
-      altGraph: this.isAltGraphEvent(event),
+      capsLock: event.isCapsLockOn,
+      numLock: event.isNumLockOn,
       // The routing policy has already established that this event belongs to
       // the hardware path, including the bounded unknown-device fallback.
       allowKeyCodeFallback: true,
-      applicationCursorKeys: this.terminalApplicationCursorKeys,
+      applicationCursorKeys: this.terminalApplicationCursorKeys(),
       applicationKeypad: this.terminalApplicationKeypad
     });
     if (encoded.consume) {
-      if (physicalKeyboard) {
-        try { event.stopPropagation(); } catch (_err) { /* best effort */ }
+      this.sshKeyTracker.markHandled();
+      try { event.stopPropagation(); } catch (_err) { /* best effort */ }
+      if (encoded.sequence.length > 0) {
+        this.sendTerminalBytes(encoded.sequence, this.isTerminalControlSequence(encoded.sequence));
+        this.consumeOneShotModifiers();
       }
-      this.sendTerminalBytes(encoded.sequence, this.isTerminalControlSequence(encoded.sequence));
       return true;
     }
     // Unknown physical keys are likely dead-key/preedit events; leave only
     // those to the IME so CJK and composition remain possible.
     return false;
+  }
+
+  /** A hardware keyboard types here: one is attached, one has typed, or 「实体键鼠」 is chosen. The terminal keeps key focus. */
+  private sshKeyboardMode(): boolean {
+    return this.physicalKeyboardConnected || this.sshHardwareKeySeen || !this.virtualKeyBarRequested();
   }
 
   private focusKeyboard(openSoftwareKeyboard: boolean = false,
@@ -14421,7 +15189,7 @@ struct SshTerminal {
     this.softKeyboardRequested = requestSoftwareKeyboard;
     if (!sshTerminalShouldProgrammaticallyFocusInput(
       this.isDesktopDevice, requestSoftwareKeyboard, nativeTouchOwnsFocus,
-      explicitTerminalGesture, this.physicalKeyboardConnected)) {
+      explicitTerminalGesture, this.sshKeyboardMode())) {
       this.clearTerminalInputFocusRetry();
       this.clearTerminalSoftwareKeyboardShowRequest();
       return;
@@ -14468,7 +15236,7 @@ struct SshTerminal {
       }
       if (sshTerminalShouldRetryInputFocus(focused)) {
         this.scheduleTerminalInputFocusRetry(
-          explicitTerminalGesture || this.physicalKeyboardConnected);
+          explicitTerminalGesture || this.sshKeyboardMode());
       }
     };
     if (requestSoftwareKeyboard) {
@@ -14492,6 +15260,115 @@ struct SshTerminal {
       hilog.warn(0x0001, 'SshTerminal', '[onCopiedTextChange] code=' +
         sshDiagnosticErrorCode(err));
     }
+    // @Watch fires only on a change: without this, copying the same text twice would not write it again.
+    this.copiedText = '';
+  }
+
+  private handleTerminalCopyFinished(copied: boolean): void {
+    if (!this.terminalCopyPending) { return; }
+    this.terminalCopyPending = false;
+    this.selectMode = false;
+    this.terminalHasSelection = false;
+    if (copied) { appToast(t('ssh.sshterminal.c2bb6d', undefined, '已复制到剪贴板'), AppToastKind.SUCCESS); }
+    else { appToast(t('ssh.sshterminal.c64fda', undefined, '没有选中文字。可在「更多」里点「选择文本」'), AppToastKind.INFO); }
+  }
+
+  /** A right click opens the terminal menu where it was; the profile can make it copy a selection or paste instead. */
+  private handleTerminalSecondaryClick(tab: SshTerminalTabView, x: number, y: number): void {
+    if (this.sshSurfaceProfile(tab.hostId).rightClickPaste) {
+      if (this.terminalHasSelection) { this.doCopy(); }
+      else { void this.pasteFromSystemClipboard(); }
+      return;
+    }
+    this.termPointerMenuX = x;
+    this.termPointerMenuY = y;
+    this.termPointerMenuTabId = tab.tabId;
+  }
+
+  /** The shortcut that runs an action, for a menu's right column and a button's tip; empty when it has none. */
+  private sshShortcutHint(actionId: string): string {
+    return sshShortcutPrimaryLabel(SshShortcutStore.getInstance().bindings(), actionId);
+  }
+
+  private sshPointerMenuActions(): Array<Array<string>> {
+    const groups: Array<Array<string>> = [['clipboard.copy', 'clipboard.paste', 'clipboard.copyAll']];
+    groups.push(this.terminalSearchAvailable() ? ['search.open', 'terminal.clear'] : ['terminal.clear']);
+    if (this.sshWorkspaceModeEnabled()) { groups.push(['pane.splitRight', 'pane.splitDown', 'pane.maximize']); }
+    if (this.terminalProfileEnabled()) { groups.push(['view.appearance']); }
+    return groups;
+  }
+
+  /** After the menu: its item, or the keys back to the terminal so Esc goes to the shell and not to the page. */
+  private runTermPointerMenuAction(): void {
+    const actionId: string = this.termPointerMenuAction;
+    this.termPointerMenuAction = '';
+    setTimeout((): void => {
+      if (this.terminalClosing) { return; }
+      if (actionId.length > 0) { this.performSshShortcut(actionId); }
+      // Search and the appearance sheet take the keys themselves.
+      const staysInTerminal: boolean = actionId.length === 0 || actionId.startsWith('clipboard.') ||
+        actionId.startsWith('pane.') || actionId === 'terminal.clear';
+      if (staysInTerminal && !this.sshModalOwnsKeyboard() && this.terminalInputFocusEligible()) {
+        this.focusKeyboard(false, false, true);
+      }
+    }, 0);
+  }
+
+  private sshPointerMenuItemEnabled(actionId: string): boolean {
+    if (actionId === 'clipboard.copy') { return this.terminalHasSelection; }
+    return sshShortcutBlockedReason(actionId, this.sshKeyContext()).length === 0;
+  }
+
+  /** The whole address is shown first: a link's text in the terminal can differ from where it goes. */
+  private async confirmOpenTerminalLink(url: string): Promise<void> {
+    if (this.terminalClosing || this.sshModalOwnsKeyboard()) { return; }
+    const confirmed: boolean = await withRemoteInputDialog(this.sessionInputOwner, () => appConfirm({
+      title: t('ssh.ui.open_link', undefined, '打开链接'),
+      message: url,
+      confirmLabel: t('ssh.ui.open_link_confirm', undefined, '在浏览器打开'),
+      uiContext: this.getUIContext()
+    }));
+    if (!confirmed || this.terminalClosing) { return; }
+    try {
+      await (getContext(this) as common.UIAbilityContext).openLink(url, { appLinkingOnly: false });
+    } catch (_err) {
+      appToast(t('ssh.ui.open_link_failed', undefined, '没能打开链接'), AppToastKind.ERROR);
+    }
+  }
+
+  private terminalInFullScreenProgram(): boolean {
+    // Not the cursor-key or keypad modes: zsh turns those on at every prompt.
+    const mode: SshTerminalSafetyModeSnapshot | null = this.activeTerminalMode();
+    return mode !== null && (mode.alternateBuffer || mode.mouseTracking);
+  }
+
+  /** The explicit paste actions: menus, clipboard keys and the right click. Reading asks for the system permission. */
+  private async pasteFromSystemClipboard(): Promise<void> {
+    const pageGeneration: number = this.pageGeneration;
+    const requestSessionId: number = this.sessionId;
+    const requestSessionGeneration: number = this.sshSessionGeneration;
+    let text: string = '';
+    try {
+      const access: ClipboardReadAccessDecision =
+        await ensureSystemPasteboardReadAccess(getContext(this) as common.UIAbilityContext);
+      if (!access.granted) {
+        appToast(access.userMessage.length > 0 ? access.userMessage : t('ssh.sshterminal.77df73', undefined, '未获得读取剪贴板的权限'), AppToastKind.ERROR);
+        return;
+      }
+      const board: pasteboard.SystemPasteboard = pasteboard.getSystemPasteboard();
+      if (board.hasDataSync()) { text = (await board.getData()).getPrimaryText() ?? ''; }
+    } catch (err) {
+      hilog.warn(0x0001, 'SshTerminal', '[paste] code=' + sshDiagnosticErrorCode(err));
+      appToast(t('ssh.sshterminal.e42fab', undefined, '暂时无法读取剪贴板'), AppToastKind.ERROR);
+      return;
+    }
+    if (!this.isPageGenerationActive(pageGeneration) || this.sessionId !== requestSessionId ||
+      this.sshSessionGeneration !== requestSessionGeneration) { return; }
+    if (text.length === 0) {
+      appToast(t('ssh.sshterminal.fee800', undefined, '剪贴板里没有文字'), AppToastKind.INFO);
+      return;
+    }
+    this.submitPaste(text);
   }
 
   /** 进入选区模式 (长按菜单"选择") */
@@ -14543,7 +15420,7 @@ struct SshTerminal {
   }
 
   private formatFileSize(size: number): string {
-    if (!Number.isFinite(size) || size < 0) { return '未知大小'; }
+    if (!Number.isFinite(size) || size < 0) { return t('ssh.sshterminal.23165c', undefined, '未知大小'); }
     if (size < 1024) { return size.toString() + ' B'; }
     if (size < 1024 * 1024) { return (size / 1024).toFixed(1) + ' KB'; }
     if (size < 1024 * 1024 * 1024) { return (size / 1024 / 1024).toFixed(1) + ' MB'; }
@@ -14591,18 +15468,18 @@ struct SshTerminal {
   }
 
   private forwardingOperationMessage(action: string, result: SshForwardingOperationResult): string {
-    if (result.accepted) { return action + '成功'; }
-    if (result.message.length > 0) { return '失败：' + result.message; }
-    if (result.code === -64) { return '失败：非 loopback 监听尚未确认'; }
-    if (result.code === -65 || result.code === -67) { return '失败：端口必须为 1-65535'; }
-    if (result.code === -73) { return '失败：规则正在运行，请先停止'; }
-    if (result.code === -74) { return '失败：当前 SSH 会话尚未就绪'; }
-    if (result.code === -75) { return '失败：SSH 会话 generation 已变化，请重试'; }
-    if (result.code === -77) { return '失败：已达到最大连接数'; }
-    if (result.code === -80) { return '失败：监听端口被占用或远端拒绝转发'; }
-    if (result.code === -81) { return '失败：已达到规则流量上限'; }
-    if (result.code === -82) { return '失败：规则已过期'; }
-    return '失败：SSH 隧道错误 ' + result.code.toString();
+    if (result.accepted) { return t('ssh.sshterminal.forwarding_action_done', [{ key: 'action', value: action }], '{action}成功'); }
+    if (result.message.length > 0) { return t('ssh.sshterminal.8703d7', undefined, '失败：') + result.message; }
+    if (result.code === -64) { return t('ssh.sshterminal.f75700', undefined, '失败：还没有确认允许其他设备访问'); }
+    if (result.code === -65 || result.code === -67) { return t('ssh.sshterminal.534f37', undefined, '失败：端口必须为 1-65535'); }
+    if (result.code === -73) { return t('ssh.sshterminal.632ef7', undefined, '失败：规则正在运行，请先停止'); }
+    if (result.code === -74) { return t('ssh.sshterminal.829e9e', undefined, '失败：当前 SSH 会话尚未就绪'); }
+    if (result.code === -75) { return t('ssh.sshterminal.fc40a0', undefined, '失败：会话已重新连接，请重试'); }
+    if (result.code === -77) { return t('ssh.sshterminal.d1b530', undefined, '失败：已达到最大连接数'); }
+    if (result.code === -80) { return t('ssh.sshterminal.286647', undefined, '失败：监听端口被占用或远端拒绝转发'); }
+    if (result.code === -81) { return t('ssh.sshterminal.080142', undefined, '失败：已达到规则流量上限'); }
+    if (result.code === -82) { return t('ssh.sshterminal.7541f5', undefined, '失败：规则已过期'); }
+    return t('ssh.sshterminal.c78bc6', undefined, '失败：端口转发出错，错误码 ') + result.code.toString();
   }
 
   private updateForwardingSnapshot(handle: SshSessionHandle | null = this.currentForwardingHandle()): void {
@@ -14615,8 +15492,8 @@ struct SshTerminal {
       this.forwardingRuntimes = [];
       if (this.showForwardingSheet) {
         this.forwardingStatus = snapshot.stale
-          ? '失败：会话已更新，正在等待隧道重新绑定'
-          : '失败：无法读取隧道运行状态 ' + snapshot.code.toString();
+          ? t('ssh.sshterminal.b14ef2', undefined, '失败：会话已更新，正在等待端口转发恢复')
+          : t('ssh.sshterminal.c95390', undefined, '失败：无法读取端口转发状态，错误码 ') + snapshot.code.toString();
       }
       return;
     }
@@ -14694,10 +15571,10 @@ struct SshTerminal {
       const failure: SshForwardingOperationResult | undefined = results.find(
         (result: SshForwardingOperationResult): boolean => !result.accepted);
       if (failure !== undefined && owner === this.hostId.trim()) {
-        this.forwardingStatus = this.forwardingOperationMessage('自动恢复', failure);
+        this.forwardingStatus = this.forwardingOperationMessage(t('ssh.sshterminal.96a905', undefined, '自动恢复'), failure);
       } else if (profiles.some((profile: SshForwardingProfile): boolean =>
         profile.enabled && profile.startPolicy === 'onSessionReady') && owner === this.hostId.trim()) {
-        this.forwardingStatus = '自动启动规则已绑定到新的 SSH 会话';
+        this.forwardingStatus = t('ssh.sshterminal.1b790b', undefined, '自动启动的转发规则已应用到新的 SSH 会话');
       }
     }
     if (owner === this.hostId.trim()) { this.updateForwardingSnapshot(handle); }
@@ -14777,7 +15654,7 @@ struct SshTerminal {
     if (this.showSftpPanel || this.showSftpSheet || this.sftpPeerHostPicker ||
       this.showSftpTransferCenter ||
       this.showSshTabPicker || this.showSshAuthPromptSheet || this.showPassphraseSheet) {
-      promptAction.showToast({ message: '请先关闭当前弹窗' });
+      appToast(t('ssh.sshterminal.2f8a0f', undefined, '请先关闭当前弹窗'), AppToastKind.INFO);
       return;
     }
     if (this.currentForwardingHandle() === null && this.sessionId > 0 &&
@@ -14830,36 +15707,41 @@ struct SshTerminal {
   private async saveForwardingProfile(profile: SshForwardingProfile): Promise<void> {
     const owner: string = this.hostId.trim();
     const pageGeneration: number = this.pageGeneration;
+    const bindingGeneration: number = this.sshBindingGeneration;
+    const scope = AccountSessionCoordinator.getInstance().currentScope();
+    const isCurrent = (): boolean => this.isSshBindingActive(pageGeneration, bindingGeneration, owner) &&
+      this.sshAccountScopeCurrent(scope);
     const activeRuntime: SshForwardingRuntimeRecord | undefined = this.forwardingRuntimes.find(
       (runtime: SshForwardingRuntimeRecord): boolean => runtime.profileId === profile.id &&
         (runtime.state === 'starting' || runtime.state === 'listening' || runtime.state === 'stopping'));
     if (activeRuntime !== undefined) {
-      this.forwardingStatus = '失败：运行中的规则需要先停止';
+      this.forwardingStatus = t('ssh.sshterminal.8a3c69', undefined, '失败：运行中的规则需要先停止');
       return;
     }
     if (sshForwardingProfileNeedsPublicConfirmation(profile)) {
       if (!profile.allowPublicBind) {
-        this.forwardingStatus = '失败：请先开启“允许非 loopback 监听”';
+        this.forwardingStatus = t('ssh.sshterminal.e39372', undefined, '失败：请先打开「允许其他设备访问」');
         return;
       }
       const confirmed: boolean = await this.promptForwardingConfirmation(
-        '确认开放监听地址',
+        t('ssh.sshterminal.ad915b', undefined, '确认开放监听地址'),
         formatListenerHostPort(profile.bindHost, profile.bindPort) +
-          ' 可能被局域网或公网设备访问。仅在你信任当前网络和目标服务时继续。',
-        '确认保存', true);
-      if (!confirmed || this.terminalClosing || pageGeneration !== this.pageGeneration ||
-        owner !== this.hostId.trim()) { return; }
+          t('ssh.sshterminal.c23fa4', undefined, ' 可能被局域网或公网设备访问。仅在你信任当前网络和目标服务时继续。'),
+        t('ssh.sshterminal.706df2', undefined, '确认保存'), true);
+      if (!confirmed || !isCurrent()) { return; }
     }
-    if (!this.sshForwardingProfilesReady ||
-      !this.sshForwardingProfiles.upsert(owner, profile)) {
-      this.forwardingStatus = '失败：无法保存 SSH 隧道规则';
+    const saved: boolean = this.sshForwardingProfilesReady &&
+      await this.sshForwardingProfiles.upsert(owner, profile, isCurrent);
+    if (!isCurrent()) { return; }
+    if (!saved) {
+      this.forwardingStatus = t('ssh.sshterminal.5ee3d0', undefined, '失败：无法保存转发规则');
       return;
     }
     this.refreshForwardingProfiles(owner);
     const handle: SshSessionHandle | null = this.currentForwardingHandle();
     if (handle === null || !profile.enabled) {
       if (handle !== null) { this.sshForwardingController.stop(handle, profile.id); }
-      this.forwardingStatus = handle === null ? '规则已保存，将在 SSH 会话就绪后生效' : '规则已保存';
+      this.forwardingStatus = handle === null ? t('ssh.sshterminal.e67b6c', undefined, '规则已保存，将在 SSH 会话就绪后生效') : t('ssh.sshterminal.d86abd', undefined, '规则已保存');
       this.updateForwardingSnapshot(handle);
       return;
     }
@@ -14867,7 +15749,7 @@ struct SshTerminal {
       ? this.sshForwardingController.start(handle, profile)
       : this.sshForwardingController.configure(handle, profile);
     this.forwardingStatus = this.forwardingOperationMessage(
-      profile.startPolicy === 'onSessionReady' ? '保存并启动' : '保存', result);
+      profile.startPolicy === 'onSessionReady' ? t('ssh.sshterminal.bffb63', undefined, '保存并启动') : t('ssh.sshaddflow.fadf24', undefined, '保存'), result);
     this.updateForwardingSnapshot(handle);
   }
 
@@ -14876,22 +15758,22 @@ struct SshTerminal {
     const profile: SshForwardingProfile | undefined = this.forwardingProfiles.find(
       (item: SshForwardingProfile): boolean => item.id === profileId);
     if (handle === null || profile === undefined) {
-      this.forwardingStatus = '失败：当前 SSH 会话尚未就绪';
+      this.forwardingStatus = t('ssh.sshterminal.829e9e', undefined, '失败：当前 SSH 会话尚未就绪');
       return;
     }
     const result: SshForwardingOperationResult = this.sshForwardingController.start(handle, profile);
-    this.forwardingStatus = this.forwardingOperationMessage('启动', result);
+    this.forwardingStatus = this.forwardingOperationMessage(t('ssh.sshforwardingsheet.ebd26d', undefined, '启动'), result);
     this.updateForwardingSnapshot(handle);
   }
 
   private stopForwardingProfile(profileId: string): void {
     const handle: SshSessionHandle | null = this.currentForwardingHandle();
     if (handle === null) {
-      this.forwardingStatus = '失败：当前 SSH 会话已变化';
+      this.forwardingStatus = t('ssh.sshterminal.83d082', undefined, '失败：当前 SSH 会话已变化');
       return;
     }
     const result: SshForwardingOperationResult = this.sshForwardingController.stop(handle, profileId);
-    this.forwardingStatus = this.forwardingOperationMessage('停止', result);
+    this.forwardingStatus = this.forwardingOperationMessage(t('ssh.sshforwardingsheet.a17f70', undefined, '停止'), result);
     this.updateForwardingSnapshot(handle);
   }
 
@@ -14901,29 +15783,34 @@ struct SshTerminal {
     if (profile === undefined) { return; }
     const owner: string = this.hostId.trim();
     const pageGeneration: number = this.pageGeneration;
+    const bindingGeneration: number = this.sshBindingGeneration;
+    const scope = AccountSessionCoordinator.getInstance().currentScope();
+    const isCurrent = (): boolean => this.isSshBindingActive(pageGeneration, bindingGeneration, owner) &&
+      this.sshAccountScopeCurrent(scope);
     const confirmed: boolean = await this.promptForwardingConfirmation(
-      '删除隧道规则',
-      '删除 ' + sshForwardingModeLabel(profile.mode) + ' ' +
-        formatListenerHostPort(profile.bindHost, profile.bindPort) + '？正在运行时会先安全停止。',
-      '删除', true);
-    if (!confirmed || this.terminalClosing || pageGeneration !== this.pageGeneration ||
-      owner !== this.hostId.trim()) { return; }
+      t('ssh.sshterminal.fbb313', undefined, '删除转发规则'),
+      t('ssh.sshterminal.b0228f', undefined, '删除 ') + sshForwardingModeLabel(profile.mode) + ' ' +
+        formatListenerHostPort(profile.bindHost, profile.bindPort) + t('ssh.sshterminal.53e20b', undefined, '？正在运行时会先安全停止。'),
+      t('ssh.sshkeycard.3755f5', undefined, '删除'), true);
+    if (!confirmed || !isCurrent()) { return; }
     const handle: SshSessionHandle | null = this.currentForwardingHandle();
     if (handle !== null) {
       const result: SshForwardingOperationResult =
         this.sshForwardingController.remove(handle, profileId);
       if (!result.accepted) {
-        this.forwardingStatus = this.forwardingOperationMessage('删除', result);
+        this.forwardingStatus = this.forwardingOperationMessage(t('ssh.sshkeycard.3755f5', undefined, '删除'), result);
         this.updateForwardingSnapshot(handle);
         return;
       }
     }
-    if (!this.sshForwardingProfiles.remove(owner, profileId)) {
-      this.forwardingStatus = '失败：无法删除 SSH 隧道规则';
+    const removed: boolean = await this.sshForwardingProfiles.remove(owner, profileId, isCurrent);
+    if (!isCurrent()) { return; }
+    if (!removed) {
+      this.forwardingStatus = t('ssh.sshterminal.ccd547', undefined, '失败：无法删除转发规则');
       return;
     }
     this.refreshForwardingProfiles(owner);
-    this.forwardingStatus = '规则已删除';
+    this.forwardingStatus = t('ssh.sshterminal.91ba56', undefined, '规则已删除');
     this.updateForwardingSnapshot(handle);
   }
 
@@ -14984,22 +15871,24 @@ struct SshTerminal {
 
   @Builder
   private ForwardingConfirmSheetContent() {
-    Column({ space: 14 }) {
+    Column({ space: AppSpace.lg }) {
       Text(this.forwardingConfirmTitle)
-        .width('100%').fontSize(18).fontWeight(FontWeight.Bold).fontColor('#F5F7FA')
+        .width('100%').fontSize(AppType.headline.size).lineHeight(AppType.headline.lineHeight)
+        .fontWeight(AppWeight.bold).fontColor(this.pal().text)
       Text(this.forwardingConfirmMessage)
-        .width('100%').fontSize(13).fontColor('#AEB9C6').lineHeight(20)
-      Row({ space: 10 }) {
-        Button('取消').layoutWeight(1).height(42).borderRadius(10)
-          .backgroundColor('#232B36').fontColor('#D7DEE8')
-          .onClick((): void => { this.finishForwardingConfirmation(false); })
-        Button(this.forwardingConfirmAction).layoutWeight(1).height(42).borderRadius(10)
-          .backgroundColor(this.forwardingConfirmDanger ? '#B63843' : this.accentColor)
-          .fontColor('#FFFFFF')
-          .onClick((): void => { this.finishForwardingConfirmation(true); })
+        .width('100%').fontSize(AppType.footnote.size).fontColor(this.pal().text2).lineHeight(AppType.footnote.lineHeight)
+      Row({ space: AppSpace.lg }) {
+        AppButton({ label: t('ssh.sshconnectionpreflightsheet.4d0b46', undefined, '取消'), kind: AppButtonKind.SECONDARY,
+          buttonSize: AppButtonSize.LG, stretch: true,
+          onTap: (): void => { this.finishForwardingConfirmation(false); } }).layoutWeight(1)
+        AppButton({ label: this.forwardingConfirmAction,
+          kind: this.forwardingConfirmDanger ? AppButtonKind.DANGER : AppButtonKind.PRIMARY,
+          buttonSize: AppButtonSize.LG, stretch: true,
+          onTap: (): void => { this.finishForwardingConfirmation(true); } }).layoutWeight(1)
       }.width('100%')
-    }.width('100%').padding({ left: 20, right: 20, top: 18, bottom: 18 })
-      .alignItems(HorizontalAlign.Start).backgroundColor(this.bindSheetBg('#171D25'))
+    }.width('100%')
+      .padding({ left: AppSpace.sheetPadding, right: AppSpace.sheetPadding, top: AppSpace.xl, bottom: AppSpace.xl })
+      .alignItems(HorizontalAlign.Start).backgroundColor(this.pal().sheetBg)
   }
 
   @Builder
@@ -15033,7 +15922,7 @@ struct SshTerminal {
     const requestToken: number = this.sftpRefreshRequestToken;
     this.sftpRefreshOwnerToken = requestToken;
     this.sftpBusy = true;
-    this.sftpStatus = '正在读取远端目录...';
+    this.sftpStatus = t('ssh.sshterminal.7ab736', undefined, '正在读取远端目录…');
     this.sftpRefreshTimeoutTimer = setTimeout((): void => {
       if (!this.isSftpRefreshRequestActive(requestPageGeneration, requestSessionId,
         requestSessionGeneration, requestToken) || !this.sftpBusy) {
@@ -15042,15 +15931,20 @@ struct SshTerminal {
       this.sftpRefreshTimeoutTimer = -1;
       this.invalidateSftpRefreshRequest();
       this.sftpBusy = false;
-      this.sftpStatus = '[SFTP-LIST] 读取目录超时，请重试';
+      this.sftpStatus = t('ssh.sshterminal.d7a2bf', undefined, '读取目录超时，请重试（SFTP-LIST）');
     }, SFTP_LIST_TIMEOUT_MS);
     try {
+      const listPreference: SshFileChannelPreference =
+        this.applySshFileChannelPreference(this.hostId, requestSessionId);
       const result = await this.loader.listRemoteDirAsync(
         requestSessionId, target, requestSessionGeneration);
       if (!this.isSftpRefreshRequestActive(requestPageGeneration, requestSessionId,
         requestSessionGeneration, requestToken)) { return false; }
-      if (result.errorCode < 0) {
-        this.sftpStatus = '[SFTP-LIST] 读取目录失败 ret=' + result.errorCode.toString();
+      this.recordSftpFileChannel(result.fileChannel, result.truncated === true ? 0 : result.errorCode);
+      if (result.errorCode < 0 && result.truncated !== true) {
+        const channelError: string = sshFileTransferErrorText(result.errorCode, listPreference);
+        this.sftpStatus = channelError.length > 0 ? channelError :
+          t('ssh.sshterminal.6e22df', undefined, '读取目录失败，请检查权限后重试（SFTP-LIST，') + result.errorCode.toString() + t('common.punct.close_paren', undefined, '）');
         return false;
       }
       const entries: SftpFileEntry[] = result.entries;
@@ -15063,12 +15957,14 @@ struct SshTerminal {
       this.sftpSelectedSize = 0;
       this.sftpSelectedMtime = -1;
       this.sftpNameInput = '';
-      this.sftpStatus = '已加载 ' + entries.length.toString() + ' 项';
+      this.sftpStatus = result.truncated === true
+        ? t('ssh.sshterminal.directory_list_truncated', undefined, '目录中的项目很多，当前显示部分结果。')
+        : t('ssh.sshterminal.23fa82', undefined, '已加载 ') + entries.length.toString() + t('ssh.sshcommandpalette.12de8e', undefined, ' 项');
       return true;
     } catch (err) {
       if (this.isSftpRefreshRequestActive(requestPageGeneration, requestSessionId,
         requestSessionGeneration, requestToken)) {
-        this.sftpStatus = '[SFTP-LIST] 读取目录失败: ' + JSON.stringify(err);
+        this.sftpStatus = t('ssh.sshterminal.a7dcf4', undefined, '读取目录失败，请重试（SFTP-LIST）');
       }
     } finally {
       if (!this.isSftpRefreshRequestActive(requestPageGeneration, requestSessionId,
@@ -15082,9 +15978,9 @@ struct SshTerminal {
 
   private openSftpPanel(): void {
     if (this.terminalClosing) { return; }
-    if (this.sshWorkbenchEnabled && !this.sftpUsesRootBindSheet()) {
+    if (!this.sftpUsesRootBindSheet()) {
       if (!this.sshConnectionIsConnected() || this.hostId.trim().length === 0) {
-        promptAction.showToast({ message: 'SSH 连接成功后才能打开 SFTP', duration: 1800 });
+        appToast(t('ssh.sshterminal.cbbf2b', undefined, 'SSH 连接成功后才能打开 SFTP'), AppToastKind.INFO);
         return;
       }
       this.showSshTabPicker = false;
@@ -15471,9 +16367,9 @@ struct SshTerminal {
       this.sftpPeerHostPickerReopenRequested = false;
       if (this.sftpRightEndpoint === 'ssh' && this.sftpPeerHostId.trim().length > 0) {
         this.sftpPeerStatus = this.sftpPeerEntries.length > 0
-          ? '已保留 ' + this.sftpPeerHostLabel() + '，已加载 ' +
-            this.sftpPeerEntries.length.toString() + ' 项'
-          : '已保留 ' + this.sftpPeerHostLabel() + '，可继续浏览或更换 host';
+          ? t('ssh.sshterminal.add4c2', undefined, '已保留 ') + this.sftpPeerHostLabel() + t('ssh.sshterminal.1b9738', undefined, '，已加载 ') +
+            this.sftpPeerEntries.length.toString() + t('ssh.sshcommandpalette.12de8e', undefined, ' 项')
+          : t('ssh.sshterminal.add4c2', undefined, '已保留 ') + this.sftpPeerHostLabel() + t('ssh.sshterminal.5c82ec', undefined, '，可继续浏览或更换主机');
       }
     }
   }
@@ -15600,7 +16496,7 @@ struct SshTerminal {
   private closeSftpPanel(): void {
     this.sftpNameMode = '';
     this.sftpPeerNameMode = '';
-    if (this.sshWorkbenchEnabled && !this.sftpUsesRootBindSheet()) {
+    if (!this.sftpUsesRootBindSheet()) {
       this.closeSftpWorkbenchTab();
       return;
     }
@@ -15696,7 +16592,6 @@ struct SshTerminal {
     // thresholds vary with display density and previously collapsed both into
     // the stacked phone-like workspace. Only Phone keeps the 1.0.8 single-pane
     // flow; Pad/PC retain two panes and let the native Sheet size its surface.
-    if (!this.sshWorkbenchEnabled) { return this.sftpPadPcLayout(); }
     const deviceClass: 'phone' | 'pad' | 'pc' = this.isDesktopDevice
       ? 'pc' : (this.isPadDevice ? 'pad' : 'phone');
     return resolveSshSftpPaneLayout(this.shellAreaW, deviceClass).mode === 'dual';
@@ -15704,11 +16599,11 @@ struct SshTerminal {
 
   private sftpUsesRootBindSheet(): boolean {
     return resolveSshSftpPresentation(
-      this.sshWorkbenchEnabled, this.isDesktopDevice) === 'sheet';
+      true, this.isDesktopDevice) === 'sheet';
   }
 
   private sftpWorkbenchSurfaceActive(): boolean {
-    return this.sshWorkbenchEnabled && this.sftpWorkspaceTabState.open &&
+    return this.sftpWorkspaceTabState.open &&
       this.sftpWorkspaceTabState.activeSurface === 'sftp' && this.showSftpPanel;
   }
 
@@ -15837,7 +16732,7 @@ struct SshTerminal {
     this.sftpSelectedSize = entry.size;
     this.sftpSelectedMtime = entry.mtime;
     this.sftpNameInput = entry.name;
-    this.sftpStatus = entry.isDirectory ? '已选择目录 ' + entry.name : '已选择 ' + entry.name + ' (' + this.formatFileSize(entry.size) + ')';
+    this.sftpStatus = entry.isDirectory ? t('ssh.sshterminal.6cd482', undefined, '已选择目录 ') + entry.name : t('ssh.sshterminal.6b6312', undefined, '已选择 ') + entry.name + ' (' + this.formatFileSize(entry.size) + ')';
   }
 
   private openSftpSelectedDir(): void {
@@ -15980,22 +16875,22 @@ struct SshTerminal {
     requestSessionId: number = this.sessionId,
     expectedGeneration: number = this.sshSessionGeneration): Promise<SshSftpFileIdentity | null> {
     if (requestSessionId <= 0 || remotePath.length === 0) { return null; }
-    const parent: string = this.parentRemotePath(remotePath);
-    const result = await this.loader.listRemoteDirAsync(
-      requestSessionId, parent, expectedGeneration);
-    if (result.errorCode < 0) { return null; }
-    for (let index = 0; index < result.entries.length; index++) {
-      const entry: SftpFileEntry = result.entries[index];
-      if (!entry.isDirectory && entry.path === remotePath) {
-        const size: number = Number(entry.size);
-        const mtime: number = Number(entry.mtime);
-        return {
-          size: Number.isFinite(size) && size >= 0 ? size : -1,
-          mtime: Number.isFinite(mtime) && mtime >= 0 ? mtime : -1
-        };
-      }
+    const result = await this.loader.statRemotePathAsync(requestSessionId, remotePath, expectedGeneration);
+    const entry: SftpFileEntry | null = result.entry;
+    if (result.errorCode < 0 || entry === null || entry.isDirectory) { return null; }
+    const regular: boolean = !entry.isSpecialFile && !entry.isSymbolicLink;
+    return {
+      size: regular && Number.isSafeInteger(entry.size) && entry.size >= 0 ? entry.size : -1,
+      mtime: regular && Number.isSafeInteger(entry.mtime) && entry.mtime >= 0 ? entry.mtime : -1
+    };
+  }
+
+  private async closePageSftpStream(stream: SftpPageStream, commit: boolean): Promise<SftpMutationAsyncResult> {
+    try {
+      return await this.loader.closeRemoteStreamAsync(stream.sessionId, stream.streamId, commit, stream.generation);
+    } finally {
+      if (this.sftpPageStream === stream) { this.sftpPageStream = null; }
     }
-    return null;
   }
 
   private writeSftpCheckpoint(direction: 'upload' | 'download', sourceRef: string,
@@ -16049,19 +16944,19 @@ struct SshTerminal {
     return 'ask';
   }
 
-  private async askSftpConflictAction(fileName: string, sideLabel: string = '远端'):
+  private async askSftpConflictAction(fileName: string, sideLabel: string = t('ssh.sshterminal.e28c4a', undefined, '远端')):
     Promise<SftpConflictDecision> {
     const decision = await withRemoteInputDialog(this.sessionInputOwner, () => promptAction.showDialog({
-      title: sideLabel + '文件已存在',
-      message: '目标文件 ' + fileName + ' 已存在，请选择本项或本批次的处理方式。',
+      title: sideLabel + t('ssh.sshterminal.ec9089', undefined, '文件已存在'),
+      message: t('ssh.sshterminal.df7d4a', undefined, '目标文件「') + fileName + t('ssh.sshterminal.2195c0', undefined, '」已存在，请选择这一项或本次全部的处理方式。'),
       buttons: [
-        { text: '取消', color: this.pal().text2 },
-        { text: '跳过本项', color: this.pal().text2 },
-        { text: '跳过本批次', color: this.pal().text2 },
-        { text: '保留两份本项', color: this.pal().text },
-        { text: '保留两份本批次', color: this.pal().text },
-        { text: '覆盖本项', color: this.pal().danger },
-        { text: '覆盖本批次', color: this.pal().danger }
+        { text: t('ssh.sshconnectionpreflightsheet.4d0b46', undefined, '取消'), color: this.pal().text2 },
+        { text: t('ssh.sshterminal.30a4f4', undefined, '跳过这一项'), color: this.pal().text2 },
+        { text: t('ssh.sshterminal.f6695e', undefined, '本次全部跳过'), color: this.pal().text2 },
+        { text: t('ssh.sshterminal.125194', undefined, '这一项保留两份'), color: this.pal().text },
+        { text: t('ssh.sshterminal.96ef8e', undefined, '本次全部保留两份'), color: this.pal().text },
+        { text: t('ssh.sshterminal.10aae2', undefined, '覆盖这一项'), color: this.pal().danger },
+        { text: t('ssh.sshterminal.10ae15', undefined, '本次全部覆盖'), color: this.pal().danger }
       ]
     }));
     if (decision.index === 1 || decision.index === 2) {
@@ -16167,7 +17062,7 @@ struct SshTerminal {
     const commitSessionId: number = this.sftpTransferSessionId;
     const commitGeneration: number = this.sftpTransferGeneration;
     if (this.sftpTransferPartialRemotePath.length === 0 || this.sftpTransferRemotePath.length === 0 ||
-      commitSessionId <= 0 || commitSessionId !== this.sessionId ||
+      commitSessionId <= 0 ||
       !sshSftpOffsetIsValid(expectedSize, expectedSize) || this.shouldStopSftpTransfer(session)) {
       return 'failed';
     }
@@ -16305,10 +17200,10 @@ struct SshTerminal {
     requestSessionId: number, requestSessionGeneration: number): Promise<boolean> {
     if (partialPath.length === 0 || finalUri.length === 0 || partialPath === finalUri ||
       !sshSftpOffsetIsValid(expectedSize, expectedSize) ||
-      !this.isSftpRequestActive(requestPageGeneration, requestSessionId, requestSessionGeneration) ||
+      !this.isSftpTransferRequestActive(session, requestPageGeneration, requestSessionId, requestSessionGeneration) ||
       this.shouldStopSftpTransfer(session)) { return false; }
     const partialIdentity: SshSftpFileIdentity | null = await this.readLocalSftpIdentity(partialPath);
-    if (!this.isSftpRequestActive(requestPageGeneration, requestSessionId, requestSessionGeneration)) {
+    if (!this.isSftpTransferRequestActive(session, requestPageGeneration, requestSessionId, requestSessionGeneration)) {
       return false;
     }
     if (partialIdentity === null || !sshSftpCommitSizeMatches(partialIdentity.size, expectedSize)) {
@@ -16325,7 +17220,7 @@ struct SshTerminal {
     // cancel during that await must not let this stale request reach the
     // provider open below, which deliberately uses TRUNC for an explicit
     // overwrite decision.
-    if (!this.isSftpRequestActive(requestPageGeneration, requestSessionId,
+    if (!this.isSftpTransferRequestActive(session, requestPageGeneration, requestSessionId,
       requestSessionGeneration) || this.shouldStopSftpTransfer(session)) {
       return false;
     }
@@ -16427,7 +17322,7 @@ struct SshTerminal {
         if (!rollbackVerified && this.isSftpTransferAttemptCurrent(session) &&
           this.isSftpRequestActive(requestPageGeneration, requestSessionId,
             requestSessionGeneration)) {
-          this.sftpStatus = '[SFTP-DOWNLOAD] 导出失败且无法回滚目标文件，partial 已保留';
+          this.sftpStatus = t('ssh.sshterminal.46ede9', undefined, '导出失败，且无法还原目标文件；已下载的部分已保留（SFTP-DOWNLOAD）');
         }
       }
     }
@@ -16436,7 +17331,7 @@ struct SshTerminal {
   private resetSftpTransferState(): void {
     this.sftpBusy = false;
     this.sftpProgress = -1;
-    this.sftpProgressLabel = '处理中';
+    this.sftpProgressLabel = t('ssh.sshterminal.fcb979', undefined, '处理中');
   }
 
   /**
@@ -16546,12 +17441,18 @@ struct SshTerminal {
         this.sftpTransferSessionId, this.sftpTransferGeneration);
   }
 
+  private isSftpTransferRequestActive(session: TransferSession, pageGeneration: number, sessionId: number,
+    generation: number): boolean {
+    return this.isSftpTransferAttemptCurrent(session) && this.sftpTransferSessionId === sessionId &&
+      this.sftpTransferGeneration === generation && this.isSftpRequestActive(pageGeneration, sessionId, generation);
+  }
+
   private shouldStopSftpTransfer(session: TransferSession): boolean {
-    return !this.isSftpTransferAttemptCurrent(session) || this.terminalClosing ||
-      this.sessionId <= 0 || this.sftpTransferSession === null ||
+    if (!this.isSftpTransferAttemptCurrent(session) || this.sftpTransferSession === null ||
       this.sftpTransferSession.id !== session.id || this.sftpTransferSession.stage === 'cancelled' ||
       this.sftpPauseRequested || this.sftpCancelRequested ||
-      this.sftpTransferSession.stage === 'paused' ||
+      this.sftpTransferSession.stage === 'paused') { return true; }
+    return this.terminalClosing || this.sessionId <= 0 ||
       (this.sftpTransferSessionId > 0 && this.sftpTransferSessionId !== this.sessionId) ||
       this.sftpTransferPageGeneration !== this.pageGeneration ||
       this.sftpTransferGeneration !== this.sshSessionGeneration;
@@ -16563,7 +17464,8 @@ struct SshTerminal {
       this.sftpTransferSession.stage === 'cancelled';
   }
 
-  private updateSftpTransfer(session: TransferSession, transferredBytes: number): void {
+  private updateSftpTransfer(session: TransferSession, transferredBytes: number,
+    checkpointVerified: boolean = true): void {
     if (!this.isSftpTransferAttemptCurrent(session) || this.sftpTransferSession === null ||
       this.sftpTransferSession.id !== session.id) { return; }
     const current: TransferSession = this.sftpTransferSession;
@@ -16572,10 +17474,12 @@ struct SshTerminal {
       totalBytes: session.totalBytes, transferredBytes, stage: current.stage,
       canCancel: current.canCancel, diagnosticCode: current.diagnosticCode
     };
-    this.updateSftpCheckpointOffset(transferredBytes);
     this.sftpProgress = session.totalBytes === 0 ? 1 :
       Math.min(1, transferredBytes / session.totalBytes);
-    this.persistSftpTaskMetadata();
+    if (checkpointVerified) {
+      this.updateSftpCheckpointOffset(transferredBytes);
+      this.persistSftpTaskMetadata();
+    }
   }
 
   private finishSftpTransfer(session: TransferSession, stage: TransferStage, diagnosticCode: string = ''): void {
@@ -16594,7 +17498,7 @@ struct SshTerminal {
       this.sftpBusy = false;
       this.sftpProgress = current.totalBytes > 0
         ? Math.min(1, current.transferredBytes / current.totalBytes) : 1;
-      this.sftpProgressLabel = stage === 'waitingRemote' ? '等待连接' : '已暂停';
+      this.sftpProgressLabel = stage === 'waitingRemote' ? t('ssh.sshterminal.5496f3', undefined, '等待连接') : t('ssh.sshterminal.fcbae4', undefined, '已暂停');
     } else {
       this.resetSftpTransferState();
     }
@@ -16619,10 +17523,11 @@ struct SshTerminal {
   private stopSftpTransfer(session: TransferSession, failureCode: string): void {
     if (!this.isSftpTransferAttemptCurrent(session)) { return; }
     const publishStatus: boolean = this.isSftpTransferUiActive(session);
-    if (this.sftpDetached || this.sftpWaitingForConnection || this.isSftpTransportUnavailable()) {
+    if (this.sftpDetached ||
+      this.sftpWaitingForConnection || this.isSftpTransportUnavailable()) {
       this.finishSftpTransfer(session, 'waitingRemote', 'waiting-for-connection');
       if (publishStatus) {
-        this.sftpStatus = 'SSH 连接已中断，任务已保留，可在重新连接后恢复';
+        this.sftpStatus = t('ssh.sshterminal.791864', undefined, 'SSH 连接已中断，任务已保留，可在重新连接后恢复');
       }
       return;
     }
@@ -16630,7 +17535,7 @@ struct SshTerminal {
       this.sftpTransferSession.id === session.id && this.sftpTransferSession.stage === 'paused') {
       this.finishSftpTransfer(session, 'paused', 'paused-by-user');
       if (publishStatus) {
-        this.sftpStatus = '已暂停 ' + session.fileName + '，可继续传输或取消';
+        this.sftpStatus = t('ssh.sshterminal.f027ca', undefined, '已暂停 ') + session.fileName + t('ssh.sshterminal.914c95', undefined, '，可继续传输或取消');
       }
       return;
     }
@@ -16676,15 +17581,15 @@ struct SshTerminal {
     this.sftpCancelRequested = true;
     this.sftpTaskStore.command(current.id, { kind: 'pause' });
     this.sftpTransferSession = paused;
-    this.sftpProgressLabel = '暂停中';
-    this.sftpStatus = '正在暂停 ' + current.fileName + '，等待当前 I/O 结束';
+    this.sftpProgressLabel = t('ssh.sshterminal.86a833', undefined, '暂停中');
+    this.sftpStatus = t('ssh.sshterminal.826183', undefined, '正在暂停 ') + current.fileName + t('ssh.sshterminal.eb81bf', undefined, '，等待当前读写结束');
     this.persistSftpTaskMetadata('paused');
   }
 
   private async resumeSftpTransfer(): Promise<void> {
     if (this.sftpEngineBatchId.length > 0) {
       this.sftpBusy = true;
-      this.sftpStatus = '正在继续 SFTP 批次';
+      this.sftpStatus = t('ssh.sshterminal.f51c2f', undefined, '正在继续批量传输…');
       this.sftpTaskEngine.resumeBatch(this.sftpEngineBatchId);
       return;
     }
@@ -16705,14 +17610,15 @@ struct SshTerminal {
     this.sftpBusy = true;
     this.sftpProgress = previous.totalBytes > 0
       ? Math.min(1, previous.transferredBytes / previous.totalBytes) : 1;
-    this.sftpProgressLabel = previous.direction === 'upload' ? '上传中' : '下载中';
-    this.sftpStatus = '正在继续 ' + previous.fileName;
+    this.sftpProgressLabel = previous.direction === 'upload' ? t('ssh.sshterminal.6818eb', undefined, '上传中') : t('ssh.sshterminal.327d59', undefined, '下载中');
+    this.sftpStatus = t('ssh.sshterminal.2e5911', undefined, '正在继续 ') + previous.fileName;
     const requestPageGeneration: number = this.pageGeneration;
     const requestSessionId: number = this.sessionId;
     const requestSessionGeneration: number = this.sshSessionGeneration;
     if (previous.direction === 'upload') {
+      const recordedOffset: number = this.sftpTransferCheckpoint?.confirmedOffset ?? previous.transferredBytes;
       await this.uploadSftpToRemote(this.sftpTransferUri, previous.fileName,
-        this.sftpTransferRemotePath, previous.transferredBytes, previous.id,
+        this.sftpTransferRemotePath, recordedOffset, previous.id,
         requestPageGeneration, requestSessionId, requestSessionGeneration);
     } else {
       await this.downloadSftpToLocal(this.sftpTransferUri, this.sftpTransferFinalUri,
@@ -16730,19 +17636,21 @@ struct SshTerminal {
       this.sftpTaskEngine.cancelBatch(this.sftpEngineBatchId);
       this.sftpBusy = false;
       this.sftpProgress = -1;
-      this.sftpStatus = '已取消 SFTP 批次，partial 已保留';
+      this.sftpStatus = t('ssh.sshterminal.53413b', undefined, '已取消批量传输，已传输的部分已保留');
       return;
     }
     if (this.sftpTransferSession === null) { return; }
     this.sftpWaitingForConnection = false;
     this.sftpPauseRequested = false;
     this.sftpCancelRequested = true;
+    const stream: SftpPageStream | null = this.sftpPageStream;
+    if (stream !== null) { void this.closePageSftpStream(stream, false); }
     this.sftpTaskStore.command(this.sftpTransferSession.id, { kind: 'cancel' });
     this.sftpTransferSession = cancelTransfer(this.sftpTransferSession);
     this.persistSftpTaskMetadata('cancelled');
     if (this.sftpTransferSession.stage === 'cancelled') {
-      this.sftpStatus = '已取消 ' + this.sftpTransferSession.fileName +
-        '，partial 已保留，可重试或清理';
+      this.sftpStatus = t('ssh.sshterminal.79efe7', undefined, '已取消 ') + this.sftpTransferSession.fileName +
+        t('ssh.sshterminal.caf04e', undefined, '，已传输的部分已保留，可重试或清理');
     }
   }
 
@@ -16777,7 +17685,7 @@ struct SshTerminal {
         try { fileName = decodeURIComponent(fileName); } catch (_e) { /* ignore */ }
       }
       if (fileName.trim().length === 0) {
-        this.sftpStatus = '[SFTP-UPLOAD] 无法确定本机文件名';
+        this.sftpStatus = t('ssh.sshterminal.d53cb7', undefined, '无法确定本机文件名（SFTP-UPLOAD）');
         return;
       }
       const remotePath: string = this.joinRemotePath(requestRemoteDir, fileName);
@@ -16790,7 +17698,7 @@ struct SshTerminal {
         requestSessionId, requestSessionGeneration);
     } catch (_err) {
       if (this.isSftpRequestActive(requestPageGeneration, requestSessionId, requestSessionGeneration)) {
-        this.sftpStatus = '[SFTP-UPLOAD] 选择文件失败';
+        this.sftpStatus = t('ssh.sshterminal.59acec', undefined, '选择文件失败，请重试（SFTP-UPLOAD）');
       }
     }
   }
@@ -16801,6 +17709,8 @@ struct SshTerminal {
     requestSessionGeneration: number = this.sshSessionGeneration): Promise<void> {
     let file: fileIo.File | null = null;
     let session: TransferSession | null = null;
+    let stream: SftpPageStream | null = null;
+    let fsyncDegraded: boolean = false;
     try {
       if (!this.isSftpRequestActive(requestPageGeneration, requestSessionId, requestSessionGeneration)) {
         return;
@@ -16810,23 +17720,24 @@ struct SshTerminal {
         return;
       }
       if (sourceIdentity === null || sourceIdentity.size > SFTP_MAX_TRANSFER_BYTES) {
-        this.sftpStatus = '[SFTP-UPLOAD] 无法读取源文件或文件超过 512MB';
+        this.sftpStatus = t('ssh.sshterminal.8986bc', undefined, '无法读取源文件，或文件超过 512 MB（SFTP-UPLOAD）');
         return;
       }
       const fileSize: number = sourceIdentity.size;
-      if (recordedOffset > 0 && (this.sftpTransferSourceSize < 0 ||
-        !sshSftpIdentityMatches(
-          { size: this.sftpTransferSourceSize, mtime: this.sftpTransferSourceMtime },
-          sourceIdentity))) {
-        this.sftpStatus = '[SFTP-UPLOAD] 源文件身份已变化，拒绝续传';
+      const hasSavedSource: boolean = transferId.length > 0 && this.sftpTransferSourceSize >= 0;
+      if ((recordedOffset > 0 && !hasSavedSource) || (hasSavedSource && !sshSftpIdentityMatches(
+        { size: this.sftpTransferSourceSize, mtime: this.sftpTransferSourceMtime }, sourceIdentity))) {
+        this.sftpStatus = t('ssh.sshterminal.59d966', undefined, '源文件已变化，不能续传（SFTP-UPLOAD）');
         return;
       }
       if (!sshSftpOffsetIsValid(recordedOffset, fileSize)) {
-        this.sftpStatus = '[SFTP-UPLOAD] 已确认偏移无效，拒绝续传';
+        this.sftpStatus = t('ssh.sshterminal.55f13c', undefined, '已确认的进度无效，不能续传（SFTP-UPLOAD）');
         return;
       }
       const effectiveTransferId: string = transferId.length > 0 ? transferId : this.nextSftpTaskId('upload');
       const task: SshSftpTaskRecord | null = this.sftpTaskStore.get(effectiveTransferId);
+      let taskOwner: SshSftpTaskRecord | null = task;
+      const taskCurrent = (): boolean => this.sftpTaskStore.get(effectiveTransferId) === taskOwner;
       const batchId: string = task === null ? '' : task.batchId.trim();
       let targetRemotePath: string = remotePath;
       let conflictPlan: SftpRemoteConflictPlan = {
@@ -16834,7 +17745,7 @@ struct SshTerminal {
       };
       // A resumed task already owns a partial path. Keep its target stable;
       // new uploads can decide the final target before creating any partial.
-      if (recordedOffset === 0) {
+      if (recordedOffset === 0 && this.sftpTransferPartialRemotePath.length === 0) {
         conflictPlan = await this.prepareRemoteSftpConflict(
           remotePath, fileName, batchId, requestSessionId, requestSessionGeneration,
           requestPageGeneration);
@@ -16843,12 +17754,13 @@ struct SshTerminal {
         if (conflictPlan.action === 'failed') {
           this.sftpAtomicCommitErrorCode = conflictPlan.errorCode;
           this.sftpStatus = conflictPlan.errorCode === SFTP_CONFLICT
-            ? '[SFTP-UPLOAD] 目标冲突未处理'
-            : '[SFTP-UPLOAD] 无法检查远端目标';
+            ? t('ssh.sshterminal.24c76e', undefined, '同名文件的冲突还没有处理（SFTP-UPLOAD）')
+            : t('ssh.sshterminal.49fe3a', undefined, '无法检查远端的目标位置（SFTP-UPLOAD）');
           return;
         }
         targetRemotePath = conflictPlan.targetPath;
       }
+      if (!taskCurrent()) { return; }
       if (conflictPlan.action === 'skip') {
         session = this.beginSftpTransfer('upload', fileName, fileSize, recordedOffset, effectiveTransferId);
         this.sftpTransferConflictPolicy = conflictPlan.policy;
@@ -16863,42 +17775,35 @@ struct SshTerminal {
         this.sftpTransferSessionId = requestSessionId;
         this.sftpTransferCheckpoint = null;
         this.finishSftpTransfer(session, 'completed', 'conflict-skipped');
-        this.sftpStatus = '已跳过 ' + fileName + '（远端文件未修改）';
+        this.sftpStatus = t('ssh.sshterminal.04c701', undefined, '已跳过 ') + fileName + t('ssh.sshterminal.b5b40c', undefined, '（远端文件未修改）');
         return;
       }
-      const partialSuffix: string = sshSftpPartialSuffix(effectiveTransferId);
-      const partialRemotePath: string = this.sftpTransferPartialRemotePath.length > 0 && recordedOffset > 0 ?
-        this.sftpTransferPartialRemotePath : targetRemotePath + partialSuffix;
-      let partialIdentity: SshSftpFileIdentity | null = null;
-      if (recordedOffset > 0) {
-        partialIdentity = await this.readRemoteSftpIdentity(
-          partialRemotePath, requestSessionId, requestSessionGeneration);
-        if (!this.isSftpRequestActive(requestPageGeneration, requestSessionId, requestSessionGeneration)) {
-          return;
-        }
-        const checkpoint: SshSftpCheckpoint | null = this.sftpTransferCheckpoint;
-        if (partialIdentity === null || partialIdentity.size !== recordedOffset ||
-          partialIdentity.mtime < 0 || (checkpoint !== null &&
-            (checkpoint.partialSize !== recordedOffset || checkpoint.partialMtime !== partialIdentity.mtime))) {
-          this.sftpStatus = '[SFTP-UPLOAD] 远端 partial 身份不匹配，拒绝续传';
-          return;
-        }
-      }
+      const partialRemotePath: string = targetRemotePath + sshSftpPartialSuffix(effectiveTransferId);
+      const checkpoint: SshSftpCheckpoint | null = this.sftpTransferCheckpoint;
+      const matchingCheckpoint: boolean = checkpoint !== null && checkpoint.direction === 'upload' &&
+        checkpoint.partialRef === partialRemotePath && checkpoint.confirmedOffset === recordedOffset;
+      const checkpointSize: number = matchingCheckpoint && checkpoint !== null
+        ? checkpoint.partialSize : task?.partialSize ?? -1;
+      const checkpointMtime: number = matchingCheckpoint && checkpoint !== null
+        ? checkpoint.partialMtime : task?.partialMtime ?? -1;
+      const checkpointIdentity: SshSftpFileIdentity | null = checkpointSize >= 0 && checkpointMtime >= 0
+        ? { size: checkpointSize, mtime: checkpointMtime } : null;
       session = this.beginSftpTransfer('upload', fileName, fileSize, recordedOffset, effectiveTransferId);
       this.sftpTransferConflictPolicy = conflictPlan.policy;
       this.sftpTransferUri = uri;
       this.sftpTransferRemotePath = targetRemotePath;
       this.sftpTransferPartialRemotePath = partialRemotePath;
-      this.sftpTransferPartialMtime = partialIdentity === null ? -1 : partialIdentity.mtime;
+      this.sftpTransferPartialMtime = checkpointMtime;
       this.sftpTransferSourceSize = sourceIdentity.size;
       this.sftpTransferSourceMtime = sourceIdentity.mtime;
       this.sftpTransferRemoteSize = fileSize;
       this.sftpTransferRemoteMtime = -1;
       this.sftpTransferSessionId = requestSessionId;
       this.writeSftpCheckpoint('upload', uri, targetRemotePath, sourceIdentity.size,
-        sourceIdentity.mtime, recordedOffset, partialRemotePath, partialIdentity);
-      this.sftpProgressLabel = '上传中';
-      this.sftpStatus = '正在上传 ' + fileName + ' ' + Math.floor(this.sftpProgress * 100).toString() + '%';
+        sourceIdentity.mtime, recordedOffset, partialRemotePath, checkpointIdentity);
+      taskOwner = this.sftpTaskStore.get(effectiveTransferId);
+      this.sftpProgressLabel = t('ssh.sshterminal.6818eb', undefined, '上传中');
+      this.sftpStatus = t('ssh.sshterminal.5a6fb9', undefined, '正在上传 ') + fileName + ' ' + Math.floor(this.sftpProgress * 100).toString() + '%';
       await this.yieldUi(16);
       if (this.shouldStopSftpTransfer(session)) {
         this.stopSftpTransfer(session, 'upload-connection-unavailable');
@@ -16908,10 +17813,10 @@ struct SshTerminal {
       // can remain pending after pause closes the first descriptor. Resume
       // must use deterministic local I/O around the durable checkpoint;
       // initial uploads keep the non-blocking path.
-      file = recordedOffset > 0
+      file = recordedOffset > 0 || (hasSavedSource && this.sftpTransferPartialRemotePath.length > 0)
         ? fileIo.openSync(uri, fileIo.OpenMode.READ_ONLY)
         : await fileIo.open(uri, fileIo.OpenMode.READ_ONLY);
-      if (!this.isSftpRequestActive(requestPageGeneration, requestSessionId, requestSessionGeneration)) {
+      if (!this.isSftpTransferRequestActive(session, requestPageGeneration, requestSessionId, requestSessionGeneration)) {
         await fileIo.close(file);
         file = null;
         if (this.shouldStopSftpTransfer(session)) {
@@ -16919,14 +17824,91 @@ struct SshTerminal {
         }
         return;
       }
-      let uploaded: number = session.transferredBytes;
+      const attempt: TransferSession = session;
+      const active = (): boolean => !this.shouldStopSftpTransfer(attempt) &&
+        this.isSftpTransferRequestActive(attempt, requestPageGeneration, requestSessionId, requestSessionGeneration) &&
+        taskCurrent();
+      if (!active()) {
+        if (taskCurrent()) { this.stopSftpTransfer(session, 'upload-connection-unavailable'); }
+        return;
+      }
+      const fileChannel = await this.loader.getSshFileChannelAsync(requestSessionId, requestSessionGeneration);
+      if (!active()) {
+        if (taskCurrent()) { this.stopSftpTransfer(session, 'upload-connection-unavailable'); }
+        return;
+      }
+      if (fileChannel.errorCode < 0 ||
+        (fileChannel.fileChannel !== SSH_FILE_CHANNEL_SFTP && !sshFileChannelUsesStream(fileChannel.fileChannel))) {
+        if (fileChannel.transportLost === true) { this.sftpWaitingForConnection = true; }
+        this.stopSftpTransfer(session, 'upload-channel-unavailable');
+        return;
+      }
+      let uploaded: number = recordedOffset;
+      let nativeGeneration: number = 0;
+      let verifiedMtime: number = -1;
+      if (fileChannel.fileChannel === SSH_FILE_CHANNEL_SFTP) {
+        const recovered: SshSftpUploadResumeResult = await recoverSshSftpUploadPrefix(this.loader, {
+          sessionId: requestSessionId, sessionGeneration: requestSessionGeneration, partialPath: partialRemotePath,
+          localPath: uri, localFd: file.fd, sourceIdentity,
+          checkpointOffset: recordedOffset, checkpointSize, checkpointMtime,
+          canAdoptPartial: hasSavedSource, isCurrent: active
+        });
+        if (!active()) {
+          if (taskCurrent()) { this.stopSftpTransfer(session, 'upload-connection-unavailable'); }
+          return;
+        }
+        if (recovered.status !== 'ready') {
+          if (recovered.transportLost) { this.sftpWaitingForConnection = true; }
+          this.stopSftpTransfer(session, 'upload-resume-verify-failed');
+          if (recovered.status === 'mismatch' &&
+            this.isSftpRequestActive(requestPageGeneration, requestSessionId, requestSessionGeneration)) {
+            this.sftpStatus = t('ssh.sshterminal.7231eb', undefined, '远端未完成的文件与任务不匹配，不能续传（SFTP-UPLOAD）');
+          }
+          return;
+        }
+        uploaded = recovered.offset;
+        nativeGeneration = recovered.transportGeneration;
+        verifiedMtime = recovered.partialIdentity === null ? -1 : recovered.partialIdentity.mtime;
+        this.writeSftpCheckpoint('upload', uri, targetRemotePath, sourceIdentity.size,
+          sourceIdentity.mtime, uploaded, partialRemotePath, recovered.partialIdentity);
+        this.updateSftpTransfer(session, uploaded);
+      } else if (recordedOffset > 0) {
+        const partialIdentity = await this.readRemoteSftpIdentity(
+          partialRemotePath, requestSessionId, requestSessionGeneration);
+        if (!active() || partialIdentity === null || checkpointIdentity === null ||
+          !sshSftpIdentityMatches(checkpointIdentity, partialIdentity)) {
+          this.stopSftpTransfer(session, 'upload-partial-identity-mismatch');
+          return;
+        }
+      }
       if (fileIo.lseek(file.fd, uploaded) !== uploaded) {
-        await fileIo.close(file);
-        file = null;
         this.stopSftpTransfer(session, 'upload-local-seek-failed');
         return;
       }
-      if (fileSize === 0) {
+      if (nativeGeneration > 0) {
+        const writeOwner: SshSftpTaskRecord | null = this.sftpTaskStore.get(effectiveTransferId);
+        const opened = await this.loader.openSftpTransferStreamAsync(
+          requestSessionId, partialRemotePath, true, fileSize, uploaded, requestSessionGeneration,
+          nativeGeneration, verifiedMtime);
+        if (opened.streamId > 0) {
+          stream = { sessionId: requestSessionId, generation: requestSessionGeneration, streamId: opened.streamId };
+        }
+        if (this.sftpTaskStore.get(effectiveTransferId) !== writeOwner) { return; }
+        if (opened.errorCode < 0 || stream === null) {
+          if (opened.transportLost === true) { this.sftpWaitingForConnection = true; }
+          this.stopSftpTransfer(session, 'upload-stream-open-failed');
+          return;
+        }
+        if (this.shouldStopSftpTransfer(session)) {
+          this.stopSftpTransfer(session, 'upload-connection-unavailable');
+          return;
+        }
+        this.sftpPageStream = stream;
+      }
+      const resumeLocalRead: boolean = uploaded > 0;
+      let lastRemoteCheckpoint: number = uploaded;
+      let lastRemoteCheckpointAt: number = Date.now();
+      if (fileSize === 0 && stream === null) {
         // Opening a zero-length remote partial is still a real SFTP mutation;
         // without this call there is nothing to atomically rename at commit.
         const emptyWrite = await this.loader.writeRemoteFileChunkAsync(
@@ -16941,8 +17923,8 @@ struct SshTerminal {
           await fileIo.close(file);
           file = null;
           this.sftpStatus = emptyWrite.errorCode === SFTP_DURABILITY_UNSUPPORTED
-            ? '[SFTP-UPLOAD] 服务器不支持可靠落盘，已拒绝提交 partial'
-            : '[SFTP-UPLOAD] 无法创建空文件 partial，已保留当前状态';
+            ? t('ssh.sshterminal.29ddd5', undefined, '服务器无法确认数据已写入磁盘，未完成的文件没有提交（SFTP-UPLOAD）')
+            : t('ssh.sshterminal.c2ced8', undefined, '无法创建空的临时文件，已保留当前状态（SFTP-UPLOAD）');
           this.stopSftpTransfer(session, 'upload-empty-partial-create-failed');
           return;
         }
@@ -16957,7 +17939,7 @@ struct SshTerminal {
         if (emptyIdentity === null || emptyIdentity.size !== 0 || emptyIdentity.mtime < 0) {
           await fileIo.close(file);
           file = null;
-          this.sftpStatus = '[SFTP-UPLOAD] 无法验证空文件 partial，已保留当前状态';
+          this.sftpStatus = t('ssh.sshterminal.0abbad', undefined, '无法验证空的临时文件，已保留当前状态（SFTP-UPLOAD）');
           this.stopSftpTransfer(session, 'upload-empty-partial-verify-failed');
           return;
         }
@@ -16970,36 +17952,26 @@ struct SshTerminal {
           this.stopSftpTransfer(session, 'upload-connection-unavailable');
           return;
         }
-        const chunkSize: number = Math.min(SFTP_UPLOAD_CHUNK_BYTES, fileSize - uploaded);
-        const chunk = new ArrayBuffer(chunkSize);
-        const readLen: number = recordedOffset > 0
-          ? fileIo.readSync(file.fd, chunk)
-          : await fileIo.read(file.fd, chunk);
+        const chunkSize: number = Math.min(
+          stream === null ? SFTP_UPLOAD_CHUNK_BYTES : SFTP_PERSISTENT_CHUNK_BYTES, fileSize - uploaded);
+        const payload: ArrayBuffer = await readSftpUploadChunk(file.fd, chunkSize, resumeLocalRead);
         if (this.shouldStopSftpTransfer(session)) {
           await fileIo.close(file); file = null;
           this.stopSftpTransfer(session, 'upload-connection-unavailable');
           return;
         }
-        if (readLen <= 0) {
-          this.sftpStatus = '[SFTP-UPLOAD] 文件读取中断';
+        if (payload.byteLength === 0) {
+          this.sftpStatus = t('ssh.sshterminal.35f236', undefined, '读取文件中断，请重试（SFTP-UPLOAD）');
           await fileIo.close(file);
           file = null;
           this.stopSftpTransfer(session, 'upload-local-read-failed');
           return;
         }
-        const payload: ArrayBuffer = readLen === chunkSize ? chunk : chunk.slice(0, readLen);
-        if (this.shouldStopSftpTransfer(session)) {
-          await fileIo.close(file); file = null;
-          this.stopSftpTransfer(session, 'upload-connection-unavailable');
-          return;
-        }
-        const writeResult = await this.loader.writeRemoteFileChunkAsync(
-          requestSessionId,
-          partialRemotePath,
-          payload,
-          uploaded,
-          uploaded === 0,
-          requestSessionGeneration);
+        const writeResult = stream === null
+          ? await this.loader.writeRemoteFileChunkAsync(
+            requestSessionId, partialRemotePath, payload, uploaded, uploaded === 0, requestSessionGeneration)
+          : await this.loader.writeRemoteStreamAsync(
+            requestSessionId, stream.streamId, payload, requestSessionGeneration);
         // A pause/cancel can arrive while the durable remote write is in flight.
         // Reconcile that confirmed write before stopping so the preserved
         // checkpoint describes the actual partial and remains retryable.
@@ -17013,17 +17985,22 @@ struct SshTerminal {
         const confirmedOffset: number = recordConfirmedUploadWrite(uploaded, ret, payload.byteLength);
         if (confirmedOffset !== uploaded) {
           uploaded = confirmedOffset;
-          this.updateSftpTransfer(session, uploaded);
+          this.updateSftpTransfer(session, uploaded, stream === null);
         }
         if (ret !== payload.byteLength) {
           this.sftpStatus = writeResult.durability === 'unsupported' ||
             writeResult.errorCode === SFTP_DURABILITY_UNSUPPORTED
-            ? '[SFTP-UPLOAD] 服务器不支持可靠落盘，已保留 partial'
-            : '[SFTP-UPLOAD] 上传中断，可从已确认进度重试';
+            ? t('ssh.sshterminal.4436c1', undefined, '服务器无法确认数据已写入磁盘，已上传的部分已保留（SFTP-UPLOAD）')
+            : t('ssh.sshterminal.c05216', undefined, '上传中断，可从已确认的进度重试（SFTP-UPLOAD）');
           await fileIo.close(file);
           file = null;
           this.stopSftpTransfer(session, 'upload-remote-write-unconfirmed');
           return;
+        }
+        const checkpointAt: number = Date.now();
+        if (stream !== null && uploaded !== fileSize && uploaded - lastRemoteCheckpoint < SFTP_REMOTE_CHECKPOINT_BYTES &&
+          checkpointAt - lastRemoteCheckpointAt < SFTP_REMOTE_CHECKPOINT_MS && !this.shouldStopSftpTransfer(session)) {
+          continue;
         }
         const partialIdentityAfterWrite: SshSftpFileIdentity | null =
           await this.readRemoteSftpIdentity(
@@ -17036,19 +18013,21 @@ struct SshTerminal {
         }
         if (partialIdentityAfterWrite === null || partialIdentityAfterWrite.size !== uploaded ||
           partialIdentityAfterWrite.mtime < 0) {
-          this.sftpStatus = '[SFTP-UPLOAD] partial 身份校验失败，已保留当前状态';
+          this.sftpStatus = t('ssh.sshterminal.28570c', undefined, '远端未完成的文件校验失败，已保留当前状态（SFTP-UPLOAD）');
           await fileIo.close(file);
           file = null;
           this.stopSftpTransfer(session, 'upload-partial-identity-failed');
           return;
         }
         this.updateSftpCheckpointOffset(uploaded, partialIdentityAfterWrite);
+        lastRemoteCheckpoint = uploaded;
+        lastRemoteCheckpointAt = checkpointAt;
         if (this.shouldStopSftpTransfer(session)) {
           await fileIo.close(file); file = null;
           this.stopSftpTransfer(session, 'upload-connection-unavailable');
           return;
         }
-        this.sftpStatus = '正在上传 ' + fileName + ' ' + Math.floor(this.sftpProgress * 100).toString() + '%';
+        this.sftpStatus = t('ssh.sshterminal.5a6fb9', undefined, '正在上传 ') + fileName + ' ' + Math.floor(this.sftpProgress * 100).toString() + '%';
         await this.yieldUi(16);
         if (this.shouldStopSftpTransfer(session)) {
           await fileIo.close(file);
@@ -17065,9 +18044,18 @@ struct SshTerminal {
         return;
       }
       if (finalSourceIdentity === null || !sshSftpIdentityMatches(sourceIdentity, finalSourceIdentity)) {
-        this.sftpStatus = '[SFTP-UPLOAD] 源文件在传输期间发生变化，partial 已保留';
+        this.sftpStatus = t('ssh.sshterminal.cabad3', undefined, '源文件在传输期间发生变化，已上传的部分已保留（SFTP-UPLOAD）');
         this.stopSftpTransfer(session, 'upload-source-identity-changed');
         return;
+      }
+      if (stream !== null) {
+        const closed: SftpMutationAsyncResult = await this.closePageSftpStream(stream, true);
+        stream = null;
+        if (closed.errorCode < 0 || this.shouldStopSftpTransfer(session)) {
+          this.stopSftpTransfer(session, 'upload-stream-close-unconfirmed');
+          return;
+        }
+        fsyncDegraded = closed.fsyncDegraded === true;
       }
       const commitResult: SftpRemoteCommitResult = await this.commitRemoteSftpPartial(fileSize, session);
       if (!this.isSftpTransferAttemptCurrent(session)) { return; }
@@ -17076,8 +18064,8 @@ struct SshTerminal {
       if (commitResult === 'failed') {
         if (publishCommitStatus) {
           this.sftpStatus = this.sftpAtomicCommitErrorCode === SFTP_DURABILITY_UNSUPPORTED
-            ? '[SFTP-UPLOAD] 服务器不支持原子可靠提交，partial 已保留'
-            : '[SFTP-UPLOAD] 校验或原子提交失败，partial 已保留';
+            ? t('ssh.sshterminal.855eec', undefined, '服务器不支持可靠的整体提交，已上传的部分已保留（SFTP-UPLOAD）')
+            : t('ssh.sshterminal.624ffb', undefined, '校验或提交失败，已上传的部分已保留（SFTP-UPLOAD）');
         }
         this.stopSftpTransfer(session, 'upload-atomic-commit-failed');
         return;
@@ -17085,7 +18073,7 @@ struct SshTerminal {
       if (commitResult === 'skipped') {
         this.finishSftpTransfer(session, 'completed', 'conflict-skipped');
         if (publishCommitStatus) {
-          this.sftpStatus = '已跳过 ' + fileName + '（远端文件未修改）';
+          this.sftpStatus = t('ssh.sshterminal.04c701', undefined, '已跳过 ') + fileName + t('ssh.sshterminal.b5b40c', undefined, '（远端文件未修改）');
           this.scheduleSftpRefresh(this.sftpPath, 180);
         }
         return;
@@ -17097,28 +18085,30 @@ struct SshTerminal {
         this.finishSftpTransfer(session, 'completed', committedDisposition);
         if (publishCommitStatus) {
           this.sftpStatus = committedDisposition === 'cancelled-after-commit'
-            ? '已上传 ' + fileName + '（取消请求到达提交后，远端文件已完整保留）'
+            ? t('ssh.sshterminal.182912', undefined, '已上传 ') + fileName + t('ssh.sshterminal.1c92f0', undefined, '（取消请求到达提交后，远端文件已完整保留）')
             : committedDisposition === 'paused-after-commit'
-              ? '已上传 ' + fileName + '（暂停请求到达提交后，远端文件已完整保留）'
-              : '已上传 ' + fileName + '（远端已提交，当前传输已结束）';
+              ? t('ssh.sshterminal.182912', undefined, '已上传 ') + fileName + t('ssh.sshterminal.d31a04', undefined, '（暂停请求到达提交后，远端文件已完整保留）')
+              : t('ssh.sshterminal.182912', undefined, '已上传 ') + fileName + t('ssh.sshterminal.24c7bc', undefined, '（远端已提交，当前传输已结束）');
           this.scheduleSftpRefresh(this.sftpPath, 180);
         }
         return;
       }
-      this.finishSftpTransfer(session, 'completed');
-      this.sftpStatus = '已上传 ' + fileName;
-      promptAction.showToast({ message: 'SFTP 上传完成', duration: 1500 });
+      this.finishSftpTransfer(session, 'completed', fsyncDegraded ? 'completed-fsync-unsupported' : '');
+      this.sftpStatus = t('ssh.sshterminal.182912', undefined, '已上传 ') + fileName;
+      appToast(t('ssh.sshterminal.1aa9f9', undefined, 'SFTP 上传完成'), AppToastKind.SUCCESS);
       this.scheduleSftpRefresh(this.sftpPath, 180);
     } catch (err) {
-      if (file !== null) {
-        try { await fileIo.close(file); } catch (_e2) { /* ignore */ }
-      }
       const publishFailure: boolean =
         this.isSftpRequestActive(requestPageGeneration, requestSessionId, requestSessionGeneration) &&
         (session === null || this.isSftpTransferAttemptCurrent(session));
       if (session !== null) { this.stopSftpTransfer(session, 'upload-exception'); }
       if (publishFailure) {
-        this.sftpStatus = '[SFTP-UPLOAD] 上传失败，partial 已保留';
+        this.sftpStatus = t('ssh.sshterminal.4152f7', undefined, '上传失败，已上传的部分已保留（SFTP-UPLOAD）');
+      }
+    } finally {
+      if (stream !== null) { await this.closePageSftpStream(stream, false); }
+      if (file !== null) {
+        try { await fileIo.close(file); } catch (_err) { /* best effort */ }
       }
     }
   }
@@ -17135,7 +18125,7 @@ struct SshTerminal {
     try {
       const totalSize: number = selectedSize;
       if (totalSize < 0 || totalSize > SFTP_MAX_TRANSFER_BYTES) {
-        this.sftpStatus = '[SFTP-DOWNLOAD] 文件超过 512MB';
+        this.sftpStatus = t('ssh.sshterminal.f55881', undefined, '文件超过 512 MB（SFTP-DOWNLOAD）');
         return;
       }
       const transferId: string = this.nextSftpTaskId('download');
@@ -17146,7 +18136,7 @@ struct SshTerminal {
       if (!uris || uris.length === 0) {
         if (this.isSftpRequestActive(requestPageGeneration, requestSessionId,
           requestSessionGeneration)) {
-          this.sftpStatus = '已取消保存';
+          this.sftpStatus = t('ssh.sshterminal.1f0e8f', undefined, '已取消保存');
         }
         return;
       }
@@ -17159,7 +18149,7 @@ struct SshTerminal {
       if (!this.isSftpRequestActive(requestPageGeneration, requestSessionId,
         requestSessionGeneration)) { return; }
       if (finalUri.length === 0 || partialPath.length === 0) {
-        this.sftpStatus = '[SFTP-DOWNLOAD] 无法建立本地临时文件，已取消';
+        this.sftpStatus = t('ssh.sshterminal.d94b3d', undefined, '无法创建本机临时文件，已取消（SFTP-DOWNLOAD）');
         return;
       }
       this.sftpTransferCheckpoint = null;
@@ -17173,7 +18163,7 @@ struct SshTerminal {
         requestPageGeneration, requestSessionId, requestSessionGeneration);
     } catch (_err) {
       if (this.isSftpRequestActive(requestPageGeneration, requestSessionId, requestSessionGeneration)) {
-        this.sftpStatus = '[SFTP-DOWNLOAD] 选择保存位置失败';
+        this.sftpStatus = t('ssh.sshterminal.c89ee0', undefined, '选择保存位置失败，请重试（SFTP-DOWNLOAD）');
       }
     }
   }
@@ -17185,13 +18175,14 @@ struct SshTerminal {
     requestSessionGeneration: number = this.sshSessionGeneration): Promise<void> {
     let outFile: fileIo.File | null = null;
     let session: TransferSession | null = null;
+    let stream: SftpPageStream | null = null;
     try {
       if (!this.isSftpRequestActive(requestPageGeneration, requestSessionId,
         requestSessionGeneration)) {
         return;
       }
       if (uri.length === 0 || finalUri.length === 0 || uri === finalUri) {
-        this.sftpStatus = '[SFTP-DOWNLOAD] 本地 partial/final URI 无效，拒绝传输';
+        this.sftpStatus = t('ssh.sshterminal.623fdf', undefined, '本机临时文件或保存位置无效，传输没有开始（SFTP-DOWNLOAD）');
         return;
       }
       const remoteIdentity: SshSftpFileIdentity | null =
@@ -17205,7 +18196,7 @@ struct SshTerminal {
         !sshSftpIdentityMatches(
           { size: this.sftpTransferRemoteSize, mtime: this.sftpTransferRemoteMtime },
           remoteIdentity)) {
-        this.sftpStatus = '[SFTP-DOWNLOAD] 远端文件身份已变化，拒绝续传';
+        this.sftpStatus = t('ssh.sshterminal.2ff0c3', undefined, '远端文件已变化，不能续传（SFTP-DOWNLOAD）');
         return;
       }
       if (!this.isSftpRequestActive(requestPageGeneration, requestSessionId, requestSessionGeneration)) {
@@ -17227,14 +18218,14 @@ struct SshTerminal {
           (checkpoint.partialSize !== recordedOffset || checkpoint.partialMtime !== existingLocalIdentity.mtime)))) {
         await fileIo.close(outFile);
         outFile = null;
-        this.sftpStatus = '[SFTP-DOWNLOAD] 本地 partial 身份不匹配，拒绝续传';
+        this.sftpStatus = t('ssh.sshterminal.21aac0', undefined, '本机未完成的文件与任务不匹配，不能续传（SFTP-DOWNLOAD）');
         return;
       }
       const resumeOffset: number = recordedOffset > 0 ? localBytes : 0;
       if (!sshSftpOffsetIsValid(resumeOffset, totalSize)) {
         await fileIo.close(outFile);
         outFile = null;
-        this.sftpStatus = '[SFTP-DOWNLOAD] 已确认偏移无效，拒绝续传';
+        this.sftpStatus = t('ssh.sshterminal.c392f8', undefined, '已确认的进度无效，不能续传（SFTP-DOWNLOAD）');
         return;
       }
       const effectiveTransferId: string = transferId.length > 0 ? transferId : this.nextSftpTaskId('download');
@@ -17247,8 +18238,8 @@ struct SshTerminal {
       this.sftpTransferSessionId = requestSessionId;
       this.writeSftpCheckpoint('download', remotePath, finalUri, remoteIdentity.size,
         remoteIdentity.mtime, resumeOffset, uri, existingLocalIdentity);
-      this.sftpProgressLabel = '下载中';
-      this.sftpStatus = '正在下载 ' + fileName + ' ' + Math.floor(this.sftpProgress * 100).toString() + '%';
+      this.sftpProgressLabel = t('ssh.sshterminal.327d59', undefined, '下载中');
+      this.sftpStatus = t('ssh.sshterminal.43d495', undefined, '正在下载 ') + fileName + ' ' + Math.floor(this.sftpProgress * 100).toString() + '%';
       await this.yieldUi(16);
       if (this.shouldStopSftpTransfer(session)) {
         await fileIo.close(outFile);
@@ -17264,19 +18255,37 @@ struct SshTerminal {
         this.stopSftpTransfer(session, 'download-local-seek-failed');
         return;
       }
+      const fileChannel = await this.loader.getSshFileChannelAsync(requestSessionId, requestSessionGeneration);
+      if (this.shouldStopSftpTransfer(session)) {
+        this.stopSftpTransfer(session, 'download-connection-unavailable');
+        return;
+      }
+      if (fileChannel.errorCode >= 0 && fileChannel.fileChannel === 1) {
+        const opened = await this.loader.openSftpTransferStreamAsync(
+          requestSessionId, remotePath, false, totalSize, downloaded, requestSessionGeneration);
+        if (opened.errorCode < 0 || opened.streamId <= 0) {
+          this.stopSftpTransfer(session, 'download-stream-open-failed');
+          return;
+        }
+        stream = { sessionId: requestSessionId, generation: requestSessionGeneration, streamId: opened.streamId };
+        if (this.shouldStopSftpTransfer(session)) {
+          this.stopSftpTransfer(session, 'download-connection-unavailable');
+          return;
+        }
+        this.sftpPageStream = stream;
+      }
       while (downloaded < totalSize) {
         if (this.shouldStopSftpTransfer(session)) {
           await fileIo.close(targetFile); outFile = null;
           this.stopSftpTransfer(session, 'download-connection-unavailable');
           return;
         }
-        const chunkSize: number = Math.min(SFTP_DOWNLOAD_CHUNK_BYTES, totalSize - downloaded);
-        const dataResult = await this.loader.readRemoteFileChunkAsync(
-          requestSessionId,
-          remotePath,
-          downloaded,
-          chunkSize,
-          requestSessionGeneration);
+        const chunkSize: number = Math.min(
+          stream === null ? SFTP_DOWNLOAD_CHUNK_BYTES : SFTP_PERSISTENT_CHUNK_BYTES, totalSize - downloaded);
+        const dataResult = stream === null
+          ? await this.loader.readRemoteFileChunkAsync(requestSessionId, remotePath, downloaded, chunkSize,
+            requestSessionGeneration)
+          : await this.loader.readRemoteStreamAsync(requestSessionId, stream.streamId, chunkSize, requestSessionGeneration);
         if (this.shouldStopSftpTransfer(session)) {
           await fileIo.close(targetFile); outFile = null;
           this.stopSftpTransfer(session, 'download-connection-unavailable');
@@ -17285,7 +18294,7 @@ struct SshTerminal {
         if (dataResult.errorCode < 0) {
           await fileIo.close(targetFile);
           outFile = null;
-          this.sftpStatus = '[SFTP-DOWNLOAD] 远端读取失败 ret=' + dataResult.errorCode.toString();
+          this.sftpStatus = t('ssh.sshterminal.8e1d66', undefined, '读取远端文件失败（SFTP-DOWNLOAD，') + dataResult.errorCode.toString() + t('common.punct.close_paren', undefined, '）');
           this.stopSftpTransfer(session, 'download-remote-read-failed');
           return;
         }
@@ -17293,14 +18302,14 @@ struct SshTerminal {
         if (data.byteLength <= 0) {
           await fileIo.close(targetFile);
           outFile = null;
-          this.sftpStatus = '[SFTP-DOWNLOAD] 远端读取中断';
+          this.sftpStatus = t('ssh.sshterminal.51ea7a', undefined, '读取远端文件中断，请重试（SFTP-DOWNLOAD）');
           this.stopSftpTransfer(session, 'download-remote-read-failed');
           return;
         }
         if (data.byteLength > totalSize - downloaded) {
           await fileIo.close(targetFile);
           outFile = null;
-          this.sftpStatus = '[SFTP-DOWNLOAD] 远端返回超出预期，partial 已保留';
+          this.sftpStatus = t('ssh.sshterminal.3e6050', undefined, '远端返回的数据超出预期，已下载的部分已保留（SFTP-DOWNLOAD）');
           this.stopSftpTransfer(session, 'download-size-overrun');
           return;
         }
@@ -17318,7 +18327,7 @@ struct SshTerminal {
         if (written !== data.byteLength) {
           await fileIo.close(targetFile);
           outFile = null;
-          this.sftpStatus = '[SFTP-DOWNLOAD] 本地写入不完整';
+          this.sftpStatus = t('ssh.sshterminal.a86f3a', undefined, '本机文件没有写入完整（SFTP-DOWNLOAD）');
           this.stopSftpTransfer(session, 'download-local-write-failed');
           return;
         }
@@ -17335,18 +18344,26 @@ struct SshTerminal {
           partialIdentityAfterWrite.mtime < 0) {
           await fileIo.close(targetFile);
           outFile = null;
-          this.sftpStatus = '[SFTP-DOWNLOAD] partial 身份校验失败，已保留当前状态';
+          this.sftpStatus = t('ssh.sshterminal.ced815', undefined, '本机未完成的文件校验失败，已保留当前状态（SFTP-DOWNLOAD）');
           this.stopSftpTransfer(session, 'download-partial-identity-failed');
           return;
         }
         this.updateSftpCheckpointOffset(downloaded, partialIdentityAfterWrite);
-        this.sftpStatus = '正在下载 ' + fileName + ' ' +
+        this.sftpStatus = t('ssh.sshterminal.43d495', undefined, '正在下载 ') + fileName + ' ' +
           Math.floor(this.sftpProgress * 100).toString() + '%';
         await this.yieldUi(16);
         if (this.shouldStopSftpTransfer(session)) {
           await fileIo.close(targetFile);
           outFile = null;
           this.stopSftpTransfer(session, 'download-connection-unavailable');
+          return;
+        }
+      }
+      if (stream !== null) {
+        const closed: SftpMutationAsyncResult = await this.closePageSftpStream(stream, true);
+        stream = null;
+        if (closed.errorCode < 0 || this.shouldStopSftpTransfer(session)) {
+          this.stopSftpTransfer(session, 'download-stream-close-unconfirmed');
           return;
         }
       }
@@ -17366,7 +18383,7 @@ struct SshTerminal {
       }
       if (completedRemoteIdentity === null ||
         !sshSftpIdentityMatches(remoteIdentity, completedRemoteIdentity)) {
-        this.sftpStatus = '[SFTP-DOWNLOAD] 远端文件在传输期间发生变化，partial 已保留';
+        this.sftpStatus = t('ssh.sshterminal.05802a', undefined, '远端文件在传输期间发生变化，已下载的部分已保留（SFTP-DOWNLOAD）');
         this.stopSftpTransfer(session, 'download-remote-identity-changed');
         return;
       }
@@ -17377,7 +18394,7 @@ struct SshTerminal {
       }
       if (completedLocalIdentity === null ||
         !sshSftpCommitSizeMatches(completedLocalIdentity.size, totalSize)) {
-        this.sftpStatus = '[SFTP-DOWNLOAD] partial 校验失败，已保留';
+        this.sftpStatus = t('ssh.sshterminal.008c64', undefined, '下载的文件校验失败，已下载的部分已保留（SFTP-DOWNLOAD）');
         this.stopSftpTransfer(session, 'download-atomic-commit-failed');
         return;
       }
@@ -17389,7 +18406,7 @@ struct SshTerminal {
         requestPageGeneration, requestSessionId, requestSessionGeneration);
       if (!exportSucceeded) {
         if (publishExportStatus) {
-          this.sftpStatus = '[SFTP-DOWNLOAD] Picker 导出失败，partial 已保留';
+          this.sftpStatus = t('ssh.sshterminal.50e7b9', undefined, '导出到所选位置失败，已下载的部分已保留（SFTP-DOWNLOAD）');
         }
         this.stopSftpTransfer(session, 'download-atomic-commit-failed');
         return;
@@ -17401,26 +18418,28 @@ struct SshTerminal {
         this.finishSftpTransfer(session, 'completed', exportDisposition);
         if (publishExportStatus) {
           this.sftpStatus = exportDisposition === 'cancelled-after-commit'
-            ? '已保存 ' + downloaded.toString() + ' 字节（取消请求到达导出后，文件已完整保留）'
-            : '已保存 ' + downloaded.toString() + ' 字节（暂停请求到达导出后，文件已完整保留）';
+            ? t('ssh.sshterminal.3ac430', undefined, '已保存 ') + downloaded.toString() + t('ssh.sshterminal.e364ed', undefined, ' 字节（取消请求到达导出后，文件已完整保留）')
+            : t('ssh.sshterminal.3ac430', undefined, '已保存 ') + downloaded.toString() + t('ssh.sshterminal.71a594', undefined, ' 字节（暂停请求到达导出后，文件已完整保留）');
         }
         return;
       }
       this.finishSftpTransfer(session, 'completed');
       if (publishExportStatus) {
-        this.sftpStatus = '已保存 ' + downloaded.toString() + ' 字节';
-        promptAction.showToast({ message: 'SFTP 下载完成', duration: 1500 });
+        this.sftpStatus = t('ssh.sshterminal.3ac430', undefined, '已保存 ') + downloaded.toString() + t('ssh.sshterminal.4641f3', undefined, ' 字节');
+        appToast(t('ssh.sshterminal.a50d44', undefined, 'SFTP 下载完成'), AppToastKind.SUCCESS);
       }
     } catch (err) {
-      if (outFile !== null) {
-        try { await fileIo.close(outFile); } catch (_e2) { /* ignore */ }
-      }
       const publishFailure: boolean =
         this.isSftpRequestActive(requestPageGeneration, requestSessionId, requestSessionGeneration) &&
         (session === null || this.isSftpTransferAttemptCurrent(session));
       if (session !== null) { this.stopSftpTransfer(session, 'download-exception'); }
       if (publishFailure) {
-        this.sftpStatus = '[SFTP-DOWNLOAD] 下载失败，partial 已保留';
+        this.sftpStatus = t('ssh.sshterminal.e9a1d5', undefined, '下载失败，已下载的部分已保留（SFTP-DOWNLOAD）');
+      }
+    } finally {
+      if (stream !== null) { await this.closePageSftpStream(stream, false); }
+      if (outFile !== null) {
+        try { await fileIo.close(outFile); } catch (_err) { /* best effort */ }
       }
     }
   }
@@ -17445,7 +18464,7 @@ struct SshTerminal {
   private async retrySftpTransfer(): Promise<void> {
     if (this.sftpEngineBatchId.length > 0) {
       this.sftpBusy = true;
-      this.sftpStatus = '正在重试 SFTP 批次';
+      this.sftpStatus = t('ssh.sshterminal.b95139', undefined, '正在重试批量传输…');
       this.sftpTaskEngine.retryBatch(this.sftpEngineBatchId);
       return;
     }
@@ -17463,41 +18482,32 @@ struct SshTerminal {
       this.sftpTransferUri.length === 0 || this.sftpTransferRemotePath.length === 0) { return; }
     try {
       if (previous.direction === 'upload') {
-        const remotePartialIdentity: SshSftpFileIdentity | null =
-          await this.readRemoteSftpIdentity(
-            this.sftpTransferPartialRemotePath, requestSessionId, requestSessionGeneration);
-        if (!this.isSftpRequestActive(requestPageGeneration, requestSessionId, requestSessionGeneration) ||
-          this.sftpTransferSession === null || this.sftpTransferSession.id !== previous.id) { return; }
         const checkpoint: SshSftpCheckpoint | null = this.sftpTransferCheckpoint;
-        const oldSourceUri: string = this.sftpTransferUri;
-        if (!this.isSftpCheckpointResumable('upload', oldSourceUri,
-          this.sftpTransferRemotePath, this.sftpTransferPartialRemotePath,
-          previous.transferredBytes) || checkpoint === null || remotePartialIdentity === null ||
-          remotePartialIdentity.size !== checkpoint.partialSize ||
-          remotePartialIdentity.mtime !== checkpoint.partialMtime) {
-          this.sftpStatus = '[SFTP-UPLOAD] checkpoint 已失效，拒绝续传';
+        if (checkpoint === null || checkpoint.direction !== 'upload' ||
+          checkpoint.sourceRef !== this.sftpTransferUri || checkpoint.targetRef !== this.sftpTransferRemotePath ||
+          checkpoint.partialRef !== this.sftpTransferPartialRemotePath ||
+          !sshSftpOffsetIsValid(checkpoint.confirmedOffset, checkpoint.sourceSize)) {
+          this.sftpStatus = t('ssh.sshterminal.ce5f3e', undefined, '续传记录已失效，不能续传（SFTP-UPLOAD）');
           return;
         }
         const uris: string[] = await this.sftpLocalProvider.chooseFiles(1);
-        if (!uris || uris.length === 0 ||
+        if (!uris || uris.length === 0 || this.sftpTransferSession !== previous ||
           !this.isSftpRequestActive(requestPageGeneration, requestSessionId, requestSessionGeneration)) {
           return;
         }
         const sourceUri: string = uris[0];
         const sourceIdentity: SshSftpFileIdentity | null = await this.readLocalSftpIdentity(sourceUri);
         if (!this.isSftpRequestActive(requestPageGeneration, requestSessionId, requestSessionGeneration) ||
-          this.sftpTransferSession === null || this.sftpTransferSession.id !== previous.id ||
-          sourceIdentity === null || !sshSftpIdentityMatches(
-            { size: checkpoint.sourceSize, mtime: checkpoint.sourceMtime }, sourceIdentity)) {
-          if (this.isSftpRequestActive(requestPageGeneration, requestSessionId, requestSessionGeneration)) {
-            this.sftpStatus = '[SFTP-UPLOAD] 新授权文件身份不匹配，拒绝续传';
-          }
+          this.sftpTransferSession !== previous || this.sftpTransferCheckpoint !== checkpoint) { return; }
+        if (sourceIdentity === null || !sshSftpIdentityMatches(
+          { size: checkpoint.sourceSize, mtime: checkpoint.sourceMtime }, sourceIdentity)) {
+          this.sftpStatus = t('ssh.sshterminal.a60e74', undefined, '重新授权的文件与任务不匹配，不能续传（SFTP-UPLOAD）');
           return;
         }
         this.sftpTransferUri = sourceUri;
         this.updateSftpCheckpointRefs(sourceUri, this.sftpTransferRemotePath);
         await this.uploadSftpToRemote(sourceUri, previous.fileName, this.sftpTransferRemotePath,
-          previous.transferredBytes, previous.id, requestPageGeneration, requestSessionId,
+          checkpoint.confirmedOffset, previous.id, requestPageGeneration, requestSessionId,
           requestSessionGeneration);
       } else {
         const localPartialIdentity: SshSftpFileIdentity | null =
@@ -17508,13 +18518,13 @@ struct SshTerminal {
         if (this.sftpTransferFinalUri.length === 0 ||
           !this.isSftpCheckpointResumable('download', this.sftpTransferRemotePath,
             this.sftpTransferFinalUri, this.sftpTransferUri, previous.transferredBytes)) {
-          this.sftpStatus = '[SFTP-DOWNLOAD] checkpoint 或最终 URI 已失效，拒绝续传';
+          this.sftpStatus = t('ssh.sshterminal.e0ca82', undefined, '续传记录或保存位置已失效，不能续传（SFTP-DOWNLOAD）');
           return;
         }
         if (checkpoint === null || localPartialIdentity === null ||
           localPartialIdentity.size !== checkpoint.partialSize ||
           localPartialIdentity.mtime !== checkpoint.partialMtime) {
-          this.sftpStatus = '[SFTP-DOWNLOAD] partial 身份已变化，拒绝续传';
+          this.sftpStatus = t('ssh.sshterminal.9de60d', undefined, '本机未完成的文件已变化，不能续传（SFTP-DOWNLOAD）');
           return;
         }
         const uris: string[] = await this.sftpLocalProvider.chooseSave(previous.fileName);
@@ -17524,7 +18534,7 @@ struct SshTerminal {
         }
         const finalUri: string = uris[0];
         if (finalUri.length === 0 || finalUri === this.sftpTransferUri) {
-          this.sftpStatus = '[SFTP-DOWNLOAD] 新授权目标无效，拒绝续传';
+          this.sftpStatus = t('ssh.sshterminal.f4448e', undefined, '新授权的保存位置无效，不能续传（SFTP-DOWNLOAD）');
           return;
         }
         this.sftpTransferFinalUri = finalUri;
@@ -17540,8 +18550,8 @@ struct SshTerminal {
     } catch (_err) {
       if (this.isSftpRequestActive(requestPageGeneration, requestSessionId, requestSessionGeneration)) {
         this.sftpStatus = previous.direction === 'upload'
-          ? '[SFTP-UPLOAD] 重新授权失败，partial 已保留'
-          : '[SFTP-DOWNLOAD] 重新授权失败，partial 已保留';
+          ? t('ssh.sshterminal.79f2f3', undefined, '重新授权失败，已上传的部分已保留（SFTP-UPLOAD）')
+          : t('ssh.sshterminal.09c41a', undefined, '重新授权失败，已下载的部分已保留（SFTP-DOWNLOAD）');
       }
     }
   }
@@ -17550,7 +18560,7 @@ struct SshTerminal {
     if (this.sftpBusy) { return; }
     const result = this.sftpTaskStore.command(task.taskId, { kind: 'cancel' });
     if (result.accepted) {
-      this.sftpStatus = '已取消待恢复任务 ' + task.fileName;
+      this.sftpStatus = t('ssh.sshterminal.a97379', undefined, '已取消待恢复任务 ') + task.fileName;
       this.refreshRecoveredSftpTasks();
     }
   }
@@ -17592,30 +18602,20 @@ struct SshTerminal {
         if (!this.isSftpRequestActive(requestPageGeneration, requestSessionId,
           requestSessionGeneration)) { return; }
         if (sourceIdentity === null || sourceIdentity.size > SFTP_MAX_TRANSFER_BYTES ||
-          (offset > 0 && (task.sourceSize < 0 || task.sourceMtime < 0 ||
-            !sshSftpIdentityMatches({ size: task.sourceSize, mtime: task.sourceMtime }, sourceIdentity)))) {
-          this.sftpStatus = '[SFTP-UPLOAD] 恢复文件身份不匹配，拒绝续传';
+          (offset > 0 && task.sourceSize < 0) ||
+          (task.sourceSize >= 0 && !sshSftpIdentityMatches(
+            { size: task.sourceSize, mtime: task.sourceMtime }, sourceIdentity))) {
+          this.sftpStatus = t('ssh.sshterminal.81f875', undefined, '文件与要恢复的任务不匹配，不能续传（SFTP-UPLOAD）');
           return;
         }
         if (!sshSftpOffsetIsValid(offset, sourceIdentity.size)) {
-          this.sftpStatus = '[SFTP-UPLOAD] 持久偏移无效，拒绝续传';
+          this.sftpStatus = t('ssh.sshterminal.a66414', undefined, '保存的进度无效，不能续传（SFTP-UPLOAD）');
           return;
         }
         const partialRemotePath: string = task.remotePath + sshSftpPartialSuffix(task.taskId);
-        if (offset > 0) {
-          const partialIdentity: SshSftpFileIdentity | null =
-            await this.readRemoteSftpIdentity(
-              partialRemotePath, requestSessionId, requestSessionGeneration);
-          if (!this.isSftpRequestActive(requestPageGeneration, requestSessionId,
-            requestSessionGeneration)) { return; }
-          if (partialIdentity === null || partialIdentity.size !== offset || partialIdentity.mtime < 0 ||
-            task.partialSize !== offset || (task.partialMtime >= 0 && task.partialMtime !== partialIdentity.mtime)) {
-            this.sftpStatus = '[SFTP-UPLOAD] 远端 partial 身份不匹配，拒绝续传';
-            return;
-          }
-        }
+        if (this.sftpTaskStore.get(task.taskId)?.sequence !== task.sequence) { return; }
         if (!this.prepareRecoveredSftpTaskForRetry(task.taskId)) {
-          this.sftpStatus = '[SFTP-UPLOAD] 持久任务状态不可恢复';
+          this.sftpStatus = t('ssh.sshterminal.9c4f80', undefined, '保存的任务无法恢复（SFTP-UPLOAD）');
           return;
         }
         this.sftpTransferCheckpoint = null;
@@ -17639,11 +18639,11 @@ struct SshTerminal {
         if (remoteIdentity === null || remoteIdentity.size > SFTP_MAX_TRANSFER_BYTES ||
           (task.sourceSize >= 0 && !sshSftpIdentityMatches(
             { size: task.sourceSize, mtime: task.sourceMtime }, remoteIdentity))) {
-          this.sftpStatus = '[SFTP-DOWNLOAD] 远端文件身份已变化，拒绝续传';
+          this.sftpStatus = t('ssh.sshterminal.2ff0c3', undefined, '远端文件已变化，不能续传（SFTP-DOWNLOAD）');
           return;
         }
         if (!sshSftpOffsetIsValid(offset, remoteIdentity.size)) {
-          this.sftpStatus = '[SFTP-DOWNLOAD] 持久偏移无效，拒绝续传';
+          this.sftpStatus = t('ssh.sshterminal.4f517d', undefined, '保存的进度无效，不能续传（SFTP-DOWNLOAD）');
           return;
         }
         const partialPath: string = await this.sftpSandboxPartialPath(task.taskId);
@@ -17656,7 +18656,7 @@ struct SshTerminal {
         if (offset > 0 && (partialIdentity === null || partialIdentity.size !== offset ||
           partialIdentity.mtime < 0 || task.partialSize !== offset ||
           (task.partialMtime >= 0 && task.partialMtime !== partialIdentity.mtime))) {
-          this.sftpStatus = '[SFTP-DOWNLOAD] 本机 partial 身份不匹配，拒绝续传';
+          this.sftpStatus = t('ssh.sshterminal.2105fe', undefined, '本机未完成的文件与任务不匹配，不能续传（SFTP-DOWNLOAD）');
           return;
         }
         const uris: string[] = await this.sftpLocalProvider.chooseSave(task.fileName);
@@ -17664,11 +18664,11 @@ struct SshTerminal {
           requestPageGeneration, requestSessionId, requestSessionGeneration)) { return; }
         const finalUri: string = uris[0];
         if (finalUri.length === 0 || finalUri === partialPath) {
-          this.sftpStatus = '[SFTP-DOWNLOAD] 新授权目标无效，拒绝续传';
+          this.sftpStatus = t('ssh.sshterminal.f4448e', undefined, '新授权的保存位置无效，不能续传（SFTP-DOWNLOAD）');
           return;
         }
         if (!this.prepareRecoveredSftpTaskForRetry(task.taskId)) {
-          this.sftpStatus = '[SFTP-DOWNLOAD] 持久任务状态不可恢复';
+          this.sftpStatus = t('ssh.sshterminal.3d423f', undefined, '保存的任务无法恢复（SFTP-DOWNLOAD）');
           return;
         }
         this.sftpTransferCheckpoint = null;
@@ -17687,8 +18687,8 @@ struct SshTerminal {
     } catch (_err) {
       if (this.isSftpRequestActive(requestPageGeneration, requestSessionId, requestSessionGeneration)) {
         this.sftpStatus = task.direction === 'upload'
-          ? '[SFTP-UPLOAD] 恢复失败，partial 已保留'
-          : '[SFTP-DOWNLOAD] 恢复失败，partial 已保留';
+          ? t('ssh.sshterminal.c0e06a', undefined, '恢复上传失败，已上传的部分已保留（SFTP-UPLOAD）')
+          : t('ssh.sshterminal.93b729', undefined, '恢复下载失败，已下载的部分已保留（SFTP-DOWNLOAD）');
       }
     }
   }
@@ -17701,21 +18701,20 @@ struct SshTerminal {
     const requestPageGeneration: number = this.pageGeneration;
     const targetPath: string = this.sftpSelectedPath;
     const targetName: string = this.sftpSelectedName;
-    withRemoteInputDialog(this.sessionInputOwner, () => promptAction.showDialog({
-      title: targetIsDir ? '删除远端目录' : '删除远端文件',
-      message: '确定删除 ' + targetName + ' 吗？' + (targetIsDir ? ' 目录必须为空。' : ''),
-      buttons: [
-        { text: '取消', color: this.pal().text2 },
-        { text: '删除', color: this.pal().danger }
-      ]
-    })).then((res): void => {
-      if (res.index !== 1 || !this.isSftpRequestActive(requestPageGeneration, requestSessionId,
+    withRemoteInputDialog(this.sessionInputOwner, () => appConfirm({
+      title: targetIsDir ? t('ssh.sshterminal.a072ef', undefined, '删除远端目录') : t('ssh.sshterminal.166177', undefined, '删除远端文件'),
+      message: t('ssh.sshterminal.b71806', undefined, '确定删除「') + targetName + t('ssh.sshterminal.a83b28', undefined, '」吗？删除后无法恢复。') + (targetIsDir ? t('ssh.sshterminal.267cef', undefined, '目录必须为空。') : ''),
+      confirmLabel: t('ssh.sshkeycard.3755f5', undefined, '删除'),
+      destructive: true,
+      uiContext: this.getUIContext()
+    })).then((confirmed: boolean): void => {
+      if (!confirmed || !this.isSftpRequestActive(requestPageGeneration, requestSessionId,
         requestSessionGeneration)) { return; }
       this.deleteSftpPath(requestSessionId, targetPath, targetName, targetIsDir, requestPageGeneration,
         requestSessionGeneration);
     }).catch((err: BusinessError): void => {
       if (this.isSftpRequestActive(requestPageGeneration, requestSessionId, requestSessionGeneration)) {
-        this.sftpStatus = '[SFTP-DELETE] 对话框失败: ' + err.message;
+        this.sftpStatus = t('ssh.sshterminal.71c6fe', undefined, '无法显示删除确认，请重试（SFTP-DELETE）');
       }
     });
   }
@@ -17741,10 +18740,10 @@ struct SshTerminal {
     }
     if (!this.isSftpRequestActive(requestPageGeneration, sessionId, requestSessionGeneration)) { return; }
     if (errorCode === 0) {
-      this.sftpStatus = '已删除 ' + name;
+      this.sftpStatus = t('ssh.sshterminal.782de2', undefined, '已删除 ') + name;
       this.refreshSftp(this.sftpPath);
     } else {
-      this.sftpStatus = '[SFTP-DELETE] 删除失败 ret=' + errorCode.toString();
+      this.sftpStatus = t('ssh.sshterminal.46e2ae', undefined, '删除失败，请检查权限后重试（SFTP-DELETE，') + errorCode.toString() + t('common.punct.close_paren', undefined, '）');
     }
   }
 
@@ -17752,7 +18751,7 @@ struct SshTerminal {
     if (this.sessionId <= 0 || this.sftpBusy) { return; }
     const candidate: string = this.sftpNameInput.trim();
     if (candidate.length > 0 && !this.isValidRemoteName(candidate)) {
-      this.sftpStatus = '[SFTP-MKDIR] 目录名无效';
+      this.sftpStatus = t('ssh.sshterminal.efd917', undefined, '文件夹名称无效，请换一个名称（SFTP-MKDIR）');
       return;
     }
     const dirName: string = candidate.length > 0 ? candidate : 'NewFolder-' + Date.now().toString();
@@ -17776,10 +18775,10 @@ struct SshTerminal {
     }
     if (!this.isSftpRequestActive(requestPageGeneration, requestSessionId, requestSessionGeneration)) { return; }
     if (errorCode === 0) {
-      this.sftpStatus = '已创建目录 ' + dirName;
+      this.sftpStatus = t('ssh.sshterminal.ac86ce', undefined, '已创建目录 ') + dirName;
       this.refreshSftp(this.sftpPath);
     } else {
-      this.sftpStatus = '[SFTP-MKDIR] 创建失败 ret=' + errorCode.toString();
+      this.sftpStatus = t('ssh.sshterminal.36d8bd', undefined, '创建文件夹失败，请检查权限后重试（SFTP-MKDIR，') + errorCode.toString() + t('common.punct.close_paren', undefined, '）');
     }
   }
 
@@ -17787,7 +18786,7 @@ struct SshTerminal {
     if (this.sessionId <= 0 || this.sftpBusy || this.sftpSelectedPath.length === 0) { return; }
     const trimmed: string = this.sftpNameInput.trim();
     if (!this.isValidRemoteName(trimmed)) {
-      this.sftpStatus = '[SFTP-RENAME] 新名称无效';
+      this.sftpStatus = t('ssh.sshterminal.c0fb87', undefined, '新名称无效，请换一个名称（SFTP-RENAME）');
       return;
     }
     const newPath: string = this.joinRemotePath(this.parentRemotePath(this.sftpSelectedPath), trimmed);
@@ -17811,31 +18810,35 @@ struct SshTerminal {
     }
     if (!this.isSftpRequestActive(requestPageGeneration, requestSessionId, requestSessionGeneration)) { return; }
     if (errorCode === 0) {
-      this.sftpStatus = '已重命名为 ' + trimmed;
+      this.sftpStatus = t('ssh.sshterminal.e20ce6', undefined, '已重命名为 ') + trimmed;
       this.refreshSftp(this.sftpPath);
     } else {
-      this.sftpStatus = '[SFTP-RENAME] 重命名失败 ret=' + errorCode.toString();
+      this.sftpStatus = t('ssh.sshterminal.03b080', undefined, '重命名失败，请检查权限后重试（SFTP-RENAME，') + errorCode.toString() + t('common.punct.close_paren', undefined, '）');
     }
   }
 
-  /** 执行复制: 触发 TerminalEmulator 回传选区/整屏文本, 然后退出选区模式 */
+  /** 执行复制: 页面回传选区文本；写入后 handleTerminalCopyFinished 退出选区模式并提示 */
   private doCopy(): void {
+    this.terminalCopyPending = true;
     this.copyRequest = this.copyRequest + 1;
-    this.selectMode = false;
   }
 
-  /** 全选并复制: 清空选区 → copyRequest 触发 getSelection 回退整屏 */
+  /** 全选并复制: 整个缓冲区（含回滚） */
   private doCopyAll(): void {
-    this.selectMode = false;
-    this.copyRequest = this.copyRequest + 1;
+    this.terminalCopyPending = true;
+    this.copyAllRequest = this.copyAllRequest + 1;
   }
 
-  /** PC 端 Ctrl+V 粘贴 — 仅桌面设备处理。 */
+  /** TextInput 的粘贴回调 — 移动端由输入法路径提交，只有桌面设备处理。 */
   private handlePaste(content: string): void {
     if (!this.isDesktopDevice) { return; }
+    this.submitPaste(content);
+  }
+
+  private submitPaste(content: string): void {
     if (content.length === 0) { this.resetKeyboardBuffer(); return; }
     if (sshTerminalInputByteLength(content) > SSH_INPUT_PASTE_MAX_BYTES) {
-      promptAction.showToast({ message: '粘贴内容过大，已拒绝（上限 256 KB）', duration: 1800 });
+      appToast(t('ssh.sshterminal.1f09b6', undefined, '内容太大，没有粘贴（上限 256 KB）'), AppToastKind.ERROR);
       this.resetKeyboardBuffer();
       return;
     }
@@ -17847,19 +18850,16 @@ struct SshTerminal {
       const requestSessionGeneration: number = this.sshSessionGeneration;
       const lineCount: number = content.split(/\r\n|\r|\n/).length;
       const preview: string = content.replace(/[\r\n]+/g, ' ').substring(0, 96);
-      withRemoteInputDialog(this.sessionInputOwner, () => promptAction.showDialog({
-        title: '确认多行粘贴',
-        message: '将发送 ' + lineCount.toString() + ' 行到远端终端。\n预览：' + preview,
-        buttons: [
-          { text: '取消', color: this.pal().text2 },
-          { text: '发送', color: this.accentColor }
-        ]
-      })).then((result): void => {
-        if (result.index !== 1 || !this.isPageGenerationActive(pageGeneration) ||
+      // 用户关闭系统对话框等同于取消，不发送剪贴板内容。
+      withRemoteInputDialog(this.sessionInputOwner, (): Promise<boolean> => appConfirm({
+        title: t('ssh.sshterminal.730670', undefined, '确认多行粘贴'),
+        message: t('ssh.sshterminal.6be7d9', undefined, '将发送 ') + lineCount.toString() + t('ssh.sshterminal.da319d', undefined, ' 行到远端终端。\n预览：') + preview,
+        confirmLabel: t('ssh.sshterminal.1214d6', undefined, '发送'),
+        uiContext: this.getUIContext()
+      })).then((send: boolean): void => {
+        if (!send || !this.isPageGenerationActive(pageGeneration) ||
           this.sessionId !== requestSessionId || this.sshSessionGeneration !== requestSessionGeneration) { return; }
         this.sendPastedText(content);
-      }).catch((_err: BusinessError): void => {
-        // 用户关闭系统对话框等同于取消，不发送剪贴板内容。
       });
     } else {
       this.sendPastedText(content);
@@ -17867,11 +18867,15 @@ struct SshTerminal {
     this.resetKeyboardBuffer();
   }
 
-  private sendPastedText(content: string): void {
+  private sendPastedText(rawContent: string): void {
+    // A terminal's Enter is CR: a pasted LF would reach a raw-mode program as Ctrl+J.
+    const content: string = rawContent.replace(/\r?\n/g, '\r');
+    const mode: SshTerminalSafetyModeSnapshot | null = this.activeTerminalMode();
+    const bracketed: boolean = mode !== null && mode.bracketedPaste;
     const chunks: Array<string> = splitSshTerminalInputText(
-      content, SSH_INPUT_PASTE_CHUNK_CHARS);
+      bracketed ? sshBracketedPasteBody(content) : content, SSH_INPUT_PASTE_CHUNK_CHARS);
     const requests: Array<PendingTerminalInputRequest> = [];
-    if (this.bracketedPasteEnabled) {
+    if (bracketed) {
       // Mark every part of the bracketed paste as one ordered transaction.
       // The native reactor will not let a later control byte split it.
       requests.push({ data: '\u001b[200~', control: false, ordered: true, orderedEnd: false });
@@ -17880,6 +18884,7 @@ struct SshTerminal {
       }
       requests.push({ data: '\u001b[201~', control: false, ordered: true, orderedEnd: true });
       if (this.queueTerminalInputBatch(requests)) {
+        this.recordSshSessionLogInput(content, false);
         this.trackSshProductivityInput(content, false);
       }
     } else {
@@ -17900,11 +18905,33 @@ struct SshTerminal {
     try { this.kbCtrl.caretPosition(0); } catch (_e) { /* ignore */ }
   }
 
+  /** One Enter from the IME: onSubmit and a line-break insertion may both fire. */
+  private sendTerminalEnter(source: string): void {
+    const now: number = Date.now();
+    const duplicate: boolean = sshTerminalEnterIsDuplicate(
+      this.lastTerminalImeEnterSource, this.lastTerminalImeEnterAt, source, now);
+    this.lastTerminalImeEnterSource = source;
+    this.lastTerminalImeEnterAt = now;
+    if (duplicate) {
+      hilog.info(0x0000, 'SshTerminal', '[input] enter duplicate skipped source=' + source);
+      return;
+    }
+    this.sendTerminalBytes(this.altActive ? '\x1b\r' : '\r', true);
+    this.consumeOneShotModifiers();
+    this.resetKeyboardBuffer();
+  }
+
   private handleSoftWillInsert(info: InsertValue): boolean {
     if (this.sshImeSwitchPending) { return false; }
     this.sshImeSwitchPreparedOwner = '';
     hilog.debug(0x0000, 'SshTerminal', '[input] will-insert chars=' +
       info.insertValue.length.toString());
+    if (sshImeInsertIsLineBreak(info.insertValue)) {
+      hilog.info(0x0000, 'SshTerminal', '[input] enter via insert');
+      this.imeDirectInsertRejected = true;
+      this.sendTerminalEnter('insert');
+      return false;
+    }
     this.imeDirectInsertRejected = sshImeShouldCommitDirectAscii(info.insertValue);
     if (this.imeDirectInsertRejected) {
       // Match the proven pre-workbench path: send the exact character and
@@ -17976,17 +19003,60 @@ struct SshTerminal {
     if (decision.resetLocal) { this.resetKeyboardBuffer(v); }
   }
 
-  /** 终端长按上下文菜单: 选择 / 复制 / 全选并复制 */
+  /** 选择文本时盖在终端上方的操作条: 手指拖动选择，轻点选中一个词。 */
+  @Builder
+  TermSelectionBar() {
+    Row({ space: AppSpace.md }) {
+      Text(t('ssh.sshterminal.3601c5', undefined, '拖动选择，轻点选词')).fontSize(AppType.caption.size).fontColor(this.sshChrome().text).layoutWeight(1).maxLines(1)
+        .maxFontScale(AppType.denseMaxFontScale)
+        .textOverflow({ overflow: TextOverflow.Ellipsis })
+      Button(t('ssh.sshkeymanagersheet.4edd1d', undefined, '复制')).height(AppSize.controlMd).fontSize(AppType.footnote.size).maxFontScale(AppType.denseMaxFontScale)
+        .backgroundColor(appUiButtonFill(this.accentColor)).fontColor(appUiOnAccentText(this.accentColor))
+        .onClick((): void => { this.doCopy(); })
+      Button(t('ssh.sshterminal.3e44b2', undefined, '全选并复制')).height(AppSize.controlMd).fontSize(AppType.footnote.size).maxFontScale(AppType.denseMaxFontScale)
+        .backgroundColor(this.sshChrome().chip).fontColor(this.sshChrome().text)
+        .onClick((): void => { this.doCopyAll(); })
+      Button(t('ssh.sshconnectionpreflightsheet.4d0b46', undefined, '取消')).height(AppSize.controlMd).fontSize(AppType.footnote.size).maxFontScale(AppType.denseMaxFontScale)
+        .backgroundColor(this.sshChrome().chip).fontColor(this.sshChrome().text)
+        .onClick((): void => { this.selectMode = false; })
+    }
+    .width('100%').padding({ left: AppSpace.lg, right: AppSpace.md, top: AppSpace.sm, bottom: AppSpace.sm })
+    .backgroundColor(this.sshChrome().raised)
+    .position({ x: 0, y: 0 }).zIndex(60)
+  }
+
+  /** 终端长按上下文菜单: 选择 / 复制 / 全选并复制 / 粘贴 */
   @Builder
   TermMenu() {
     Menu() {
-      MenuItem({ content: this.selectMode ? '复制选区' : '选择' })
+      MenuItem({ content: this.selectMode ? t('ssh.sshterminal.49379e', undefined, '复制选区') : t('ssh.sshterminal.d28131', undefined, '选择文本') })
         .onClick((): void => {
           if (this.selectMode) { this.doCopy(); }
           else { this.enterSelectMode(); }
         })
-      MenuItem({ content: '全选并复制' })
+      MenuItem({ content: t('ssh.sshterminal.391841', undefined, '全选并复制') })
         .onClick((): void => { this.doCopyAll(); })
+      MenuItem({ content: t('ssh.sshterminal.de7fb7', undefined, '粘贴') })
+        .onClick((): void => { void this.pasteFromSystemClipboard(); })
+    }
+  }
+
+  /** The mouse's terminal menu: each item says its shortcut, and what cannot run here is greyed out. */
+  @Builder
+  TermPointerMenu() {
+    Menu() {
+      ForEach(this.sshPointerMenuActions(), (group: Array<string>): void => {
+        MenuItemGroup() {
+          ForEach(group, (actionId: string): void => {
+            MenuItem({ content: sshShortcutTitle(actionId), labelInfo: this.sshShortcutHint(actionId) })
+              .enabled(this.sshPointerMenuItemEnabled(actionId))
+              .onClick((): void => {
+                this.termPointerMenuAction = actionId;
+                this.termPointerMenuTabId = '';
+              })
+          }, (actionId: string): string => actionId)
+        }
+      }, (group: Array<string>): string => group.join(','))
     }
   }
 
@@ -17995,8 +19065,118 @@ struct SshTerminal {
   // and open a selected folder on a second tap, a selection bar with its actions, and an inline name editor for
   // new folders and renames. Every action calls the same guarded operation as before.
 
+  /** Push the host's file-transfer channel preference to the native session before file work. */
+  private applySshFileChannelPreference(hostId: string, sessionId: number): SshFileChannelPreference {
+    const host: RemoteHost | undefined = hostId.trim().length > 0 ? this.srv.getHost(hostId.trim()) : undefined;
+    const preference: SshFileChannelPreference = normalizeSshFileChannelPreference(host?.sshFileChannel);
+    if (sessionId > 0) {
+      this.loader.setSshFileChannelPreference(sessionId, sshFileChannelPreferenceNative(preference));
+    }
+    return preference;
+  }
+
+  private currentSshFileChannelPreference(): SshFileChannelPreference {
+    const host: RemoteHost | undefined = this.hostId.trim().length > 0 ? this.srv.getHost(this.hostId) : undefined;
+    return normalizeSshFileChannelPreference(host?.sshFileChannel);
+  }
+
+  /** The file-channel chip's menu: one titled group, the saved choice checked in the system's own check column. */
+  @Builder
+  SftpFileChannelMenu() {
+    Menu() {
+      MenuItemGroup({ header: t('ssh.sshaddflow.9dc864', undefined, '文件传输方式') }) {
+        ForEach(SSH_FILE_CHANNEL_PREFERENCE_OPTIONS, (option: SshFileChannelPreferenceOption) => {
+          MenuItem({ content: option.label })
+            .selected(option.value === this.currentSshFileChannelPreference())
+            .selectIcon(true)
+            .onClick((): void => { this.chooseSshFileChannelPreference(option.value); })
+        }, (option: SshFileChannelPreferenceOption): string => option.value)
+      }
+    }
+  }
+
+  /** Saved per host on this device (local personalization); the file panel re-lists through the new channel. */
+  private chooseSshFileChannelPreference(preference: SshFileChannelPreference): void {
+    if (this.sftpBusy || this.terminalClosing) {
+      appToast(t('ssh.sshterminal.a634d3', undefined, '传输进行中，完成后再切换传输方式'), AppToastKind.INFO);
+      return;
+    }
+    const existing: RemoteHost | undefined = this.hostId.trim().length > 0 ? this.srv.getHost(this.hostId) : undefined;
+    if (existing === undefined) {
+      appToast(t('ssh.sshterminal.be74f4', undefined, '主机记录不可用，传输方式未保存'), AppToastKind.ERROR);
+      return;
+    }
+    if (normalizeSshFileChannelPreference(existing.sshFileChannel) === preference) { return; }
+    const next: RemoteHost = existing.runtimeClone();
+    next.sshFileChannel = preference;
+    if (!this.srv.updateHost(next)) {
+      appToast(t('ssh.sshterminal.2395d1', undefined, '本机主机设置保存失败，传输方式未更改'), AppToastKind.ERROR);
+      return;
+    }
+    existing.sshFileChannel = preference;
+    this.applySshFileChannelPreference(this.hostId, this.sessionId);
+    this.sftpTaskEngine.invalidateFileChannels(this.sessionId);
+    this.sftpFileChannel = SSH_FILE_CHANNEL_UNKNOWN;
+    this.sftpFileChannelErrorCode = 0;
+    appToast(t('ssh.sshterminal.67c8fe', undefined, '传输方式：') + sshFileChannelPreferenceLabel(preference), AppToastKind.SUCCESS);
+    void this.refreshSftp(this.sftpPath);
+  }
+
+  private recordSftpFileChannel(channel: number | undefined, errorCode: number): void {
+    const resolved: number = channel === undefined ? SSH_FILE_CHANNEL_UNKNOWN : channel;
+    if (resolved !== SSH_FILE_CHANNEL_UNKNOWN || errorCode < 0) {
+      this.sftpFileChannel = resolved;
+      this.sftpFileChannelErrorCode = errorCode < 0 ? errorCode : 0;
+    }
+  }
+
+  private sftpChannelNoticeModel(): SshFileChannelNotice {
+    const host: RemoteHost | undefined = this.hostId.trim().length > 0 ? this.srv.getHost(this.hostId) : undefined;
+    return sshFileChannelNotice(this.sftpFileChannel, this.sftpFileChannelErrorCode,
+      normalizeSshFileChannelPreference(host?.sshFileChannel));
+  }
+
+  @Builder
+  SftpFileChannelBanner() {
+    if (this.sftpChannelNoticeModel().visible) {
+      SftpChannelNotice({
+        tone: this.sftpChannelNoticeModel().tone,
+        title: this.sftpChannelNoticeModel().title,
+        detail: this.sftpChannelNoticeModel().detail,
+        toneColor: this.sftpChannelNoticeModel().tone === 'error' ? this.pal().danger :
+          (this.sftpChannelNoticeModel().tone === 'warning' ? this.pal().warning : this.sftpAccent()),
+        softColor: this.sftpChannelNoticeModel().tone === 'error' ? this.pal().dangerSoft :
+          (this.sftpChannelNoticeModel().tone === 'warning' ? this.pal().warningSoft : appUiTint(this.sftpAccent(), '1F')),
+        textColor: this.pal().text,
+        text2Color: this.pal().text2
+      })
+        .margin({ top: AppSpace.lg, bottom: AppSpace.lg })
+        .transition(TransitionEffect.OPACITY.combine(TransitionEffect.translate({ y: -AppSpace.sm }))
+          .animation(AppMotion.ease(AppMotion.standard)))
+    }
+  }
+
+  /** Keyboard focus ring for the file panel's own controls, in the panel's accent. */
+  private sftpFocusBox(): FocusBoxStyle {
+    return {
+      margin: LengthMetrics.vp(AppStroke.focus),
+      strokeColor: ColorMetrics.resourceColor(this.sftpAccent()),
+      strokeWidth: LengthMetrics.vp(AppStroke.focus)
+    };
+  }
+
+  /**
+   * The file panel's accent: the app accent while it reads on the SSH sheet, otherwise the skin's own accent (or the
+   * palette's info blue without a skin). A navy app accent would all but vanish on the dark sheet.
+   */
+  private sftpAccent(): string {
+    const pal: Palette = this.pal();
+    return this.theme === 'dark' ? appUiAccentTextOnDark(this.accentColor, pal.info) :
+      appUiAccentTextOnSurface(this.accentColor, pal.primary);
+  }
+
   private sftpColors(): SftpColors {
-    const pal: Palette = this.sshPal();
+    const pal: Palette = this.pal();
     const colors: SftpColors = new SftpColors();
     colors.text = pal.text;
     colors.text2 = pal.text2;
@@ -18004,13 +19184,13 @@ struct SshTerminal {
     colors.card = pal.card;
     colors.surface = pal.surface;
     colors.divider = pal.divider;
-    colors.accent = this.accentColor;
+    colors.accent = this.sftpAccent();
     colors.danger = pal.danger;
     return colors;
   }
 
   private sftpEntryMeta(isDirectory: boolean, size: number): string {
-    return isDirectory ? '文件夹' : this.formatFileSize(size);
+    return isDirectory ? t('ssh.sshterminal.46ecac', undefined, '文件夹') : this.formatFileSize(size);
   }
 
   /** The phone's list height inside its content-sized sheet. */
@@ -18030,12 +19210,12 @@ struct SshTerminal {
   private confirmSftpName(): void {
     const name: string = this.sftpNameInput.trim();
     if (this.sftpNameMode === 'rename') {
-      if (!this.isValidRemoteName(name)) { this.sftpStatus = '新名称无效'; return; }
+      if (!this.isValidRemoteName(name)) { this.sftpStatus = t('ssh.sshterminal.369713', undefined, '新名称无效，请换一个名称'); return; }
       this.sftpNameMode = '';
       void this.renameSftpSelected();
       return;
     }
-    if (name.length > 0 && !this.isValidRemoteName(name)) { this.sftpStatus = '文件夹名称无效'; return; }
+    if (name.length > 0 && !this.isValidRemoteName(name)) { this.sftpStatus = t('ssh.sshterminal.dcebd7', undefined, '文件夹名称无效，请换一个名称'); return; }
     this.sftpNameMode = '';
     void this.makeSftpDir();
   }
@@ -18062,26 +19242,26 @@ struct SshTerminal {
   private confirmSftpPeerName(): void {
     const name: string = this.sftpPeerNameInput.trim();
     if (this.sftpPeerNameMode === 'rename') {
-      if (!this.isValidRemoteName(name)) { this.sftpPeerStatus = '新名称无效'; return; }
+      if (!this.isValidRemoteName(name)) { this.sftpPeerStatus = t('ssh.sshterminal.369713', undefined, '新名称无效，请换一个名称'); return; }
       this.sftpPeerNameMode = '';
       void this.renameSftpPeerSelected();
       return;
     }
-    if (name.length > 0 && !this.isValidRemoteName(name)) { this.sftpPeerStatus = '文件夹名称无效'; return; }
+    if (name.length > 0 && !this.isValidRemoteName(name)) { this.sftpPeerStatus = t('ssh.sshterminal.dcebd7', undefined, '文件夹名称无效，请换一个名称'); return; }
     this.sftpPeerNameMode = '';
     void this.makeSftpPeerDir();
   }
 
   @Builder
   SftpRightEndpointChooser() {
-    Column({ space: 14 }) {
-      Column({ space: 4 }) {
-        Text('另一端放什么').fontSize(16).fontWeight(FontWeight.Medium).fontColor(this.sshPal().text)
-        Text('选好后才会读取内容，之后随时可以换').fontSize(12).fontColor(this.sshPal().text3)
+    Column({ space: AppSpace.lg }) {
+      Column({ space: AppSpace.xs }) {
+        Text(t('ssh.sshterminal.c224a4', undefined, '选择另一侧的位置')).fontSize(AppType.callout.size).fontWeight(AppWeight.medium).fontColor(this.pal().text)
+        Text(t('ssh.sshterminal.0d5e96', undefined, '选好后才会读取内容，之后随时可以换')).fontSize(AppType.caption.size).fontColor(this.pal().text3)
       }
-      Column({ space: 10 }) {
-        this.SftpEndpointOption($r('sys.symbol.folder_fill'), '本机文件', '本机传输箱和你授权的文件夹', false)
-        this.SftpEndpointOption($r('sys.symbol.computer_host_fill'), '另一台 SSH 主机', '在两台主机之间直接传输', true)
+      Column({ space: AppSpace.lg }) {
+        this.SftpEndpointOption($r('sys.symbol.folder_fill'), t('ssh.sshterminal.1f4213', undefined, '本机文件'), t('ssh.sshterminal.16846c', undefined, '本机传输箱和你授权的文件夹'), false)
+        this.SftpEndpointOption($r('sys.symbol.computer_host_fill'), t('ssh.sshterminal.0a9d17', undefined, '另一台 SSH 主机'), t('ssh.sshterminal.f43a95', undefined, '在两台主机之间直接传输'), true)
       }.width('100%').constraintSize({ maxWidth: 360 })
     }
     .width('100%')
@@ -18093,26 +19273,29 @@ struct SshTerminal {
 
   @Builder
   SftpEndpointOption(icon: Resource, title: string, detail: string, peer: boolean) {
-    Row({ space: 12 }) {
+    Row({ space: AppSpace.lg }) {
       Stack() {
-        SymbolGlyph(icon).fontSize(20).fontColor([peer ? appUiOnAccentText(this.accentColor) : this.accentColor])
+        SymbolGlyph(icon).fontSize(AppSize.iconMd).fontColor([this.sftpAccent()])
       }
-      .width(42).height(42).borderRadius(13)
-      .backgroundColor(peer ? this.accentColor : appUiTint(this.accentColor, '1F'))
-      Column({ space: 2 }) {
-        Text(title).fontSize(14).fontWeight(FontWeight.Medium).fontColor(this.sshPal().text)
-        Text(detail).fontSize(11).fontColor(this.sshPal().text3)
+      .width(AppSize.controlMd).height(AppSize.controlMd).borderRadius(AppRadius.lg)
+      .backgroundColor(appUiTint(this.sftpAccent(), '1F'))
+      Column({ space: AppSpace.xxs }) {
+        Text(title).fontSize(AppType.body.size).fontWeight(AppWeight.medium).fontColor(this.pal().text)
+        Text(detail).fontSize(AppType.caption.size).fontColor(this.pal().text3)
       }.alignItems(HorizontalAlign.Start).layoutWeight(1)
-      SymbolGlyph($r('sys.symbol.chevron_right')).fontSize(14).fontColor([this.sshPal().text3])
+      SymbolGlyph($r('sys.symbol.chevron_right')).fontSize(AppSize.iconXs).fontColor([this.pal().text3])
     }
-    .width('100%').height(66).padding({ left: 12, right: 14 })
-    .borderRadius(18).backgroundColor(this.sshPal().card)
+    .width('100%').height(66).padding({ left: AppSpace.lg, right: AppSpace.lg })
+    .borderRadius(AppRadius.xl).backgroundColor(this.pal().surface)
     .opacity(!this.sftpEndpointChangeBlocked() && !this.sftpRootSheetClosing ? 1 : 0.4)
+    .hoverEffect(HoverEffect.Highlight)
+    .focusable(true).focusBox(this.sftpFocusBox())
+    .accessibilityRole(AccessibilityRoleType.BUTTON)
     .onClick((): void => {
       if (this.sftpEndpointChangeBlocked() || this.sftpRootSheetClosing) { return; }
       if (peer) { this.openSftpPeerPicker(); } else { this.useSftpLocalEndpoint(); }
     })
-    .accessibilityText(title + '，' + detail)
+    .accessibilityText(title + t('common.punct.comma_sep', undefined, '，', this.i18nRevision) + detail)
   }
 
   @Builder
@@ -18120,223 +19303,244 @@ struct SshTerminal {
     Column() {
       Row() {
         Column() {
-          Text('选择 SSH 主机').fontSize(18).fontWeight(FontWeight.Medium)
-            .fontColor('#F4F7FA')
-          Text('作为右侧文件端点；当前主机也可用于不同路径复制')
-            .fontSize(11).fontColor('rgba(242,244,247,0.58)').margin({ top: 4 })
+          Text(t('ssh.sshterminal.1956e7', undefined, '选择 SSH 主机')).fontSize(AppType.headline.size).fontWeight(AppWeight.medium)
+            .fontColor(this.pal().text)
+          Text(t('ssh.sshterminal.3fc3ce', undefined, '作为右侧的文件位置；选择当前主机可在不同路径之间复制'))
+            .fontSize(AppType.caption.size).fontColor(this.pal().text2).margin({ top: AppSpace.xs })
         }.alignItems(HorizontalAlign.Start).layoutWeight(1)
         Button() {
-          SymbolGlyph($r('sys.symbol.xmark')).fontSize(17)
-            .fontColor(['rgba(242,244,247,0.78)'])
+          SymbolGlyph($r('sys.symbol.xmark')).fontSize(AppSize.iconSm)
+            .fontColor([this.pal().text])
         }
-        .width(36).height(36).padding(0).borderRadius(18)
-        .backgroundColor('rgba(255,255,255,0.08)')
-        .accessibilityText('关闭主机选择')
+        .width(36).height(36).padding(0).borderRadius(AppRadius.full)
+        .backgroundColor(this.pal().surface)
+        .responseRegion({ x: -(AppSize.minTouchTarget - 36) / 2, y: -(AppSize.minTouchTarget - 36) / 2,
+          width: AppSize.minTouchTarget, height: AppSize.minTouchTarget })
+        .focusBox(this.sftpFocusBox())
+        .accessibilityText(t('ssh.sshterminal.38dcc2', undefined, '关闭主机选择'))
         .onClick((): void => { this.cancelSftpPeerHostPicker(); })
       }.width('100%').alignItems(VerticalAlign.Center)
-        .margin({ bottom: 14 })
-      List({ space: 8 }) {
+        .margin({ bottom: AppSpace.lg })
+      List({ space: AppSpace.md }) {
         if (this.sshTabHosts().length === 0) {
           ListItem() {
-            Text('暂无可用的 SSH 主机').fontSize(13)
-              .fontColor('rgba(242,244,247,0.62)')
+            Text(t('ssh.sshterminal.4d5ddd', undefined, '暂无可用的 SSH 主机')).fontSize(AppType.footnote.size)
+              .fontColor(this.pal().text2)
               .width('100%').height(84).textAlign(TextAlign.Center)
           }
         } else {
           ForEach(this.sshTabHosts(), (host: RemoteHost): void => {
             ListItem() {
               Row() {
-                Column().width(9).height(9).borderRadius(5)
+                Column().width(9).height(9).borderRadius(AppRadius.full)
                   .backgroundColor(this.sshTabStore.sessionId(host.id) > 0
-                    ? '#34C759' : 'rgba(242,244,247,0.28)')
-                  .margin({ right: 12 })
+                    ? this.pal().success : this.pal().text3)
+                  .margin({ right: AppSpace.lg })
                 Column() {
-                  Text(host.label).fontSize(14).fontWeight(FontWeight.Medium).fontColor('#F4F7FA')
+                  Text(host.label).fontSize(AppType.body.size).fontWeight(AppWeight.medium).fontColor(this.pal().text)
                     .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
-                  Text(formatUserAtHost(host.username, host.host, host.port))
-                    .fontSize(11).fontColor('rgba(242,244,247,0.56)')
+                  Text(this.sshHostLabelOf(host))
+                    .fontSize(AppType.caption.size).fontColor(this.pal().text2)
                     .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
                 }.alignItems(HorizontalAlign.Start).layoutWeight(1)
                 if (host.id === this.sftpPeerHostId) {
-                  Text('已选择').fontSize(10).fontColor('#FFFFFF')
-                    .padding({ left: 8, right: 8, top: 4, bottom: 4 })
-                    .borderRadius(10).backgroundColor(this.accentColor)
+                  Text(t('ssh.sshterminal.743aaf', undefined, '已选择')).fontSize(AppType.micro.size).fontColor(appUiOnAccentText(this.sftpAccent()))
+                    .maxFontScale(AppType.denseMaxFontScale)
+                    .padding({ left: AppSpace.md, right: AppSpace.md, top: AppSpace.xs, bottom: AppSpace.xs })
+                    .borderRadius(AppRadius.full).backgroundColor(this.sftpAccent())
                 } else if (host.id === this.hostId) {
-                  Text('当前主机').fontSize(10).fontColor(this.accentColor)
+                  Text(t('ssh.sshterminal.db5b39', undefined, '当前主机')).fontSize(AppType.caption.size).fontColor(this.sftpAccent())
                 } else if (this.sshTabStore.sessionId(host.id) > 0) {
-                  Text('已打开').fontSize(10).fontColor(this.accentColor)
+                  Text(t('ssh.sshterminal.17230f', undefined, '已打开')).fontSize(AppType.caption.size).fontColor(this.sftpAccent())
                 }
               }
-              .width('100%').height(62).padding({ left: 14, right: 14 })
-              .borderRadius(12).backgroundColor(host.id === this.sftpPeerHostId
-                ? 'rgba(0,125,255,0.22)' : 'rgba(255,255,255,0.065)')
-              .border({ width: 0.5, color: host.id === this.sftpPeerHostId
-                ? 'rgba(0,125,255,0.72)' : 'rgba(255,255,255,0.08)' })
+              .width('100%').height(62).padding({ left: AppSpace.lg, right: AppSpace.lg })
+              .borderRadius(AppRadius.lg).backgroundColor(host.id === this.sftpPeerHostId
+                ? appUiTint(this.sftpAccent(), '38') : this.pal().surface)
+              .border({ width: AppStroke.hairline, color: host.id === this.sftpPeerHostId
+                ? appUiTint(this.sftpAccent(), 'B8') : this.pal().surface })
               .enabled(!this.sftpEndpointChangeBlocked())
+              .hoverEffect(HoverEffect.Highlight)
+              .focusable(true).focusBox(this.sftpFocusBox())
+              .accessibilityGroup(true)
+              .accessibilityRole(AccessibilityRoleType.BUTTON)
+              .accessibilitySelected(host.id === this.sftpPeerHostId)
               .onClick((): void => { this.selectSftpPeerHost(host); })
             }
-          }, (host: RemoteHost): string => host.id)
+          }, (host: RemoteHost): string => host.id + (host.id === this.sftpPeerHostId ? ':sel' : '') +
+            (this.sshTabStore.sessionId(host.id) > 0 ? ':open' : ''))
         }
-      }.layoutWeight(1).width('100%').scrollBar(BarState.Auto)
+      }.width('100%').constraintSize({ maxHeight: Math.min(430, this.sshSheetBodyMaxVp()) }).scrollBar(BarState.Auto)
         .edgeEffect(EdgeEffect.None)
     }
-    .width('100%').height('100%')
-    .padding({ left: 20, right: 20, top: 20, bottom: 18 })
-    .backgroundColor(this.bindSheetBg('#171D25'))
-    .borderRadius(18)
+    .width('100%')
+    .padding({ left: AppSpace.sheetPadding, right: AppSpace.sheetPadding, top: AppSpace.sheetPadding,
+      bottom: AppSpace.sheetPadding })
+    .backgroundColor(this.pal().sheetBg)
+    .borderRadius(AppRadius.xxl)
   }
 
   /** 上级 · the peer's path capsule · 刷新 · 新建文件夹. */
   @Builder
   SftpPeerNavigation() {
-    Column({ space: 8 }) {
-      Row({ space: 8 }) {
-        SftpIconButton({ icon: $r('sys.symbol.chevron_left'), label: '上级目录', colors: this.sftpColors(),
+    Column({ space: AppSpace.md }) {
+      Row({ space: AppSpace.md }) {
+        SftpIconButton({ icon: $r('sys.symbol.chevron_left'), label: t('ssh.sshterminal.3b1c79', undefined, '上级目录'), colors: this.sftpColors(),
           usable: !this.sftpBusy && !this.sftpPeerBusy,
           onTap: (): void => { void this.refreshSftpPeer(this.parentRemotePath(this.sftpPeerPath)); } })
         Row() {
           Stack() {
-            SymbolGlyph($r('sys.symbol.house_fill')).fontSize(15).fontColor([this.sshPal().text3])
+            SymbolGlyph($r('sys.symbol.house_fill')).fontSize(AppSize.iconSm).fontColor([this.pal().text3])
           }
-          .width(36).height(40)
+          .width(36).height(AppSize.controlMd).borderRadius(AppRadius.full)
+          .hoverEffect(HoverEffect.Highlight)
+          .focusable(true).focusBox(this.sftpFocusBox())
+          .accessibilityRole(AccessibilityRoleType.BUTTON)
           .onClick((): void => { if (!this.sftpBusy && !this.sftpPeerBusy) { void this.refreshSftpPeer('/'); } })
-          .accessibilityText('根目录')
-          TextInput({ text: this.sftpPeerPathInput, placeholder: '路径' })
-            .fontSize(13).fontColor(this.sshPal().text).fontFamily('monospace')
-            .placeholderColor(this.sshPal().text3).backgroundColor(Color.Transparent)
-            .height(40).padding({ left: 2, right: 2 }).layoutWeight(1)
+          .accessibilityText(t('ssh.sshterminal.18755a', undefined, '根目录'))
+          TextInput({ text: this.sftpPeerPathInput, placeholder: t('ssh.sshterminal.9132e0', undefined, '远端路径') })
+            .fontSize(AppType.footnote.size).fontColor(this.pal().text).fontFamily('monospace')
+            .placeholderColor(this.pal().text3).backgroundColor(Color.Transparent)
+            .caretColor(this.sftpAccent())
+            .height(AppSize.controlMd).padding({ left: AppSpace.xxs, right: AppSpace.xxs }).layoutWeight(1)
             .enterKeyType(EnterKeyType.Go)
             .onChange((value: string): void => { this.sftpPeerPathInput = value; })
             .onSubmit((): void => { void this.refreshSftpPeer(this.sftpPeerPathInput); })
           Stack() {
-            SymbolGlyph($r('sys.symbol.arrow_right')).fontSize(15).fontColor([this.accentColor])
+            SymbolGlyph($r('sys.symbol.arrow_right')).fontSize(AppSize.iconSm).fontColor([this.sftpAccent()])
           }
-          .width(38).height(40)
+          .width(AppSize.controlMd).height(AppSize.controlMd).borderRadius(AppRadius.full)
+          .hoverEffect(HoverEffect.Highlight)
+          .focusable(true).focusBox(this.sftpFocusBox())
+          .accessibilityRole(AccessibilityRoleType.BUTTON)
           .onClick((): void => {
             if (!this.sftpBusy && !this.sftpPeerBusy) { void this.refreshSftpPeer(this.sftpPeerPathInput); }
           })
-          .accessibilityText('跳转到这个路径')
+          .accessibilityText(t('ssh.sshterminal.279e6e', undefined, '跳转到这个路径'))
         }
-        .layoutWeight(1).height(40).borderRadius(20).backgroundColor(this.sshPal().card)
-        SftpIconButton({ icon: $r('sys.symbol.arrow_clockwise'), label: '刷新', colors: this.sftpColors(),
+        .layoutWeight(1).height(AppSize.controlMd).borderRadius(AppRadius.full).backgroundColor(this.pal().surface)
+        SftpIconButton({ icon: $r('sys.symbol.arrow_clockwise'), label: t('ssh.sshterminal.38108e', undefined, '刷新'), colors: this.sftpColors(),
           usable: !this.sftpBusy && !this.sftpPeerBusy,
           onTap: (): void => { void this.refreshSftpPeer(this.sftpPeerPath); } })
-        SftpIconButton({ icon: $r('sys.symbol.folder_badge_plus'), label: '新建文件夹', colors: this.sftpColors(),
+        SftpIconButton({ icon: $r('sys.symbol.folder_badge_plus'), label: t('ssh.sshterminal.95cf3c', undefined, '新建文件夹'), colors: this.sftpColors(),
           usable: !this.sftpBusy && !this.sftpPeerBusy,
           onTap: (): void => { this.beginSftpPeerName('mkdir'); } })
       }.width('100%')
       if (this.sftpPeerNameMode !== '') {
-        Row({ space: 8 }) {
+        Row({ space: AppSpace.md }) {
           TextInput({ text: this.sftpPeerNameInput,
-            placeholder: this.sftpPeerNameMode === 'mkdir' ? '新文件夹名称（留空自动命名）' : '新名称' })
+            placeholder: this.sftpPeerNameMode === 'mkdir' ? t('ssh.sshterminal.5f3b8e', undefined, '新文件夹名称（留空自动命名）') : t('ssh.sshterminal.b86598', undefined, '新名称') })
             .id('sftpPeerNameInput')
-            .fontSize(13).fontColor(this.sshPal().text).placeholderColor(this.sshPal().text3)
-            .backgroundColor(this.sshPal().card).height(40).borderRadius(20).layoutWeight(1)
+            .fontSize(AppType.footnote.size).fontColor(this.pal().text).placeholderColor(this.pal().text3)
+            .caretColor(this.sftpAccent())
+            .backgroundColor(this.pal().surface).height(AppSize.controlMd).borderRadius(AppRadius.full).layoutWeight(1)
             .onChange((value: string): void => { this.sftpPeerNameInput = value; })
             .onSubmit((): void => { this.confirmSftpPeerName(); })
           SftpIconButton({ icon: $r('sys.symbol.checkmark'), tone: 'accent', colors: this.sftpColors(),
-            label: this.sftpPeerNameMode === 'mkdir' ? '创建文件夹' : '确认重命名',
+            label: this.sftpPeerNameMode === 'mkdir' ? t('ssh.sshterminal.b7cba1', undefined, '创建文件夹') : t('ssh.sshterminal.07aa8a', undefined, '确认重命名'),
             usable: !this.sftpBusy && !this.sftpPeerBusy,
             onTap: (): void => { this.confirmSftpPeerName(); } })
-          SftpIconButton({ icon: $r('sys.symbol.xmark'), label: '取消', colors: this.sftpColors(),
+          SftpIconButton({ icon: $r('sys.symbol.xmark'), label: t('ssh.sshconnectionpreflightsheet.4d0b46', undefined, '取消'), colors: this.sftpColors(),
             onTap: (): void => { this.sftpPeerNameMode = ''; } })
         }
         .width('100%')
-        .transition(TransitionEffect.OPACITY.combine(TransitionEffect.translate({ y: -8 }))
-          .animation({ duration: 180, curve: Curve.FastOutSlowIn }))
+        .transition(TransitionEffect.OPACITY.combine(TransitionEffect.translate({ y: -AppSpace.md }))
+          .animation(AppMotion.ease(AppMotion.quick)))
       }
-    }.width('100%').margin({ bottom: 8 })
+    }.width('100%').margin({ bottom: AppSpace.md })
   }
 
   @Builder
   SftpCurrentEndpointHeader() {
-    Row({ space: 10 }) {
-      Column({ space: 3 }) {
-        Row({ space: 8 }) {
-          Text('当前主机').fontSize(15).fontWeight(FontWeight.Medium).fontColor(this.sshPal().text)
-          Text(this.hostLabel).fontSize(11).fontColor(this.accentColor)
-            .padding({ left: 8, right: 8, top: 2, bottom: 2 }).borderRadius(9)
-            .backgroundColor(appUiTint(this.accentColor, '1F'))
+    Row({ space: AppSpace.lg }) {
+      Column({ space: AppSpace.xxs }) {
+        Row({ space: AppSpace.md }) {
+          Text(t('ssh.sshterminal.db5b39', undefined, '当前主机')).fontSize(AppType.callout.size).fontWeight(AppWeight.medium).fontColor(this.pal().text)
+          Text(this.hostLabel).fontSize(AppType.caption.size).fontColor(this.sftpAccent())
+            .padding({ left: AppSpace.md, right: AppSpace.md, top: AppSpace.xxs, bottom: AppSpace.xxs })
+            .borderRadius(AppRadius.full)
+            .backgroundColor(appUiTint(this.sftpAccent(), '1F'))
             .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
         }
-        Text(this.userAtHost).fontSize(11).fontColor(this.sshPal().text3)
+        Text(this.userAtHost).fontSize(AppType.caption.size).fontColor(this.pal().text3)
           .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
       }.alignItems(HorizontalAlign.Start).layoutWeight(1)
       if (this.sftpBusy && !this.sftpTransferInProgress()) {
-        LoadingProgress().width(18).height(18).color(this.accentColor)
+        LoadingProgress().width(AppSize.spinnerSm).height(AppSize.spinnerSm).color(this.sftpAccent())
       }
-      Text(this.sftpEntries.length.toString() + ' 项').fontSize(11).fontColor(this.sshPal().text3)
-    }.width('100%').alignItems(VerticalAlign.Center).margin({ bottom: 10 })
+      Text(this.sftpEntries.length.toString() + t('ssh.sshcommandpalette.12de8e', undefined, ' 项')).fontSize(AppType.caption.size).fontColor(this.pal().text3)
+    }.width('100%').alignItems(VerticalAlign.Center).margin({ bottom: AppSpace.lg })
   }
 
   @Builder
   SftpPeerEndpointHeader() {
-    Row({ space: 8 }) {
+    Row({ space: AppSpace.md }) {
       Stack() {
-        SymbolGlyph($r('sys.symbol.computer_host_fill')).fontSize(17).fontColor([this.accentColor])
-      }.width(36).height(36).borderRadius(11).backgroundColor(appUiTint(this.accentColor, '1F'))
-      Column({ space: 3 }) {
-        Text(this.sftpPeerHostLabel()).fontSize(15).fontWeight(FontWeight.Medium).fontColor(this.sshPal().text)
+        SymbolGlyph($r('sys.symbol.computer_host_fill')).fontSize(AppSize.iconSm).fontColor([this.sftpAccent()])
+      }.width(36).height(36).borderRadius(AppRadius.lg).backgroundColor(appUiTint(this.sftpAccent(), '1F'))
+      Column({ space: AppSpace.xxs }) {
+        Text(this.sftpPeerHostLabel()).fontSize(AppType.callout.size).fontWeight(AppWeight.medium)
+          .fontColor(this.pal().text)
           .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
-        Text(this.sftpPeerHostAddress()).fontSize(11).fontColor(this.sshPal().text3)
+        Text(this.sftpPeerHostAddress()).fontSize(AppType.caption.size).fontColor(this.pal().text3)
           .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
       }.alignItems(HorizontalAlign.Start).layoutWeight(1)
-      SftpIconButton({ icon: $r('sys.symbol.folder_fill'), label: '改用本机文件', diameter: 36, colors: this.sftpColors(),
+      SftpIconButton({ icon: $r('sys.symbol.folder_fill'), label: t('ssh.sshterminal.82b890', undefined, '改用本机文件'), diameter: 36, colors: this.sftpColors(),
         usable: !this.sftpEndpointChangeBlocked(),
         onTap: (): void => { this.useSftpLocalEndpoint(); } })
-      SftpIconButton({ icon: $r('sys.symbol.arrow_left_arrow_right'), label: '更换主机', diameter: 36,
+      SftpIconButton({ icon: $r('sys.symbol.arrow_left_arrow_right'), label: t('ssh.sshterminal.1dd48a', undefined, '更换主机'), diameter: 36,
         colors: this.sftpColors(), usable: !this.sftpEndpointChangeBlocked(),
         onTap: (): void => { this.changeSftpPeerHost(); } })
-    }.width('100%').alignItems(VerticalAlign.Center).margin({ bottom: 10 })
+    }.width('100%').alignItems(VerticalAlign.Center).margin({ bottom: AppSpace.lg })
   }
 
   /** What the current host's selection can do: open a folder, rename, delete. */
   @Builder
   SftpCurrentSelectionActions() {
     if (this.sftpSelectedPath.length > 0) {
-      Row({ space: 6 }) {
+      Row({ space: AppSpace.sm }) {
         SymbolGlyph(this.sftpSelectedIsDir ? $r('sys.symbol.folder_fill') : $r('sys.symbol.doc_text'))
-          .fontSize(16).fontColor([this.accentColor])
-        Text(this.sftpSelectedName).fontSize(13).fontColor(this.sshPal().text)
+          .fontSize(AppSize.iconSm).fontColor([this.sftpAccent()])
+        Text(this.sftpSelectedName).fontSize(AppType.footnote.size).fontColor(this.pal().text)
           .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).layoutWeight(1)
         if (this.sftpSelectedIsDir) {
-          SftpIconButton({ icon: $r('sys.symbol.arrow_right'), label: '打开文件夹', diameter: 36, colors: this.sftpColors(),
+          SftpIconButton({ icon: $r('sys.symbol.arrow_right'), label: t('ssh.sshterminal.312040', undefined, '打开文件夹'), diameter: 36, colors: this.sftpColors(),
             usable: !this.sftpBusy, onTap: (): void => { this.openSftpSelectedDir(); } })
         }
-        SftpIconButton({ icon: $r('sys.symbol.square_and_pencil'), label: '重命名', diameter: 36, colors: this.sftpColors(),
+        SftpIconButton({ icon: $r('sys.symbol.square_and_pencil'), label: t('ssh.sshterminal.1cd80f', undefined, '重命名'), diameter: 36, colors: this.sftpColors(),
           usable: !this.sftpBusy, onTap: (): void => { this.beginSftpName('rename'); } })
-        SftpIconButton({ icon: $r('sys.symbol.trash'), label: '删除', diameter: 36, tone: 'danger', colors: this.sftpColors(),
+        SftpIconButton({ icon: $r('sys.symbol.trash'), label: t('ssh.sshkeycard.3755f5', undefined, '删除'), diameter: 36, tone: 'danger', colors: this.sftpColors(),
           usable: !this.sftpBusy, onTap: (): void => { this.deleteSftpSelected(); } })
       }
-      .width('100%').height(50).padding({ left: 14, right: 6 }).margin({ top: 8 })
-      .borderRadius(25).backgroundColor(this.sshPal().card)
-      .transition(TransitionEffect.OPACITY.combine(TransitionEffect.translate({ y: 10 }))
-        .animation({ duration: 200, curve: Curve.FastOutSlowIn }))
+      .width('100%').height(AppSize.controlXl).padding({ left: AppSpace.lg, right: AppSpace.sm })
+      .margin({ top: AppSpace.md })
+      .borderRadius(AppRadius.full).backgroundColor(this.pal().surface)
+      .transition(AppMotion.slideUpTransition(AppSpace.lg))
     }
   }
 
   @Builder
   SftpPeerSelectionActions() {
     if (this.sftpPeerSelectedPath.length > 0) {
-      Row({ space: 6 }) {
+      Row({ space: AppSpace.sm }) {
         SymbolGlyph(this.sftpPeerSelectedIsDir ? $r('sys.symbol.folder_fill') : $r('sys.symbol.doc_text'))
-          .fontSize(16).fontColor([this.accentColor])
-        Text(this.sftpPeerSelectedName).fontSize(13).fontColor(this.sshPal().text)
+          .fontSize(AppSize.iconSm).fontColor([this.sftpAccent()])
+        Text(this.sftpPeerSelectedName).fontSize(AppType.footnote.size).fontColor(this.pal().text)
           .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).layoutWeight(1)
         if (this.sftpPeerSelectedIsDir) {
-          SftpIconButton({ icon: $r('sys.symbol.arrow_right'), label: '打开文件夹', diameter: 36, colors: this.sftpColors(),
+          SftpIconButton({ icon: $r('sys.symbol.arrow_right'), label: t('ssh.sshterminal.312040', undefined, '打开文件夹'), diameter: 36, colors: this.sftpColors(),
             usable: !this.sftpBusy && !this.sftpPeerBusy,
             onTap: (): void => { void this.refreshSftpPeer(this.sftpPeerSelectedPath); } })
         }
-        SftpIconButton({ icon: $r('sys.symbol.square_and_pencil'), label: '重命名', diameter: 36, colors: this.sftpColors(),
+        SftpIconButton({ icon: $r('sys.symbol.square_and_pencil'), label: t('ssh.sshterminal.1cd80f', undefined, '重命名'), diameter: 36, colors: this.sftpColors(),
           usable: !this.sftpBusy && !this.sftpPeerBusy, onTap: (): void => { this.beginSftpPeerName('rename'); } })
-        SftpIconButton({ icon: $r('sys.symbol.trash'), label: '删除', diameter: 36, tone: 'danger', colors: this.sftpColors(),
+        SftpIconButton({ icon: $r('sys.symbol.trash'), label: t('ssh.sshkeycard.3755f5', undefined, '删除'), diameter: 36, tone: 'danger', colors: this.sftpColors(),
           usable: !this.sftpBusy && !this.sftpPeerBusy, onTap: (): void => { this.deleteSftpPeerSelected(); } })
       }
-      .width('100%').height(50).padding({ left: 14, right: 6 }).margin({ top: 8 })
-      .borderRadius(25).backgroundColor(this.sshPal().card)
-      .transition(TransitionEffect.OPACITY.combine(TransitionEffect.translate({ y: 10 }))
-        .animation({ duration: 200, curve: Curve.FastOutSlowIn }))
+      .width('100%').height(AppSize.controlXl).padding({ left: AppSpace.lg, right: AppSpace.sm })
+      .margin({ top: AppSpace.md })
+      .borderRadius(AppRadius.full).backgroundColor(this.pal().surface)
+      .transition(AppMotion.slideUpTransition(AppSpace.lg))
     }
   }
 
@@ -18345,27 +19549,27 @@ struct SshTerminal {
     Column() {
       if (this.sftpPeerStatus.length > 0) {
         Text(this.sftpPeerStatus)
-          .fontSize(11).fontColor(this.sshPal().text3).width('100%')
+          .fontSize(AppType.caption.size).fontColor(this.pal().text3).width('100%')
           .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
-          .margin({ bottom: 4 })
+          .margin({ bottom: AppSpace.xs })
       }
       Column() {
         if (this.sftpPeerBusy && this.sftpPeerEntries.length === 0) {
-          SftpEmptyState({ loading: true, title: this.sftpPeerStatus.length > 0 ? this.sftpPeerStatus : '正在读取',
+          SftpEmptyState({ loading: true, title: this.sftpPeerStatus.length > 0 ? this.sftpPeerStatus : t('ssh.sshterminal.62e515', undefined, '正在读取'),
             colors: this.sftpColors() })
         } else if (this.sftpPeerEntries.length === 0) {
-          Column({ space: 10 }) {
-            SftpEmptyState({ icon: $r('sys.symbol.folder'), title: '这个目录是空的',
-              detail: '或这台主机还没有完成认证', colors: this.sftpColors() }).layoutWeight(1)
+          Column({ space: AppSpace.lg }) {
+            SftpEmptyState({ icon: $r('sys.symbol.folder'), title: t('ssh.sshterminal.f118e2', undefined, '这个目录是空的'),
+              detail: t('ssh.sshterminal.1c34ae', undefined, '也可能是这台主机还没有完成认证'), colors: this.sftpColors() }).layoutWeight(1)
             if (this.sftpPeerHostId.length > 0) {
-              SftpActionButton({ icon: $r('sys.symbol.arrow_clockwise'), label: '重试连接 / 刷新', barHeight: 40,
+              SftpActionButton({ icon: $r('sys.symbol.arrow_clockwise'), label: t('ssh.sshterminal.ef7a3b', undefined, '重新连接并刷新'), barHeight: AppSize.controlMd,
                 colors: this.sftpColors(), usable: !this.sftpBusy && !this.sftpPeerBusy,
                 onTap: (): void => { void this.refreshSftpPeer(this.sftpPeerPath); } })
                 .constraintSize({ maxWidth: 240 })
             }
-          }.width('100%').height('100%').padding({ bottom: 10 })
+          }.width('100%').height('100%').padding({ bottom: AppSpace.lg })
         } else {
-          List({ space: 4 }) {
+          List({ space: AppSpace.xs }) {
             ForEach(this.sftpPeerEntries, (entry: SftpFileEntry): void => {
               ListItem() {
                 SftpFileRow({ name: entry.name, meta: this.sftpEntryMeta(entry.isDirectory, entry.size),
@@ -18379,7 +19583,7 @@ struct SshTerminal {
                     void this.refreshSftpPeer(entry.path);
                   } })
               }
-              .transition(TransitionEffect.OPACITY.animation({ duration: 180 }))
+              .transition(TransitionEffect.OPACITY.animation(AppMotion.ease(AppMotion.quick)))
             }, (entry: SftpFileEntry): string => entry.path)
           }.width('100%').height('100%').scrollBar(BarState.Auto).edgeEffect(EdgeEffect.Spring)
         }
@@ -18398,42 +19602,43 @@ struct SshTerminal {
   @Builder
   SftpLocalWorkspace() {
     Column() {
-      Row({ space: 8 }) {
+      Row({ space: AppSpace.md }) {
         Stack() {
-          SymbolGlyph($r('sys.symbol.folder_fill')).fontSize(17).fontColor([this.accentColor])
-        }.width(36).height(36).borderRadius(11).backgroundColor(appUiTint(this.accentColor, '1F'))
-        Column({ space: 3 }) {
-          Text('本机文件').fontSize(15).fontWeight(FontWeight.Medium).fontColor(this.sshPal().text)
-          Text(this.sftpLocalPath.length > 0 ? this.sftpLocalPath : '未选择本机目录')
-            .fontSize(11).fontColor(this.sshPal().text3)
+          SymbolGlyph($r('sys.symbol.folder_fill')).fontSize(AppSize.iconSm).fontColor([this.sftpAccent()])
+        }.width(36).height(36).borderRadius(AppRadius.lg).backgroundColor(appUiTint(this.sftpAccent(), '1F'))
+        Column({ space: AppSpace.xxs }) {
+          Text(t('ssh.sshterminal.1f4213', undefined, '本机文件')).fontSize(AppType.callout.size).fontWeight(AppWeight.medium).fontColor(this.pal().text)
+          Text(this.sftpLocalPath.length > 0 ? this.sftpLocalPath : t('ssh.sshterminal.e97838', undefined, '未选择本机目录'))
+            .fontSize(AppType.caption.size).fontColor(this.pal().text3)
             .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
         }.alignItems(HorizontalAlign.Start).layoutWeight(1)
-        SftpIconButton({ icon: $r('sys.symbol.chevron_left'), label: '上级目录', diameter: 36, colors: this.sftpColors(),
+        SftpIconButton({ icon: $r('sys.symbol.chevron_left'), label: t('ssh.sshterminal.3b1c79', undefined, '上级目录'), diameter: 36, colors: this.sftpColors(),
           usable: !this.sftpBusy && this.sftpLocalPath.length > 0,
           onTap: (): void => { void this.openSftpLocalParent(); } })
-        SftpIconButton({ icon: $r('sys.symbol.arrow_clockwise'), label: '刷新', diameter: 36, colors: this.sftpColors(),
+        SftpIconButton({ icon: $r('sys.symbol.arrow_clockwise'), label: t('ssh.sshterminal.38108e', undefined, '刷新'), diameter: 36, colors: this.sftpColors(),
           usable: !this.sftpBusy, onTap: (): void => { void this.refreshSftpLocal(this.pageGeneration); } })
-        SftpIconButton({ icon: $r('sys.symbol.computer_host_fill'), label: '改用另一台 SSH 主机', diameter: 36,
+        SftpIconButton({ icon: $r('sys.symbol.computer_host_fill'), label: t('ssh.sshterminal.1d871c', undefined, '改用另一台 SSH 主机'), diameter: 36,
           colors: this.sftpColors(), usable: !this.sftpEndpointChangeBlocked(),
           onTap: (): void => { this.changeSftpPeerHost(); } })
-      }.width('100%').margin({ bottom: 10 })
+      }.width('100%').margin({ bottom: AppSpace.lg })
 
       if (this.sftpWideLayout() && this.localProviderNeedsAuthorization()) {
-        SftpActionButton({ icon: $r('sys.symbol.folder_badge_plus'), barHeight: 40, colors: this.sftpColors(),
-          label: this.sftpPickerBusy ? '正在选择本机目录...' : '授权本机目录',
+        SftpActionButton({ icon: $r('sys.symbol.folder_badge_plus'), barHeight: AppSize.controlMd,
+          colors: this.sftpColors(),
+          label: this.sftpPickerBusy ? t('ssh.sshterminal.7e32f9', undefined, '正在选择本机目录…') : t('ssh.sshterminal.2d1ee5', undefined, '授权本机目录'),
           usable: !this.sftpBusy && !this.sftpPickerBusy,
           onTap: (): void => { void this.authorizeLocalProvider(); } })
-          .margin({ bottom: 8 })
+          .margin({ bottom: AppSpace.md })
       }
 
       Column() {
         if (this.sftpLocalEntries.length === 0) {
           SftpEmptyState({ icon: $r('sys.symbol.folder'), colors: this.sftpColors(),
-            title: this.sftpLocalProviderStatus === '本机文件能力不可用'
-              ? '这台设备没有可用的本机文件能力' : '本机目录为空或尚未授权',
-            detail: '选好本机文件后，可以上传到当前主机的目录' })
+            title: this.sftpLocalProviderUnavailable
+              ? t('ssh.sshterminal.9d0fdb', undefined, '这台设备不能访问本机文件') : t('ssh.sshterminal.d4ce1e', undefined, '本机目录为空或尚未授权'),
+            detail: t('ssh.sshterminal.b00c5e', undefined, '选好本机文件后，可以上传到当前主机的目录') })
         } else {
-          List({ space: 4 }) {
+          List({ space: AppSpace.xs }) {
             ForEach(this.sftpLocalEntries, (entry: SshLocalFileEntry) => {
               ListItem() {
                 SftpFileRow({ name: entry.name, meta: this.sftpEntryMeta(entry.isDirectory, entry.size),
@@ -18445,7 +19650,7 @@ struct SshTerminal {
                     this.openSftpLocalSelectedDir();
                   } })
               }
-              .transition(TransitionEffect.OPACITY.animation({ duration: 180 }))
+              .transition(TransitionEffect.OPACITY.animation(AppMotion.ease(AppMotion.quick)))
             }, (entry: SshLocalFileEntry) => entry.uri)
           }.width('100%').height('100%').scrollBar(BarState.Auto).edgeEffect(EdgeEffect.Spring)
         }
@@ -18464,28 +19669,29 @@ struct SshTerminal {
   @Builder
   SftpRecoveredTasks() {
     if (this.sftpRecoveredTasks.length > 0) {
-      Column({ space: 6 }) {
-        Row({ space: 6 }) {
-          SymbolGlyph($r('sys.symbol.clock')).fontSize(14).fontColor([this.accentColor])
-          Text('有未完成的传输').fontSize(13).fontWeight(FontWeight.Medium).fontColor(this.sshPal().text)
-          Text(this.sftpRecoveredTasks.length.toString() + ' 项').fontSize(11).fontColor(this.sshPal().text3)
+      Column({ space: AppSpace.sm }) {
+        Row({ space: AppSpace.sm }) {
+          SymbolGlyph($r('sys.symbol.clock')).fontSize(AppSize.iconXs).fontColor([this.sftpAccent()])
+          Text(t('ssh.sshterminal.d67494', undefined, '有未完成的传输')).fontSize(AppType.footnote.size).fontWeight(AppWeight.medium).fontColor(this.pal().text)
+          Text(this.sftpRecoveredTasks.length.toString() + t('ssh.sshcommandpalette.12de8e', undefined, ' 项')).fontSize(AppType.caption.size)
+            .fontColor(this.pal().text3)
         }.width('100%')
         ForEach(this.sftpRecoveredTasks.slice(0, 1), (task: SshSftpTaskRecord) => {
-          Row({ space: 8 }) {
-            Column({ space: 2 }) {
+          Row({ space: AppSpace.md }) {
+            Column({ space: AppSpace.xxs }) {
               Text((task.sourceEndpoint?.kind === 'ssh' && task.targetEndpoint?.kind === 'ssh'
-                ? '双 SSH ' : (task.direction === 'upload' ? '上传 ' : '下载 ')) +
-                (task.isDirectory ? '目录 ' : '') + task.fileName)
-                .fontSize(12).fontColor(this.sshPal().text)
+                ? t('ssh.sshterminal.8adecf', undefined, '主机间 ') : (task.direction === 'upload' ? t('ssh.sshterminal.6e4bf1', undefined, '上传 ') : t('ssh.sshterminal.3f10b5', undefined, '下载 '))) +
+                (task.isDirectory ? t('ssh.sshterminal.025605', undefined, '目录 ') : '') + task.fileName)
+                .fontSize(AppType.caption.size).fontColor(this.pal().text)
                 .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
-              Text(this.sftpTaskStageLabel(task.stage) + ' · ' + (task.isDirectory ? '目录' :
+              Text(this.sftpTaskStageLabel(task.stage) + ' · ' + (task.isDirectory ? t('ssh.sshterminal.41e524', undefined, '目录') :
                 (task.totalBytes >= 0 ? this.formatFileSize(task.verifiedOffset) + ' / ' +
-                  this.formatFileSize(task.totalBytes) : '大小未知')))
-                .fontSize(11).fontColor(this.sshPal().text3)
+                  this.formatFileSize(task.totalBytes) : t('ssh.sshterminal.4f6367', undefined, '大小未知'))))
+                .fontSize(AppType.caption.size).fontColor(this.pal().text3)
             }.alignItems(HorizontalAlign.Start).layoutWeight(1)
             SftpIconButton({ icon: $r('sys.symbol.play_fill'), tone: 'accent', diameter: 36, colors: this.sftpColors(),
               label: task.sourceEndpoint?.kind === 'ssh' && task.targetEndpoint?.kind === 'ssh'
-                ? '恢复双 SSH 传输' : (task.batchId.trim().length > 0 ? '恢复这批传输' : '恢复传输'),
+                ? t('ssh.sshterminal.16c3b8', undefined, '恢复两台主机间的传输') : (task.batchId.trim().length > 0 ? t('ssh.sshterminal.909a4c', undefined, '恢复这批传输') : t('ssh.sshterminal.d4d7be', undefined, '恢复传输')),
               usable: !this.sftpBusy && this.sessionId > 0,
               onTap: (): void => {
                 if (task.sourceEndpoint?.kind === 'ssh' && task.targetEndpoint?.kind === 'ssh') {
@@ -18493,16 +19699,16 @@ struct SshTerminal {
                 } else if (task.batchId.trim().length > 0) { void this.recoverSftpBatch(task.batchId); }
                 else { void this.recoverSftpTask(task); }
               } })
-            SftpIconButton({ icon: $r('sys.symbol.xmark'), label: '取消这项传输', diameter: 36, colors: this.sftpColors(),
+            SftpIconButton({ icon: $r('sys.symbol.xmark'), label: t('ssh.sshterminal.2663a4', undefined, '取消这项传输'), diameter: 36, colors: this.sftpColors(),
               usable: !this.sftpBusy, onTap: (): void => { this.cancelRecoveredSftpTask(task); } })
           }.width('100%')
         }, (task: SshSftpTaskRecord) => task.taskId)
       }
-      .width('100%').padding({ top: 10, bottom: 10, left: 14, right: 10 })
-      .backgroundColor(this.sshPal().card)
-      .borderRadius(18)
-      .margin({ bottom: 10 })
-      .transition(TransitionEffect.OPACITY.animation({ duration: 200 }))
+      .width('100%').padding({ top: AppSpace.lg, bottom: AppSpace.lg, left: AppSpace.lg, right: AppSpace.lg })
+      .backgroundColor(this.pal().surface)
+      .borderRadius(AppRadius.xl)
+      .margin({ bottom: AppSpace.lg })
+      .transition(AppMotion.fadeTransition())
     }
   }
 
@@ -18512,12 +19718,12 @@ struct SshTerminal {
     Column() {
       Column() {
         if (this.sftpBusy && this.sftpEntries.length === 0 && !this.sftpTransferInProgress()) {
-          SftpEmptyState({ loading: true, title: '正在读取目录', colors: this.sftpColors() })
+          SftpEmptyState({ loading: true, title: t('ssh.sshterminal.ebeb5e', undefined, '正在读取目录'), colors: this.sftpColors() })
         } else if (this.sftpEntries.length === 0) {
-          SftpEmptyState({ icon: $r('sys.symbol.folder'), title: '这个目录是空的',
-            detail: '可以上传文件，或新建一个文件夹', colors: this.sftpColors() })
+          SftpEmptyState({ icon: $r('sys.symbol.folder'), title: t('ssh.sshterminal.f118e2', undefined, '这个目录是空的'),
+            detail: t('ssh.sshterminal.223117', undefined, '可以上传文件，或新建一个文件夹'), colors: this.sftpColors() })
         } else {
-          List({ space: 4 }) {
+          List({ space: AppSpace.xs }) {
             ForEach(this.sftpEntries, (entry: SftpFileEntry) => {
               ListItem() {
                 SftpFileRow({ name: entry.name, meta: this.sftpEntryMeta(entry.isDirectory, entry.size),
@@ -18526,7 +19732,7 @@ struct SshTerminal {
                   onSelect: (): void => { this.selectSftpRemoteEntry(entry); },
                   onOpen: (): void => { this.openSftpRemoteEntry(entry); } })
               }
-              .transition(TransitionEffect.OPACITY.animation({ duration: 180 }))
+              .transition(TransitionEffect.OPACITY.animation(AppMotion.ease(AppMotion.quick)))
             }, (entry: SftpFileEntry) => entry.path)
           }.width('100%').height('100%').scrollBar(BarState.Auto).edgeEffect(EdgeEffect.Spring)
         }
@@ -18544,87 +19750,105 @@ struct SshTerminal {
 
   @Builder
   SftpTransferHeader() {
-    Row({ space: 10 }) {
+    Row({ space: AppSpace.lg }) {
       Stack() {
-        SymbolGlyph($r('sys.symbol.folder_fill')).fontSize(20).fontColor([appUiOnAccentText(this.accentColor)])
+        SymbolGlyph($r('sys.symbol.folder_fill')).fontSize(AppSize.iconMd).fontColor([appUiOnAccentText(this.sftpAccent())])
       }
-      .width(42).height(42).borderRadius(13)
-      .linearGradient({ angle: 135, colors: [[this.accentColor, 0], [appUiTint(this.accentColor, 'B3'), 1]] })
-      Column({ space: 2 }) {
-        Text('SFTP 文件传输').fontSize(18).fontWeight(FontWeight.Medium).fontColor(this.sshPal().text)
-        Text(this.userAtHost).fontSize(12).fontColor(this.sshPal().text3)
+      .width(AppSize.controlMd).height(AppSize.controlMd).borderRadius(AppRadius.lg)
+      .linearGradient({ angle: 135, colors: [[this.sftpAccent(), 0], [appUiTint(this.sftpAccent(), 'B3'), 1]] })
+      Column({ space: AppSpace.xxs }) {
+        Text(sshFileChannelUsesStream(this.sftpFileChannel) ? t('ssh.sshterminal.c3111e', undefined, '文件传输') : t('ssh.sshterminal.459b0f', undefined, 'SFTP 文件传输'))
+          .fontSize(AppType.headline.size).fontWeight(AppWeight.medium).fontColor(this.pal().text)
+        Text(this.userAtHost).fontSize(AppType.caption.size).fontColor(this.pal().text3)
           .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
       }.alignItems(HorizontalAlign.Start).layoutWeight(1)
-      Row({ space: 6 }) {
-        Column().width(8).height(8).borderRadius(4)
-          .backgroundColor(this.connected ? '#34C759' : '#FF9F0A')
-        Text(this.connected ? '已就绪' : '等待连接').fontSize(11).fontColor(this.sshPal().text2)
+      Row({ space: AppSpace.sm }) {
+        Column().width(8).height(8).borderRadius(AppRadius.full)
+          .backgroundColor(this.connected ? '#34C759' : '#F5B942')
+          .animation(AppMotion.ease(AppMotion.standard))
+        Text((this.connected ? t('ssh.sshterminal.f2afde', undefined, '已就绪') : t('ssh.sshterminal.5496f3', undefined, '等待连接')) +
+          (sshFileChannelLabel(this.sftpFileChannel).length > 0 ? ' · ' + sshFileChannelLabel(this.sftpFileChannel) : ''))
+          .fontSize(AppType.caption.size).fontColor(this.pal().text2)
+          .maxFontScale(AppType.denseMaxFontScale).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+        SymbolGlyph($r('sys.symbol.chevron_down')).fontSize(11).fontColor([this.pal().text3])
       }
-      .height(30).padding({ left: 10, right: 12 }).borderRadius(15)
-      .backgroundColor(this.sshPal().card)
-      .animation({ duration: 200 })
-      SftpIconButton({ icon: $r('sys.symbol.xmark'), label: '关闭 SFTP', colors: this.sftpColors(),
+      .height(AppSize.controlSm).padding({ left: AppSpace.lg, right: AppSpace.lg }).borderRadius(AppRadius.full)
+      .backgroundColor(this.pal().surface)
+      .hoverEffect(HoverEffect.Highlight)
+      .focusable(true).focusBox(this.sftpFocusBox())
+      .accessibilityRole(AccessibilityRoleType.BUTTON)
+      .accessibilityText(t('ssh.sshterminal.c94d64', undefined, '文件传输方式：') + sshFileChannelPreferenceLabel(this.currentSshFileChannelPreference()))
+      .bindMenu(this.SftpFileChannelMenu())
+      SftpIconButton({ icon: $r('sys.symbol.xmark'), label: t('ssh.sshterminal.10bb2d', undefined, '关闭 SFTP'), colors: this.sftpColors(),
         onTap: (): void => { this.closeSftpPanel(); } })
     }
     .width('100%').alignItems(VerticalAlign.Center)
-    .margin({ bottom: 14 })
+    .margin({ bottom: AppSpace.lg })
   }
 
   /** 上级 · the current host's path capsule (根目录 at its start, 跳转 at its end) · 刷新 · 新建文件夹. */
   @Builder
   SftpTransferNavigation() {
-    Column({ space: 8 }) {
-      Row({ space: 8 }) {
-        SftpIconButton({ icon: $r('sys.symbol.chevron_left'), label: '上级目录', colors: this.sftpColors(),
+    Column({ space: AppSpace.md }) {
+      Row({ space: AppSpace.md }) {
+        SftpIconButton({ icon: $r('sys.symbol.chevron_left'), label: t('ssh.sshterminal.3b1c79', undefined, '上级目录'), colors: this.sftpColors(),
           usable: !this.sftpBusy,
           onTap: (): void => { this.refreshSftp(this.parentRemotePath(this.sftpPath)); } })
         Row() {
           Stack() {
-            SymbolGlyph($r('sys.symbol.house_fill')).fontSize(15).fontColor([this.sshPal().text3])
+            SymbolGlyph($r('sys.symbol.house_fill')).fontSize(AppSize.iconSm).fontColor([this.pal().text3])
           }
-          .width(36).height(40)
+          .width(36).height(AppSize.controlMd).borderRadius(AppRadius.full)
+          .hoverEffect(HoverEffect.Highlight)
+          .focusable(true).focusBox(this.sftpFocusBox())
+          .accessibilityRole(AccessibilityRoleType.BUTTON)
           .onClick((): void => { if (!this.sftpBusy) { this.refreshSftp('/'); } })
-          .accessibilityText('根目录')
-          TextInput({ text: this.sftpPathInput, placeholder: '远端路径' })
-            .fontSize(13).fontColor(this.sshPal().text).fontFamily('monospace')
-            .placeholderColor(this.sshPal().text3).backgroundColor(Color.Transparent)
-            .height(40).padding({ left: 2, right: 2 }).layoutWeight(1)
+          .accessibilityText(t('ssh.sshterminal.18755a', undefined, '根目录'))
+          TextInput({ text: this.sftpPathInput, placeholder: t('ssh.sshterminal.2b2847', undefined, '远端路径') })
+            .fontSize(AppType.footnote.size).fontColor(this.pal().text).fontFamily('monospace')
+            .placeholderColor(this.pal().text3).backgroundColor(Color.Transparent)
+            .caretColor(this.sftpAccent())
+            .height(AppSize.controlMd).padding({ left: AppSpace.xxs, right: AppSpace.xxs }).layoutWeight(1)
             .enterKeyType(EnterKeyType.Go)
             .onChange((value: string): void => { this.sftpPathInput = value; })
             .onSubmit((): void => { this.gotoSftpPath(); })
           Stack() {
-            SymbolGlyph($r('sys.symbol.arrow_right')).fontSize(15).fontColor([this.accentColor])
+            SymbolGlyph($r('sys.symbol.arrow_right')).fontSize(AppSize.iconSm).fontColor([this.sftpAccent()])
           }
-          .width(38).height(40)
+          .width(AppSize.controlMd).height(AppSize.controlMd).borderRadius(AppRadius.full)
+          .hoverEffect(HoverEffect.Highlight)
+          .focusable(true).focusBox(this.sftpFocusBox())
+          .accessibilityRole(AccessibilityRoleType.BUTTON)
           .onClick((): void => { this.gotoSftpPath(); })
-          .accessibilityText('跳转到这个路径')
+          .accessibilityText(t('ssh.sshterminal.279e6e', undefined, '跳转到这个路径'))
         }
-        .layoutWeight(1).height(40).borderRadius(20).backgroundColor(this.sshPal().card)
-        SftpIconButton({ icon: $r('sys.symbol.arrow_clockwise'), label: '刷新', colors: this.sftpColors(),
+        .layoutWeight(1).height(AppSize.controlMd).borderRadius(AppRadius.full).backgroundColor(this.pal().surface)
+        SftpIconButton({ icon: $r('sys.symbol.arrow_clockwise'), label: t('ssh.sshterminal.38108e', undefined, '刷新'), colors: this.sftpColors(),
           usable: !this.sftpBusy, onTap: (): void => { this.refreshSftp(this.sftpPath); } })
-        SftpIconButton({ icon: $r('sys.symbol.folder_badge_plus'), label: '新建文件夹', colors: this.sftpColors(),
+        SftpIconButton({ icon: $r('sys.symbol.folder_badge_plus'), label: t('ssh.sshterminal.95cf3c', undefined, '新建文件夹'), colors: this.sftpColors(),
           usable: !this.sftpBusy, onTap: (): void => { this.beginSftpName('mkdir'); } })
       }.width('100%')
       if (this.sftpNameMode !== '') {
-        Row({ space: 8 }) {
+        Row({ space: AppSpace.md }) {
           TextInput({ text: this.sftpNameInput,
-            placeholder: this.sftpNameMode === 'mkdir' ? '新文件夹名称（留空自动命名）' : '新名称' })
+            placeholder: this.sftpNameMode === 'mkdir' ? t('ssh.sshterminal.5f3b8e', undefined, '新文件夹名称（留空自动命名）') : t('ssh.sshterminal.b86598', undefined, '新名称') })
             .id('sftpNameInput')
-            .fontSize(13).fontColor(this.sshPal().text).placeholderColor(this.sshPal().text3)
-            .backgroundColor(this.sshPal().card).height(40).borderRadius(20).layoutWeight(1)
+            .fontSize(AppType.footnote.size).fontColor(this.pal().text).placeholderColor(this.pal().text3)
+            .caretColor(this.sftpAccent())
+            .backgroundColor(this.pal().surface).height(AppSize.controlMd).borderRadius(AppRadius.full).layoutWeight(1)
             .onChange((value: string): void => { this.sftpNameInput = value; })
             .onSubmit((): void => { this.confirmSftpName(); })
           SftpIconButton({ icon: $r('sys.symbol.checkmark'), tone: 'accent', colors: this.sftpColors(),
-            label: this.sftpNameMode === 'mkdir' ? '创建文件夹' : '确认重命名', usable: !this.sftpBusy,
+            label: this.sftpNameMode === 'mkdir' ? t('ssh.sshterminal.b7cba1', undefined, '创建文件夹') : t('ssh.sshterminal.07aa8a', undefined, '确认重命名'), usable: !this.sftpBusy,
             onTap: (): void => { this.confirmSftpName(); } })
-          SftpIconButton({ icon: $r('sys.symbol.xmark'), label: '取消', colors: this.sftpColors(),
+          SftpIconButton({ icon: $r('sys.symbol.xmark'), label: t('ssh.sshconnectionpreflightsheet.4d0b46', undefined, '取消'), colors: this.sftpColors(),
             onTap: (): void => { this.sftpNameMode = ''; } })
         }
         .width('100%')
-        .transition(TransitionEffect.OPACITY.combine(TransitionEffect.translate({ y: -8 }))
-          .animation({ duration: 180, curve: Curve.FastOutSlowIn }))
+        .transition(TransitionEffect.OPACITY.combine(TransitionEffect.translate({ y: -AppSpace.md }))
+          .animation(AppMotion.ease(AppMotion.quick)))
       }
-    }.width('100%').margin({ bottom: 8 })
+    }.width('100%').margin({ bottom: AppSpace.md })
   }
 
   private transferSftpLocalSelectionToCurrent(): void {
@@ -18648,35 +19872,36 @@ struct SshTerminal {
   @Builder
   SftpWideRemoteActions() {
     if (this.sftpRightEndpointChosen && this.sftpRightEndpoint === 'ssh') {
-      Row({ space: 10 }) {
-        SftpActionButton({ icon: $r('sys.symbol.arrow_left'), label: '传输到当前主机', tone: 'primary',
+      Row({ space: AppSpace.lg }) {
+        SftpActionButton({ icon: $r('sys.symbol.arrow_left'), label: t('ssh.sshterminal.2fc5d4', undefined, '传输到当前主机'), tone: 'primary',
           colors: this.sftpColors(),
           usable: !this.sftpBusy && !this.sftpPeerBusy && this.sftpPeerSelectedPath.length > 0,
           onTap: (): void => { void this.enqueueSftpRemoteBatch(false); } }).layoutWeight(1)
-        SftpActionButton({ icon: $r('sys.symbol.arrow_right'), label: '传输到 ' + this.sftpPeerHostLabel(),
+        SftpActionButton({ icon: $r('sys.symbol.arrow_right'), label: t('ssh.sshterminal.314ece', undefined, '传输到 ') + this.sftpPeerHostLabel(),
           colors: this.sftpColors(),
           usable: !this.sftpBusy && !this.sftpPeerBusy && this.sftpSelectedPath.length > 0,
           onTap: (): void => { void this.enqueueSftpRemoteBatch(true); } }).layoutWeight(1)
-      }.width('100%').margin({ top: 12 })
+      }.width('100%').margin({ top: AppSpace.lg })
     } else if (this.sftpRightEndpointChosen) {
-      Column({ space: 6 }) {
-        Row({ space: 10 }) {
+      Column({ space: AppSpace.sm }) {
+        Row({ space: AppSpace.lg }) {
           SftpActionButton({ icon: $r('sys.symbol.arrow_up_to_line'), tone: 'primary', colors: this.sftpColors(),
-            label: this.sftpLocalSelectedIsDir ? '上传目录到当前主机' :
-              (this.sftpLocalSelectedUri.length > 0 ? '上传到当前主机' : '选择文件并上传'),
+            label: this.sftpLocalSelectedIsDir ? t('ssh.sshterminal.8f29ed', undefined, '上传目录到当前主机') :
+              (this.sftpLocalSelectedUri.length > 0 ? t('ssh.sshterminal.aeacde', undefined, '上传到当前主机') : t('ssh.sshterminal.576677', undefined, '选择文件并上传')),
             usable: !this.sftpBusy,
             onTap: (): void => { this.transferSftpLocalSelectionToCurrent(); } }).layoutWeight(1)
           SftpActionButton({ icon: $r('sys.symbol.arrow_down_to_line'), colors: this.sftpColors(),
-            label: this.sftpSelectedIsDir ? '下载目录到本机' : '下载到本机',
+            label: this.sftpSelectedIsDir ? t('ssh.sshterminal.11af33', undefined, '下载目录到本机') : t('ssh.sshterminal.55c74f', undefined, '下载到本机'),
             usable: !this.sftpBusy && this.sftpSelectedPath.length > 0 &&
               (!this.sftpSelectedIsDir || this.sftpLocalSelectedIsDir && this.sftpLocalSelectedUri.length > 0),
             onTap: (): void => { this.transferSftpCurrentSelectionToLocal(); } }).layoutWeight(1)
         }.width('100%')
         if (this.sftpSelectedIsDir && !this.sftpLocalSelectedIsDir) {
-          Text('下载目录前，先在右侧选择一个本机文件夹作为目标').fontSize(11).fontColor(this.sshPal().text3)
+          Text(t('ssh.sshterminal.6b82d8', undefined, '下载目录前，先在右侧选择一个本机文件夹作为目标')).fontSize(AppType.caption.size)
+            .fontColor(this.pal().text3)
             .width('100%').textAlign(TextAlign.Center)
         }
-      }.width('100%').margin({ top: 12 })
+      }.width('100%').margin({ top: AppSpace.lg })
     }
   }
 
@@ -18690,9 +19915,10 @@ struct SshTerminal {
           this.SftpRemoteWorkspace()
           this.SftpCurrentSelectionActions()
         }.layoutWeight(1).height('100%').constraintSize({ minWidth: 0, minHeight: 0 })
-          .padding({ left: 14, right: 14, top: 14, bottom: 12 })
-          .backgroundColor(this.sshPal().surface).borderRadius(22)
-          .margin({ right: 7 })
+          .padding({ left: AppSpace.cardPadding, right: AppSpace.cardPadding, top: AppSpace.cardPadding,
+            bottom: AppSpace.lg })
+          .backgroundColor(this.pal().surface).borderRadius(AppRadius.xxl)
+          .margin({ right: AppSpace.sm })
         Column() {
           if (!this.sftpRightEndpointChosen) {
             this.SftpRightEndpointChooser()
@@ -18704,24 +19930,26 @@ struct SshTerminal {
             this.SftpLocalWorkspace()
           }
         }.layoutWeight(1).height('100%').constraintSize({ minWidth: 0, minHeight: 0 })
-          .padding({ left: 14, right: 14, top: 14, bottom: 12 })
-          .backgroundColor(this.sshPal().surface).borderRadius(22)
-          .margin({ left: 7 })
-          .transition(TransitionEffect.OPACITY.animation({ duration: 200 }))
+          .padding({ left: AppSpace.cardPadding, right: AppSpace.cardPadding, top: AppSpace.cardPadding,
+            bottom: AppSpace.lg })
+          .backgroundColor(this.pal().surface).borderRadius(AppRadius.xxl)
+          .margin({ left: AppSpace.sm })
+          .transition(AppMotion.fadeTransition())
       }.width('100%').height(0).layoutWeight(1)
         .constraintSize({ minHeight: sftpExpandedWorkspaceMinHeight(
           this.sftpTransferInProgress(), this.sftpRecoveredTasks.length > 0) })
     } else {
       Scroll() {
-        Column({ space: 10 }) {
+        Column({ space: AppSpace.lg }) {
           Column() {
             this.SftpCurrentEndpointHeader()
             this.SftpTransferNavigation()
             this.SftpRemoteWorkspace()
             this.SftpCurrentSelectionActions()
           }
-          .width('100%').padding({ left: 14, right: 14, top: 14, bottom: 12 })
-          .backgroundColor(this.sshPal().surface).borderRadius(22)
+          .width('100%').padding({ left: AppSpace.cardPadding, right: AppSpace.cardPadding, top: AppSpace.cardPadding,
+            bottom: AppSpace.lg })
+          .backgroundColor(this.pal().surface).borderRadius(AppRadius.xxl)
           Column() {
             if (!this.sftpRightEndpointChosen) {
               this.SftpRightEndpointChooser()
@@ -18733,8 +19961,9 @@ struct SshTerminal {
               this.SftpLocalWorkspace()
             }
           }
-          .width('100%').padding({ left: 14, right: 14, top: 14, bottom: 12 })
-          .backgroundColor(this.sshPal().surface).borderRadius(22)
+          .width('100%').padding({ left: AppSpace.cardPadding, right: AppSpace.cardPadding, top: AppSpace.cardPadding,
+            bottom: AppSpace.lg })
+          .backgroundColor(this.pal().surface).borderRadius(AppRadius.xxl)
         }.width('100%')
       }
       .width('100%').height(0).layoutWeight(1)
@@ -18746,68 +19975,78 @@ struct SshTerminal {
   @Builder
   SftpProgressCard() {
     if (shouldShowTransferCancelAction(this.sftpTransferSession) || (this.sftpBusy && this.sftpProgress >= 0)) {
-      Column({ space: 8 }) {
-        Row({ space: 10 }) {
+      Column({ space: AppSpace.md }) {
+        Row({ space: AppSpace.lg }) {
           if (this.sftpTransferSession !== null && (this.sftpTransferSession.stage === 'paused' ||
             this.sftpTransferSession.stage === 'waitingRemote')) {
-            SymbolGlyph($r('sys.symbol.pause_fill')).fontSize(18).fontColor([this.accentColor])
+            SymbolGlyph($r('sys.symbol.pause_fill')).fontSize(AppSize.iconMd).fontColor([this.sftpAccent()])
           } else {
-            LoadingProgress().width(22).height(22).color(this.accentColor)
+            LoadingProgress().width(AppSize.spinnerSm).height(AppSize.spinnerSm).color(this.sftpAccent())
           }
-          Column({ space: 2 }) {
-            Text(this.sftpTransferSession !== null && this.sftpTransferSession.stage === 'waitingRemote' ? '等待连接恢复' :
-              (this.sftpTransferSession !== null && this.sftpTransferSession.stage === 'paused' ? '已暂停' :
-                (this.sftpProgressLabel.length > 0 ? this.sftpProgressLabel : '正在传输')))
-              .fontSize(13).fontWeight(FontWeight.Medium).fontColor(this.sshPal().text)
+          Column({ space: AppSpace.xxs }) {
+            Text(this.sftpTransferSession !== null && this.sftpTransferSession.stage === 'waitingRemote' ? t('ssh.sshterminal.147fc2', undefined, '等待连接恢复') :
+              (this.sftpTransferSession !== null && this.sftpTransferSession.stage === 'paused' ? t('ssh.sshterminal.fcbae4', undefined, '已暂停') :
+                (this.sftpProgressLabel.length > 0 ? this.sftpProgressLabel : t('ssh.sshterminal.60331b', undefined, '正在传输'))))
+              .fontSize(AppType.footnote.size).fontWeight(AppWeight.medium).fontColor(this.pal().text)
               .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
-            Text(this.sftpProgress >= 0 ? Math.floor(this.sftpProgress * 100).toString() + '%' : '处理中…')
-              .fontSize(11).fontColor(this.sshPal().text3)
+            Text((this.sftpProgress >= 0 ? Math.floor(this.sftpProgress * 100).toString() + '%' : t('ssh.sshterminal.1cac8a', undefined, '处理中…')) +
+              (sshFileChannelTaskBadge(this.sftpFileChannel).length > 0 ?
+                ' · ' + sshFileChannelTaskBadge(this.sftpFileChannel) : ''))
+              .fontSize(AppType.caption.size).fontColor(this.pal().text3)
+              .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+            if (this.sftpTransferSession !== null && (this.sftpTransferSession.stage === 'paused' ||
+              this.sftpTransferSession.stage === 'waitingRemote') &&
+              sshFileChannelRetryHint(this.sftpFileChannel).length > 0) {
+              Text(sshFileChannelRetryHint(this.sftpFileChannel))
+                .fontSize(AppType.caption.size).fontColor(this.pal().warning).maxLines(2)
+                .transition(TransitionEffect.OPACITY.animation(AppMotion.ease(AppMotion.quick)))
+            }
           }.alignItems(HorizontalAlign.Start).layoutWeight(1)
           if (this.sftpTransferSession !== null && this.sftpTransferSession.stage === 'transferring') {
-            SftpIconButton({ icon: $r('sys.symbol.pause_fill'), label: '暂停传输', diameter: 36, colors: this.sftpColors(),
+            SftpIconButton({ icon: $r('sys.symbol.pause_fill'), label: t('ssh.sshterminal.403f58', undefined, '暂停传输'), diameter: 36, colors: this.sftpColors(),
               onTap: (): void => { this.pauseSftpTransfer(); } })
           }
           if (this.sftpTransferSession !== null && (this.sftpTransferSession.stage === 'paused' ||
             this.sftpTransferSession.stage === 'waitingRemote') && !this.sftpBusy) {
-            SftpIconButton({ icon: $r('sys.symbol.play_fill'), label: '继续传输', diameter: 36, tone: 'accent',
+            SftpIconButton({ icon: $r('sys.symbol.play_fill'), label: t('ssh.sshterminal.b4c8e4', undefined, '继续传输'), diameter: 36, tone: 'accent',
               colors: this.sftpColors(), onTap: (): void => { void this.resumeSftpTransfer(); } })
           }
           if (shouldShowTransferCancelAction(this.sftpTransferSession)) {
-            SftpIconButton({ icon: $r('sys.symbol.xmark'), label: '取消传输', diameter: 36, tone: 'danger',
+            SftpIconButton({ icon: $r('sys.symbol.xmark'), label: t('ssh.sshterminal.965b34', undefined, '取消传输'), diameter: 36, tone: 'danger',
               colors: this.sftpColors(), onTap: (): void => { this.cancelSftpTransfer(); } })
           }
         }.width('100%')
         if (this.sftpProgress >= 0) {
           Progress({ value: Math.floor(this.sftpProgress * 100), total: 100, type: ProgressType.Capsule })
-            .width('100%').height(6).color(this.accentColor).backgroundColor(this.sshPal().divider)
+            .width('100%').height(6).color(this.sftpAccent()).backgroundColor(this.pal().divider)
             .style({ borderWidth: 0 })
-            .animation({ duration: 260, curve: Curve.FastOutSlowIn })
+            .animation(AppMotion.ease(AppMotion.standard, Curve.Linear))
         }
       }
-      .width('100%').padding({ left: 14, right: 8, top: 10, bottom: 12 }).margin({ top: 10 })
-      .borderRadius(18).backgroundColor(this.sshPal().card)
-      .transition(TransitionEffect.OPACITY.combine(TransitionEffect.translate({ y: 10 }))
-        .animation({ duration: 220, curve: Curve.FastOutSlowIn }))
+      .width('100%').padding({ left: AppSpace.lg, right: AppSpace.md, top: AppSpace.lg, bottom: AppSpace.lg })
+      .margin({ top: AppSpace.lg })
+      .borderRadius(AppRadius.xl).backgroundColor(this.pal().surface)
+      .transition(AppMotion.slideUpTransition(AppSpace.lg))
     }
   }
 
   @Builder
   SftpStatusLine() {
-    Row({ space: 8 }) {
+    Row({ space: AppSpace.md }) {
       if (this.sftpStatus.length > 0) {
         Text(this.sftpStatus)
-          .fontSize(12).fontColor(this.sshPal().text2).layoutWeight(1)
+          .fontSize(AppType.caption.size).fontColor(this.pal().text2).layoutWeight(1)
           .maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis })
       } else {
         Blank()
       }
       if (!this.sftpBusy && this.sftpTransferSession !== null &&
         (this.sftpTransferSession.stage === 'failed' || this.sftpTransferSession.stage === 'cancelled')) {
-        SftpActionButton({ icon: $r('sys.symbol.arrow_clockwise'), label: '重试传输', barHeight: 36,
+        SftpActionButton({ icon: $r('sys.symbol.arrow_clockwise'), label: t('ssh.sshterminal.e6f49e', undefined, '重试传输'), barHeight: 36,
           colors: this.sftpColors(), onTap: (): void => { this.retrySftpTransfer(); } })
           .width(128)
       }
-    }.width('100%').margin({ top: 10 }).alignItems(VerticalAlign.Center)
+    }.width('100%').margin({ top: AppSpace.lg }).alignItems(VerticalAlign.Center)
   }
 
   @Builder
@@ -18821,29 +20060,31 @@ struct SshTerminal {
   SftpPhoneLegacySheet(rootSheetMountToken: number = 0) {
     Column() {
       this.SftpTransferHeader()
+      this.SftpFileChannelBanner()
       this.SftpRecoveredTasks()
       this.SftpTransferNavigation()
       Column() {
         this.SftpRemoteWorkspace()
       }
-      .width('100%').padding(6)
-      .backgroundColor(this.sshPal().surface).borderRadius(20)
+      .width('100%').padding(AppSpace.sm)
+      .backgroundColor(this.pal().surface).borderRadius(AppRadius.xxl)
       this.SftpCurrentSelectionActions()
       this.SftpProgressCard()
       this.SftpStatusLine()
-      Row({ space: 10 }) {
-        SftpActionButton({ icon: $r('sys.symbol.arrow_up_to_line'), label: '上传到这里', tone: 'primary',
+      Row({ space: AppSpace.lg }) {
+        SftpActionButton({ icon: $r('sys.symbol.arrow_up_to_line'), label: t('ssh.sshterminal.c53ee3', undefined, '上传到这里'), tone: 'primary',
           colors: this.sftpColors(), usable: !this.sftpBusy,
           onTap: (): void => { void this.uploadSftpFile(); } }).layoutWeight(1)
-        SftpActionButton({ icon: $r('sys.symbol.arrow_down_to_line'), label: '下载到本机', colors: this.sftpColors(),
+        SftpActionButton({ icon: $r('sys.symbol.arrow_down_to_line'), label: t('ssh.sshterminal.55c74f', undefined, '下载到本机'), colors: this.sftpColors(),
           usable: !this.sftpBusy && this.sftpSelectedPath.length > 0 && !this.sftpSelectedIsDir,
           onTap: (): void => { this.downloadSftpSelected(); } }).layoutWeight(1)
-      }.width('100%').margin({ top: 14 })
+      }.width('100%').margin({ top: AppSpace.lg })
     }
     .width('100%').constraintSize({ maxWidth: 620 })
-    .padding({ left: 18, right: 18, top: 18, bottom: 22 })
-    .borderRadius(18).backgroundColor(rootSheetMountToken > 0 ?
-      this.bindSheetBg(this.sshPal().bg) : this.sshPal().bg)
+    .padding({ left: AppSpace.sheetPadding, right: AppSpace.sheetPadding, top: AppSpace.sheetPadding,
+      bottom: AppSpace.xxxl })
+    .borderRadius(AppRadius.xxl).backgroundColor(rootSheetMountToken > 0 ?
+      this.pal().sheetBg : this.pal().sheetBg)
     .onAppear(this.sftpRootSheetAppearHandler(rootSheetMountToken))
   }
 
@@ -18853,6 +20094,7 @@ struct SshTerminal {
       if (this.sftpPadPcLayout()) {
         Column() {
           this.SftpTransferHeader()
+          this.SftpFileChannelBanner()
           this.SftpRecoveredTasks()
           this.SftpTransferWorkspace()
           this.SftpWideRemoteActions()
@@ -18860,21 +20102,24 @@ struct SshTerminal {
         }
         .width('100%').height('100%')
         .constraintSize({ maxWidth: 2000, minHeight: 0 })
-        .padding({ left: 20, right: 20, top: 18, bottom: 16 })
-        .backgroundColor(rootSheetMountToken > 0 ? this.bindSheetBg(this.sshPal().bg) : this.sshPal().bg)
+        .padding({ left: AppSpace.sheetPadding, right: AppSpace.sheetPadding, top: AppSpace.sheetPadding,
+          bottom: AppSpace.xl })
+        .backgroundColor(this.pal().sheetBg)
       } else {
         this.SftpPhoneLegacySheet(rootSheetMountToken)
       }
+      // In the Stack, not .overlay(): an idle overlay still leaves an empty full-size node on top that swallows
+      // every tap in the sheet (seen on the Pad). Here it only exists while a drag hovers.
+      this.SftpDropHint()
     }
     .width('100%')
     .height(this.sftpPadPcLayout() ? '100%' : 'auto')
     .constraintSize({ minHeight: 0 })
-    .backgroundColor(rootSheetMountToken > 0 ? this.bindSheetBg(this.sshPal().bg) : this.sshPal().bg)
+    .backgroundColor(this.pal().sheetBg)
     .onAppear((): void => {
       if (this.sftpPadPcLayout()) { this.handleSftpRootSheetAppear(rootSheetMountToken); }
     })
     // Files dragged from the system file manager upload to the current directory, as they did in the tab.
-    .overlay(this.SftpDropHint())
     .allowDrop(rootSheetMountToken > 0 && this.sftpLocalProvider.snapshot().plan.supportsExternalDrag
       ? [uniformTypeDescriptor.UniformDataType.FILE] : [])
     .onDragEnter((_event: DragEvent): void => { this.sftpDropHoverActive = true; })
@@ -18885,42 +20130,42 @@ struct SshTerminal {
   @Builder
   SftpDropHint() {
     if (this.sftpDropHoverActive) {
-      Column({ space: 8 }) {
-        SymbolGlyph($r('sys.symbol.arrow_up_to_line')).fontSize(30).fontColor([this.accentColor])
-        Text('松手上传到当前目录').fontSize(15).fontWeight(FontWeight.Medium).fontColor(this.sshPal().text)
+      Column({ space: AppSpace.md }) {
+        SymbolGlyph($r('sys.symbol.arrow_up_to_line')).fontSize(AppSize.iconXl).fontColor([this.sftpAccent()])
+        Text(t('ssh.sshterminal.aa0ce3', undefined, '松手上传到当前目录')).fontSize(AppType.callout.size).fontWeight(AppWeight.medium)
+          .fontColor(this.pal().text)
       }
       .width('100%').height('100%').justifyContent(FlexAlign.Center)
-      .borderRadius(18).backgroundColor(appUiTint(this.accentColor, '29'))
-      .border({ width: 2, color: this.accentColor, style: BorderStyle.Dashed })
+      .borderRadius(AppRadius.xxl).backgroundColor(appUiTint(this.sftpAccent(), '29'))
+      .border({ width: AppStroke.focus, color: this.sftpAccent(), style: BorderStyle.Dashed })
       .hitTestBehavior(HitTestMode.None)
-      .transition(TransitionEffect.OPACITY.animation({ duration: 160 }))
+      .transition(TransitionEffect.OPACITY.animation(AppMotion.ease(AppMotion.quick)))
     }
   }
-
 
   @Builder
   SftpWorkbenchSurface() {
     Stack() {
       this.SftpTransferSheet(0)
       if (this.sftpDropHoverActive) {
-        Column({ space: 8 }) {
+        Column({ space: AppSpace.md }) {
           SymbolGlyph($r('sys.symbol.doc'))
-            .fontSize(30).fontColor([this.accentColor])
-          Text('释放以上传到当前远端目录')
-            .fontSize(14).fontWeight(FontWeight.Medium).fontColor('#F4F7FA')
-          Text('先复制到受控暂存区，再由现有 SFTP 引擎传输')
-            .fontSize(10).fontColor('rgba(242,244,247,0.58)')
+            .fontSize(AppSize.iconXl).fontColor([this.sftpAccent()])
+          Text(t('ssh.sshterminal.184acf', undefined, '松手上传到当前远端目录'))
+            .fontSize(AppType.body.size).fontWeight(AppWeight.medium).fontColor(this.pal().text)
+          Text(t('ssh.sshterminal.2d3de1', undefined, '先复制到应用内，再开始传输'))
+            .fontSize(AppType.caption.size).fontColor(this.pal().text2)
         }
         .width('calc(100% - 32vp)').height('calc(100% - 32vp)')
-        .margin(16).justifyContent(FlexAlign.Center)
-        .borderRadius(14).backgroundColor('rgba(0,125,255,0.16)')
-        .border({ width: 2, color: this.accentColor })
+        .margin(AppSpace.xl).justifyContent(FlexAlign.Center)
+        .borderRadius(AppRadius.lg).backgroundColor(appUiTint(this.sftpAccent(), '29'))
+        .border({ width: AppStroke.focus, color: this.sftpAccent() })
         .hitTestBehavior(HitTestMode.None)
         .zIndex(20)
       }
     }
     .width('100%').height('100%')
-    .backgroundColor(this.sshPal().bg)
+    .backgroundColor(this.pal().sheetBg)
     .allowDrop(this.sftpLocalProvider.snapshot().plan.supportsExternalDrag
       ? [uniformTypeDescriptor.UniformDataType.FILE] : [])
     .onDragEnter((_event: DragEvent): void => { this.sftpDropHoverActive = true; })
@@ -18929,34 +20174,74 @@ struct SshTerminal {
   }
 
   @Builder
+  private SshHeaderIcon(symbol: Resource, label: string, key: string, onTap: () => void) {
+    Row({ space: AppSpace.xs }) {
+      SymbolGlyph(symbol).fontSize(AppSize.iconMd).fontColor([this.chromeText(0.9)]).accessibilityLevel('no')
+    }
+    .justifyContent(FlexAlign.Center)
+    .width(AppSize.controlMd).height(AppSize.controlMd)
+    .responseRegion({
+      x: -(AppSize.minTouchTarget - AppSize.controlMd) / 2,
+      y: -(AppSize.minTouchTarget - AppSize.controlMd) / 2,
+      width: AppSize.minTouchTarget, height: AppSize.minTouchTarget
+    })
+    .borderRadius(AppRadius.full)
+    .backgroundColor(this.sshChromeHoverKey === 'header:' + key ? this.sshChrome().hover : Color.Transparent)
+    .stateStyles({ normal: { .opacity(1) }, pressed: { .opacity(0.6) } })
+    .animation(AppMotion.ease(AppMotion.instant))
+    // Touch and pointer chrome: key focus stays with the terminal, or Enter would press a button instead.
+    .focusable(false)
+    .onHover((isHover: boolean): void => { this.setSshChromeHover('header:' + key, isHover); })
+    .bindTips(this.sshHeaderTip(label, key), SSH_TIP_TIMING)
+    .onClick((): void => { onTap(); })
+    .accessibilityRole(AccessibilityRoleType.BUTTON).accessibilityText(label)
+  }
+
+  /** A header button's tip: what it does and the key that does the same. */
+  private sshHeaderTip(label: string, key: string): string {
+    const action: string = key === 'back' ? 'session.quit' : key === 'new' ? 'tab.new' :
+      key === 'search' ? 'search.open' : '';
+    const hint: string = action.length > 0 ? this.sshShortcutHint(action) : '';
+    return hint.length > 0 ? label + '  ' + hint : label;
+  }
+
+  @Builder
   private SshHeaderMenuButton() {
           Button() {
-            Text('更多').fontSize(11).fontWeight(FontWeight.Medium)
-              .fontColor(this.chromeText(0.92))
+            SymbolGlyph($r('sys.symbol.dot_grid_2x2')).fontSize(AppSize.iconMd)
+              .fontColor([this.chromeText(0.9)])
           }
-          .width(60).height(40).padding(0)
-          .borderRadius(20)
-          .backgroundColor(this.chromeChipBg())
-          .margin({ right: 8 })
+          .width(AppSize.controlMd).height(AppSize.controlMd).padding(0)
+          .responseRegion({
+            x: -(AppSize.minTouchTarget - AppSize.controlMd) / 2, y: -(AppSize.minTouchTarget - AppSize.controlMd) / 2,
+            width: AppSize.minTouchTarget, height: AppSize.minTouchTarget
+          })
+          .borderRadius(AppRadius.full)
+          .backgroundColor(this.showSshHeaderActionPopup ? this.sshChrome().pressed :
+            this.sshChromeHoverKey === 'header:more' ? this.sshChrome().hover : Color.Transparent)
+          .focusable(false)
+          .onHover((isHover: boolean): void => { this.setSshChromeHover('header:more', isHover); })
+          .bindTips(t('ssh.ui.more_tip', undefined, '更多操作'), SSH_TIP_TIMING)
           .bindPopup(this.showSshHeaderActionPopup, {
             builder: this.SshHeaderActionPopup(),
             placement: Placement.BottomRight,
             enableArrow: true,
-            popupColor: this.pal().card,
+            popupColor: this.pal().sheetBg,
             width: this.sshHeaderActionPopupWidth(),
             onStateChange: (e: Object) => {
             const inputState: Record<string, boolean> = e as Record<string, boolean>;
             this.sessionInputOwner.visible('SshTerminal:Popup:showSshHeaderActionPopup', inputState['isVisible']);
               const ev: Record<string, boolean> = e as Record<string, boolean>;
-              if (!ev['isVisible']) { this.showSshHeaderActionPopup = false; }
+              if (!ev['isVisible']) { this.showSshHeaderActionPopup = false; this.sshMorePopupHoverKey = ''; }
             }
           })
           .onClick((): void => {
-            animateTo({ duration: 180, curve: Curve.FastOutSlowIn }, () => {
+            this.sshChromeHoverKey = '';
+            animateTo(AppMotion.ease(AppMotion.quick), () => {
               this.showSshHeaderActionPopup = !this.showSshHeaderActionPopup;
             });
           })
-          .accessibilityText('打开 SSH 工作区与会话选项')
+          .accessibilityText(t('ssh.sshterminal.ef9715', undefined, '打开 SSH 工作区与会话选项'))
   }
 
   @Builder PcWindowAuthenticationCarrier() {
@@ -18966,41 +20251,41 @@ struct SshTerminal {
         .height('100%')
         .backgroundColor(this.pal().bg)
 
+      // Themed surface (pal()), so the shared button fits: hover, press and keyboard focus come with it.
       Row() {
-        Row() {
-          Text('←').fontSize(18).fontColor(this.pal().text).margin({ right: 6 })
-          Text(this.connectionError.length > 0 ? '返回' : '取消').fontSize(14).fontColor(this.pal().text)
-        }
-        .height(36)
-        .padding({ left: 12, right: 14 })
-        .borderRadius(18)
-        .backgroundColor(this.pal().surface)
-        .onClick((): void => { this.closeSessionAndBack(); })
+        AppButton({
+          label: this.connectionError.length > 0 ? t('ssh.sshkeyinstallsheet.11d024', undefined, '返回') : t('ssh.sshconnectionpreflightsheet.4d0b46', undefined, '取消'),
+          kind: AppButtonKind.SECONDARY,
+          buttonSize: AppButtonSize.MD,
+          symbol: $r('sys.symbol.chevron_left'),
+          onTap: (): void => { this.closeSessionAndBack(); }
+        })
       }
       .width('100%')
-      .padding({ left: 18, top: 14 })
+      .padding({ left: AppSpace.xl, top: AppSpace.lg })
 
-      Column({ space: 12 }) {
+      Column({ space: AppSpace.lg }) {
         SymbolGlyph($r('sys.symbol.lock_shield_fill'))
           .fontSize(38)
-          .fontColor([this.accentColor])
-        Text(this.connectionError.length > 0 ? 'SSH 会话交接失败' : '正在打开 SSH 会话')
-          .fontSize(18)
-          .fontWeight(FontWeight.Medium)
+          .fontColor([appUiAccentInk(this.accentColor, this.pal().text)])
+        Text(this.connectionError.length > 0 ? t('ssh.sshterminal.46dc8a', undefined, 'SSH 会话交接失败') : t('ssh.sshterminal.747df1', undefined, '正在打开 SSH 会话'))
+          .fontSize(AppType.headline.size)
+          .fontWeight(AppWeight.medium)
           .fontColor(this.pal().text)
         if (this.hostLabel.length > 0) {
           Text(this.hostLabel)
-            .fontSize(13)
+            .fontSize(AppType.footnote.size)
             .fontColor(this.pal().text2)
             .maxLines(1)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
         }
         if (this.connectionError.length === 0) {
-          LoadingProgress().width(28).height(28).color(this.accentColor).margin({ top: 6 })
+          LoadingProgress().width(28).height(28).color(appUiAccentInk(this.accentColor, this.pal().text))
+            .margin({ top: AppSpace.sm })
         }
-        Text(this.connectionError || '正在将已鉴权会话移交到独立窗口')
-          .fontSize(12)
-          .fontColor(this.pal().text3)
+        Text(this.connectionError || t('ssh.sshterminal.e70da1', undefined, '正在将已鉴权会话移交到独立窗口'))
+          .fontSize(AppType.caption.size)
+          .fontColor(this.pal().text2)
           .textAlign(TextAlign.Center)
           .maxLines(2)
       }
@@ -19016,6 +20301,7 @@ struct SshTerminal {
 
   build() {
     Stack({ alignContent: Alignment.TopStart }) {
+      LocalVolumeKeyBridge({ owner: this.sshSystemKeyOwner })
       if (this.pcWindowAfterAuthentication && this.sessionWindowId.length === 0 &&
         !this.pcWindowHandoffComplete) {
         // Keep the unchanged SSH credential/host-key/MFA sheets on this page,
@@ -19030,181 +20316,59 @@ struct SshTerminal {
       }
       // 顶栏 — SSH 终端始终深色模式, 固定深色背景+亮色文字, 不跟随系统主题
       Row() {
-        if (this.isDesktopDevice) {
-          Row() {
-            SymbolGlyph($r('sys.symbol.chevron_left')).fontSize(18).fontColor([this.chromeText(0.9)])
-              .margin({ right: 4 })
-            Text('返回').fontSize(14).fontColor(this.chromeText(0.9))
-          }
-          .height(36).padding({ left: 12, right: 14 })
-          .borderRadius(18)
-          .backgroundColor(this.backHover ? this.chromeText(0.16) : this.chromeChipBg())
-          .onHover((isHover: boolean): void => { this.backHover = isHover; })
-          .onClick((): void => { this.closeSessionAndBack(); })
+        this.SshHeaderIcon($r('sys.symbol.chevron_left'), t('ssh.sshkeyinstallsheet.11d024', undefined, '返回'), 'back',
+          (): void => { this.closeSessionAndBack(); })
+        // Inline tabs already name the host; the address is in the session details and the tab's own label.
+        if (!this.sshTabsInline()) {
+          Column() {
+            Text(this.hostLabel).fontSize(AppType.callout.size).fontWeight(AppWeight.medium)
+              .fontColor(this.chromeText(1)).maxFontScale(AppType.denseMaxFontScale)
+              .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+            Text(this.userAtHost).fontSize(AppType.caption.size).fontColor(this.chromeText(0.66))
+              .maxFontScale(AppType.denseMaxFontScale)
+              .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+          }.alignItems(HorizontalAlign.Start).layoutWeight(1).margin({ left: AppSpace.sm })
         } else {
-          Stack() {
-            SymbolGlyph($r('sys.symbol.chevron_left')).fontSize(20).fontColor([this.chromeText(0.9)])
-          }
-            .width(40).height(40)
-            .borderRadius(20)
-            .backgroundColor(this.chromeChipBg())
-            .onClick((): void => { this.closeSessionAndBack(); })
-            .accessibilityText('返回')
-        }
-        Column() {
-          Text(this.hostLabel).fontSize(15).fontWeight(FontWeight.Medium).fontColor(this.chromeText(1))
-            .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
-          Text(this.userAtHost).fontSize(11).fontColor(this.chromeText(0.66))
-            .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
-        }.alignItems(HorizontalAlign.Start)
-          .layoutWeight(this.sshTabsInline() ? 0 : 1)
-          .width(this.sshTabsInline() ? this.sshInlineHostWidth() : 'auto')
-          .margin({ left: 10 })
-        if (this.sshTabsInline()) {
           this.sshTabStripInline()
         }
-        if (!this.sshHeaderActionPopupEnabled() &&
-          this.isDesktopDevice && !this.sshCompactChrome()) {
-          Text(this.remoteSessionQuickExitDisabled ? '仅按钮退出' : 'Ctrl+Shift+Q 退出')
-            .fontSize(11).fontColor(this.chromeText(0.54))
-            .margin({ right: 12 })
+        if (this.sshTabsInline()) {
+          this.SshHeaderIcon($r('sys.symbol.plus'), t('ssh.sshworkspacesidebar.4d48ff', undefined, '新建 SSH 会话'), 'new',
+            (): void => { this.openSshTabPicker(); })
         }
-        if (!this.sshHeaderActionPopupEnabled() && this.isDesktopDevice &&
-          !this.sshCompactChrome() && this.terminalProfileEnabled()) {
-          Row() {
-            SymbolGlyph($r('sys.symbol.gearshape_fill'))
-              .fontSize(17)
-              .fontColor([this.chromeText(0.86)])
-          }
-          .width(34).height(34)
-          .justifyContent(FlexAlign.Center)
-          .borderRadius(17)
-          .backgroundColor(this.chromeChipBg())
-          .margin({ right: 8 })
-          .onClick((): void => { this.openTerminalProfileSheet(); })
-          .accessibilityText('打开终端 Profile')
+        if (this.terminalSearchAvailable()) {
+          this.SshHeaderIcon($r('sys.symbol.magnifyingglass'), t('ssh.sshterminal.fb05a0', undefined, '打开终端搜索'), 'search',
+            (): void => {
+              if (this.terminalSearchVisible) { this.focusTerminalSearch(); }
+              else { this.openTerminalSearch(); }
+            })
         }
-        if (!this.sshHeaderActionPopupEnabled() && this.isDesktopDevice &&
-          !this.sshCompactChrome() && this.terminalSearchAvailable()) {
-          Row() {
-            SymbolGlyph($r('sys.symbol.magnifyingglass'))
-              .fontSize(17)
-              .fontColor([this.chromeText(0.86)])
-          }
-          .width(34).height(34)
-          .justifyContent(FlexAlign.Center)
-          .borderRadius(17)
-          .backgroundColor(this.chromeChipBg())
-          .margin({ right: 8 })
-          .onClick((): void => {
-            if (this.terminalSearchVisible) { this.focusTerminalSearch(); }
-            else { this.openTerminalSearch(); }
-          })
-          .accessibilityText(this.terminalSearchVisible ? '聚焦终端搜索' : '打开终端搜索')
-        }
-        if (this.sshHeaderActionPopupEnabled()) {
-          this.SshHeaderMenuButton()
-        } else {
-          Row({ space: 4 }) {
-            Text(this.sshCompactChrome() ? '语' : 'LANG').fontSize(10).fontWeight(FontWeight.Medium)
-              .fontColor(this.chromeText(0.76))
-            if (this.isDesktopDevice && !this.sshCompactChrome()) {
-              Text(sshSessionLocaleLabel(this.sshSessionLocale, true))
-                .fontSize(10).fontColor(this.chromeText(0.60))
-            }
-          }
-          .height(34)
-          .padding({ left: 9, right: 9 })
-          .borderRadius(17)
-          .backgroundColor(this.chromeChipBg())
-          .opacity(this.connecting ? 0.48 : 1)
-          .margin({ right: 8 })
-          .onClick((): void => { this.selectSshSessionLocale(); })
-        }
-        if (this.sshConnectionIsConnected()) {
-          if (!this.sshHeaderActionPopupEnabled() && !this.isDesktopDevice) {
-            Row() {
-              Text('↻').fontSize(19).fontColor(this.chromeText(0.86))
-            }
-            .width(34)
-            .height(34)
-            .justifyContent(FlexAlign.Center)
-            .borderRadius(17)
-            .backgroundColor(this.chromeChipBg())
-            .margin({ right: 8 })
-            .onClick((): void => { this.toggleSshOrientation(); })
-          }
-          if (!this.sshHeaderActionPopupEnabled()) {
-            Row() {
-              SymbolGlyph($r('sys.symbol.doc'))
-                .fontSize(18)
-                .fontColor([this.chromeText(0.86)])
-            }
-            .width(34)
-            .height(34)
-            .justifyContent(FlexAlign.Center)
-            .borderRadius(17)
-            .backgroundColor(this.chromeChipBg())
-            .margin({ right: 8 })
-            .onClick((): void => { this.openSftpPanel(); })
-            Stack({ alignContent: Alignment.TopEnd }) {
-              Row({ space: 4 }) {
-                Text('⇄').fontSize(18).fontColor(this.chromeText(0.88))
-                if (this.isDesktopDevice) {
-                  Text('隧道').fontSize(11).fontColor(this.chromeText(0.78))
-                }
-              }
-              .width(this.isDesktopDevice ? 62 : 34)
-              .height(34)
-              .justifyContent(FlexAlign.Center)
-              if (this.forwardingListeningCount() > 0) {
-                Text(this.forwardingListeningCount().toString()).fontSize(8).fontColor(Color.White)
-                  .width(18).height(15).textAlign(TextAlign.Center).borderRadius(8)
-                  .backgroundColor(this.accentColor).padding({ left: 3, right: 3 })
-              } else if (this.forwardingHasError()) {
-                Column().width(9).height(9).borderRadius(5).backgroundColor(this.pal().danger)
-              }
-            }
-            .width(this.isDesktopDevice ? 62 : 34)
-            .height(34)
-            .borderRadius(17)
-            .backgroundColor(this.chromeChipBg())
-            .margin({ right: 8 })
-            .onClick((): void => { this.openForwardingSheet(); })
-          }
-        }
-        Row() {
-          Column().width(8).height(8).borderRadius(4)
-            .backgroundColor(this.connectionDotColor())
-            .shadow({ radius: 8, color: appUiTint(this.connectionDotColor(), '66'), offsetY: 0 })
+        this.SshHeaderMenuButton()
+        Row({ space: AppSpace.sm }) {
+          Circle().width(AppSpace.md).height(AppSpace.md).fill(this.connectionDotColor())
+            .animation(AppMotion.ease(AppMotion.quick))
           if (!this.sshCompactChrome()) {
             Text(this.connectionLabel())
-              .fontSize(11).fontColor(this.chromeText(0.70)).margin({ left: 6 })
+              .fontSize(AppType.caption.size).fontColor(this.chromeText(0.72)).maxLines(1)
+              .maxFontScale(AppType.denseMaxFontScale).fontFeature('"tnum" on')
           }
         }
-        .height(34)
-        .padding({ left: 10, right: 12 })
-        .borderRadius(17)
-        .backgroundColor(this.chromeChipBg())
+        .height(AppSize.controlMd)
+        .padding({ left: AppSpace.sm, right: AppSpace.md })
+        .accessibilityGroup(true)
+        .accessibilityText(t('ssh.sshterminal.676df1', undefined, '连接状态：') + this.connectionLabel())
       }
       .width('100%')
       .justifyContent(FlexAlign.Start)
       .height(this.headerHeight())
-      .padding({ left: 10, right: 16, top: 6 + this.headerTopOffset(), bottom: 6 })
+      .padding({ left: AppSpace.lg, right: AppSpace.xl, top: AppSpace.sm + this.headerTopOffset(), bottom: AppSpace.sm })
       .backgroundColor(this.chromeBg())
       .backgroundBlurStyle(BlurStyle.NONE)
-      .linearGradient({
-        direction: GradientDirection.Bottom,
-        colors: this.sshTopChromeLayout().tabStripAboveHeader ?
-          [[this.chromeText(0), 0], [this.chromeText(0), 1]] :
-          [[this.chromeText(0.07), 0], [this.chromeText(0), 1]]
-      })
-      .border({ width: { bottom: 0.5 }, color: this.chromeText(0.1) })
+      .border({ width: { bottom: AppStroke.hairline }, color: this.chromeText(0.1) })
       .id('ssh-workspace-focus-title-actions')
       .focusable(this.sshWorkspaceModeEnabled())
       .focusOnTouch(false)
       .onFocus((): void => { this.sshWorkspaceFocusRegion = 'title_actions'; })
-      .onKeyEvent((event: KeyEvent): boolean => { return this.handleSshKeyEvent(event); })
+      .onKeyEvent((event: KeyEvent): boolean => { return this.handleSshKeyEvent(event, SSH_KEY_STAGE_OUTER); })
 
       // Compact Pad/free-form PC windows keep the full-width tabs below the
       // toolbar; phone tabs were rendered above it.
@@ -19224,17 +20388,8 @@ struct SshTerminal {
       if (this.sshTabViews.length === 0 &&
         (!this.sshWorkspaceModeEnabled() || this.sshWorkspaceSnapshot.tabs.length === 0)) {
         Column() {
-          if (this.connecting || (this.sshConnectionIsConnected() &&
-            !this.sshVisibleSurfaceReady())) {
-            LoadingProgress().width(32).height(32).color(this.accentColor)
-            Text('Connecting...').fontSize(13).fontColor('#888').margin({ top: 10 })
-          } else {
-            Text(this.connectionError).fontSize(14).fontColor('#FF6B6B')
-            Button('重试').margin({ top: 16 }).backgroundColor(this.accentColor).fontColor('#FFFFFF').borderRadius(8)
-              .onClick((): void => { this.retryConnection(); })
-            Button('返回').margin({ top: 16 }).backgroundColor(this.accentColor).fontColor('#FFFFFF').borderRadius(8)
-              .onClick((): void => { this.closeSessionAndBack(); })
-          }
+          this.SshConnectionStateBody(this.connecting || (this.sshConnectionIsConnected() &&
+            !this.sshVisibleSurfaceReady()), false)
         }.width('100%').layoutWeight(1).justifyContent(FlexAlign.Center).backgroundColor(this.terminalBgColor())
       } else {
         Column() {
@@ -19245,22 +20400,12 @@ struct SshTerminal {
           // screen "Preparing terminal..." mask.
           if (!this.sshWorkspaceModeEnabled() && !this.sshVisibleSurfaceReady()) {
             Column() {
-              if (this.connecting || this.sshConnectionIsConnected()) {
-                LoadingProgress().width(32).height(32).color(this.accentColor)
-                Text(this.sshConnectionIsConnected() ? 'Preparing terminal...' : 'Connecting...')
-                  .fontSize(13).fontColor('#888').margin({ top: 10 })
-              } else {
-                Text(this.connectionError).fontSize(14).fontColor('#FF6B6B')
-                Button('重试').margin({ top: 16 }).backgroundColor(this.accentColor)
-                  .fontColor('#FFFFFF').borderRadius(8)
-                  .onClick((): void => { this.retryConnection(); })
-                Button('返回').margin({ top: 16 }).backgroundColor(this.accentColor)
-                  .fontColor('#FFFFFF').borderRadius(8)
-                  .onClick((): void => { this.closeSessionAndBack(); })
-              }
+              this.SshConnectionStateBody(this.connecting || this.sshConnectionIsConnected(),
+                this.sshConnectionIsConnected())
             }
             .width('100%').height('100%').justifyContent(FlexAlign.Center)
             .backgroundColor(this.terminalBgColor()).zIndex(30)
+            .transition(AppMotion.fadeTransition())
           }
 
           Stack({ alignContent: Alignment.TopStart }) {
@@ -19270,8 +20415,7 @@ struct SshTerminal {
                   this.sshWorkspaceLivePane(tab)
                 } else {
                   Stack() {
-                    this.sshXtermTabSurface(tab, false, false, false, 1, 1,
-                      this.resolvedTerminalProfileForHost(tab.hostId))
+                    this.sshXtermTabSurface(tab, false, false, false, 1, 1)
                   }
                   .width(1).height(1)
                   .position({ x: -10, y: -10 })
@@ -19285,12 +20429,15 @@ struct SshTerminal {
                     this.sshWorkspacePlaceholderPane(frame.paneId)
                   }
                 }, (frame: SshWorkspacePaneFrame): string => frame.paneId)
+              ForEach(this.sshWorkspacePaneDividers(), (divider: SshWorkspacePaneDivider): void => {
+                this.sshPaneDividerHandle(divider.splitNodeId)
+              }, (divider: SshWorkspacePaneDivider): string => divider.splitNodeId)
             } else {
               ForEach(this.sshTabViews, (tab: SshTerminalTabView): void => {
                 if (this.sshTabSurfaceShouldMount(tab)) {
                   this.sshXtermTabSurface(tab, this.sshTabSurfaceActive(tab),
                     this.sshTabSurfaceActive(tab), this.sshTabSurfaceActive(tab),
-                    this.termAreaW, this.termAreaH, this.resolvedTerminalProfile)
+                    this.termAreaW, this.termAreaH)
                 }
               }, (tab: SshTerminalTabView): string => tab.tabId)
             }
@@ -19357,8 +20504,8 @@ struct SshTerminal {
               })
               .onSubmit((_enterKey: EnterKeyType, event: SubmitEvent): void => {
                 if (inputOwner !== this.terminalInputEditorKey() || this.sshModalOwnsKeyboard()) { return; }
-                this.sendTerminalBytes('\r', true);
-                this.resetKeyboardBuffer();
+                hilog.info(0x0000, 'SshTerminal', '[input] enter via submit');
+                this.sendTerminalEnter('submit');
                 // HarmonyOS 非 TV 设备默认会在提交后失焦并收起软键盘。
                 // SSH 终端需要连续输入命令, 保持隐藏输入框的编辑态。
                 event.keepEditableState();
@@ -19376,11 +20523,11 @@ struct SshTerminal {
                 // to the same explicit focus request as the old page.
                 hilog.debug(0x0000, 'SshTerminal', '[input] native touch down');
               })
-              .onKeyPreIme((event: KeyEvent): boolean => { return inputOwner === this.terminalInputEditorKey() && !this.sshImeSwitchPending ? this.handleSshKeyEvent(event) : true; })
+              .onKeyPreIme((event: KeyEvent): boolean => { return inputOwner === this.terminalInputEditorKey() && !this.sshImeSwitchPending ? this.handleSshKeyEvent(event, SSH_KEY_STAGE_PRE_IME) : true; })
               // Hardware keyboards on API 23 may skip onKeyPreIme when no
               // software IME session is open. Keep the same encoder on the
               // normal key-event stage as a lossless fallback.
-              .onKeyEvent((event: KeyEvent): boolean => { return inputOwner === this.terminalInputEditorKey() && !this.sshImeSwitchPending ? this.handleSshKeyEvent(event) : true; })
+              .onKeyEvent((event: KeyEvent): boolean => { return inputOwner === this.terminalInputEditorKey() && !this.sshImeSwitchPending ? this.handleSshKeyEvent(event, SSH_KEY_STAGE_EDITOR) : true; })
               .onFocus((): void => {
                 if (inputOwner !== this.terminalInputEditorKey() || this.sshModalOwnsKeyboard()) { return; }
                 hilog.debug(0x0000, 'SshTerminal', '[input] sshKbInput focus');
@@ -19402,42 +20549,8 @@ struct SshTerminal {
 
             }, (inputOwner: string): string => inputOwner)
 
-            if (this.terminalProfileEnabled() && !this.isDesktopDevice &&
-              !this.terminalSearchVisible) {
-              // align() only places the glyph inside the button; position() pins the button itself.
-              Button() {
-                SymbolGlyph($r('sys.symbol.gearshape_fill'))
-                  .fontSize(18)
-                  .fontColor([this.chromeText(0.95)])
-              }
-              .width(40).height(40).padding(0)
-              .borderRadius(20)
-              .backgroundColor(this.floatingChromeBg())
-              .shadow({ radius: 12, color: 'rgba(0,0,0,0.36)', offsetY: 4 })
-              .position({ top: 10, right: 10 })
-              .zIndex(45)
-              .onClick((): void => { this.openTerminalProfileSheet(); })
-              .accessibilityText('打开终端 Profile')
-            }
-
-            if (this.sshWorkbenchEnabled && !this.isDesktopDevice &&
-              !this.terminalSearchVisible && this.terminalSearchAvailable()) {
-              Button() {
-                SymbolGlyph($r('sys.symbol.magnifyingglass'))
-                  .fontSize(18)
-                  .fontColor([this.chromeText(0.95)])
-              }
-              .width(40).height(40).padding(0)
-              .borderRadius(20)
-              .backgroundColor(this.floatingChromeBg())
-              .shadow({ radius: 12, color: 'rgba(0,0,0,0.36)', offsetY: 4 })
-              .position({ top: 10, right: this.terminalProfileEnabled() ? 58 : 10 })
-              .zIndex(45)
-              .onClick((): void => { this.openTerminalSearch(); })
-              .accessibilityText('打开终端搜索')
-            }
-
             if (this.terminalSearchVisible) {
+              Row() {
               SshTerminalSearchBar({
                 query: this.terminalSearchQuery,
                 resultLabel: this.terminalSearchResultLabel,
@@ -19458,27 +20571,42 @@ struct SshTerminal {
                   this.toggleTerminalSearchOption('word');
                 },
                 onToggleRegex: (): void => { this.toggleTerminalSearchOption('regex'); },
+                keyContext: (): SshKeyContext | null => this.terminalClosing ? null : this.sshKeyContext(),
+                onShortcut: (decision: SshKeyDecision): void => { this.performSshKeyDecision(decision); },
                 onClose: (): void => { this.closeTerminalSearch(); }
               })
-                .width('calc(100% - 20vp)')
+                .width('100%')
                 .constraintSize({ maxWidth: 560 })
-                .align(Alignment.TopEnd)
-                .margin({ top: 10, right: 10, left: 10 })
-                .zIndex(50)
+              }
+              .width('100%').justifyContent(FlexAlign.End)
+              .padding({ top: 10, right: 10, left: 10 })
+              .hitTestBehavior(HitTestMode.Transparent)
+              .zIndex(50)
+              .transition(TransitionEffect.OPACITY.combine(TransitionEffect.translate({ y: -AppSpace.md }))
+                .animation(AppMotion.ease(AppMotion.quick)))
+            }
+
+            if (this.selectMode) {
+              this.TermSelectionBar()
             }
 
             if (this.terminalZoomIndicatorVisible) {
-              Text('字号 ' + this.activeSshTerminalFontSize().toString() + ' vp')
-                .fontSize(13)
-                .fontColor('#FFFFFF')
-                .fontWeight(FontWeight.Medium)
-                .padding({ left: 14, right: 14, top: 8, bottom: 8 })
-                .borderRadius(18)
-                .backgroundColor('rgba(14,18,24,0.88)')
-                .shadow({ radius: 12, color: 'rgba(0,0,0,0.38)', offsetY: 4 })
-                .align(Alignment.Center)
-                .zIndex(40)
-                .hitTestBehavior(HitTestMode.None)
+              Column() {
+              Text(t('ssh.sshterminalprofilesheet.2db90b', undefined, '字号 ') + this.activeSshTerminalFontSize().toString())
+                .fontSize(AppType.footnote.size)
+                .fontColor(this.sshChrome().text)
+                .fontWeight(AppWeight.medium)
+                .fontFeature('"tnum" on')
+                .padding({ left: AppSpace.lg, right: AppSpace.lg, top: AppSpace.md, bottom: AppSpace.md })
+                .borderRadius(AppRadius.full)
+                // Fixed dark HUD over the terminal picture, in either app theme.
+                .backgroundColor(this.sshChrome().raised)
+                .shadow(appElevation(AppElevationLevel.LOW, true))
+              }
+              .width('100%').height('100%').justifyContent(FlexAlign.Center)
+              .zIndex(40)
+              .hitTestBehavior(HitTestMode.None)
+              .transition(TransitionEffect.OPACITY.animation(AppMotion.ease(AppMotion.quick)))
             }
           }
           .width('100%')
@@ -19546,29 +20674,36 @@ struct SshTerminal {
           .height(0)
           .layoutWeight(1)
           .constraintSize({ minHeight: 0 })
-          .clip(true)
+          // The page reaches under the key bar and the keyboard (sshSurfaceUnderlap); the shell around clips it.
+          .clip(this.sshSurfaceUnderlap() <= 0)
 
-          // The terminal viewport, key bar and system inset are real Column
-          // siblings. This keeps the bar at the bottom without mixing the
-          // physical-pixel Area coordinates with ArkUI vp positioning, and it
-          // guarantees that ArkWeb never renders underneath the controls.
+          // The key bar and the inset under it are Column siblings of the terminal viewport and lie over the page's
+          // padded bottom, so they glide with the keyboard without a web page resize.
           if (this.virtualKeyBarVisible()) {
             Column() {
+            Column() {
               VirtualKeyBar({
-                skinBar: this.sshSkin()?.chrome.keyBar ?? '',
-                skinKey: this.sshSkin()?.chrome.key ?? '',
-                skinKeyText: this.sshSkin()?.chrome.keyText ?? '',
-                skinAccent: this.sshSkin()?.chrome.accent ?? '',
-                skinDivider: this.sshSkin()?.chrome.divider ?? '',
+                skinBar: this.sshChrome().bar,
+                skinKey: this.sshChrome().chip,
+                skinKeyText: this.sshChrome().text,
+                skinAccent: this.sshChrome().accent,
+                skinDivider: this.sshChrome().divider,
                 ctrlActive: $ctrlActive,
                 altActive: $altActive,
                 shiftActive: $shiftActive,
-                onKey: (seq: string): void => { this.onTerminalData(seq); },
-                onModifierLock: (modifier: string): void => { this.setVirtualModifier(modifier, true); },
-                onModifierUnlock: (modifier: string): void => { this.setVirtualModifier(modifier, false); },
+                onKey: (seq: string): void => {
+                  this.onVirtualKeyBarKey(seq);
+                },
+                oneShot: true,
+                lockedModifiers: this.lockedModifiers,
+                onModifierMode: (modifier: string, mode: TerminalKeyBarModifierMode): void => {
+                  this.setVirtualModifier(modifier, mode);
+                },
                 onModifierTap: (): void => {
                   setTimeout((): void => { this.focusKeyboard(true); }, 30);
-                }
+                },
+                keyboardShown: this.kbHeight > 0,
+                onToggleKeyboard: (): void => { this.toggleSshSoftwareKeyboard(); }
               })
             }
             .width('100%')
@@ -19580,9 +20715,11 @@ struct SshTerminal {
               Column()
                 .width('100%')
                 .height(this.barBottomOffset())
-                .backgroundColor(this.terminalBgColor())
-                .hitTestBehavior(HitTestMode.None)
+                .backgroundColor(this.sshChrome().bar)
             }
+            }
+            .width('100%').zIndex(20)
+            .translate({ y: this.keyBarShift })
           }
         }
         .width('100%')
@@ -19648,7 +20785,7 @@ struct SshTerminal {
       })
     }
       .width('100%')
-      .layoutWeight(1)
+      .height('100%')
       .constraintSize({ minHeight: 0 })
       .backgroundColor(this.terminalBgColor())
       .id('ssh-terminal-pane')
@@ -19660,7 +20797,7 @@ struct SshTerminal {
         sshTerminalInputAncestorsFocusable(this.isDesktopDevice))
       .focusOnTouch(false)
       .onFocus((): void => { this.sshWorkspaceFocusRegion = 'pane_host'; })
-      .onKeyEvent((event: KeyEvent): boolean => { return this.handleSshKeyEvent(event); })
+      .onKeyEvent((event: KeyEvent): boolean => { return this.handleSshKeyEvent(event, SSH_KEY_STAGE_OUTER); })
       }
       if (this.sftpWorkbenchSurfaceActive()) {
         Column() {
@@ -19670,7 +20807,7 @@ struct SshTerminal {
         .height(this.sftpWorkbenchHeight())
         .position({ x: this.sshWorkspaceSidebarWidth(), y: this.sftpWorkbenchTopOffset() })
         .zIndex(70)
-        .backgroundColor(this.sshPal().bg)
+        .backgroundColor(this.pal().sheetBg)
       }
       // Keep one stable native Sheet host for the complete SFTP workspace.
       // Phone renders the 1.0.8 single-pane layout; Pad/PC render the wide
@@ -19710,11 +20847,11 @@ struct SshTerminal {
         .hitTestBehavior(HitTestMode.None)
         .bindSheet($$this.sftpPeerHostPicker, this.SftpPeerHostPickerSheet(), {
           onWillAppear: (): void => { this.sessionInputOwner.appeared('SshTerminal:Sheet:sftpPeerHostPicker'); },
-          height: this.sftpPeerPickerSheetHeight(),
+          height: SheetSize.FIT_CONTENT,
           preferType: SheetType.CENTER,
           width: this.sftpPeerPickerSheetWidth(),
           dragBar: false,
-          backgroundColor: this.bindSheetBg('#171D25'),
+          backgroundColor: this.pal().sheetBg,
           blurStyle: BlurStyle.NONE,
           showClose: false,
           maskColor: 'rgba(0,0,0,0.30)',
@@ -19734,12 +20871,12 @@ struct SshTerminal {
         .bindSheet($$this.showForwardingSheet,
           this.ForwardingSheetContent(this.forwardingSheetMountToken), {
           onWillAppear: (): void => { this.sessionInputOwner.appeared('SshTerminal:Sheet:showForwardingSheet'); },
-          height: this.forwardingSheetLayout().heightVp,
+          height: SheetSize.FIT_CONTENT,
           preferType: this.forwardingSheetLayout().bottomAnchored
             ? SheetType.BOTTOM : SheetType.CENTER,
           width: this.forwardingSheetWidth(),
           dragBar: this.forwardingSheetLayout().bottomAnchored,
-          backgroundColor: this.bindSheetBg('#171D25'),
+          backgroundColor: this.pal().sheetBg,
           blurStyle: BlurStyle.NONE,
           showClose: false,
           maskColor: 'rgba(0,0,0,0.42)',
@@ -19767,7 +20904,7 @@ struct SshTerminal {
           preferType: this.breakpoint === 'sm' ? SheetType.BOTTOM : SheetType.CENTER,
           width: this.forwardingConfirmSheetWidth(),
           dragBar: false,
-          backgroundColor: this.bindSheetBg('#171D25'),
+          backgroundColor: this.pal().sheetBg,
           blurStyle: BlurStyle.NONE,
           showClose: false,
           maskColor: 'rgba(0,0,0,0.48)',
@@ -19804,6 +20941,8 @@ struct SshTerminal {
           blurStyle: BlurStyle.NONE,
           showClose: false,
           maskColor: 'rgba(0,0,0,0.46)',
+          enableHoverMode: true,
+          hoverModeArea: HoverModeAreaType.BOTTOM_SCREEN,
           // System back/swipe must cancel the native broker request;
           // dismissing only the ArkUI surface would leave libssh2 waiting.
           onWillDismiss: (action: DismissSheetAction): void => {
@@ -19834,9 +20973,9 @@ struct SshTerminal {
           onWillAppear: (): void => { this.sessionInputOwner.appeared('SshTerminal:Sheet:showSftpTransferCenter'); },
           height: SheetSize.FIT_CONTENT,
           preferType: this.breakpoint === 'sm' ? SheetType.BOTTOM : SheetType.CENTER,
-          width: this.breakpoint === 'sm' ? '100%' : '760vp',
+          width: this.breakpoint === 'sm' ? '100%' : this.sshCenterSheetWidth(760),
           dragBar: this.breakpoint === 'sm',
-          backgroundColor: this.bindSheetBg('#111820'),
+          backgroundColor: this.pal().sheetBg,
           blurStyle: BlurStyle.NONE,
           showClose: false,
           maskColor: 'rgba(0,0,0,0.42)',
@@ -19859,13 +20998,13 @@ struct SshTerminal {
         .width(1)
         .height(1)
         .hitTestBehavior(HitTestMode.None)
-        .bindSheet($$this.showTerminalProfileSheet, this.TerminalProfileSheetContent(), {
+        .bindSheet($$this.showTerminalProfileSheet, this.TerminalProfileSheetContentKeyboardStable(), {
           onWillAppear: (): void => { this.sessionInputOwner.appeared('SshTerminal:Sheet:showTerminalProfileSheet'); },
           height: SheetSize.FIT_CONTENT,
           preferType: this.breakpoint === 'sm' ? SheetType.BOTTOM : SheetType.CENTER,
-          width: this.breakpoint === 'sm' ? '100%' : '620vp',
+          width: this.breakpoint === 'sm' ? '100%' : this.sshCenterSheetWidth(620),
           dragBar: this.breakpoint === 'sm',
-          backgroundColor: this.bindSheetBg('#171D25'),
+          backgroundColor: this.pal().sheetBg,
           blurStyle: BlurStyle.NONE,
           showClose: false,
           maskColor: 'rgba(0,0,0,0.42)',
@@ -19879,6 +21018,24 @@ struct SshTerminal {
           }
         })
 
+      Column()
+        .width(1).height(1)
+        .hitTestBehavior(HitTestMode.None)
+        .bindSheet($$this.showSshShortcutSheet, this.SshShortcutSheetContent(), {
+          onWillAppear: (): void => { this.sessionInputOwner.appeared('SshTerminal:Sheet:showSshShortcutSheet'); },
+          height: SheetSize.FIT_CONTENT,
+          preferType: this.breakpoint === 'sm' ? SheetType.BOTTOM : SheetType.CENTER,
+          width: this.breakpoint === 'sm' ? '100%' : this.sshCenterSheetWidth(720),
+          dragBar: this.breakpoint === 'sm',
+          backgroundColor: this.pal().sheetBg,
+          blurStyle: BlurStyle.NONE,
+          showClose: false,
+          maskColor: 'rgba(0,0,0,0.42)',
+          onDisappear: (): void => { this.sessionInputOwner.disappeared('SshTerminal:Sheet:showSshShortcutSheet');
+            this.closeSshShortcutSheet();
+          }
+        })
+
       // This feature remains fail-closed until its encrypted store is ready,
       // but once enabled its Sheet must not share a lifecycle with unrelated
       // root bindings on API 23.
@@ -19886,14 +21043,13 @@ struct SshTerminal {
         .width(1)
         .height(1)
         .hitTestBehavior(HitTestMode.None)
-        .bindSheet($$this.showSshProductivitySheet, this.SshProductivitySheetContent(), {
+        .bindSheet($$this.showSshProductivitySheet, this.SshProductivitySheetContentKeyboardStable(), {
           onWillAppear: (): void => { this.sessionInputOwner.appeared('SshTerminal:Sheet:showSshProductivitySheet'); },
           height: SheetSize.FIT_CONTENT,
           preferType: this.breakpoint === 'sm' ? SheetType.BOTTOM : SheetType.CENTER,
-          width: this.breakpoint === 'sm' ? '100%' : Math.max(1, Math.min(760,
-            (this.sshWorkspaceAreaW > 0 ? this.sshWorkspaceAreaW : 800) - 32)),
+          width: this.breakpoint === 'sm' ? '100%' : this.sshCenterSheetWidth(760),
           dragBar: this.breakpoint === 'sm',
-          backgroundColor: this.bindSheetBg('#171D25'),
+          backgroundColor: this.pal().sheetBg,
           blurStyle: BlurStyle.NONE,
           showClose: false,
           maskColor: 'rgba(0,0,0,0.48)',
@@ -19916,13 +21072,13 @@ struct SshTerminal {
         .width(1)
         .height(1)
         .hitTestBehavior(HitTestMode.None)
-        .bindSheet($$this.showSshSessionLogSheet, this.SshSessionLogSheetContent(), {
+        .bindSheet($$this.showSshSessionLogSheet, this.SshSessionLogSheetContentKeyboardStable(), {
           onWillAppear: (): void => { this.sessionInputOwner.appeared('SshTerminal:Sheet:showSshSessionLogSheet'); },
           height: SheetSize.FIT_CONTENT,
           preferType: this.breakpoint === 'sm' ? SheetType.BOTTOM : SheetType.CENTER,
-          width: this.breakpoint === 'sm' ? '100%' : '760vp',
+          width: this.breakpoint === 'sm' ? '100%' : this.sshCenterSheetWidth(760),
           dragBar: this.breakpoint === 'sm',
-          backgroundColor: this.bindSheetBg('#171D25'),
+          backgroundColor: this.pal().sheetBg,
           blurStyle: BlurStyle.NONE,
           showClose: false,
           maskColor: 'rgba(0,0,0,0.48)',
@@ -19945,13 +21101,13 @@ struct SshTerminal {
         .width(1)
         .height(1)
         .hitTestBehavior(HitTestMode.None)
-        .bindSheet($$this.showSshBroadcastSheet, this.SshBroadcastSheetContent(), {
+        .bindSheet($$this.showSshBroadcastSheet, this.SshBroadcastSheetContentKeyboardStable(), {
           onWillAppear: (): void => { this.sessionInputOwner.appeared('SshTerminal:Sheet:showSshBroadcastSheet'); },
           height: SheetSize.FIT_CONTENT,
           preferType: this.breakpoint === 'sm' ? SheetType.BOTTOM : SheetType.CENTER,
-          width: this.breakpoint === 'sm' ? '100%' : '760vp',
+          width: this.breakpoint === 'sm' ? '100%' : this.sshCenterSheetWidth(760),
           dragBar: this.breakpoint === 'sm',
-          backgroundColor: this.bindSheetBg('#341A1A'),
+          backgroundColor: this.pal().sheetBg,
           blurStyle: BlurStyle.NONE,
           showClose: false,
           maskColor: 'rgba(42,0,0,0.56)',
@@ -19971,14 +21127,14 @@ struct SshTerminal {
         .width(1)
         .height(1)
         .hitTestBehavior(HitTestMode.None)
-        .bindSheet($$this.showSshTabRenameSheet, this.sshTabRenameSheet(), {
+        .bindSheet($$this.showSshTabRenameSheet, this.sshTabRenameSheetKeyboardStable(), {
           onDisappear: (): void => { this.sessionInputOwner.disappeared('SshTerminal:Sheet:showSshTabRenameSheet'); },
           onWillAppear: (): void => { this.sessionInputOwner.appeared('SshTerminal:Sheet:showSshTabRenameSheet'); },
           height: SheetSize.FIT_CONTENT,
           preferType: this.breakpoint === 'sm' ? SheetType.BOTTOM : SheetType.CENTER,
-          width: this.breakpoint === 'sm' ? '100%' : '480vp',
+          width: this.breakpoint === 'sm' ? '100%' : this.sshCenterSheetWidth(480),
           dragBar: this.breakpoint === 'sm',
-          backgroundColor: this.bindSheetBg('#171D25'),
+          backgroundColor: this.pal().sheetBg,
           blurStyle: BlurStyle.NONE,
           showClose: false,
           maskColor: 'rgba(0,0,0,0.44)',
@@ -19999,12 +21155,12 @@ struct SshTerminal {
         .hitTestBehavior(HitTestMode.None)
         .bindSheet($$this.showSshTabPicker, this.sshTabPickerSheet(), {
           onWillAppear: (): void => { this.sessionInputOwner.appeared('SshTerminal:Sheet:showSshTabPicker'); },
-          height: this.sshTabPickerSheetLayout().heightVp,
+          height: SheetSize.FIT_CONTENT,
           preferType: this.sshTabPickerSheetLayout().bottomAnchored
             ? SheetType.BOTTOM : SheetType.CENTER,
           width: this.sshTabPickerSheetWidth(),
           dragBar: this.sshTabPickerSheetLayout().bottomAnchored,
-          backgroundColor: this.bindSheetBg('#171D25'),
+          backgroundColor: this.pal().sheetBg,
           blurStyle: BlurStyle.NONE,
           showClose: false,
           onWillDismiss: (action: DismissSheetAction): void => {
@@ -20024,7 +21180,7 @@ struct SshTerminal {
         .width(1)
         .height(1)
         .hitTestBehavior(HitTestMode.None)
-        .bindSheet($$this.showPassphraseSheet, this.passphraseSheet(), {
+        .bindSheet($$this.showPassphraseSheet, this.passphraseSheetKeyboardStable(), {
           onWillAppear: (): void => { this.sessionInputOwner.appeared('SshTerminal:Sheet:showPassphraseSheet'); },
           height: SheetSize.FIT_CONTENT,
           preferType: this.isDesktopDevice ? SheetType.CENTER : SheetType.BOTTOM,
@@ -20033,6 +21189,8 @@ struct SshTerminal {
           blurStyle: BlurStyle.NONE,
           showClose: false,
           maskColor: 'rgba(0,0,0,0.4)',
+          enableHoverMode: true,
+          hoverModeArea: HoverModeAreaType.BOTTOM_SCREEN,
           onDisappear: (): void => { this.sessionInputOwner.disappeared('SshTerminal:Sheet:showPassphraseSheet');
             this.clearSshSecretPrompt();
           }
@@ -20046,28 +21204,28 @@ struct SshTerminal {
           .width('100%').height('100%')
           .backgroundColor('rgba(0,0,0,0.46)')
           .zIndex(300)
-          .transition(TransitionEffect.OPACITY.animation({ duration: SSH_COMMAND_PALETTE_MOTION_MS,
-            curve: Curve.FastOutSlowIn }))
+          .transition(TransitionEffect.OPACITY.animation(AppMotion.ease(SSH_COMMAND_PALETTE_MOTION_MS)))
           .onClick((): void => { this.closeSshCommandPalette(); })
-          .accessibilityText('关闭 SSH 命令面板')
+          .accessibilityText(t('ssh.sshcommandpalette.d39e2d', undefined, '关闭 SSH 命令面板'))
       }
       if (this.showSshCommandPalette) {
         Row() {
           this.sshCommandPaletteSheet()
         }
         .width(this.sshCommandPaletteCardWidth())
-        .borderRadius(22).clip(true)
-        .border({ width: 0.6, color: 'rgba(255,255,255,0.10)' })
-        .shadow({ radius: 30, color: 'rgba(0,0,0,0.46)', offsetY: 12 })
+        .borderRadius(AppRadius.xxl).clip(true)
+        .border({ width: AppStroke.hairline, color: this.pal().floatBorder })
+        .shadow(appElevation(AppElevationLevel.HIGH, this.theme === 'dark'))
         .position({ x: this.sshCommandPaletteCardX(), y: this.sshCommandPaletteTopVp() })
         .zIndex(301)
         .transition(TransitionEffect.OPACITY
           .combine(TransitionEffect.translate({ y: -16 }))
           .combine(TransitionEffect.scale({ x: 0.97, y: 0.97 }))
-          .animation({ duration: SSH_COMMAND_PALETTE_MOTION_MS, curve: Curve.FastOutSlowIn }))
+          .animation(AppMotion.ease(SSH_COMMAND_PALETTE_MOTION_MS)))
       }
     }
     .width('100%').height('100%')
+    .direction(this.appLayoutDirection === 'rtl' ? Direction.Rtl : Direction.Ltr)
     .onAreaChange((_oldArea: Area, newArea: Area): void => {
       const width: number = newArea.width as number;
       const height: number = newArea.height as number;

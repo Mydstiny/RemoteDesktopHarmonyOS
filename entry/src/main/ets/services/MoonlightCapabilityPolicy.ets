@@ -3,6 +3,7 @@ import {
   MoonlightCodecPreference,
   MoonlightResolutionMode
 } from '../model/MoonlightModels';
+import { t } from './i18n/I18nService';
 
 export type MoonlightCapabilityStatus = 'supported' | 'unsupported' | 'pending';
 export type MoonlightCapabilitySource = 'sdk' | 'deviceProbe' | 'host' | 'network' | 'release';
@@ -78,10 +79,10 @@ export function pendingMoonlightCapability(reason: string): MoonlightCapabilityE
 }
 
 export function defaultMoonlightPlatformCapabilities(): MoonlightPlatformCapabilities {
-  const pending: string = '尚未在当前应用身份和目标实机完成能力探针';
+  const pending: string = t('moonlight.moonlightcapabilitypolicy.0c1d1a', undefined, '这台设备还没有完成功能检测');
   const unavailable: MoonlightCapabilityEvidence = {
     status: 'unsupported', source: 'sdk', version: 'API 23',
-    reason: 'API 23 Game Controller Kit 未提供该反馈能力', expiresAt: 0
+    reason: t('moonlight.moonlightcapabilitypolicy.29e8b5', undefined, '当前系统没有提供这项手柄反馈'), expiresAt: 0
   };
   return {
     h264: pendingMoonlightCapability(pending),

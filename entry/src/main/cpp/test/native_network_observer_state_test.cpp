@@ -188,3 +188,61 @@ RDP_TEST_CASE(native_network_observer_reregistration_starts_fresh_baseline) {
     RDP_ASSERT_EQ(nextRegistration.networkGeneration, static_cast<uint64_t>(50));
     RDP_ASSERT_EQ(publishCount, static_cast<size_t>(0));
 }
+
+RDP_TEST_CASE(native_network_observer_absorbs_same_network_loss_inside_grace) {
+    remotedesk::net::NativeNetworkObserverState<ObserverTestSession> state(60);
+    size_t publishCount = 0;
+    const auto publish = [&](bool, uint64_t) { ++publishCount; };
+    RDP_ASSERT_EQ(state.deferLoss(601, true), static_cast<uint64_t>(0));
+    RDP_ASSERT(!state.observeAvailability(true, 601, true, publish).generationAdvanced);
+
+    const uint64_t token = state.deferLoss(601, true);
+    RDP_ASSERT(token != 0);
+    RDP_ASSERT(state.lossPending());
+    RDP_ASSERT_EQ(state.deferLoss(601, true), token);
+    RDP_ASSERT(!state.observeAvailability(true, 601, true, publish).generationAdvanced);
+    RDP_ASSERT(!state.lossPending());
+    RDP_ASSERT(!state.commitLoss(token, publish).generationAdvanced);
+
+    // "unavailable" carries no netId and is held back the same way.
+    const uint64_t unknown = state.deferLoss(0, false);
+    RDP_ASSERT(unknown != 0 && unknown != token);
+    RDP_ASSERT(!state.observeAvailability(true, 601, true, publish).generationAdvanced);
+    RDP_ASSERT(!state.commitLoss(unknown, publish).generationAdvanced);
+    RDP_ASSERT_EQ(state.networkGeneration(), static_cast<uint64_t>(60));
+    RDP_ASSERT_EQ(publishCount, static_cast<size_t>(0));
+}
+
+RDP_TEST_CASE(native_network_observer_commits_loss_after_grace_and_restores) {
+    remotedesk::net::NativeNetworkObserverState<ObserverTestSession> state(70);
+    const auto publish = [](bool, uint64_t) {};
+    RDP_ASSERT(state.track(3, 30, std::make_shared<ObserverTestSession>(3)));
+    RDP_ASSERT(!state.observeAvailability(true, 701, true, publish).generationAdvanced);
+    const uint64_t token = state.deferLoss(701, true);
+    const auto lost = state.commitLoss(token, publish);
+    RDP_ASSERT(lost.generationAdvanced);
+    RDP_ASSERT(!lost.observedDefaultAvailable);
+    RDP_ASSERT_EQ(lost.targets.size(), static_cast<size_t>(1));
+    RDP_ASSERT_EQ(lost.networkGeneration, static_cast<uint64_t>(71));
+    // Already lost: a further loss has nothing to hold back.
+    RDP_ASSERT_EQ(state.deferLoss(701, true), static_cast<uint64_t>(0));
+    RDP_ASSERT(!state.commitLoss(token, publish).generationAdvanced);
+    const auto restored = state.observeAvailability(true, 701, true, publish);
+    RDP_ASSERT(restored.generationAdvanced);
+    RDP_ASSERT_EQ(restored.networkGeneration, static_cast<uint64_t>(72));
+}
+
+RDP_TEST_CASE(native_network_observer_switch_inside_grace_advances_once) {
+    remotedesk::net::NativeNetworkObserverState<ObserverTestSession> state(80);
+    size_t publishCount = 0;
+    const auto publish = [&](bool available, uint64_t) { RDP_ASSERT(available); ++publishCount; };
+    RDP_ASSERT(!state.observeAvailability(true, 801, true, publish).generationAdvanced);
+    const uint64_t token = state.deferLoss(801, true);
+    RDP_ASSERT_EQ(state.deferLoss(800, true), static_cast<uint64_t>(0));
+    const auto replacement = state.observeAvailability(true, 802, true, publish);
+    RDP_ASSERT(replacement.generationAdvanced);
+    RDP_ASSERT_EQ(replacement.networkId, 802);
+    RDP_ASSERT(!state.commitLoss(token, publish).generationAdvanced);
+    RDP_ASSERT_EQ(state.networkGeneration(), static_cast<uint64_t>(81));
+    RDP_ASSERT_EQ(publishCount, static_cast<size_t>(1));
+}

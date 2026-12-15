@@ -1,6 +1,7 @@
 import { describe, it, expect } from '@ohos/hypium';
 import {
   resolveStartupMode,
+  compareReleaseVersion,
   shouldPresentGuideAsBottomSheet,
   shouldPresentGuideAsCenterSheet,
   StartupMode
@@ -16,6 +17,12 @@ export default function releaseNotesPolicyTest(): void {
       expect(resolveStartupMode(true, '1.0.10', '1.1.0', true)).assertEqual(StartupMode.RELEASE_NOTES);
       expect(resolveStartupMode(true, '1.1.0', '1.1.0', true)).assertEqual(StartupMode.LOGIN);
       expect(resolveStartupMode(true, '1.1.0', '1.0.10', true)).assertEqual(StartupMode.LOGIN);
+    });
+    it('accepts_published_four_part_hotfix_versions', 0, (): void => {
+      expect(resolveStartupMode(true, '1.1.5.1', '1.2.1', true)).assertEqual(StartupMode.RELEASE_NOTES);
+      expect(compareReleaseVersion('1.1.5.1', '1.1.5')).assertEqual(1);
+      expect(compareReleaseVersion('1.2.1.0', '1.2.1')).assertEqual(0);
+      expect(resolveStartupMode(true, '1.2.1', '1.1.5.1', true)).assertEqual(StartupMode.LOGIN);
     });
     it('rejects_invalid_release_versions', 0, (): void => {
       expect(resolveStartupMode(true, 'bad', '1.1.0', true)).assertEqual(StartupMode.LOGIN);

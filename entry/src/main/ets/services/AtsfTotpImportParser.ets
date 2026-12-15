@@ -1,5 +1,6 @@
 import { TotpEntry, TotpAlgorithm } from '../model/TotpEntry';
 import { TotpEngine } from './TotpEngine';
+import { t } from './i18n/I18nService';
 
 export interface AtsfTotpParseResult {
   ok: boolean
@@ -19,7 +20,7 @@ export function totpEntryFromImportObject(value: Object): TotpEntry | null {
   if (!value || typeof value !== 'object') { return null; }
   const row = value as Record<string, Object>;
   const uri = typeof row['uri'] === 'string' ? row['uri'] as string : '';
-  if (uri.startsWith('otpauth://')) { return TotpEngine.parseOtpAuthUri(uri); }
+  if (uri.toLowerCase().startsWith('otpauth://')) { return TotpEngine.parseOtpAuthUri(uri); }
   const issuer = typeof row['issuer'] === 'string' ? row['issuer'] as string : '';
   const accountValue = row['account'] ?? row['accountName'] ?? row['name'];
   const account = typeof accountValue === 'string' ? accountValue as string : '';
@@ -53,24 +54,24 @@ export class AtsfTotpImportParser {
       else {
         const root = parsed as Record<string, Object>;
         if (typeof root['version'] === 'number' && (root['version'] as number) > 1) {
-          return this.failure('不支持的 ATSF 版本: ' + (root['version'] as number).toString());
+          return this.failure(t('keyvault_crypto.atsftotpimportparser.0ea711', undefined, '不支持的 ATSF 版本：') + (root['version'] as number).toString());
         }
         if (root['encrypted'] === true || typeof root['ciphertext'] === 'string') {
-          return this.failure('该 ATSF 使用了当前版本不支持的加密格式');
+          return this.failure(t('keyvault_crypto.atsftotpimportparser.90b2a1', undefined, '该 ATSF 使用了当前版本不支持的加密格式'));
         }
         const value = root['entries'] ?? root['accounts'] ?? root['items'];
         if (Array.isArray(value)) { rows = value as Object[]; }
       }
       const entries: TotpEntry[] = [];
-      for (let i = 0; i < rows.length; i++) {
+      for (let i = 0; i < rows.length && entries.length < 2000; i++) {
         const entry = totpEntryFromImportObject(rows[i]);
         if (entry !== null) { entries.push(entry); }
       }
       return entries.length > 0
         ? { ok: true, entries, error: '' }
-        : this.failure('ATSF 中没有有效账户');
+        : this.failure(t('keyvault_crypto.atsftotpimportparser.1a7142', undefined, 'ATSF 中没有有效账户'));
     } catch (_err) {
-      return this.failure('ATSF 文件损坏或不是支持的 JSON 结构');
+      return this.failure(t('keyvault_crypto.atsftotpimportparser.dfe793', undefined, 'ATSF 文件损坏或格式不受支持'));
     }
   }
 

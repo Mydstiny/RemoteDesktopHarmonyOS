@@ -1,14 +1,5 @@
-From 87d5856150f84df808545b72345cd1bb2faed14f Mon Sep 17 00:00:00 2001
-From: Mydstiny <181178314+Mydstiny@users.noreply.github.com>
-Date: Sun, 30 Aug 2026 11:13:14 +0800
-Subject: [PATCH 2/4] Add bounded dual-stack TCP racing
-
----
- libfreerdp/core/tcp.c | 460 ++++++++++++++++++++++++++++++++++++++++--
- 1 file changed, 438 insertions(+), 22 deletions(-)
-
 diff --git a/libfreerdp/core/tcp.c b/libfreerdp/core/tcp.c
-index 021c6296072de41b0bd071bac377ed6000549fae..2423ae1dfb0a344873093413b37290634a9f842e 100644
+index 2dcadd561398f0210150f62d15730821d287620c..ec91b3e9cdce695a73c0a45715e447da135e02bb 100644
 --- a/libfreerdp/core/tcp.c
 +++ b/libfreerdp/core/tcp.c
 @@ -25,9 +25,12 @@
@@ -24,7 +15,7 @@ index 021c6296072de41b0bd071bac377ed6000549fae..2423ae1dfb0a344873093413b3729063
  #include <winpr/winsock.h>
  
  #include "rdp.h"
-@@ -791,21 +794,133 @@ struct addrinfo* freerdp_tcp_resolve_host(const char* hostname, int port, int ai
+@@ -794,21 +797,133 @@ struct addrinfo* freerdp_tcp_resolve_host(const char* hostname, int port, int ai
  	return result;
  }
  
@@ -166,7 +157,7 @@ index 021c6296072de41b0bd071bac377ed6000549fae..2423ae1dfb0a344873093413b3729063
  
  static BOOL freerdp_tcp_connect_timeout(rdpContext* context, int sockfd, struct sockaddr* addr,
                                          size_t addrlen, UINT32 timeout)
-@@ -1227,17 +1342,307 @@ static void log_connection_address(const char* hostname, struct addrinfo* addr)
+@@ -1248,17 +1363,307 @@ static void log_connection_address(const char* hostname, struct addrinfo* addr)
  	free(peerAddress);
  }
  
@@ -475,7 +466,7 @@ index 021c6296072de41b0bd071bac377ed6000549fae..2423ae1dfb0a344873093413b3729063
  	freerdp_set_last_error_log(context, 0);
  
  	/* By default we take the first returned entry.
-@@ -1246,6 +1651,11 @@ static int freerdp_host_connect(rdpContext* context, const char* hostname, int p
+@@ -1267,6 +1672,11 @@ static int freerdp_host_connect(rdpContext* context, const char* hostname, int p
  	 */
  	result = reorder_addrinfo_by_preference(context, result);
  
@@ -487,7 +478,7 @@ index 021c6296072de41b0bd071bac377ed6000549fae..2423ae1dfb0a344873093413b3729063
  	const int rc = get_next_addrinfo(context, result, &addr, FREERDP_ERROR_DNS_NAME_NOT_FOUND);
  	if (rc < 0)
  		goto fail;
-@@ -1273,6 +1683,7 @@ static int freerdp_host_connect(rdpContext* context, const char* hostname, int p
+@@ -1294,6 +1704,7 @@ static int freerdp_host_connect(rdpContext* context, const char* hostname, int p
  				goto fail;
  		}
  	} while (sockfd < 0);
@@ -495,7 +486,7 @@ index 021c6296072de41b0bd071bac377ed6000549fae..2423ae1dfb0a344873093413b3729063
  
  fail:
  	freeaddrinfo(result);
-@@ -1316,23 +1727,28 @@ int freerdp_tcp_default_connect(rdpContext* context, rdpSettings* settings, cons
+@@ -1337,23 +1748,28 @@ int freerdp_tcp_default_connect(rdpContext* context, rdpSettings* settings, cons
  		sockfd = freerdp_vsock_connect(context, vsock, port);
  	else
  	{

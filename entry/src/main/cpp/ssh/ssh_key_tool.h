@@ -3,7 +3,7 @@
  *
  * 提供:
  *   - 生成标准 Ed25519 / RSA 4096 OpenSSH 密钥对
- *   - 解析/检测现有 OpenSSH 私钥 (fingerprint, passphrase, 类型)
+ *   - 解析/检测 OpenSSH 原生、PKCS#8、传统 PEM 私钥 (fingerprint, passphrase, 类型)
  *   - 修改/移除私钥 passphrase
  *   - authorized_keys 公钥行安全校验
  *
@@ -21,7 +21,7 @@
 // ============================================================
 
 struct GeneratedSshKeyPair {
-    std::string privateKeyPem;       // OpenSSH 私钥 PEM (PKCS8 或 OpenSSH 原生格式)
+    std::string privateKeyPem;       // OpenSSH 原生私钥 (BEGIN OPENSSH PRIVATE KEY)
     std::string publicKeyOpenSsh;    // "ssh-ed25519 AAAA... comment" — 可直接追加到 authorized_keys
     std::string fingerprintSha256;   // "SHA256:Base64String"
     std::string keyType;             // "ssh-ed25519" | "ssh-rsa"
@@ -119,10 +119,13 @@ SshPrivateKeyInfo inspectSshPrivateKey(
 /**
  * 修改或移除私钥 passphrase
  *
- * @param privateKeyPem  当前 PEM 格式私钥
+ * 输出统一为 OpenSSH 原生格式 (PKCS#8/传统 PEM 输入会一并转换, OpenSSH 输入保留注释);
+ * OpenSSH 不支持的密钥类型仍写回 PEM。新旧密码都为空时等同于转换为未加密 OpenSSH 格式。
+ *
+ * @param privateKeyPem  当前私钥 (OpenSSH / PKCS#8 / 传统 PEM)
  * @param oldPassphrase  当前密码 ("" = 无密码)
  * @param newPassphrase  新密码 ("" = 移除密码)
- * @return 新的 PEM 字符串; 失败返回空字符串
+ * @return 新的私钥文本; 失败返回空字符串
  */
 std::string changeSshPrivateKeyPassphrase(
     const std::string& privateKeyPem,

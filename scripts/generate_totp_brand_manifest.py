@@ -17,8 +17,8 @@ from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parents[1]
-MANIFEST_PATH = ROOT / "entry/src/main/resources/rawfile/totp_brand_manifest.json"
-MANIFEST_ETS_PATH = ROOT / "entry/src/main/ets/services/TotpBrandManifest.ets"
+MANIFEST_PATH = ROOT / "docs/compliance/totp_brand_manifest.json"
+MANIFEST_ETS_PATH = ROOT / "entry/src/test/fixtures/TotpBrandManifest.ets"
 REGISTRY_ETS_PATH = ROOT / "entry/src/main/ets/services/TotpBrandAssetRegistry.ets"
 OFFICIAL_REGISTRY_ETS_PATH = ROOT / "entry/src/main/ets/services/TotpBrandOfficialAssetRegistry.ets"
 
@@ -53,6 +53,19 @@ def normalized_alias(value: str) -> str:
     normalized = unicodedata.normalize("NFKC", value).strip().lower()
     normalized = re.sub(r"[._-]+", " ", normalized)
     return re.sub(r"\s+", " ", normalized)
+
+
+RUNTIME_PATH = ROOT / "entry/src/main/resources/rawfile/totp_brand_runtime.json"
+
+
+def render_runtime(manifest: dict) -> str:
+    fields = ("brandId", "displayName", "exactDomains", "localAsset", "assetBytes", "sha256", "sourceType", "brandColor")
+    runtime = []
+    for entry in [*manifest.get("officialOverrides", []), *manifest["entries"]]:
+        row = {key: entry[key] for key in fields}
+        row["aliases"] = [normalized_alias(value) for value in entry["aliases"]]
+        runtime.append(row)
+    return json.dumps(runtime, ensure_ascii=False, separators=(",", ":")) + "\n"
 
 
 def render_manifest_ets(manifest: dict) -> str:
@@ -201,61 +214,9 @@ def render_official_registry_ets(manifest: dict) -> str:
         "",
         f"export const TOTP_OFFICIAL_BRAND_SOURCE_SHA256: string = {ts_string(digest)};",
         "",
-        "export interface TotpOfficialBrandEntry {",
-        "  brandId: string;",
-        "  displayName: string;",
-        "  aliases: string[];",
-        "  exactDomains: string[];",
-        "  localAsset: string;",
-        "  assetBytes: number;",
-        "  sha256: string;",
-        "  sourceType: 'official' | 'svglogos-catalog';",
-        "  brandColor: string;",
-        "}",
-        "",
-        "export const TOTP_OFFICIAL_BRANDS: TotpOfficialBrandEntry[] = [",
-    ]
-    rendered_entries: list[str] = []
-    for entry in entries:
-        normalized_aliases = [normalized_alias(value) for value in entry["aliases"]]
-        rendered_entries.extend([
-            "  {",
-            f"    brandId: {ts_string(entry['brandId'])},",
-            f"    displayName: {ts_string(entry['displayName'])},",
-            f"    aliases: {ts_array(normalized_aliases)},",
-            f"    exactDomains: {ts_array(entry['exactDomains'])},",
-            f"    localAsset: {ts_string(entry['localAsset'])},",
-            f"    assetBytes: {int(entry['assetBytes'])},",
-            f"    sha256: {ts_string(entry['sha256'])},",
-            f"    sourceType: {ts_string(entry['sourceType'])},",
-            f"    brandColor: {ts_string(entry['brandColor'])}",
-            "  },",
-        ])
-    if rendered_entries:
-        rendered_entries[-1] = "  }"
-    lines.extend(rendered_entries)
-    lines.extend([
-        "];",
-        "",
-        "export function findTotpOfficialBrand(issuerKey: string, domainKey: string): TotpOfficialBrandEntry | null {",
-        "  if (issuerKey.length > 0) {",
-        "    for (let index = 0; index < TOTP_OFFICIAL_BRANDS.length; index++) {",
-        "      const entry: TotpOfficialBrandEntry = TOTP_OFFICIAL_BRANDS[index];",
-        "      if (entry.aliases.indexOf(issuerKey) >= 0) { return entry; }",
-        "    }",
-        "    return null;",
-        "  }",
-        "  if (domainKey.length === 0) { return null; }",
-        "  for (let index = 0; index < TOTP_OFFICIAL_BRANDS.length; index++) {",
-        "    const entry: TotpOfficialBrandEntry = TOTP_OFFICIAL_BRANDS[index];",
-        "    if (entry.exactDomains.indexOf(domainKey) >= 0) { return entry; }",
-        "  }",
-        "  return null;",
-        "}",
-        "",
         "export function totpOfficialBrandAssetPath(brandId: string): string {",
         "  switch (brandId) {",
-    ])
+    ]
     for entry in entries:
         lines.append(
             f"    case {ts_string(entry['brandId'])}: return {ts_string(entry['localAsset'])};"
@@ -301,11 +262,12 @@ def main() -> int:
     write = args.write
     check = args.check or not write
     manifest = load_manifest()
+    runtime_ok = check_or_write(RUNTIME_PATH, render_runtime(manifest), write)
     manifest_ok = check_or_write(MANIFEST_ETS_PATH, render_manifest_ets(manifest), write)
     registry_ok = check_or_write(REGISTRY_ETS_PATH, render_registry_ets(manifest), write)
     official_registry_ok = check_or_write(
         OFFICIAL_REGISTRY_ETS_PATH, render_official_registry_ets(manifest), write)
-    if not (manifest_ok and registry_ok and official_registry_ok):
+    if not (runtime_ok and manifest_ok and registry_ok and official_registry_ok):
         print("generated TOTP ArkTS artifacts drift from the JSON manifest", file=sys.stderr)
         return 1
     if check:

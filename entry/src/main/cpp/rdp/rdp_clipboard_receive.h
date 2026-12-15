@@ -23,7 +23,11 @@ struct RdpClipboardReceiveOptions {
 };
 class RdpClipboardReceive {
 public:
-    using Sender = std::function<bool(const RdpClipboardFileRequest&)>;
+    using WireSend = std::function<bool()>;
+    // The sender obtains its owner and channel leases first, then invokes
+    // this admission once around the actual synchronous channel submission.
+    using SendAdmission = std::function<bool(const WireSend&)>;
+    using Sender = std::function<bool(const RdpClipboardFileRequest&, const SendAdmission&)>;
     using Unlocker = std::function<void(uint32_t)>;
     explicit RdpClipboardReceive(RdpClipboardReceiveOptions options = {});
     ~RdpClipboardReceive();

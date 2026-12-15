@@ -274,6 +274,26 @@ export class SshForwardingController {
     return this.runtimes.list(handle);
   }
 
+  /** Copy local records while the original socket and listeners still belong to the source. */
+  prepareSessionTransfer(handle: SshSessionHandle, target: SshForwardingController): boolean {
+    if (target === this) { return true; }
+    const records: SshForwardingRuntimeRecord[] = this.runtimes.list(handle);
+    if (!target.native.accepts(handle) || target.runtimes.list(handle).length > 0) { return false; }
+    for (const record of records) {
+      if (target.runtimes.upsert(handle, record.profile, record.state, record.lastError) === null) {
+        target.runtimes.clearSession(handle);
+        return false;
+      }
+      target.runtimes.updateSnapshot(handle, record.profileId, record.state, record.activeConnections,
+        record.transferredBytes, record.lastError, record.actualBindHost, record.actualBindPort, record.actualBindFamily);
+    }
+    return true;
+  }
+
+  finishSessionTransfer(handle: SshSessionHandle): void {
+    this.runtimes.clearSession(handle);
+  }
+
   stopAll(handle: SshSessionHandle): SshForwardingOperationResult[] {
     const runtimes: SshForwardingRuntimeRecord[] = this.runtimes.list(handle);
     const results: SshForwardingOperationResult[] = [];

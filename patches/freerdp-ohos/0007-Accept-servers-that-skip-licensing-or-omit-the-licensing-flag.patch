@@ -1,0 +1,215 @@
+diff --git a/include/freerdp/licensing_diagnostics.h b/include/freerdp/licensing_diagnostics.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..99942f3e5554680121a3e145f5bcf8e6d2b16053
+--- /dev/null
++++ b/include/freerdp/licensing_diagnostics.h
+@@ -0,0 +1,49 @@
++/**
++ * FreeRDP: A Remote Desktop Protocol Implementation
++ * Licensing phase anomalies, for embedders
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *     http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++#ifndef FREERDP_LICENSING_DIAGNOSTICS_H
++#define FREERDP_LICENSING_DIAGNOSTICS_H
++
++#include <freerdp/api.h>
++#include <freerdp/types.h>
++
++/** Server PDUs the client accepted in the licensing phase without a licensing flag. */
++#define FREERDP_LICENSING_SKIPPED 0x01u           /* Demand Active PDU instead of licensing */
++#define FREERDP_LICENSING_UNFLAGGED_LICENSE 0x02u /* licensing PDU without SEC_LICENSE_PKT */
++#define FREERDP_LICENSING_OUT_OF_SEQUENCE 0x04u   /* other slow-path PDU, handled out of sequence */
++#define FREERDP_LICENSING_UNRECOGNIZED 0x08u      /* neither: the connection failed */
++
++#ifdef __cplusplus
++extern "C"
++{
++#endif
++
++	/**
++	 * The licensing anomalies (FREERDP_LICENSING_* bits) seen on the calling thread since the
++	 * last reset, and the type of the last such PDU (share control PDU type, or licensing
++	 * bMsgType for FREERDP_LICENSING_UNFLAGGED_LICENSE). 0 when there were none.
++	 */
++	FREERDP_API UINT32 freerdp_licensing_last_anomaly(UINT32* pduType);
++
++	/** Forget the recorded anomalies before a new connection attempt on this thread. */
++	FREERDP_API void freerdp_licensing_reset_anomaly(void);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif /* FREERDP_LICENSING_DIAGNOSTICS_H */
+diff --git a/libfreerdp/core/connection.c b/libfreerdp/core/connection.c
+index a604dcf9a8a7fc937a34d88720c5c733f63de34f..f8a148d95a015d0ea6459e9231e45688906cff8c 100644
+--- a/libfreerdp/core/connection.c
++++ b/libfreerdp/core/connection.c
+@@ -40,6 +40,7 @@
+ #include <freerdp/log.h>
+ #include <freerdp/error.h>
+ #include <freerdp/listener.h>
++#include <freerdp/licensing_diagnostics.h>
+ 
+ #include "../cache/cache.h"
+ #include "../cache/pointer.h"
+@@ -1321,6 +1322,107 @@ BOOL rdp_client_connect_auto_detect(rdpRdp* rdp, wStream* s, DWORD logLevel)
+ 	return res;
+ }
+ 
++/* RemoteDesk: some RDP proxies (bastion hosts) and old servers skip licensing and send the
++ * Demand Active PDU straight after the Client Info PDU, send other slow-path PDUs before
++ * licensing ends, or leave SEC_LICENSE_PKT off a licensing PDU. mstsc accepts all three. The
++ * anomalies seen on this thread are kept for the embedder's diagnostics. */
++static WINPR_TLS UINT32 licensing_anomaly = 0;
++static WINPR_TLS UINT32 licensing_anomaly_pdu = 0;
++
++UINT32 freerdp_licensing_last_anomaly(UINT32* pduType)
++{
++	if (pduType)
++		*pduType = licensing_anomaly_pdu;
++	return licensing_anomaly;
++}
++
++void freerdp_licensing_reset_anomaly(void)
++{
++	licensing_anomaly = 0;
++	licensing_anomaly_pdu = 0;
++}
++
++static void licensing_note_anomaly(UINT32 anomaly, UINT32 pduType)
++{
++	licensing_anomaly |= anomaly;
++	licensing_anomaly_pdu = pduType;
++}
++
++/* A whole share control PDU (TS_SHARE_CONTROL_HEADER whose totalLength is the rest of the
++ * PDU and whose pduType carries TS_PROTOCOL_VERSION) starts at the stream position. */
++static BOOL licensing_peek_share_control(wStream* s)
++{
++	const size_t remaining = Stream_GetRemainingLength(s);
++	if (remaining < 6)
++		return FALSE;
++	const BYTE* p = Stream_ConstPointer(s);
++	const UINT16 totalLength = (UINT16)(p[0] | (p[1] << 8));
++	const UINT16 pduType = (UINT16)(p[2] | (p[3] << 8));
++	return (totalLength == remaining) && ((pduType & 0xFFF0) == 0x0010);
++}
++
++/* A whole licensing PDU (LICENSE_PREAMBLE with a known bMsgType and version, wMsgSize the rest
++ * of the PDU) starts at the stream position. */
++static BOOL licensing_peek_preamble(wStream* s, BYTE* msgType)
++{
++	const size_t remaining = Stream_GetRemainingLength(s);
++	if (remaining < 4)
++		return FALSE;
++	const BYTE* p = Stream_ConstPointer(s);
++	const UINT16 msgSize = (UINT16)(p[2] | (p[3] << 8));
++	const BYTE version = p[1] & 0x0F;
++	const BOOL known = (p[0] >= 0x01 && p[0] <= 0x04) || (p[0] == 0xFF);
++	if (!known || (version != 0x02 && version != 0x03) || (msgSize != remaining))
++		return FALSE;
++	*msgType = p[0];
++	return TRUE;
++}
++
++/* A share control PDU arrived where licensing was expected. */
++static state_run_t rdp_client_connect_license_skipped(rdpRdp* rdp, wStream* s, UINT16 channelId,
++                                                      UINT16 length)
++{
++	UINT16 pduType = 0;
++	UINT16 pduSource = 0;
++	char buffer[128] = WINPR_C_ARRAY_INIT;
++
++	/* As the Demand Active state checks (rdp_recv_get_active_header); message channel PDUs
++	 * were already routed by the caller. */
++	if (freerdp_shall_disconnect_context(rdp->context))
++		return STATE_RUN_QUIT_SESSION;
++	if (channelId != MCS_GLOBAL_CHANNEL_ID)
++	{
++		licensing_note_anomaly(FREERDP_LICENSING_UNRECOGNIZED, 0);
++		WLog_ERR(TAG, "unexpected MCS channel id %04" PRIx16 " received", channelId);
++		return STATE_RUN_FAILED;
++	}
++
++	if (!rdp_read_share_control_header(rdp, s, nullptr, nullptr, &pduType, &pduSource))
++	{
++		licensing_note_anomaly(FREERDP_LICENSING_UNRECOGNIZED, 0);
++		return STATE_RUN_FAILED;
++	}
++
++	if (pduType != PDU_TYPE_DEMAND_ACTIVE)
++	{
++		licensing_note_anomaly(FREERDP_LICENSING_OUT_OF_SEQUENCE, pduType);
++		WLog_WARN(TAG, "%s during licensing, handled out of sequence",
++		          pdu_type_to_str(pduType, buffer, sizeof(buffer)));
++		return rdp_recv_out_of_sequence_pdu(rdp, s, pduType, length);
++	}
++
++	licensing_note_anomaly(FREERDP_LICENSING_SKIPPED, pduType);
++	WLog_WARN(TAG, "server skipped licensing and sent the Demand Active PDU, continuing");
++	if (!rdp_client_transition_to_state(rdp, CONNECTION_STATE_CAPABILITIES_EXCHANGE_DEMAND_ACTIVE))
++		return STATE_RUN_FAILED;
++	if (!rdp_recv_demand_active(rdp, s, pduSource, length))
++		return STATE_RUN_FAILED;
++	/* As the Demand Active state does once the PDU is read. */
++	if (!rdp_client_transition_to_state(rdp, CONNECTION_STATE_CAPABILITIES_EXCHANGE_CONFIRM_ACTIVE))
++		return STATE_RUN_FAILED;
++	return STATE_RUN_CONTINUE;
++}
++
+ state_run_t rdp_client_connect_license(rdpRdp* rdp, wStream* s)
+ {
+ 	state_run_t status = STATE_RUN_FAILED;
+@@ -1345,6 +1447,11 @@ state_run_t rdp_client_connect_license(rdpRdp* rdp, wStream* s)
+ 		return rdp_handle_message_channel(rdp, s, channelId, length);
+ 	}
+ 
++	/* RemoteDesk: without the RDP security layer (TLS, NLA) a Demand Active PDU has no
++	 * security header, while a licensing PDU always has one. */
++	if (!rdp->settings->UseRdpSecurityLayer && licensing_peek_share_control(s))
++		return rdp_client_connect_license_skipped(rdp, s, channelId, length);
++
+ 	if (!rdp_read_security_header(rdp, s, &securityFlags, &length))
+ 		return STATE_RUN_FAILED;
+ 
+@@ -1362,10 +1469,23 @@ state_run_t rdp_client_connect_license(rdpRdp* rdp, wStream* s)
+ 	{
+ 		char buffer[512] = WINPR_C_ARRAY_INIT;
+ 		char lbuffer[32] = WINPR_C_ARRAY_INIT;
+-		WLog_ERR(TAG, "securityFlags=%s, missing required flag %s",
+-		         rdp_security_flag_string(securityFlags, buffer, sizeof(buffer)),
+-		         rdp_security_flag_string(SEC_LICENSE_PKT, lbuffer, sizeof(lbuffer)));
+-		return STATE_RUN_FAILED;
++		BYTE msgType = 0;
++
++		/* RemoteDesk: the decrypted PDU decides, as for mstsc. */
++		if (licensing_peek_share_control(s))
++			return rdp_client_connect_license_skipped(rdp, s, channelId, length);
++		if (!licensing_peek_preamble(s, &msgType))
++		{
++			licensing_note_anomaly(FREERDP_LICENSING_UNRECOGNIZED, 0);
++			WLog_ERR(TAG, "securityFlags=%s, missing required flag %s",
++			         rdp_security_flag_string(securityFlags, buffer, sizeof(buffer)),
++			         rdp_security_flag_string(SEC_LICENSE_PKT, lbuffer, sizeof(lbuffer)));
++			return STATE_RUN_FAILED;
++		}
++		licensing_note_anomaly(FREERDP_LICENSING_UNFLAGGED_LICENSE, msgType);
++		WLog_WARN(TAG, "securityFlags=%s, licensing PDU 0x%02" PRIx8 " without %s, accepted",
++		          rdp_security_flag_string(securityFlags, buffer, sizeof(buffer)), msgType,
++		          rdp_security_flag_string(SEC_LICENSE_PKT, lbuffer, sizeof(lbuffer)));
+ 	}
+ 
+ 	status = license_recv(rdp->license, s);

@@ -26,6 +26,11 @@ constexpr std::uint64_t kVirtualControllerDevice = 0x4d4c4701U;
 constexpr std::size_t kRecoveryResetMaximumAttempts = 64U;
 constexpr std::size_t kOrdinaryInputMaximumAttempts = 8U;
 
+std::mutex& presentationControllerLane() noexcept {
+    static std::mutex lane;
+    return lane;
+}
+
 std::uint64_t monotonicUs() noexcept {
     const auto value = std::chrono::duration_cast<std::chrono::microseconds>(
         std::chrono::steady_clock::now().time_since_epoch()).count();
@@ -175,7 +180,6 @@ struct MoonlightProductInputRuntime::State final
     struct PendingPhysicalDisconnect final {
         std::uint64_t deviceId = 0U;
         std::uint64_t listenerGeneration = 0U;
-        std::uint64_t sourceSequence = 0U;
         std::uint64_t monotonicTimestampUs = 0U;
     };
     struct PendingPhysicalFrame final {
@@ -243,6 +247,9 @@ struct MoonlightProductInputRuntime::State final
     std::uint64_t physicalDeviceId = 0U;
     std::uint64_t physicalListenerGeneration = 0U;
     std::uint64_t physicalSourceGeneration = 0U;
+    // SDK frames and locally generated release commands share the sequenced
+    // wire source. The SDK sequence alone has no slot for such releases.
+    std::uint64_t physicalWireSequence = 0U;
     bool virtualEnabled = false;
     bool virtualEditing = false;
     std::uint64_t virtualSourceGeneration = 0U;
@@ -266,6 +273,10 @@ struct MoonlightProductInputRuntime::State final
     std::shared_ptr<MoonlightGameControllerListener> listener;
 
     // mutex must be held by the caller.
+    bool controllerFollowsPresentation = false;
+    // Resume the monitor only after an ordered release drains for this focused session.
+    bool presentationControllerPending = false;
+
     bool inputAdmissionReady() const noexcept {
         return active && !stopping && recoveryResetComplete &&
             !recoveryResetFailed;
@@ -309,10 +320,12 @@ struct MoonlightProductInputRuntime::State final
         context.keyboard = keyboardContext(false, boundary);
         context.controllerContextPresent = includeController && controllerContext.valid();
         if (context.controllerContextPresent) {
+            auto& sequence = controllerContext.kind == MoonlightControllerSourceKind::Physical ?
+                physicalWireSequence : virtualSourceSequence;
             context.controller = {identity, controllerContext.deviceId,
                 moonlightControllerInputSource(controllerContext.kind),
                 controllerContext.sourceGeneration,
-                controllerContext.sourceSequence, boundary};
+                next(sequence), boundary};
         }
         return context;
     }
@@ -526,7 +539,6 @@ struct MoonlightProductInputRuntime::State final
                     pendingPhysicalDisconnect->listenerGeneration ==
                         physicalListenerGeneration) {
                     const auto disconnect = *pendingPhysicalDisconnect;
-                    controllerContext.sourceSequence = disconnect.sourceSequence;
                     controllerContext.monotonicTimestampUs =
                         disconnect.monotonicTimestampUs;
                     const auto flush = flushContext(
@@ -595,7 +607,7 @@ struct MoonlightProductInputRuntime::State final
                         const MoonlightControllerSourceContext context = {
                             identity, MoonlightControllerSourceKind::Physical,
                             standby.deviceId, mappedGeneration,
-                            standby.arrivalSequence, timestamp, 0U};
+                            next(physicalWireSequence), timestamp, 0U};
                         pendingPhysicalConnect = PendingPhysicalConnect{
                             context, standby.profile,
                             standby.listenerGeneration, std::nullopt};
@@ -604,8 +616,7 @@ struct MoonlightProductInputRuntime::State final
                                 standby.arrivalSequence) {
                             MoonlightControllerSourceContext frameContext =
                                 context;
-                            frameContext.sourceSequence =
-                                standby.latestSampleSequence;
+                            frameContext.sourceSequence = next(physicalWireSequence);
                             frameContext.monotonicTimestampUs = std::max(
                                 timestamp, standby.latestSampleTimestampUs);
                             pendingPhysicalFrame = PendingPhysicalFrame{
@@ -667,6 +678,36 @@ struct MoonlightProductInputRuntime::State final
         return true;
     }
 
+    // Restarting the process monitor gives even the same device a fresh
+    // listener generation. Retire its previous source while this session's
+    // input bridge is active, before replaying the SDK's online devices.
+    bool retirePhysicalSourceBeforeMonitorRestart() noexcept {
+        std::lock_guard<std::mutex> lane(controllerLane);
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            pendingPhysicalStandby.reset();
+            pendingPhysicalFrame.reset();
+            if (pendingPhysicalConnect.has_value() && !pendingPhysicalConnect->submitted) {
+                pendingPhysicalConnect.reset();
+            }
+        }
+        if (!retryControllerOperation()) { return false; }
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            if (!inputAdmissionReady()) { return false; }
+            if (physicalDeviceId == 0U) { return true; }
+            if (controllerContext.kind != MoonlightControllerSourceKind::Physical ||
+                !controllerContext.valid()) { return false; }
+            const auto timestamp = std::max(monotonicUs(), next(controllerContext.monotonicTimestampUs));
+            controllerContext.monotonicTimestampUs = timestamp;
+            const auto flush = flushContext(true, timestamp);
+            pendingLifecycle = PendingLifecycle{
+                MoonlightInputFlushTrigger::ControllerDisconnected, flush, identity,
+                next(operationGeneration), LifecycleClear::Physical, false, true};
+        }
+        return retryControllerOperation();
+    }
+
     void onPhysicalControllerConnected(
         std::uint64_t deviceId, std::uint64_t sourceGeneration,
         std::uint64_t sourceSequence, std::uint64_t monotonicTimestampUs,
@@ -710,7 +751,7 @@ struct MoonlightProductInputRuntime::State final
                         monotonicTimestampUs, monotonicUs());
                     const MoonlightControllerSourceContext context = {
                         identity, MoonlightControllerSourceKind::Physical,
-                        deviceId, mappedGeneration, sourceSequence,
+                        deviceId, mappedGeneration, next(physicalWireSequence),
                         timestamp, 0U};
                     std::optional<MoonlightControllerHandoffRequest> handoff;
                     if (snapshot.activeSource ==
@@ -780,7 +821,7 @@ struct MoonlightProductInputRuntime::State final
                 physicalListenerGeneration != sourceGeneration ||
                 physicalSourceGeneration == 0U) { return; }
             context = {identity, MoonlightControllerSourceKind::Physical,
-                       deviceId, physicalSourceGeneration, sourceSequence,
+                       deviceId, physicalSourceGeneration, next(physicalWireSequence),
                        monotonicTimestampUs, 0U};
             target = aggregator;
         }
@@ -807,7 +848,7 @@ struct MoonlightProductInputRuntime::State final
 
     void onPhysicalControllerDisconnected(
         std::uint64_t deviceId, std::uint64_t sourceGeneration,
-        std::uint64_t sourceSequence,
+        std::uint64_t /* sourceSequence */,
         std::uint64_t monotonicTimestampUs) noexcept override {
         std::lock_guard<std::mutex> lane(controllerLane);
         bool cancelledBeforeSubmission = false;
@@ -834,7 +875,7 @@ struct MoonlightProductInputRuntime::State final
                     // OFFLINE and apply it immediately after that exact retry
                     // commits so a disconnected device cannot become active.
                     pendingPhysicalDisconnect = PendingPhysicalDisconnect{
-                        deviceId, sourceGeneration, sourceSequence,
+                        deviceId, sourceGeneration,
                         monotonicTimestampUs};
                 }
             } else {
@@ -843,7 +884,7 @@ struct MoonlightProductInputRuntime::State final
                     physicalSourceGeneration == 0U) { return; }
                 controllerContext = {
                     identity, MoonlightControllerSourceKind::Physical,
-                    deviceId, physicalSourceGeneration, sourceSequence,
+                    deviceId, physicalSourceGeneration, physicalWireSequence,
                     monotonicTimestampUs, 0U};
                 const auto flush = flushContext(true, monotonicTimestampUs);
                 const auto resumeGeneration = next(operationGeneration);
@@ -866,19 +907,21 @@ struct MoonlightProductInputRuntime::State final
     }
 };
 
-MoonlightProductInputRuntime& MoonlightProductInputRuntime::process() noexcept {
-    static MoonlightProductInputRuntime runtime;
-    return runtime;
+MoonlightProductInputRuntime& MoonlightProductInputRuntime::process(MoonlightCoreSlot slot) noexcept {
+    static MoonlightProductInputRuntime primary(MoonlightCoreSlot::Primary);
+    static MoonlightProductInputRuntime secondary(MoonlightCoreSlot::Secondary);
+    return slot == MoonlightCoreSlot::Secondary ? secondary : primary;
 }
 
 MoonlightProductInputRuntime::State& MoonlightProductInputRuntime::state() noexcept {
-    static State value;
-    return value;
+    static State primary;
+    static State secondary;
+    return slot_ == MoonlightCoreSlot::Secondary ? secondary : primary;
 }
 
 bool MoonlightProductInputRuntime::activate(
-    const MoonlightSessionKey& key,
-    bool resetRemoteInputBeforeAdmission) noexcept {
+    const MoonlightSessionKey& key, bool resetRemoteInputBeforeAdmission,
+    bool deferPhysicalController) noexcept {
     if (!key.valid()) { return false; }
     auto& value = state();
     std::lock_guard<std::mutex> lifecycle(value.lifecycleLane);
@@ -902,9 +945,9 @@ bool MoonlightProductInputRuntime::activate(
     }
 
     const MoonlightInputIdentity identity{key, key.generation};
-    auto port = createMoonlightCommonCInputPort();
+    auto port = createMoonlightCommonCInputPort(slot_);
     auto bridge = MoonlightInputBridge::create(
-        createProcessMoonlightInputOwnerGate(), port);
+        createProcessMoonlightInputOwnerGate(slot_), port);
     if (bridge == nullptr ||
         bridge->activate(identity, 1U).status != MoonlightInputControlStatus::Applied) {
         // No remote event was admitted before bridge activation succeeded.
@@ -913,7 +956,7 @@ bool MoonlightProductInputRuntime::activate(
     }
     auto keyboard = MoonlightKeyboardMapper::create(bridge, identity);
     auto pointer = MoonlightPointerMapper::create(bridge, identity);
-    const bool directTouch = moonlightCommonCDirectTouchAvailable();
+    const bool directTouch = moonlightCommonCDirectTouchAvailable(slot_);
     MoonlightTouchModeRequest touchMode;
     touchMode.requested = directTouch ? MoonlightTouchMode::Direct :
                                        MoonlightTouchMode::Touchpad;
@@ -986,6 +1029,7 @@ bool MoonlightProductInputRuntime::activate(
             value.physicalDeviceId = 0U;
             value.physicalListenerGeneration = 0U;
             value.physicalSourceGeneration = 0U;
+            value.physicalWireSequence = 0U;
             value.virtualEnabled = false;
             value.virtualEditing = false;
             value.virtualSourceGeneration = 0U;
@@ -1017,6 +1061,8 @@ bool MoonlightProductInputRuntime::activate(
             value.controllerReady = !resetRemoteInputBeforeAdmission &&
                 fallback.layout.generation != 0U;
             value.physicalControllerReady = false;
+            value.controllerFollowsPresentation = deferPhysicalController;
+            value.presentationControllerPending = false;
             value.stopping = false;
             value.active = true;
         }
@@ -1029,7 +1075,7 @@ bool MoonlightProductInputRuntime::activate(
         return false;
     }
     finishActivation(false);
-    if (resetRemoteInputBeforeAdmission) {
+    if (resetRemoteInputBeforeAdmission || deferPhysicalController) {
         // snapshot() owns the bounded, exact retry loop. Keeping the listener
         // stopped here prevents a physical device replay from racing the
         // all-up/cancel/neutral recovery sweep.
@@ -1048,6 +1094,75 @@ bool MoonlightProductInputRuntime::activate(
         }
     }
     return true;
+}
+
+void MoonlightProductInputRuntime::setPresentationController(
+    const MoonlightSessionKey& key, bool enabled) noexcept {
+    updatePresentationController(key, enabled, false);
+}
+
+void MoonlightProductInputRuntime::updatePresentationController(
+    const MoonlightSessionKey& key, bool enabled, bool retryOnly) noexcept {
+    std::lock_guard<std::mutex> selection(presentationControllerLane());
+    auto& value = state();
+    std::lock_guard<std::mutex> lifecycle(value.lifecycleLane);
+    std::shared_ptr<MoonlightGameControllerListener> listener;
+    {
+        std::lock_guard<std::mutex> lock(value.mutex);
+        if (value.key != key || !value.active || value.stopping ||
+            (enabled && !value.inputAdmissionReady())) { return; }
+        if (retryOnly && (!value.presentationControllerPending || value.bridge == nullptr ||
+            value.bridge->snapshot(value.identity).state != MoonlightInputState::Active)) { return; }
+        value.controllerFollowsPresentation = true;
+        value.presentationControllerPending = false;
+        listener = value.listener;
+    }
+    if (listener == nullptr) { return; }
+    bool ready = false;
+    bool pendingRelease = false;
+    if (enabled) {
+        if (!retryOnly) {
+            const auto otherSlot = slot_ == MoonlightCoreSlot::Primary ?
+                MoonlightCoreSlot::Secondary : MoonlightCoreSlot::Primary;
+            // WMS can activate this window before deactivating the last one.
+            // Revoke both its current monitor and permission to retry one.
+            process(otherSlot).revokePhysicalControllerForHandoff();
+        }
+        ready = listener->started();
+        if (!ready) {
+            pendingRelease = !value.retirePhysicalSourceBeforeMonitorRestart();
+            ready = !pendingRelease && listener->start();
+        }
+    } else {
+        listener->stop();
+    }
+    std::lock_guard<std::mutex> lock(value.mutex);
+    if (value.key == key && value.listener == listener && value.active && !value.stopping) {
+        value.presentationControllerPending = pendingRelease;
+        value.physicalControllerReady = ready;
+        value.controllerReady = value.virtualLayout.generation != 0U || ready;
+    }
+}
+
+void MoonlightProductInputRuntime::revokePhysicalControllerForHandoff() noexcept {
+    auto& value = state();
+    std::lock_guard<std::mutex> lifecycle(value.lifecycleLane);
+    std::shared_ptr<MoonlightGameControllerListener> listener;
+    MoonlightSessionKey key;
+    {
+        std::lock_guard<std::mutex> lock(value.mutex);
+        const bool wasPending = value.presentationControllerPending;
+        value.presentationControllerPending = false;
+        if (!value.inputAdmissionReady() || value.listener == nullptr ||
+            (!wasPending && !value.listener->started())) { return; }
+        listener = value.listener;
+        key = value.key;
+        value.physicalControllerReady = false;
+        value.controllerReady = value.virtualLayout.generation != 0U;
+    }
+    listener->stop();
+    // Reuse the input bridge's ordered release for held controller state.
+    (void)setSuspended(key, MoonlightInputFlushTrigger::FocusLost, true);
 }
 
 MoonlightProductInputStopResult MoonlightProductInputRuntime::stop(
@@ -1157,12 +1272,14 @@ MoonlightProductInputStopResult MoonlightProductInputRuntime::stop(
             value.physicalDeviceId = 0U;
             value.physicalListenerGeneration = 0U;
             value.physicalSourceGeneration = 0U;
+            value.physicalWireSequence = 0U;
             value.virtualEnabled = false;
             value.virtualEditing = false;
             value.virtualSourceGeneration = 0U;
             value.virtualSourceSequence = 0U;
             value.virtualLayout = {};
             value.physicalControllerReady = false;
+            value.presentationControllerPending = false;
             value.recoveryResetRequired = false;
             value.recoveryResetComplete = true;
             value.recoveryResetFailed = false;
@@ -1193,6 +1310,7 @@ MoonlightProductInputSnapshot MoonlightProductInputRuntime::snapshot(
     std::shared_ptr<MoonlightTouchMapper> touch;
     std::shared_ptr<MoonlightControllerMapper> controller;
     std::shared_ptr<MoonlightGameControllerListener> listenerToStart;
+    bool retryPresentation = false;
     MoonlightInputIdentity identity;
     MoonlightProductInputSnapshot result;
     {
@@ -1234,7 +1352,9 @@ MoonlightProductInputSnapshot MoonlightProductInputRuntime::snapshot(
                     reset.status == MoonlightInputControlStatus::AlreadyApplied) {
                     value.recoveryResetComplete = true;
                     value.controllerReady = value.virtualLayout.generation != 0U;
-                    listenerToStart = value.listener;
+                    if (!value.controllerFollowsPresentation) {
+                        listenerToStart = value.listener;
+                    }
                 } else if (value.recoveryResetAttempts >=
                            kRecoveryResetMaximumAttempts) {
                     value.recoveryResetFailed = true;
@@ -1250,14 +1370,13 @@ MoonlightProductInputSnapshot MoonlightProductInputRuntime::snapshot(
             }
             retryController = value.inputAdmissionReady();
         }
-        if (retryController) {
-            (void)value.retryControllerOperation();
-        }
+        const bool releaseDrained = retryController && value.retryControllerOperation();
         {
             std::lock_guard<std::mutex> lock(value.mutex);
             if (!value.active || value.stopping || value.key != key) {
                 return {};
             }
+            retryPresentation = releaseDrained && value.presentationControllerPending;
             result.matched = true;
             result.inputReady = value.bridge != nullptr &&
                 value.inputAdmissionReady();
@@ -1268,6 +1387,8 @@ MoonlightProductInputSnapshot MoonlightProductInputRuntime::snapshot(
                 !value.recoveryResetComplete;
             result.recoveryResetFailed = value.recoveryResetFailed;
             result.inputGeneration = value.identity.inputGeneration;
+            result.controllerMenuHeldMs = value.listener == nullptr ? 0U :
+                value.listener->menuComboHeldMs();
             result.acceptedEvents = value.acceptedEvents;
             result.rejectedEvents = value.rejectedEvents;
             identity = value.identity;
@@ -1276,6 +1397,14 @@ MoonlightProductInputSnapshot MoonlightProductInputRuntime::snapshot(
             touch = value.touch;
             controller = value.controller;
         }
+    }
+    if (retryPresentation) {
+        // The controller lane must be released before taking the presentation lane.
+        updatePresentationController(key, true, true);
+        std::lock_guard<std::mutex> lock(value.mutex);
+        if (!value.active || value.stopping || value.key != key) { return {}; }
+        result.controllerReady = result.inputReady && value.controllerReady;
+        result.physicalControllerReady = result.inputReady && value.physicalControllerReady;
     }
     if (listenerToStart != nullptr) {
         const bool physicalListenerReady = listenerToStart->start();
@@ -1367,6 +1496,17 @@ bool MoonlightProductInputRuntime::sendKey(
     const MoonlightSessionKey& key, std::uint32_t harmonyKeyCode,
     bool pressed, bool normalizedToUsLayout) noexcept {
     auto& value = state();
+    // KEYCODE_BUTTON_MODE: the pad's Guide button, which is not a keyboard key.
+    if (harmonyKeyCode == 2313U) {
+        std::shared_ptr<MoonlightGameControllerListener> listener;
+        {
+            std::lock_guard<std::mutex> lock(value.mutex);
+            if (!value.inputAdmissionReady() || value.key != key ||
+                !value.physicalControllerReady) { return false; }
+            listener = value.listener;
+        }
+        return listener != nullptr && listener->setGuideButton(pressed);
+    }
     std::shared_ptr<MoonlightKeyboardMapper> mapper;
     MoonlightKeyboardEventContext context;
     {
@@ -1507,31 +1647,34 @@ bool MoonlightProductInputRuntime::setSuspended(
         value.record(false);
         return false;
     }
-    std::shared_ptr<MoonlightControllerAggregator> target;
-    MoonlightInputFlushContext flush;
-    MoonlightInputIdentity identity;
-    std::uint64_t resumeGeneration = 0U;
     {
         std::lock_guard<std::mutex> lock(value.mutex);
         if (!value.inputAdmissionReady() || value.key != key ||
-            value.aggregator == nullptr) {
+            value.aggregator == nullptr || value.bridge == nullptr) {
             return false;
         }
-        target = value.aggregator;
-        identity = value.identity;
+
+        // Several presentation exit paths can suspend the same session.
+        // Draining a pending operation above can also apply this exact state.
+        // A fresh boundary against an already-suspended bridge is invalid.
+        const auto bridge = value.bridge->snapshot(value.identity);
+        const auto requested = suspended ? MoonlightInputState::Suspended :
+                                           MoonlightInputState::Active;
+        if (bridge.matched && bridge.state == requested) {
+            return true;
+        }
         if (suspended) {
-            flush = value.flushContext(value.controllerContext.valid());
+            const auto flush = value.flushContext(value.controllerContext.valid());
             value.pendingLifecycle = State::PendingLifecycle{
-                trigger, flush, identity, 0U, State::LifecycleClear::None,
+                trigger, flush, value.identity, 0U, State::LifecycleClear::None,
                 false, false};
         } else {
-            resumeGeneration = next(value.operationGeneration);
+            const auto resumeGeneration = next(value.operationGeneration);
             value.pendingLifecycle = State::PendingLifecycle{
-                MoonlightInputFlushTrigger::Invalid, {}, identity,
+                MoonlightInputFlushTrigger::Invalid, {}, value.identity,
                 resumeGeneration, State::LifecycleClear::None, true, true};
         }
     }
-    (void)target;
     const bool accepted = value.retryControllerOperation();
     value.record(accepted);
     return accepted;

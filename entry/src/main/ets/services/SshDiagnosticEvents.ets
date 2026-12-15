@@ -1,4 +1,5 @@
 import { recordDiagnosticEvent } from './DiagnosticCaptureRuntime';
+import { ConnectionJournal } from './ConnectionJournal';
 
 /**
  * SSH/SFTP diagnostic events without text: a connection failure becomes a closed category plus the native code, an
@@ -15,6 +16,10 @@ export const SSH_FAILURE_JUMP: number = 5;
 export const SSH_FAILURE_PROXY: number = 6;
 export const SSH_FAILURE_ROUTE: number = 7;
 export const SSH_FAILURE_BINDING: number = 8;
+/** SSH over a RustDesk device: the failure is on the RustDesk side (native codes -70 to -83) or in its route rules. */
+export const SSH_FAILURE_RUSTDESK: number = 9;
+export const SSH_RUSTDESK_CODE_FIRST: number = -70;
+export const SSH_RUSTDESK_CODE_LAST: number = -83;
 
 function nativeCode(message: string, code: number): number {
   if (code !== 0) { return code; }
@@ -26,26 +31,40 @@ function nativeCode(message: string, code: number): number {
 export function sshFailureClassification(message: string, code: number): number[] {
   const text: string = message.toUpperCase();
   const native: number = nativeCode(message, code);
+  // First, before any word test (Q08): a wrong RustDesk password says "密码" and would otherwise be counted as an
+  // SSH authentication failure; the numeric range and the route's own error prefix are the reliable signals.
+  if ((native <= SSH_RUSTDESK_CODE_FIRST && native >= SSH_RUSTDESK_CODE_LAST) || text.indexOf('E-RDSSH') >= 0 ||
+    text.indexOf('E-SSH-RD') >= 0) {
+    return [SSH_FAILURE_RUSTDESK, native];
+  }
   if (text.indexOf('E-SSH-JUMP') >= 0) { return [SSH_FAILURE_JUMP, native]; }
   if (text.indexOf('E-SSH-PROXY') >= 0) { return [SSH_FAILURE_PROXY, native]; }
-  if (text.indexOf('HOSTKEY') >= 0 || message.indexOf('指纹') >= 0 || message.indexOf('主机密钥') >= 0) {
+  if (text.indexOf('HOSTKEY') >= 0 || text.indexOf('FINGERPRINT') >= 0 || text.indexOf('HOST KEY') >= 0 ||
+    message.indexOf('指纹') >= 0 || message.indexOf('主机密钥') >= 0) {
     return [SSH_FAILURE_HOST_KEY, native];
   }
-  if (text.indexOf('PASSPHRASE') >= 0 || text.indexOf('KEY-MISSING') >= 0 || message.indexOf('私钥') >= 0) {
+  if (text.indexOf('PASSPHRASE') >= 0 || text.indexOf('KEY-MISSING') >= 0 || text.indexOf('PRIVATE KEY') >= 0 ||
+    message.indexOf('私钥') >= 0) {
     return [SSH_FAILURE_KEY, native];
   }
-  if (text.indexOf('AUTH') >= 0 || message.indexOf('认证') >= 0 || message.indexOf('鉴权') >= 0 ||
-    message.indexOf('密码') >= 0) {
+  if (text.indexOf('AUTH') >= 0 || text.indexOf('PASSWORD') >= 0 || message.indexOf('认证') >= 0 ||
+    message.indexOf('鉴权') >= 0 || message.indexOf('密码') >= 0) {
     return [SSH_FAILURE_AUTH, native];
   }
   if (text.indexOf('ROUTE') >= 0 || text.indexOf('PREFLIGHT') >= 0) { return [SSH_FAILURE_ROUTE, native]; }
-  if (message.indexOf('绑定') >= 0) { return [SSH_FAILURE_BINDING, native]; }
-  if (message.indexOf('连接失败') >= 0 || native < 0) { return [SSH_FAILURE_CONNECT, native]; }
+  if (text.indexOf('BINDING') >= 0 || message.indexOf('绑定') >= 0) { return [SSH_FAILURE_BINDING, native]; }
+  if (text.indexOf('CONNECTION FAILED') >= 0 || message.indexOf('连接失败') >= 0 || native < 0) {
+    return [SSH_FAILURE_CONNECT, native];
+  }
   return [SSH_FAILURE_UNCLASSIFIED, native];
 }
 
+const SSH_FAILURE_WORDS: string[] = ['连接失败', '网络或端口不通', '认证失败', '主机指纹问题', '私钥问题', '跳板机失败', '代理失败',
+  '路由已过期', '会话绑定失败', '经 RustDesk 设备失败'];
+
 export function recordSshFailure(message: string, code: number, elapsedMs: number): void {
   const classified: number[] = sshFailureClassification(message, code);
+  ConnectionJournal.failed('ssh', SSH_FAILURE_WORDS[classified[0]] ?? '连接失败');
   recordDiagnosticEvent('connection.ssh_sftp', 'ssh_failure', 'failed', 0, 1, classified[1],
     Math.max(0, Math.round(elapsedMs)), classified[0]);
 }

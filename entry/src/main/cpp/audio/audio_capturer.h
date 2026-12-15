@@ -5,7 +5,6 @@
  * 用于将本地麦克风音频发送到远程主机。
  */
 
-#include <napi/native_api.h>
 #ifndef AUDIO_CAPTURER_H
 #define AUDIO_CAPTURER_H
 
@@ -91,7 +90,6 @@ private:
 };
 
 namespace AudioCapturerNapi {
-    napi_value Init(napi_env env, napi_value exports);
 #if defined(RDP_NATIVE_CALLBACK_TESTING)
     std::shared_ptr<AudioCapturer> RegisterCallbackTestCapturer(
         const Render::DecoderSessionIdentity& owner, int64_t& handle);

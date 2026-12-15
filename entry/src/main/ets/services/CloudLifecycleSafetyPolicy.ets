@@ -7,12 +7,31 @@
  */
 export type CloudAccountBindingState = 'unbound' | 'validating' | 'bound' | 'blocked';
 
+/**
+ * How the account identity behind a cloud binding was verified.
+ *
+ * - `platform`: a valid OS distributed-account proof is available, so the
+ *   device cloud account and the Account Kit account are known to match.
+ * - `account_kit`: the Account Kit authorization verified the owner, but the
+ *   optional platform proof is unavailable because the user never granted the
+ *   distributed-data permission. Cloud sync remains available: that permission
+ *   is not required for `DISTRIBUTED_CLOUD` registration, and the binding is
+ *   still pinned to one verified Account Kit owner.
+ * - `none`: no verified account identity; cloud stays unavailable.
+ */
+export type CloudIdentityVerification = 'platform' | 'account_kit' | 'none';
+
 export interface CloudAccountBinding {
   state: CloudAccountBindingState;
   ownerScopeId: string;
   storeIdentity: string;
   generation: number;
   platformIdentityFingerprint: string;
+  /**
+   * Optional for bindings created before `account_kit` existed. A 64-character
+   * fingerprint always implies `platform`.
+   */
+  identityVerification?: CloudIdentityVerification;
 }
 
 export const CLOUD_LIFECYCLE_V2_ROLLOUT_ENABLED: boolean = true;
@@ -41,16 +60,30 @@ export function unboundCloudAccountBinding(): CloudAccountBinding {
     ownerScopeId: '',
     storeIdentity: '',
     generation: 0,
-    platformIdentityFingerprint: ''
+    platformIdentityFingerprint: '',
+    identityVerification: 'none'
   };
 }
 
+/**
+ * A binding is cloud-capable only when it carries one complete, verified
+ * account identity. Platform proof is the strongest form and still requires the
+ * 64-character fingerprint. Account Kit remains a valid identity on its own:
+ * the owner/store/generation pin is what prevents cloud callbacks from landing
+ * in another account, and the distributed-data permission is a separate,
+ * user-initiated capability used by cross-device continuation.
+ */
 export function cloudAccountBindingIsValid(binding: CloudAccountBinding): boolean {
-  return binding.state === 'bound' &&
-    binding.ownerScopeId.trim().length > 0 &&
-    binding.storeIdentity.trim().length > 0 &&
-    binding.generation > 0 &&
-    binding.platformIdentityFingerprint.trim().length === 64;
+  if (binding.state !== 'bound' ||
+    binding.ownerScopeId.trim().length === 0 ||
+    binding.storeIdentity.trim().length === 0 ||
+    binding.generation <= 0) {
+    return false;
+  }
+  if (binding.platformIdentityFingerprint.trim().length === 64) {
+    return true;
+  }
+  return binding.identityVerification === 'account_kit';
 }
 
 export function cloudDistributedRegistrationAllowed(

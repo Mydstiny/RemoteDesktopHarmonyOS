@@ -1,3 +1,4 @@
+import { t } from './i18n/I18nService';
 export interface RemoteResolutionPreset {
   id: string;
   label: string;
@@ -86,7 +87,7 @@ export function rdpResolutionAspectAssessment(id: string, surfaceWidth: number,
     return { followsWindow: true, aspectGapPercent: 0, avoidsRatioBars: true };
   }
   const preset: RemoteResolutionPreset | null = id === 'custom' ?
-    { id: 'custom', label: '自定义', width: customWidth, height: customHeight } :
+    { id: 'custom', label: t('common.colorpickersheet.c49333', undefined, '自定义'), width: customWidth, height: customHeight } :
     rdpResolutionPresetForId(id);
   if (preset === null || !validDimension(surfaceWidth) || !validDimension(surfaceHeight)) {
     return { followsWindow: false, aspectGapPercent: 100, avoidsRatioBars: false };
@@ -153,8 +154,8 @@ export function legacyRdpPresetForResolutionId(id: string): number {
 }
 
 export function rdpResolutionLabel(id: string): string {
-  if (id === 'auto') { return '自适应当前窗口'; }
-  if (id === 'custom') { return '自定义分辨率'; }
+  if (id === 'auto') { return t('common.remoteresolutionpresetpolicy.e549c3', undefined, '自适应当前窗口'); }
+  if (id === 'custom') { return t('common.remoteresolutionpresetpolicy.adbacb', undefined, '自定义分辨率'); }
   const preset = rdpResolutionPresetForId(id);
   return preset === null ? '1920 × 1080' : preset.label;
 }

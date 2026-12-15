@@ -4,7 +4,9 @@
  * These tests are intentionally added before the implementation. They freeze
  * the privacy, exact-match, fallback, manifest, and page-ticker contracts.
  */
-import { expect } from '@ohos/hypium';
+import { expect, beforeAll } from '@ohos/hypium';
+import { common } from '@kit.AbilityKit';
+import { loadTotpBrandIndex } from '../main/ets/services/TotpBrandResourceDecoder';
 import {
   auditedDescribe as describe,
   auditedIt as it
@@ -24,12 +26,12 @@ import {
   TOTP_BRAND_MANIFEST,
   TOTP_BRAND_MANIFEST_SOURCE_SHA256,
   TOTP_BRAND_MANIFEST_VERSION
-} from '../main/ets/services/TotpBrandManifest';
+} from './fixtures/TotpBrandManifest';
 import {
   TOTP_BRAND_ASSET_REGISTRY_MANIFEST_VERSION,
   TOTP_BRAND_ASSET_REGISTRY_SOURCE_SHA256
 } from '../main/ets/services/TotpBrandAssetRegistry';
-import { validateTotpBrandManifest } from '../main/ets/services/TotpBrandAssetValidator';
+import { validateTotpBrandManifest } from './fixtures/TotpBrandAssetValidator';
 import {
   shouldRunTotpBrandTicker,
   TotpBrandTicker,
@@ -109,6 +111,9 @@ export default function totpBrandServiceTest(): number {
   // Keep the brand suite behind one exact class name so the focused runner
   // cannot silently select none of its nested resolver/cache/ticker cases.
   describe('TotpBrandService', (): void => {
+    beforeAll(async (): Promise<void> => {
+      expect(await loadTotpBrandIndex(getContext() as common.UIAbilityContext)).assertTrue();
+    });
   describe('TotpBrandResolver_exact_matching', (): void => {
     it('does_not_map_duo_to_duolingo', 0, (): void => {
       expect(resolveTotpBrand('Duo', 'alice@example.com').brandId).assertEqual('');

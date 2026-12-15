@@ -21,6 +21,7 @@ import {
   vncTrustMarkerLoadState,
   vncTrustPersistenceCommitState
 } from './VncTrustInvalidationPolicy';
+import { t } from './i18n/I18nService';
 
 const TRUST_PREFS_NAME: string = 'RemoteDesktopVncTrustPrefs';
 const LOCAL_TRUST_CONFIRMATIONS_KEY: string = 'locallyConfirmedVncTrust';
@@ -390,7 +391,7 @@ export class VncTrustService {
     if (!vncTrustEndpointIsValid(endpoint, this.currentUserId(),
       this.currentStoreIdentityFingerprint()) ||
       !/^[0-9a-f]{64}$/.test(normalized)) {
-      result.message = 'VNC trust 需要完整 endpoint owner 和有效指纹';
+      result.message = t('vnc.vnctrustservice.2419b3', undefined, 'VNC 信任记录需要完整的地址归属和有效指纹');
       return result;
     }
     result.id = (endpoint.localOnly ? 'vnctrust_local_' : 'vnctrust_') +
@@ -416,14 +417,14 @@ export class VncTrustService {
     record.syncVersion = current === null ? 1 : current.syncVersion + 1;
     finalizeVncRecord(record);
     if (!this.cloud.upsertVncRecord(record, endpoint.localOnly)) {
-      result.message = this.cloud.getLastMutationResult().message || 'VNC trust 保存失败';
+      result.message = this.cloud.getLastMutationResult().message || t('vnc.vnctrustservice.9fb5d0', undefined, 'VNC 信任记录保存失败');
       return result;
     }
     const readBack: VncRecord | null = this.findRecord(result.id);
     if (!vncTrustV2ReadBackMatches(readBack, ownerType, ownerId, resolvedUserId, normalized,
       storeIdentityFingerprint, endpointBindingFingerprint)) {
       this.rollbackV2Mutation(resolvedUserId, result.id, previousV2, endpoint.localOnly);
-      result.message = 'VNC trust 保存后校验失败';
+      result.message = t('vnc.vnctrustservice.a29afc', undefined, 'VNC 信任记录保存后核对失败');
       return result;
     }
     if (legacyRecord !== null && vncTrustMigrationNeedsCleanup(legacyRecord.id, result.id)) {
@@ -431,7 +432,7 @@ export class VncTrustService {
       const legacyReadBack: VncRecord[] = this.cloud.loadVncRecords(resolvedUserId, true);
       if (!removedLegacy || !vncTrustLegacyRowIsCleaned(legacyReadBack, legacyRecord.id)) {
         this.rollbackV2Mutation(resolvedUserId, result.id, previousV2, endpoint.localOnly);
-        result.message = 'VNC trust 旧记录迁移未完成';
+        result.message = t('vnc.vnctrustservice.99e701', undefined, 'VNC 旧信任记录迁移未完成');
         return result;
       }
     }
@@ -443,7 +444,7 @@ export class VncTrustService {
     if (!this.persistLocalConfirmations()) {
       this.locallyConfirmed = previousMarkers;
       this.rollbackV2Mutation(resolvedUserId, result.id, previousV2, endpoint.localOnly);
-      result.message = 'VNC trust 本地确认写入失败，已回滚';
+      result.message = t('vnc.vnctrustservice.432bf5', undefined, 'VNC 信任的本机确认写入失败，已撤销');
       return result;
     }
     result.ok = true;
@@ -486,7 +487,7 @@ export class VncTrustService {
     if (normalizedOwner === '' || currentUser.trim() === '' ||
       !/^[0-9a-f]{64}$/.test(currentStore) ||
       !this.localConfirmationPersistenceHealthy) {
-      return { ok: false, changed: false, message: 'VNC trust 失效边界无效' };
+      return { ok: false, changed: false, message: t('vnc.vnctrustservice.f39cd6', undefined, 'VNC 信任的失效范围无效') };
     }
     const next: string[] = removeVncTrustMarkersForOwner(
       this.locallyConfirmed, currentUser, ownerType, normalizedOwner, currentStore);
@@ -501,10 +502,10 @@ export class VncTrustService {
     const currentUser: string = this.currentUserId();
     const currentStore: string = this.currentStoreIdentityFingerprint();
     if (!vncTrustEndpointIsValid(endpoint, currentUser, currentStore)) {
-      return { ok: false, changed: false, message: 'VNC trust endpoint 失效边界无效' };
+      return { ok: false, changed: false, message: t('vnc.vnctrustservice.886932', undefined, 'VNC 信任地址的失效范围无效') };
     }
     if (!this.localConfirmationPersistenceHealthy) {
-      return { ok: false, changed: false, message: 'VNC trust marker 存储状态不安全' };
+      return { ok: false, changed: false, message: t('vnc.vnctrustservice.d034a7', undefined, 'VNC 信任标记的存储状态不安全') };
     }
     const next: string[] = removeVncTrustMarkersForEndpoint(
       this.locallyConfirmed, currentUser, endpoint.ownerType, endpoint.ownerId,
@@ -676,8 +677,21 @@ export class VncTrustService {
     const adapter: VncTrustPreferenceAdapter = vncTrustPreferenceAdapter;
     const markerRead: VncTrustPreferenceRead = adapter.read(
       context, TRUST_PREFS_NAME, this.confirmationPreferenceKey());
-    const journalRead: VncTrustPreferenceRead = adapter.read(
-      context, TRUST_PREFS_NAME, LOCAL_TRUST_INVALIDATION_JOURNAL_KEY);
+    let journalRead: VncTrustPreferenceRead = adapter.read(
+      context, TRUST_PREFS_NAME, this.invalidationJournalPreferenceKey());
+    if (journalRead.ok && journalRead.value === '') {
+      // Legacy fallback: adopt unscoped journal entry ONLY when it explicitly names the current userId (P1-23).
+      const legacyJournal: VncTrustPreferenceRead = adapter.read(
+        context, TRUST_PREFS_NAME, LOCAL_TRUST_INVALIDATION_JOURNAL_KEY);
+      if (legacyJournal.ok && legacyJournal.value !== '') {
+        try {
+          const parsed = JSON.parse(legacyJournal.value) as Record<string, Object>;
+          if (parsed['userId'] === this.currentUserId()) {
+            journalRead = legacyJournal;
+          }
+        } catch (_ignoreLegacyJournal) {}
+      }
+    }
     if (!markerRead.ok || !journalRead.ok) {
       this.localConfirmationPersistenceHealthy = false;
       return;
@@ -710,7 +724,7 @@ export class VncTrustService {
       userId, storeIdentityFingerprint, ownerType, ownerId, endpointBindingFingerprint
     });
     const ok: boolean = vncTrustPreferenceAdapter.write(
-      this.context, TRUST_PREFS_NAME, LOCAL_TRUST_INVALIDATION_JOURNAL_KEY, journal);
+      this.context, TRUST_PREFS_NAME, this.invalidationJournalPreferenceKey(), journal);
     if (!ok) { this.localConfirmationPersistenceHealthy = false; }
     return ok;
   }
@@ -727,7 +741,7 @@ export class VncTrustService {
       storeIdentityFingerprint: this.currentStoreIdentityFingerprint()
     });
     const ok: boolean = vncTrustPreferenceAdapter.write(
-      this.context, TRUST_PREFS_NAME, LOCAL_TRUST_INVALIDATION_JOURNAL_KEY, journal);
+      this.context, TRUST_PREFS_NAME, this.invalidationJournalPreferenceKey(), journal);
     if (!ok) { this.localConfirmationPersistenceHealthy = false; }
     return ok;
   }
@@ -738,7 +752,7 @@ export class VncTrustService {
       return false;
     }
     const ok: boolean = vncTrustPreferenceAdapter.remove(
-      this.context, TRUST_PREFS_NAME, LOCAL_TRUST_INVALIDATION_JOURNAL_KEY);
+      this.context, TRUST_PREFS_NAME, this.invalidationJournalPreferenceKey());
     if (!ok) { this.localConfirmationPersistenceHealthy = false; }
     return ok;
   }
@@ -750,21 +764,21 @@ export class VncTrustService {
     const journalWritten: boolean = this.writeInvalidationJournal(
       userId, storeIdentityFingerprint, ownerType, ownerId, endpointBindingFingerprint);
     if (!journalWritten) {
-      return { ok: false, changed: false, message: 'VNC trust 失效日志写入失败' };
+      return { ok: false, changed: false, message: t('vnc.vnctrustservice.f12334', undefined, 'VNC 信任失效记录写入失败') };
     }
     this.locallyConfirmed = next;
     const markersWritten: boolean = this.persistLocalConfirmations();
     if (!markersWritten) {
       this.locallyConfirmed = previous;
-      return { ok: false, changed: false, message: 'VNC trust marker 写入失败' };
+      return { ok: false, changed: false, message: t('vnc.vnctrustservice.53b8f7', undefined, 'VNC 信任标记写入失败') };
     }
     const journalCleared: boolean = this.clearInvalidationJournal();
     if (!journalCleared) {
-      return { ok: false, changed: true, message: 'VNC trust 失效日志清理失败' };
+      return { ok: false, changed: true, message: t('vnc.vnctrustservice.7a7a0a', undefined, 'VNC 信任失效记录清理失败') };
     }
     const decision = vncTrustPersistenceCommitState(true, true, true);
     if (!decision.ok || decision.failClosed) {
-      return { ok: false, changed: true, message: 'VNC trust marker 状态不安全' };
+      return { ok: false, changed: true, message: t('vnc.vnctrustservice.9bfebc', undefined, 'VNC 信任标记状态不安全') };
     }
     this.emitChange();
     return { ok: true, changed: true, message: '' };
@@ -772,6 +786,10 @@ export class VncTrustService {
 
   private confirmationPreferenceKey(): string {
     return LOCAL_TRUST_CONFIRMATIONS_KEY + ':' + this.currentUserId();
+  }
+
+  private invalidationJournalPreferenceKey(): string {
+    return LOCAL_TRUST_INVALIDATION_JOURNAL_KEY + ':' + this.currentUserId();
   }
 
   private emitChange(): void {

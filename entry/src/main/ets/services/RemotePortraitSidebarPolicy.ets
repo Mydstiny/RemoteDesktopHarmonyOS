@@ -5,6 +5,7 @@ import {
   RemotePortraitDisplayPreferences,
   RemotePortraitProtocol
 } from './RemotePortraitDisplayPreferencePolicy';
+import { t } from './i18n/I18nService';
 
 export type RemotePortraitSidebarSide = 'right';
 export type RemotePortraitSidebarHeightMode = 'auto' | 'compact' | 'standard' | 'tall';
@@ -30,10 +31,10 @@ export function remotePortraitSidebarHeightModes(): Array<RemotePortraitSidebarH
 export function remotePortraitSidebarHeightLabel(
   mode: RemotePortraitSidebarHeightMode
 ): string {
-  if (mode === 'compact') { return '紧凑'; }
-  if (mode === 'standard') { return '标准'; }
-  if (mode === 'tall') { return '高'; }
-  return '自动';
+  if (mode === 'compact') { return t('settings.remoteportraitsidebarpolicy.c837ed', undefined, '紧凑'); }
+  if (mode === 'standard') { return t('settings.remotedisplayprofilepolicy.8beedd', undefined, '标准'); }
+  if (mode === 'tall') { return t('settings.remoteportraitsidebarpolicy.b096b3', undefined, '高'); }
+  return t('settings.virtualkeyboardsettingssheet.4afad8', undefined, '自动');
 }
 
 /**

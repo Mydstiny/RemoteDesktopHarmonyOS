@@ -47,13 +47,137 @@ RDP_TEST_CASE(rustdesk_continuity_executor_consumes_transport_action_and_reconne
 
     RustDeskConnectionContinuityExecutor executor(std::move(callbacks), false);
     executor.begin(17, 23, 1000);
+    unsigned terminalChecks = 0;
     const auto action = executor.onTransportEvent({
-        true, RustDeskTransportErrorClass::Reset, 4, false, true, 1100});
+        true, RustDeskTransportErrorClass::Reset, 4, false, true, 1100},
+        []() { return true; }, [&]() { ++terminalChecks; return false; });
     RDP_ASSERT(action.startAttempt);
+    RDP_ASSERT_EQ(terminalChecks, 0U);
     executor.pumpForTesting(1100);
     RDP_ASSERT_EQ(attempts, 1);
     RDP_ASSERT(events.front() == "QUIESCE");
     RDP_ASSERT(events.back() == "START_1");
+}
+
+RDP_TEST_CASE(rustdesk_continuity_executor_keeps_explicit_stream_end_terminal) {
+    for (const auto cause : {RustDeskTransportErrorClass::PeerSessionEnded,
+                             RustDeskTransportErrorClass::StreamLoginRejected}) {
+        const std::string code = RustDeskTransportErrorClassName(cause);
+        RDP_ASSERT_EQ(RustDeskTransportErrorClassFromString(code), cause);
+        const std::string message = "RDERR|stage=stream|code=" + code + "|attempt=11|detail=safe";
+        RDP_ASSERT_EQ(RustDeskStructuredStreamFailure(message), cause);
+        RDP_ASSERT_EQ(RustDeskStructuredStreamFailure("streaming failed: " + message),
+                      RustDeskTransportErrorClass::Unknown);
+
+        std::vector<std::string> events;
+        unsigned quiesces = 0;
+        unsigned attempts = 0;
+        RustDeskConnectionContinuityExecutor::Callbacks callbacks;
+        callbacks.fastQuiesce = [&](const auto&) { ++quiesces; };
+        callbacks.publishVisibleState = [&](const std::string& event, const auto&) {
+            events.push_back(event);
+        };
+        callbacks.startAttempt = [&](uint32_t) { ++attempts; return true; };
+#if defined(RDP_NATIVE_CALLBACK_TESTING)
+        callbacks.testAttemptTicketFactory = MakeExplicitTestTicket;
+#endif
+        RustDeskConnectionContinuityExecutor executor(std::move(callbacks), false);
+        executor.begin(11, 13, 0);
+        const auto action = executor.onTransportEvent({
+            true, RustDeskStructuredStreamFailure(message), 1, false, true, 10});
+        RDP_ASSERT(action.terminal && !action.startAttempt);
+        RDP_ASSERT_EQ(executor.state(), RustDeskContinuityState::Terminal);
+        RDP_ASSERT_EQ(events.size(), 1U);
+        RDP_ASSERT(events.front() == "FAILED|stage=stream|code=" + code);
+        RDP_ASSERT_EQ(quiesces, 1U);
+        RDP_ASSERT(!executor.onNetworkChanged(false, 2, 30).startAttempt);
+        RDP_ASSERT(!executor.onNetworkChanged(true, 3, 60).startAttempt);
+        executor.pumpForTesting(200);
+        RDP_ASSERT_EQ(attempts, 0U);
+        RDP_ASSERT_EQ(events.size(), 1U);
+    }
+}
+
+RDP_TEST_CASE(rustdesk_continuity_executor_publishes_committed_end_after_network_update) {
+    for (const auto cause : {RustDeskTransportErrorClass::PeerSessionEnded,
+                             RustDeskTransportErrorClass::Auth}) {
+        std::vector<std::string> events;
+        unsigned quiesces = 0;
+        RustDeskConnectionContinuityExecutor::Callbacks callbacks;
+        callbacks.fastQuiesce = [&](const auto& admit) {
+            RDP_ASSERT(admit());
+            ++quiesces;
+        };
+        callbacks.publishVisibleState = [&](const std::string& event, const auto& admit) {
+            RDP_ASSERT(admit());
+            events.push_back(event);
+        };
+        RustDeskConnectionContinuityExecutor executor(std::move(callbacks), false);
+        executor.begin(11, 13, 0);
+        uint64_t actionEpoch = 1;
+        bool postedNetworkUpdate = false;
+        auto terminalAdmission = [&]() {
+            if (!postedNetworkUpdate) {
+                RDP_ASSERT_EQ(executor.state(), cause == RustDeskTransportErrorClass::Auth
+                    ? RustDeskContinuityState::ReauthRequired : RustDeskContinuityState::Terminal);
+                // The new observation arrives after the terminal owner commit
+                // and before that event can quiesce or publish.
+                postedNetworkUpdate = true;
+                ++actionEpoch;
+                const auto network = executor.onNetworkChanged(false, 2, 11,
+                    [&]() { return actionEpoch == 2; });
+                RDP_ASSERT(!network.visibleTransportLost && !network.startAttempt);
+            }
+            return true; // Same session, generation, owner and FFI carrier.
+        };
+        const auto action = executor.onTransportEvent(
+            {true, cause, 1, false, true, 10},
+            [&]() { return actionEpoch == 1; }, terminalAdmission);
+        RDP_ASSERT(action.terminal && postedNetworkUpdate);
+        RDP_ASSERT_EQ(quiesces, 1U);
+        RDP_ASSERT_EQ(events.size(), 1U);
+        RDP_ASSERT(events.front() == (cause == RustDeskTransportErrorClass::Auth
+            ? "REAUTH" : "FAILED|stage=stream|code=peer_session_ended"));
+        RDP_ASSERT(!executor.onNetworkChanged(true, 3, 20).startAttempt);
+    }
+}
+
+RDP_TEST_CASE(rustdesk_continuity_executor_rejects_terminal_event_retired_before_commit) {
+    unsigned checks = 0;
+    unsigned terminalChecks = 0;
+    RustDeskConnectionContinuityExecutor executor({}, false);
+    executor.begin(11, 13, 0);
+    const auto action = executor.onTransportEvent(
+        {true, RustDeskTransportErrorClass::PeerSessionEnded, 1, false, true, 10},
+        [&]() { return ++checks == 1; }, [&]() { ++terminalChecks; return true; });
+    RDP_ASSERT(!action.terminal && !action.visibleTransportLost);
+    RDP_ASSERT_EQ(executor.state(), RustDeskContinuityState::Connected);
+    RDP_ASSERT_EQ(terminalChecks, 0U);
+}
+
+RDP_TEST_CASE(rustdesk_continuity_executor_drops_terminal_effects_after_carrier_retirement) {
+    for (const bool explicitStop : {true, false}) {
+        unsigned effects = 0;
+        RustDeskConnectionContinuityExecutor::Callbacks callbacks;
+        callbacks.fastQuiesce = [&](const auto&) { ++effects; };
+        callbacks.publishVisibleState = [&](const auto&, const auto&) { ++effects; };
+        RustDeskConnectionContinuityExecutor executor(std::move(callbacks), false);
+        executor.begin(11, 13, 0);
+        bool stopped = false;
+        uint64_t ffiEpoch = 1;
+        auto carrierCurrent = [&]() { return !stopped && ffiEpoch == 1; };
+        const auto action = executor.onTransportEvent(
+            {true, RustDeskTransportErrorClass::PeerSessionEnded, 1, false, true, 10},
+            carrierCurrent,
+            [&]() {
+                RDP_ASSERT_EQ(executor.state(), RustDeskContinuityState::Terminal);
+                if (explicitStop) stopped = true;
+                else ++ffiEpoch;
+                return carrierCurrent();
+            });
+        RDP_ASSERT(action.terminal && !carrierCurrent());
+        RDP_ASSERT_EQ(effects, 0U);
+    }
 }
 
 RDP_TEST_CASE(rustdesk_continuity_executor_records_failure_and_uses_retry_timer) {

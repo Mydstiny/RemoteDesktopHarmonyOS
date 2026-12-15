@@ -7,6 +7,24 @@ import {
   defaultSshProxyEditorValue,
   defaultSshProxyHop
 } from '../main/ets/services/SshProxyEditorPolicy';
+import {
+  SshJumpHostOption,
+  applySshJumpHostOption,
+  savedSshJumpPassword,
+  sshJumpHostOptions
+} from '../main/ets/services/SshJumpHostOptionPolicy';
+import { SshHostKeyRouteBinding, sshHostKeyRouteBinding } from '../main/ets/services/SshHostKeyTrustPolicy';
+import { resolveSshProxyRuntimePlan } from '../main/ets/services/SshProxyRuntimePolicy';
+
+function savedSshHost(id: string): RemoteHost {
+  const host: RemoteHost = new RemoteHost();
+  host.id = id; host.protocol = 'ssh'; host.label = '跳转机 A';
+  host.host = 'jump.example'; host.port = 2222; host.username = 'ops'; host.password = 'saved';
+  host.sshHostKeyRawBase64 = 'cmF3'; host.sshHostKeyFingerprintSha256 = 'SHA256:jump'; host.sshHostKeyTrustMode = 1;
+  const binding: SshHostKeyRouteBinding = sshHostKeyRouteBinding(host, resolveSshProxyRuntimePlan(host, null));
+  host.sshHostKeyRouteIdentity = binding.identity;
+  return host;
+}
 
 export default function sshProxyEditorPolicyTest(): void {
   describe('SshProxyEditorPolicy', (): void => {
@@ -94,6 +112,32 @@ export default function sshProxyEditorPolicyTest(): void {
       expect(host.proxyHost).assertEqual('jump.example');
       expect(host.sshProxyPassword).assertEqual('');
       expect(host.sshProxyKeyPassphrase).assertEqual('');
+    });
+
+    it('fills_a_jump_hop_from_a_saved_host', 0, (): void => {
+      const jump: RemoteHost = savedSshHost('a');
+      const proxied: RemoteHost = savedSshHost('proxied');
+      proxied.sshProxyType = 'socks5'; proxied.proxyHost = 'proxy.example'; proxied.proxyPort = 1080;
+      const desktop: RemoteHost = savedSshHost('rdp');
+      desktop.protocol = 'rdp';
+      const options: SshJumpHostOption[] = sshJumpHostOptions([jump, proxied, desktop, savedSshHost('b')], 'b');
+      expect(options.length).assertEqual(1);
+      const value: SshProxyEditorValue = defaultSshProxyEditorValue();
+      value.kind = 'ssh_jump';
+      applySshJumpHostOption(value.hops[0], options[0]);
+      const built = buildSshProxyProfile('b', 'target.example', 22, value);
+      expect(built.valid).assertTrue();
+      expect(built.profile?.route.hops[0].port).assertEqual(2222);
+      expect(JSON.stringify(built.profile).indexOf('saved')).assertEqual(-1);
+      const hop = built.profile!.route.hops[0];
+      expect(savedSshJumpPassword([jump], hop)).assertEqual('saved');
+      jump.locked = true;
+      expect(sshJumpHostOptions([jump], 'b').length).assertEqual(0);
+      expect(savedSshJumpPassword([jump], hop)).assertEqual('');
+      jump.locked = false;
+      jump.sshHostKeyTrustMode = 0;
+      expect(savedSshJumpPassword([jump], hop)).assertEqual('');
+      expect(sshJumpHostOptions([jump], 'b')[0].fingerprintSha256).assertEqual('');
     });
   });
 }

@@ -1,5 +1,6 @@
 #include "moonlight/media/MoonlightVideoBridge.h"
 
+#include <chrono>
 #include <algorithm>
 #include <condition_variable>
 #include <cstring>
@@ -120,13 +121,11 @@ bool buildOwnedAccessUnit(const MoonlightVideoDecodeUnitView& view,
     }
 
     std::vector<const MoonlightVideoFragmentView*> fragments;
-    fragments.reserve(limits.maximumFragments);
     std::size_t totalLength = 0U;
     std::size_t totalConfigurationLength = 0U;
     const MoonlightVideoFragmentView* current = view.bufferList;
     while (current != nullptr) {
         if (fragments.size() == limits.maximumFragments ||
-            std::find(fragments.begin(), fragments.end(), current) != fragments.end() ||
             current->data == nullptr || current->length == 0U ||
             current->length > limits.maximumFragmentBytes ||
             !validBufferType(current->type) ||
@@ -248,14 +247,22 @@ struct MoonlightVideoBridge::Impl final {
         }
     }
 
-    bool armIdrLocked() noexcept {
-        waitingForIdr = true;
-        hasAcceptedIdr = false;
-        if (idrRequestPending) {
+    // One request at a time, but ask again if its keyframe never arrived or
+    // was not accepted; otherwise the picture would stay frozen for good.
+    bool takeIdrRequestLocked() noexcept {
+        const auto now = std::chrono::steady_clock::now();
+        if (idrRequestPending && now - idrRequestedAt < std::chrono::seconds(1)) {
             return false;
         }
         idrRequestPending = true;
+        idrRequestedAt = now;
         return true;
+    }
+
+    bool armIdrLocked() noexcept {
+        waitingForIdr = true;
+        hasAcceptedIdr = false;
+        return takeIdrRequestLocked();
     }
 
     bool armRefreshLocked() noexcept {
@@ -263,11 +270,7 @@ struct MoonlightVideoBridge::Impl final {
         // lifecycle itself. Ask the host for a clean refresh point without
         // closing admission for the P-frames that can still keep the picture
         // moving until that IDR arrives.
-        if (idrRequestPending) {
-            return false;
-        }
-        idrRequestPending = true;
-        return true;
+        return takeIdrRequestLocked();
     }
 
     MoonlightVideoSubmitResult malformedResult() noexcept {
@@ -465,6 +468,14 @@ struct MoonlightVideoBridge::Impl final {
         }
     }
 
+    void resetIdrGateForRebind(const MoonlightSessionKey& requestedKey) noexcept {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (!active || key != requestedKey) { return; }
+        waitingForIdr = true;
+        hasAcceptedIdr = false;
+        idrRequestPending = false;
+    }
+
     MoonlightVideoSnapshot snapshot(const MoonlightSessionKey& requestedKey) const noexcept {
         std::lock_guard<std::mutex> lock(mutex);
         MoonlightVideoSnapshot result;
@@ -540,6 +551,7 @@ struct MoonlightVideoBridge::Impl final {
     bool admissionOpen = false;
     bool waitingForIdr = false;
     bool idrRequestPending = false;
+    std::chrono::steady_clock::time_point idrRequestedAt {};
     bool hasAcceptedIdr = false;
     std::size_t inFlightSubmissions = 0U;
     std::uint64_t configurationGeneration = 0U;
@@ -598,6 +610,11 @@ MoonlightVideoStopStatus MoonlightVideoBridge::stop(
     const MoonlightSessionKey& key,
     std::chrono::milliseconds timeout) noexcept {
     return impl_->stop(key, timeout);
+}
+
+void MoonlightVideoBridge::resetIdrGateForRebind(
+    const MoonlightSessionKey& key) noexcept {
+    impl_->resetIdrGateForRebind(key);
 }
 
 MoonlightVideoSnapshot MoonlightVideoBridge::snapshot(
